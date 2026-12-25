@@ -4,9 +4,14 @@ import { Select } from "@hansonhub/ui";
 import type {
   PortalSnapshot,
   PortalAdapter,
+  TakeoverAgentAction,
+  TakeoverBandwidthProfile,
+  TakeoverBarrierClassification,
   TakeoverCallResult,
   TakeoverFrameSnapshot,
   TakeoverInputEvent,
+  TakeoverMode,
+  TakeoverOpenPageSummary,
   TakeoverViewportSpec,
 } from "../types";
 import { PortalIcon } from "./Icons";
@@ -26,29 +31,171 @@ type Props = Pick<PortalSnapshot, "profiles" | "clients" | "nodes" | "policies">
   manual?: string;
   autoStart?: boolean;
   handoffId?: string;
+  initialMode?: TakeoverMode;
+  studioOnly?: boolean;
   adapter: PortalAdapter;
   refresh: () => void;
   onDismiss?: () => void;
+  onStudioClose?: () => void;
 };
+
+const BANDWIDTH_CYCLE: ReadonlyArray<{ id: TakeoverBandwidthProfile; label: string }> = [
+  { id: "high", label: "HD" },
+  { id: "balanced", label: "Auto" },
+  { id: "low", label: "Low" },
+  { id: "cellular", label: "Saver" },
+];
+
+function isBandwidthProfile(v: unknown): v is TakeoverBandwidthProfile {
+  return v === "high" || v === "balanced" || v === "low" || v === "cellular";
+}
+
+function isTakeoverMode(v: unknown): v is TakeoverMode {
+  return v === "watch" || v === "control";
+}
+
+function parseAgentAction(v: unknown): TakeoverAgentAction | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const obj = v as Record<string, unknown>;
+  if (typeof obj.type !== "string" || typeof obj.label !== "string") return undefined;
+  return {
+    type: obj.type,
+    label: obj.label,
+    ...(typeof obj.x === "number" ? { x: obj.x } : {}),
+    ...(typeof obj.y === "number" ? { y: obj.y } : {}),
+    ...(typeof obj.toX === "number" ? { toX: obj.toX } : {}),
+    ...(typeof obj.toY === "number" ? { toY: obj.toY } : {}),
+    ts: typeof obj.ts === "number" ? obj.ts : Date.now(),
+    ...(typeof obj.tabUrl === "string" ? { tabUrl: obj.tabUrl } : {}),
+  };
+}
+
+function parseOpenPages(v: unknown): TakeoverOpenPageSummary[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: TakeoverOpenPageSummary[] = [];
+  for (const item of v) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.index !== "number") continue;
+    out.push({
+      index: obj.index,
+      origin: typeof obj.origin === "string" ? obj.origin : null,
+      title: typeof obj.title === "string" ? obj.title : "",
+      active: obj.active === true,
+      isPopup: obj.isPopup === true,
+    });
+  }
+  return out;
+}
+
+function openPagesEqual(
+  a: readonly TakeoverOpenPageSummary[] | undefined,
+  b: readonly TakeoverOpenPageSummary[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.index !== y.index || x.origin !== y.origin || x.title !== y.title || x.active !== y.active || x.isPopup !== y.isPopup) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function agentActionsEqual(
+  a: TakeoverAgentAction | null | undefined,
+  b: TakeoverAgentAction | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.type === b.type && a.label === b.label && a.ts === b.ts && a.tabUrl === b.tabUrl;
+}
 
 function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
   if (!res || typeof res !== "object") return null;
+  const top = res as Record<string, unknown>;
+  let rawFrame: TakeoverFrameSnapshot | null = null;
   if ("base64" in res && typeof res.base64 === "string" && res.base64.length > 0) {
-    return res as TakeoverFrameSnapshot;
-  }
-  if ("frame" in res && res.frame && typeof res.frame === "object" && typeof res.frame.base64 === "string") {
-    return res.frame;
-  }
-  if ("data" in res && res.data && typeof res.data === "object") {
+    rawFrame = res as TakeoverFrameSnapshot;
+  } else if ("frame" in res && res.frame && typeof res.frame === "object" && typeof res.frame.base64 === "string") {
+    rawFrame = res.frame;
+  } else if ("data" in res && res.data && typeof res.data === "object") {
     const d = res.data as Record<string, unknown>;
     if (typeof d.base64 === "string" && d.base64.length > 0) {
-      return d as unknown as TakeoverFrameSnapshot;
-    }
-    if (d.frame && typeof d.frame === "object" && typeof (d.frame as Record<string, unknown>).base64 === "string") {
-      return d.frame as unknown as TakeoverFrameSnapshot;
+      rawFrame = d as unknown as TakeoverFrameSnapshot;
+    } else if (d.frame && typeof d.frame === "object" && typeof (d.frame as Record<string, unknown>).base64 === "string") {
+      rawFrame = d.frame as unknown as TakeoverFrameSnapshot;
     }
   }
-  return null;
+  if (!rawFrame) return null;
+  const topMode = isTakeoverMode(top.mode) ? top.mode : rawFrame.mode;
+  const topSuspended = typeof top.suspendedAgents === "boolean" ? top.suspendedAgents : rawFrame.suspendedAgents;
+  const topBw = isBandwidthProfile(top.bandwidthProfile) ? top.bandwidthProfile : rawFrame.bandwidthProfile;
+  const topAction = parseAgentAction(top.agentAction);
+  const topPages = parseOpenPages(top.openPages);
+  if (
+    topMode === rawFrame.mode &&
+    topSuspended === rawFrame.suspendedAgents &&
+    topBw === rawFrame.bandwidthProfile &&
+    topAction === undefined &&
+    topPages === undefined
+  ) {
+    return rawFrame;
+  }
+  return {
+    ...rawFrame,
+    ...(topMode ? { mode: topMode } : {}),
+    ...(typeof topSuspended === "boolean" ? { suspendedAgents: topSuspended } : {}),
+    ...(topBw ? { bandwidthProfile: topBw } : {}),
+    ...(topAction !== undefined ? { agentAction: topAction } : {}),
+    ...(topPages !== undefined ? { openPages: topPages } : {}),
+  };
+}
+
+function extractResponseMode(res: TakeoverCallResult): TakeoverMode | undefined {
+  if (!res || typeof res !== "object") return undefined;
+  const top = res as Record<string, unknown>;
+  if (isTakeoverMode(top.mode)) return top.mode;
+  if (top.frame && typeof top.frame === "object" && isTakeoverMode((top.frame as Record<string, unknown>).mode)) {
+    return (top.frame as Record<string, unknown>).mode as TakeoverMode;
+  }
+  if (top.data && typeof top.data === "object") {
+    const d = top.data as Record<string, unknown>;
+    if (isTakeoverMode(d.mode)) return d.mode;
+    if (d.frame && typeof d.frame === "object" && isTakeoverMode((d.frame as Record<string, unknown>).mode)) {
+      return (d.frame as Record<string, unknown>).mode as TakeoverMode;
+    }
+  }
+  return undefined;
+}
+
+function createViewerSessionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `viewer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function extractResponseLockId(res: TakeoverCallResult): string | undefined {
+  if (!res || typeof res !== "object") return undefined;
+  const top = res as Record<string, unknown>;
+  if (typeof top.lockId === "string" && top.lockId.length > 0) return top.lockId;
+  if (top.data && typeof top.data === "object") {
+    const d = top.data as Record<string, unknown>;
+    if (typeof d.lockId === "string" && d.lockId.length > 0) return d.lockId;
+    if (d.frame && typeof d.frame === "object") {
+      const f = d.frame as Record<string, unknown>;
+      if (typeof f.lockId === "string" && f.lockId.length > 0) return f.lockId;
+    }
+  }
+  if (top.frame && typeof top.frame === "object") {
+    const f = top.frame as Record<string, unknown>;
+    if (typeof f.lockId === "string" && f.lockId.length > 0) return f.lockId;
+  }
+  return undefined;
 }
 
 /** Extract ephemeral clipboard text and redaction flag from a `clipboard_read` takeover response. */
@@ -86,6 +233,12 @@ export interface UnchangedFrameMetadata {
   frameHash?: string;
   timestamp?: string;
   hasVaultEntry?: boolean;
+  mode?: TakeoverMode;
+  suspendedAgents?: boolean;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  agentAction?: TakeoverAgentAction | null;
+  openPages?: TakeoverOpenPageSummary[];
+  barrier?: TakeoverBarrierClassification | null;
 }
 
 function isUnchangedFrameResponse(res: TakeoverCallResult): boolean {
@@ -150,6 +303,16 @@ export function extractUnchangedMetadata(res: TakeoverCallResult): UnchangedFram
   if (hash) meta.frameHash = hash;
   if (typeof candidate.timestamp === "string") meta.timestamp = candidate.timestamp;
   if (typeof candidate.hasVaultEntry === "boolean") meta.hasVaultEntry = candidate.hasVaultEntry;
+  if (isTakeoverMode(candidate.mode)) meta.mode = candidate.mode;
+  if (typeof candidate.suspendedAgents === "boolean") meta.suspendedAgents = candidate.suspendedAgents;
+  if (isBandwidthProfile(candidate.bandwidthProfile)) meta.bandwidthProfile = candidate.bandwidthProfile;
+  const parsedAction = parseAgentAction(candidate.agentAction);
+  if (parsedAction !== undefined) meta.agentAction = parsedAction;
+  const parsedPages = parseOpenPages(candidate.openPages);
+  if (parsedPages !== undefined) meta.openPages = parsedPages;
+  if ("barrier" in candidate) {
+    meta.barrier = (candidate.barrier as TakeoverBarrierClassification | null) ?? null;
+  }
   return meta;
 }
 
@@ -171,6 +334,14 @@ export function mergeUnchangedFrameMetadata(
   const nextHasVaultEntry =
     meta.hasVaultEntry !== undefined ? meta.hasVaultEntry : prev.hasVaultEntry;
   const nextHash = meta.frameHash ?? extractFrameHash(prev);
+  const nextMode = meta.mode !== undefined ? meta.mode : prev.mode;
+  const nextSuspended =
+    meta.suspendedAgents !== undefined ? meta.suspendedAgents : prev.suspendedAgents;
+  const nextBandwidth =
+    meta.bandwidthProfile !== undefined ? meta.bandwidthProfile : prev.bandwidthProfile;
+  const nextAgentAction = meta.agentAction !== undefined ? meta.agentAction : prev.agentAction;
+  const nextOpenPages = meta.openPages !== undefined ? meta.openPages : prev.openPages;
+  const nextBarrier = meta.barrier !== undefined ? meta.barrier : prev.barrier;
   const activeInputSame =
     nextActiveInput === prev.activeInput ||
     (nextActiveInput != null &&
@@ -186,7 +357,13 @@ export function mergeUnchangedFrameMetadata(
     activeInputSame &&
     nextTimestamp === prev.timestamp &&
     nextHasVaultEntry === prev.hasVaultEntry &&
-    nextHash === prevWithHash.frameHash
+    nextHash === prevWithHash.frameHash &&
+    nextMode === prev.mode &&
+    nextSuspended === prev.suspendedAgents &&
+    nextBandwidth === prev.bandwidthProfile &&
+    agentActionsEqual(nextAgentAction, prev.agentAction) &&
+    openPagesEqual(nextOpenPages, prev.openPages) &&
+    nextBarrier === prev.barrier
   ) {
     return prev;
   }
@@ -200,6 +377,12 @@ export function mergeUnchangedFrameMetadata(
     activeInput: nextActiveInput,
     timestamp: nextTimestamp,
     hasVaultEntry: nextHasVaultEntry,
+    mode: nextMode,
+    suspendedAgents: nextSuspended,
+    bandwidthProfile: nextBandwidth,
+    agentAction: nextAgentAction,
+    openPages: nextOpenPages,
+    barrier: nextBarrier,
     ...(nextHash ? { frameHash: nextHash } : {}),
   };
   return merged;
@@ -437,10 +620,28 @@ function inputModeForRemoteType(inputType?: string): React.HTMLAttributes<HTMLTe
   }
 }
 
-export function Recovery({ focus, manual, autoStart, handoffId, profiles, clients, nodes, policies, adapter, refresh, onDismiss }: Props) {
-  const [open, setOpen] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
+export function Recovery({
+  focus,
+  manual,
+  autoStart,
+  handoffId,
+  initialMode,
+  studioOnly = false,
+  profiles,
+  clients,
+  nodes,
+  policies,
+  adapter,
+  refresh,
+  onDismiss,
+  onStudioClose,
+}: Props) {
+  const [open, setOpen] = useState(studioOnly);
+  const [fullscreen, setFullscreen] = useState(() => (studioOnly ? isNarrowViewport() : false));
   const [desktopMode, setDesktopMode] = useState(false);
+  const [streamMode, setStreamMode] = useState<TakeoverMode>(initialMode ?? "control");
+  const [switchingMode, setSwitchingMode] = useState(false);
+  const [bandwidthProfile, setBandwidthProfile] = useState<TakeoverBandwidthProfile>("balanced");
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
   const [remoteInputType, setRemoteInputType] = useState<string | undefined>(undefined);
   const [visualHeight, setVisualHeight] = useState<number | null>(null);
@@ -457,6 +658,10 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const [frame, setFrame] = useState<TakeoverFrameSnapshot | null>(null);
   const [remoteRecovery, setRemoteRecovery] = useState<{ pending: string | null; origin?: string } | null>(null);
   const autoStartKeyRef = useRef<string | null>(null);
+  const viewerSessionIdRef = useRef<string>(createViewerSessionId());
+  const lockIdRef = useRef<string | undefined>(undefined);
+  const streamModeRef = useRef<TakeoverMode>(initialMode ?? "control");
+  streamModeRef.current = streamMode;
   const cleanupRef = useRef<Promise<void>>(Promise.resolve());
   const takeoverSessionSeqRef = useRef(0);
   const viewportRevRef = useRef(0);
@@ -526,6 +731,9 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       if (!frameGateRef.current.accept(reqSeq)) return false;
       const hash = extractFrameHash(snap);
       if (hash) lastFrameHashRef.current = hash;
+      if (snap.lockId) lockIdRef.current = snap.lockId;
+      if (snap.mode) setStreamMode(snap.mode);
+      if (snap.bandwidthProfile) setBandwidthProfile(snap.bandwidthProfile);
       setFrame(snap);
       setConnState("connected");
       return true;
@@ -549,14 +757,22 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     resizeInFlightKeyRef.current = "";
     lastAckDesktopModeRef.current = false;
     const target = profileRef.current;
+    const activeLockId = lockIdRef.current;
     profileRef.current = null;
+    lockIdRef.current = undefined;
     setTakeover(false);
     setBusy(false);
     setFrame(null);
     setConnState("idle");
     if (!target || !adapter.takeover) return;
     cleanupRef.current = cleanupRef.current
-      .then(() => adapter.takeover?.(target.id, "stop", { nodeId: target.nodeId }))
+      .then(() =>
+        adapter.takeover?.(target.id, "stop", {
+          nodeId: target.nodeId,
+          ...(activeLockId ? { lockId: activeLockId } : {}),
+          sessionId: viewerSessionIdRef.current,
+        }),
+      )
       .then(() => {}, () => {});
   }, [adapter, clearInputRefreshTimer]);
 
@@ -570,6 +786,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       inputInFlightCountRef.current = 0;
       lastFrameHashRef.current = undefined;
       resizeInFlightKeyRef.current = "";
+      lockIdRef.current = undefined;
       setBusy(false);
       setFrame(null);
       setTakeover(false);
@@ -594,11 +811,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     lastViewportRef.current = "";
     resizeInFlightKeyRef.current = "";
     lastAckDesktopModeRef.current = false;
+    lockIdRef.current = undefined;
     setDestination("");
     setRemoteRecovery(null);
-    setOpen(false);
-    setFullscreen(false);
+    setOpen(studioOnly);
+    setFullscreen(studioOnly ? isNarrowViewport() : false);
     setDesktopMode(false);
+    setStreamMode(initialMode ?? "control");
+    setSwitchingMode(false);
     setTouchKeyboardOpen(false);
     setRemoteInputType(undefined);
     setPasteFallbackOpen(false);
@@ -608,7 +828,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setFrame(null);
     setStatusNote("");
     setError("");
-  }, [activeProfileKey, clearInputRefreshTimer]);
+  }, [activeProfileKey, clearInputRefreshTimer, studioOnly, initialMode]);
 
   // Pin takeover overlay cleanly to visualViewport height, trap focus, and restore trigger focus on close (HH-66).
   useEffect(() => {
@@ -664,6 +884,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         setFullscreen(false);
         setTouchKeyboardOpen(false);
         setOpen(false);
+        onStudioClose?.();
         return;
       }
       if (event.key !== "Tab" || !overlayRef.current) return;
@@ -703,13 +924,41 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     };
   }, [open, dispatchStop]);
 
-  // Poll frames every 1.5s, coalescing while inputs are in flight and sending ifNoneMatch (Optimization #1).
+  // Adaptive frame polling: fast smooth cadence when frames change / in watch mode, gentle backoff when idle.
   useEffect(() => {
     if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
     let cancelled = false;
     let inFlight = false;
     let consecutiveFailures = 0;
+    let unchangedStreak = 0;
+    let timer: number | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const nextDelayMs = () => {
+      const isLocal = adapter.mode === "local";
+      const isWatch = streamModeRef.current === "watch";
+      const fastBase = isWatch ? (isLocal ? 360 : 540) : (isLocal ? 460 : 680);
+      if (unchangedStreak === 0) return fastBase;
+      if (unchangedStreak <= 2) return Math.round(fastBase * 1.45);
+      return isLocal ? 1000 : 1350;
+    };
+
+    const scheduleNext = (delayOverride?: number) => {
+      clearTimer();
+      if (cancelled || document.hidden || takeoverSessionSeqRef.current !== sessionSeq) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void poll();
+      }, delayOverride ?? nextDelayMs());
+    };
+
     const poll = async () => {
       if (
         cancelled ||
@@ -718,6 +967,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         document.hidden ||
         !adapter.takeover
       ) {
+        if (!cancelled && !document.hidden) scheduleNext(300);
         return;
       }
       inFlight = true;
@@ -725,28 +975,40 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       const reqSeq = frameGateRef.current.next();
       try {
         const frameInput = lastFrameHashRef.current
-          ? ({ nodeId: activeNodeId, ifNoneMatch: lastFrameHashRef.current } as { nodeId?: string; ifNoneMatch?: string })
+          ? { nodeId: activeNodeId, ifNoneMatch: lastFrameHashRef.current }
           : { nodeId: activeNodeId };
         const res = await adapter.takeover(activeProfileId, "frame", frameInput);
         if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
         consecutiveFailures = 0;
-        if (viewportRevRef.current !== viewportRev) return;
+        if (viewportRevRef.current !== viewportRev) {
+          scheduleNext(200);
+          return;
+        }
         if (isUnchangedFrameResponse(res)) {
-          if (!frameGateRef.current.accept(reqSeq)) return;
+          if (!frameGateRef.current.accept(reqSeq)) {
+            scheduleNext();
+            return;
+          }
           const meta = extractUnchangedMetadata(res);
           if (meta?.frameHash) {
             lastFrameHashRef.current = meta.frameHash;
           }
+          if (meta?.mode) setStreamMode(meta.mode);
+          if (meta?.bandwidthProfile) setBandwidthProfile(meta.bandwidthProfile);
           if (meta) {
             setFrame((prev) => (prev ? mergeUnchangedFrameMetadata(prev, meta) : prev));
           }
+          unchangedStreak = meta?.agentAction ? 0 : Math.min(6, unchangedStreak + 1);
           setConnState("connected");
+          scheduleNext();
           return;
         }
         const snap = extractFrame(res);
         if (snap) {
+          unchangedStreak = 0;
           applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
         }
+        scheduleNext();
       } catch (err) {
         if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
         const failure = classifyTakeoverFailure(err);
@@ -757,49 +1019,52 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         consecutiveFailures += 1;
         if (consecutiveFailures >= 3) {
           handleTerminalFailure("disconnected");
+          return;
         }
+        scheduleNext(1000);
       } finally {
         inFlight = false;
       }
     };
-    let timer: number | null = null;
-    const stopTimer = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
-      }
-    };
-    const startTimer = () => {
-      if (cancelled || document.hidden || timer !== null) return;
-      timer = window.setInterval(() => void poll(), 1500);
-    };
+
     const onVisibilityChange = () => {
       if (document.hidden) {
-        stopTimer();
+        clearTimer();
       } else {
+        unchangedStreak = 0;
         void poll();
-        startTimer();
       }
     };
-    startTimer();
+    scheduleNext(adapter.mode === "local" ? 320 : 500);
     document.addEventListener("visibilitychange", onVisibilityChange);
-    frameKickRef.current = () => void poll();
+    frameKickRef.current = () => {
+      unchangedStreak = 0;
+      clearTimer();
+      void poll();
+    };
     return () => {
       cancelled = true;
       frameKickRef.current = null;
-      stopTimer();
+      clearTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [open, takeover, activeProfileId, activeNodeId, adapter, applyFrameIfFresh, handleTerminalFailure]);
 
-  // Route remote viewport resize through inputQueueRef so coordinate clicks cannot race it (HH-61).
+  // Route remote viewport resize through inputQueueRef ONLY while in explicit "control" mode (HH-61).
+  // In "watch" mode, scale the agent's native desktop stream locally without mutating remote emulation.
   useEffect(() => {
-    if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
+    if (!open || !takeover || streamMode !== "control" || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
     const scheduleResize = () => {
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = window.setTimeout(() => {
-        if (takeoverSessionSeqRef.current !== sessionSeq || !adapter.takeover) return;
+        if (
+          takeoverSessionSeqRef.current !== sessionSeq ||
+          streamModeRef.current !== "control" ||
+          !adapter.takeover
+        ) {
+          return;
+        }
         const spec = computeDesiredViewport(stageRef.current, desktopMode);
         const key = `${spec.width}x${spec.height}:${spec.isMobile ? 1 : 0}`;
         if (lastViewportRef.current === key || resizeInFlightKeyRef.current === key) return;
@@ -807,7 +1072,11 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         const attemptedDesktopMode = desktopMode;
         void inputQueueRef.current.enqueue(
           async () => {
-            if (takeoverSessionSeqRef.current !== sessionSeq || !adapter.takeover) {
+            if (
+              takeoverSessionSeqRef.current !== sessionSeq ||
+              streamModeRef.current !== "control" ||
+              !adapter.takeover
+            ) {
               resizeInFlightKeyRef.current = "";
               return null;
             }
@@ -820,6 +1089,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
             try {
               const res = await adapter.takeover(activeProfileId, "input", {
                 nodeId: activeNodeId,
+                ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+                sessionId: viewerSessionIdRef.current,
                 event: {
                   type: "resize",
                   width: spec.width,
@@ -883,6 +1154,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   }, [
     open,
     takeover,
+    streamMode,
     desktopMode,
     fullscreen,
     activeProfileId,
@@ -943,15 +1215,17 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setPasteFallbackOpen(false);
     setPasteFallbackText("");
     setOpen(false);
+    onStudioClose?.();
   };
 
   const runAction = async (
     kind: "start" | "autofill" | "resume",
     explicitOrigin?: string,
-    opts?: { force?: boolean },
+    opts?: { force?: boolean; mode?: TakeoverMode },
   ) => {
     if (!p || !adapter.takeover || busy) return;
     const effectiveOrigin = explicitOrigin ?? origin;
+    const requestedMode = opts?.mode ?? streamModeRef.current;
     const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
     if (kind === "start") {
       frameGateRef.current.reset();
@@ -972,12 +1246,17 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       await cleanupRef.current;
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const initialViewport =
-        kind === "start" ? computeDesiredViewport(stageRef.current, desktopMode) : undefined;
+        kind === "start" && requestedMode === "control"
+          ? computeDesiredViewport(stageRef.current, desktopMode)
+          : undefined;
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
-        origin: kind === "start" && handoffId ? undefined : effectiveOrigin,
+        origin: kind === "start" && (handoffId || requestedMode === "watch") ? undefined : effectiveOrigin,
         ...(kind === "start" && handoffId ? { handoffId } : {}),
+        ...(kind === "start" ? { mode: requestedMode, bandwidthProfile } : {}),
         ...(initialViewport ? { viewport: initialViewport } : {}),
+        ...(kind !== "start" && lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+        sessionId: viewerSessionIdRef.current,
         pending,
         ...(kind === "resume" && opts?.force && !pending ? { force: true } : {}),
         confirm: true,
@@ -990,9 +1269,13 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       const res = await request;
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const snap = extractFrame(res);
+      const resMode = extractResponseMode(res) ?? requestedMode;
+      const resLockId = extractResponseLockId(res);
+      if (resLockId) lockIdRef.current = resLockId;
       if (kind === "start") {
         viewportRevRef.current += 1;
         const ackViewportRev = viewportRevRef.current;
+        setStreamMode(resMode);
         if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
         if (initialViewport) {
           lastViewportRef.current = `${initialViewport.width}x${initialViewport.height}:${initialViewport.isMobile ? 1 : 0}`;
@@ -1024,6 +1307,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         setTouchKeyboardOpen(false);
         dispatchStop();
         setOpen(false);
+        onStudioClose?.();
       }
       refresh();
     } catch (e) {
@@ -1041,21 +1325,104 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     }
   };
 
-  const canImmediateStart = Boolean(handoffId || (origin && !invalidSite));
+  const switchStreamMode = async (nextMode: TakeoverMode) => {
+    if (!p || !adapter.takeover || !takeover || switchingMode || nextMode === streamMode) return;
+    if (nextMode === "watch" && pending) {
+      setStatusNote("Finish verifying the interrupted action before handing back.");
+      return;
+    }
+    const prevMode = streamMode;
+    const sessionSeq = takeoverSessionSeqRef.current;
+    const viewportRev = viewportRevRef.current;
+    const reqSeq = frameGateRef.current.next();
+    setSwitchingMode(true);
+    setStreamMode(nextMode);
+    setError("");
+    setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back to agent…");
+    if (nextMode === "watch" && touchKeyboardOpen) {
+      setTouchKeyboardOpen(false);
+      kbdProxyRef.current?.blur();
+    }
+    try {
+      const action = nextMode === "control" ? "take_control" : "release_control";
+      const res = await adapter.takeover(p.id, action, {
+        nodeId: p.nodeId,
+        mode: nextMode,
+        ...(nextMode === "watch" && !pending ? { force: true } : {}),
+        ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+        sessionId: viewerSessionIdRef.current,
+      });
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      const confirmedMode = extractResponseMode(res) ?? nextMode;
+      const resLockId = extractResponseLockId(res);
+      if (resLockId) lockIdRef.current = resLockId;
+      if (confirmedMode === "watch") {
+        lastViewportRef.current = "";
+        resizeInFlightKeyRef.current = "";
+      }
+      setStreamMode(confirmedMode);
+      const snap = extractFrame(res);
+      if (snap) {
+        applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
+      } else {
+        frameKickRef.current?.();
+      }
+      setStatusNote(confirmedMode === "control" ? "You're in control" : "Agent resumed · Watching live");
+      refresh();
+    } catch (err) {
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      setStreamMode(prevMode);
+      setStatusNote("");
+      setError(err instanceof Error && err.message ? err.message : "Could not switch stream mode.");
+    } finally {
+      if (takeoverSessionSeqRef.current === sessionSeq) setSwitchingMode(false);
+    }
+  };
+
+  const cycleBandwidthProfile = async () => {
+    if (!p || !adapter.takeover || !takeover || busy) return;
+    const idx = BANDWIDTH_CYCLE.findIndex((item) => item.id === bandwidthProfile);
+    const nextEntry = BANDWIDTH_CYCLE[(idx + 1) % BANDWIDTH_CYCLE.length]!;
+    const prevBw = bandwidthProfile;
+    setBandwidthProfile(nextEntry.id);
+    setStatusNote(`Stream quality: ${nextEntry.label}`);
+    try {
+      await adapter.takeover(p.id, "set_bandwidth", {
+        nodeId: p.nodeId,
+        bandwidthProfile: nextEntry.id,
+        ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+        sessionId: viewerSessionIdRef.current,
+      });
+      frameKickRef.current?.();
+    } catch {
+      setBandwidthProfile(prevBw);
+      setStatusNote("");
+    }
+  };
+
+  const runActionRef = useRef(runAction);
+  runActionRef.current = runAction;
+  const canImmediateStart = Boolean(studioOnly || initialMode === "watch" || handoffId || (origin && !invalidSite));
   useEffect(() => {
-    if (!autoStart || !activeProfileKey || !canTakeover) return;
-    const key = JSON.stringify([activeProfileKey, handoffId]);
+    if ((!autoStart && !studioOnly) || !activeProfileKey || !canTakeover) return;
+    const targetMode = initialMode ?? "control";
+    const key = JSON.stringify([activeProfileKey, handoffId ?? "", targetMode, studioOnly ? "studio" : "card"]);
     if (autoStartKeyRef.current === key) return;
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled || autoStartKeyRef.current === key) return;
       autoStartKeyRef.current = key;
+      setStreamMode(targetMode);
       setFullscreen(isNarrowViewport());
       setOpen(true);
-      if (handoffId) void runAction("start");
+      if (studioOnly || targetMode === "watch" || handoffId) {
+        void runActionRef.current("start", undefined, { mode: targetMode });
+      }
     });
-    return () => { cancelled = true; };
-  });
+    return () => {
+      cancelled = true;
+    };
+  }, [autoStart, studioOnly, activeProfileKey, canTakeover, handoffId, initialMode]);
 
   if (!p) return null;
 
@@ -1068,7 +1435,12 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     const reqSeq = frameGateRef.current.next();
     inputInFlightCountRef.current += 1;
     try {
-      const res = await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
+      const res = await adapter.takeover(p.id, "input", {
+        nodeId: p.nodeId,
+        ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+        sessionId: viewerSessionIdRef.current,
+        event,
+      });
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
       const snap = extractFrame(res);
       if (snap) {
@@ -1209,8 +1581,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     );
   };
 
+  const isWatchMode = streamMode === "watch";
+
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!takeover) return;
+    if (isWatchMode) {
+      setStatusNote("Watching live — click Take control to interact");
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const { x, y } = mapPointerToRemoteCoords(
       rect,
@@ -1242,7 +1620,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!takeover || e.touches.length !== 1) return;
+    if (!takeover || isWatchMode || e.touches.length !== 1) return;
     const t = e.touches[0]!;
     touchDragRef.current = {
       startX: t.clientX,
@@ -1331,7 +1709,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   };
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!takeover) return;
+    if (!takeover || isWatchMode) return;
     const { x, y } = mapPointerToRemoteCoords(
       e.currentTarget.getBoundingClientRect(),
       frame?.width ?? 1280,
@@ -1349,7 +1727,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   };
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!takeover) return;
+    if (!takeover || isWatchMode) return;
     if (e.target === kbdProxyRef.current) return;
     if (composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
@@ -1388,13 +1766,18 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   const frameDataUrl = frame ? `data:${frame.mimeType};base64,${frame.base64}` : null;
   const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
+  const activeAgentAction = frame?.agentAction ?? null;
+  const activeBarrier = frame?.barrier ?? null;
+  const currentBwLabel = BANDWIDTH_CYCLE.find((item) => item.id === bandwidthProfile)?.label ?? "Auto";
   const statusDotClass =
     connState === "expired"
       ? "takeover-pill-dot is-warn"
       : connState === "disconnected"
         ? "takeover-pill-dot is-danger"
         : connState === "connected"
-          ? "takeover-pill-dot is-live"
+          ? isWatchMode
+            ? "takeover-pill-dot is-live"
+            : "takeover-pill-dot is-control"
           : "takeover-pill-dot is-muted";
 
   const titleLabel = pending ? "Verify outcome" : optional ? "Browser session" : "Sign in";
@@ -1485,23 +1868,56 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
             }}
           >
             <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
-              {/* Minimal floating glass top bar */}
+              {/* Floating translucent Studio HUD top bar */}
               <div className="takeover-floating-top">
                 <button
                   ref={closeBtnRef}
                   type="button"
                   className="takeover-glass-circle"
-                  aria-label="Close takeover"
+                  aria-label="Close remote studio"
                   onClick={handleClose}
                 >
                   <PortalIcon name="close" size={16} />
                 </button>
 
-                <div className="takeover-glass-pill" title={frame?.url || origin || p.name}>
-                  <span className={statusDotClass} aria-hidden="true" />
-                  <span className="takeover-pill-host mono">{displayHost}</span>
-                  {device?.name && (
-                    <span className="takeover-pill-sub">{device.name}</span>
+                <div className="takeover-hud-center">
+                  <div className="takeover-glass-pill" title={frame?.url || origin || p.name}>
+                    <span className={statusDotClass} aria-hidden="true" />
+                    <span className="takeover-pill-host mono">{displayHost}</span>
+                    {device?.name && (
+                      <span className="takeover-pill-sub">{device.name}</span>
+                    )}
+                  </div>
+
+                  {takeover && (
+                    <div
+                      className="takeover-mode-switch"
+                      role="group"
+                      aria-label="Remote session mode"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={isWatchMode}
+                        disabled={switchingMode || busy || Boolean(pending)}
+                        title={pending ? "Complete verification before returning to watch mode" : "Watch agent live without pausing"}
+                        className={isWatchMode ? "takeover-mode-btn is-watch is-active" : "takeover-mode-btn is-watch"}
+                        onClick={() => void switchStreamMode("watch")}
+                      >
+                        <PortalIcon name="radio" size={13} />
+                        <span>Watching agent</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={!isWatchMode}
+                        disabled={switchingMode || busy}
+                        title="Pause agents and take interactive control"
+                        className={!isWatchMode ? "takeover-mode-btn is-control is-active" : "takeover-mode-btn is-control"}
+                        onClick={() => void switchStreamMode("control")}
+                      >
+                        <PortalIcon name="hand" size={13} />
+                        <span>You&apos;re in control</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1510,24 +1926,38 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     <>
                       <button
                         type="button"
-                        className={touchKeyboardOpen ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                        aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
-                        aria-pressed={touchKeyboardOpen}
-                        title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
-                        onClick={toggleTouchKeyboard}
+                        className="takeover-glass-badge"
+                        aria-label={`Stream quality: ${currentBwLabel}. Click to change.`}
+                        title={`Stream quality: ${currentBwLabel}`}
+                        onClick={() => void cycleBandwidthProfile()}
                       >
-                        <PortalIcon name="keyboard" size={15} />
+                        <PortalIcon name="signal" size={13} />
+                        <span>{currentBwLabel}</span>
                       </button>
-                      <button
-                        type="button"
-                        className={desktopMode ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                        aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
-                        aria-pressed={desktopMode}
-                        title={desktopMode ? "Fit screen" : "Desktop view"}
-                        onClick={() => setDesktopMode((prev) => !prev)}
-                      >
-                        <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
-                      </button>
+                      {!isWatchMode && (
+                        <>
+                          <button
+                            type="button"
+                            className={touchKeyboardOpen ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                            aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
+                            aria-pressed={touchKeyboardOpen}
+                            title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
+                            onClick={toggleTouchKeyboard}
+                          >
+                            <PortalIcon name="keyboard" size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            className={desktopMode ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                            aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
+                            aria-pressed={desktopMode}
+                            title={desktopMode ? "Fit screen" : "Desktop view"}
+                            onClick={() => setDesktopMode((prev) => !prev)}
+                          >
+                            <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
+                          </button>
+                        </>
+                      )}
                     </>
                   )}
                   <button
@@ -1543,8 +1973,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                 </div>
               </div>
 
-              {/* Site picker overlay when starting manually without an origin */}
-              {!takeover && !handoffId && !fixedOrigin && (needsHost || sites.length > 1) ? (
+              {/* Site picker overlay when starting manually in control mode without an origin */}
+              {!takeover && !studioOnly && !isWatchMode && !handoffId && !fixedOrigin && (needsHost || sites.length > 1) ? (
                 <div className="takeover-picker-stage">
                   <div className="takeover-picker-card">
                     <strong>Choose site</strong>
@@ -1600,8 +2030,12 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                             role="tab"
                             aria-selected={pg.active}
                             className={pg.active ? "takeover-page-pill is-active" : "takeover-page-pill"}
-                            disabled={busy}
-                            onClick={() => void sendInput({ type: "switch_page", pageIndex: pg.index })}
+                            disabled={busy || isWatchMode}
+                            onClick={() => {
+                              if (!isWatchMode) {
+                                void sendInput({ type: "switch_page", pageIndex: pg.index });
+                              }
+                            }}
                           >
                             {pg.isPopup ? `Popup · ${hostLabel}` : hostLabel}
                           </button>
@@ -1611,10 +2045,20 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                   )}
                   <div
                   ref={stageRef}
-                  className={takeover ? "takeover-canvas-stage is-interactive" : "takeover-canvas-stage"}
+                  className={
+                    takeover
+                      ? isWatchMode
+                        ? "takeover-canvas-stage is-watching"
+                        : "takeover-canvas-stage is-interactive"
+                      : "takeover-canvas-stage"
+                  }
                   tabIndex={0}
                   role="application"
-                  aria-label="Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
+                  aria-label={
+                    isWatchMode
+                      ? "Live read-only browser watch stream. Agents remain active. Choose Take control to interact."
+                      : "Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
+                  }
                   onClick={handleViewportClick}
                   onTouchStart={handleViewportTouchStart}
                   onTouchMove={handleViewportTouchMove}
@@ -1622,10 +2066,22 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                   onWheel={handleViewportWheel}
                   onKeyDown={handleViewportKeyDown}
                 >
-                  {takeover && (
+                  {takeover && !isWatchMode && (
                     <span className="takeover-stage-hint" aria-hidden="true">
                       Press Esc to exit viewport
                     </span>
+                  )}
+                  {takeover && activeBarrier && (
+                    <div className="takeover-barrier-card" role="status">
+                      <div className="takeover-barrier-head">
+                        <PortalIcon name="alert" size={14} />
+                        <strong>{activeBarrier.title}</strong>
+                      </div>
+                      <p>{activeBarrier.message}</p>
+                      {activeBarrier.guidance[0] && (
+                        <small>{activeBarrier.guidance[0]}</small>
+                      )}
+                    </div>
                   )}
                   <textarea
                     ref={kbdProxyRef}
@@ -1663,6 +2119,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     <img
                       src={frameDataUrl}
                       alt={`Remote browser view for ${displayHost}`}
+                      decoding="async"
                       draggable={false}
                     />
                   ) : (
@@ -1681,7 +2138,10 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                         <button
                           type="button"
                           className="btn-secondary btn-sm takeover-retry-btn"
-                          disabled={invalidSite || (!origin && !handoffId) || !canTakeover}
+                          disabled={
+                            !canTakeover ||
+                            (!isWatchMode && !studioOnly && (invalidSite || (!origin && !handoffId)))
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
                             void runAction("start");
@@ -1696,8 +2156,17 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                 </>
               )}
 
-              {/* Minimal floating glass bottom dock */}
+              {/* Floating glass bottom dock + live agent action ticker */}
               <div className="takeover-floating-bottom">
+                {takeover && activeAgentAction && (
+                  <div className="takeover-action-ticker" role="status" aria-live="polite">
+                    <span className="takeover-ticker-pulse" aria-hidden="true" />
+                    <span className="takeover-ticker-label">{activeAgentAction.label}</span>
+                    {activeAgentAction.tabUrl && (
+                      <span className="takeover-ticker-url mono">{formatHost(activeAgentAction.tabUrl)}</span>
+                    )}
+                  </div>
+                )}
                 {(statusNote || error) && (
                   <div
                     className={error ? "takeover-toast is-error" : "takeover-toast"}
@@ -1706,7 +2175,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     {error || statusNote}
                   </div>
                 )}
-                {pasteFallbackOpen && takeover && (
+                {pasteFallbackOpen && takeover && !isWatchMode && (
                   <form
                     className="takeover-paste-fallback"
                     onSubmit={(e) => {
@@ -1753,52 +2222,99 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     </button>
                   </form>
                 )}
-                <div className="takeover-dock-pill">
-                  <button
-                    type="button"
-                    className="takeover-dock-icon-btn"
-                    aria-label="Copy from remote browser"
-                    title="Copy (Ctrl/Cmd+C)"
-                    disabled={busy || !takeover || !canTakeover}
-                    onClick={() => void handleQuickCopy()}
-                  >
-                    <PortalIcon name="copy" size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
-                    aria-label="Paste to remote browser"
-                    title="Paste (Ctrl/Cmd+V)"
-                    disabled={busy || !takeover || !canTakeover}
-                    onClick={() => void handleQuickPaste()}
-                  >
-                    <PortalIcon name="clipboard" size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="takeover-dock-secondary"
-                    disabled={busy || !takeover || !origin || !canTakeover}
-                    onClick={() => void runAction("autofill")}
-                  >
-                    <PortalIcon name="key" size={14} />
-                    <span>Autofill</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="takeover-dock-primary"
-                    disabled={busy || !takeover || !canTakeover}
-                    onClick={() => void runAction("resume", undefined, { force: !pending })}
-                  >
-                    <PortalIcon name="check" size={14} />
-                    <span>{pending ? "Resume" : "I've signed in"}</span>
-                  </button>
-                </div>
+                {isWatchMode ? (
+                  <div className="takeover-dock-pill is-watch-dock">
+                    <span className="takeover-watch-indicator">
+                      <span className="takeover-pill-dot is-live" aria-hidden="true" />
+                      <span>Agent active</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="takeover-dock-primary"
+                      disabled={busy || switchingMode || !takeover || !canTakeover}
+                      onClick={() => void switchStreamMode("control")}
+                    >
+                      <PortalIcon name="hand" size={14} />
+                      <span>Take control</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="takeover-dock-pill">
+                    <button
+                      type="button"
+                      className="takeover-dock-icon-btn"
+                      aria-label="Copy from remote browser"
+                      title="Copy (Ctrl/Cmd+C)"
+                      disabled={busy || !takeover || !canTakeover}
+                      onClick={() => void handleQuickCopy()}
+                    >
+                      <PortalIcon name="copy" size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+                      aria-label="Paste to remote browser"
+                      title="Paste (Ctrl/Cmd+V)"
+                      disabled={busy || !takeover || !canTakeover}
+                      onClick={() => void handleQuickPaste()}
+                    >
+                      <PortalIcon name="clipboard" size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      className="takeover-dock-secondary"
+                      disabled={busy || !takeover || !origin || !canTakeover}
+                      onClick={() => void runAction("autofill")}
+                    >
+                      <PortalIcon name="key" size={14} />
+                      <span>Autofill</span>
+                    </button>
+                    {studioOnly && !p.recovery?.paused && !pending ? (
+                      <button
+                        type="button"
+                        className="takeover-dock-primary"
+                        disabled={busy || switchingMode || !takeover || !canTakeover}
+                        onClick={() => void switchStreamMode("watch")}
+                      >
+                        <PortalIcon name="radio" size={14} />
+                        <span>Hand back to agent</span>
+                      </button>
+                    ) : (
+                      <>
+                        {!pending && (
+                          <button
+                            type="button"
+                            className="takeover-dock-secondary"
+                            disabled={busy || switchingMode || !takeover || !canTakeover}
+                            onClick={() => void switchStreamMode("watch")}
+                          >
+                            <PortalIcon name="radio" size={14} />
+                            <span>Hand back to agent</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="takeover-dock-primary"
+                          disabled={busy || !takeover || !canTakeover}
+                          onClick={() => void runAction("resume", undefined, { force: !pending })}
+                        >
+                          <PortalIcon name="check" size={14} />
+                          <span>{pending ? "Resume" : "I've signed in"}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>,
           document.body,
         )
       : null;
+
+  if (studioOnly) {
+    return takeoverOverlay;
+  }
 
   return (
     <div className={showDismiss ? "notif-swipe-shell" : undefined}>

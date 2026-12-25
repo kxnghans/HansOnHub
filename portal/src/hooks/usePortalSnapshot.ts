@@ -156,6 +156,71 @@ export function usePortalSnapshot(
     };
   }, [query.data.auth.requiresSignIn]);
 
+  // Subscribe to instant local daemon SSE push (`GET /api/events`) so approvals, challenges, and
+  // recoveries surface immediately without waiting for the 4s background poll tick.
+  useEffect(() => {
+    if (
+      adapter.mode !== "local" ||
+      query.data.auth.requiresSignIn ||
+      typeof window === "undefined" ||
+      typeof EventSource === "undefined"
+    ) {
+      return;
+    }
+    let es: EventSource | null = null;
+    let debounceTimer: number | null = null;
+    let closed = false;
+
+    const triggerPushRefresh = () => {
+      if (closed || debounceTimer !== null) return;
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        if (!closed) {
+          void queryClient.refetchQueries({ queryKey, exact: true });
+        }
+      }, 120);
+    };
+
+    const connect = () => {
+      if (closed || es !== null || (document.visibilityState !== "visible" && !browserAlertsEnabled)) {
+        return;
+      }
+      try {
+        es = new EventSource("/api/events");
+        es.addEventListener("notification_update", triggerPushRefresh);
+        es.onerror = () => {
+          // EventSource auto-reconnects; keep polling as automatic fallback.
+        };
+      } catch {
+        es = null;
+      }
+    };
+
+    const disconnect = () => {
+      if (es) {
+        es.close();
+        es = null;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" || browserAlertsEnabled) {
+        connect();
+      } else {
+        disconnect();
+      }
+    };
+
+    connect();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      closed = true;
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [adapter.mode, query.data.auth.requiresSignIn, browserAlertsEnabled, queryClient, queryKey]);
+
   const refresh = useCallback(
     async (force = false) => {
       if (force) {

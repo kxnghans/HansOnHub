@@ -65,6 +65,8 @@ export interface RawCloudProfileInput {
   autoLaunch?: boolean;
   stagingEnabled?: boolean;
   isProtected?: boolean;
+  browserRunning?: boolean;
+  streamMode?: "watch" | "control" | null;
 }
 
 export interface RawCloudPolicyInput {
@@ -234,11 +236,14 @@ const KNOWN_CLOUD_ACTION_TYPES = new Set<string>([
   "print_to_pdf",
 ]);
 
-/** Preserve real `CloudActionType` values; fall back to `"click"` only for unknown legacy strings. */
-function normalizeCloudActionType(actionType: CloudActionType | InteractActionType): CloudActionType {
+/** Preserve real `CloudActionType` values; map new interaction actions to migration-0028-compatible types. */
+export function normalizeCloudActionType(actionType: CloudActionType | InteractActionType): CloudActionType {
   if (KNOWN_CLOUD_ACTION_TYPES.has(actionType)) {
     return actionType as CloudActionType;
   }
+  if (actionType === "fill_form" || actionType === "paste") return "fill";
+  if (actionType === "check" || actionType === "uncheck") return "select";
+  if (actionType === "evaluate" || actionType === "wait") return "click";
   return "click";
 }
 
@@ -360,6 +365,24 @@ export function buildCloudApprovalSummary(
   }
   if (rawActionType === "cleanup_staged_file") {
     return "Staged file cleanup on approved origin";
+  }
+  if (rawActionType === "fill_form") {
+    return "Fill multiple form fields on approved origin";
+  }
+  if (rawActionType === "paste") {
+    return "Paste content on approved origin";
+  }
+  if (rawActionType === "check") {
+    return "Check control on approved origin";
+  }
+  if (rawActionType === "uncheck") {
+    return "Uncheck control on approved origin";
+  }
+  if (rawActionType === "wait") {
+    return "Wait action on approved origin";
+  }
+  if (rawActionType === "evaluate") {
+    return "Evaluate page expression on approved origin";
   }
   return CLOUD_APPROVAL_ACTION_SUMMARIES[actionType];
 }
@@ -571,6 +594,10 @@ export function sanitizeControlPlaneSnapshot(
       autoLaunch: profile.autoLaunch === true,
       stagingEnabled: profile.stagingEnabled === true,
       isProtected: profile.isProtected,
+      ...(typeof profile.browserRunning === "boolean"
+        ? { browserRunning: profile.browserRunning }
+        : {}),
+      ...(profile.streamMode !== undefined ? { streamMode: profile.streamMode } : {}),
     };
   });
 

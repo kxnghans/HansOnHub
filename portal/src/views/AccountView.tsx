@@ -652,7 +652,11 @@ export function AccountView({
             );
           })}
         </div>
-        {(vaultError || paymentError) && <p role="alert">{vaultError || paymentError}</p>}
+        {(vaultError || paymentError) && (
+          <p className="inline-notice is-danger" role="alert">
+            {vaultError || paymentError}
+          </p>
+        )}
         <div className="vault-list" role="list">
           {vaults.map((vault) => {
             const paymentEntry = payments.find((entry) => entry.id === vault.id);

@@ -17,6 +17,23 @@ export const TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE =
 export const OTP_INPUT_SELECTOR =
   'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"],input[inputmode="numeric"][maxlength="8"],input[name*="code" i][maxlength="6"],input[aria-label*="verification code" i],input[aria-label*="security code" i],input.form-security-code-input,input[aria-label*="Digit" i]';
 
+/** Centralized declarative username/identifier input selector shared across auth inspection and blind sign-in. */
+export const AUTH_USERNAME_INPUT_SELECTOR =
+  '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]';
+
+/** Centralized declarative password input selector shared across auth inspection and blind sign-in. */
+export const AUTH_PASSWORD_INPUT_SELECTOR =
+  '#password_text_field,input[type="password"],input[autocomplete="current-password" i]';
+
+/** Centralized selector for numeric push-challenge prompt elements (used for redaction and detection). */
+export const PUSH_NUMBER_ELEMENT_SELECTOR = "samp,[data-challengetype] span,strong";
+
+/** Centralized pathname pattern matching IdP device-prompt push challenge pages. */
+export const PUSH_CHALLENGE_PATH_SOURCE = "\\/challenge\\/dp\\b";
+
+/** General subdomain pattern for dedicated sign-in/auth portals across providers (Principle #8). */
+export const AUTH_SUBDOMAIN_PATTERN = /^(?:login|signin|sign-in|auth|sso|accounts|idmsa)\./i;
+
 export interface TrustedAuthFrameRule {
   /** Stable identifier for the first-party authentication suite (e.g. "apple"). */
   id: string;

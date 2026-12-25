@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import { resolveRef } from "../element-refs";
+import { AGENT_OVERLAY_ATTR } from "./agent-visual-overlay";
 import {
   HansonError,
   isHansonError,
@@ -252,8 +253,15 @@ export type ActionTargetHashBinding = {
   y?: number;
   toX?: number;
   toY?: number;
+  toRef?: string;
+  toSelector?: string;
+  toText?: string;
   text?: string;
   button?: "left" | "right" | "middle";
+  modifiers?: readonly string[];
+  fields?: readonly unknown[];
+  expression?: string;
+  promptText?: string;
 };
 
 type HashActionTargetWithBinding = (
@@ -266,7 +274,26 @@ type HashActionTargetWithBinding = (
 
 export function hashInteractionTarget(
   policy: IPolicyEvaluator,
-  action: Pick<InteractAction, "type" | "selector" | "key" | "dialogAction" | "x" | "y" | "toX" | "toY" | "text" | "button">,
+  action: Pick<
+    InteractAction,
+    | "type"
+    | "selector"
+    | "key"
+    | "dialogAction"
+    | "x"
+    | "y"
+    | "toX"
+    | "toY"
+    | "toRef"
+    | "toSelector"
+    | "toText"
+    | "text"
+    | "button"
+    | "modifiers"
+    | "fields"
+    | "expression"
+    | "promptText"
+  >,
   value?: string,
 ): string {
   const fn = policy.hashActionTarget as HashActionTargetWithBinding;
@@ -275,16 +302,30 @@ export function hashInteractionTarget(
     action.y !== undefined ||
     action.toX !== undefined ||
     action.toY !== undefined ||
+    action.toRef !== undefined ||
+    action.toSelector !== undefined ||
+    action.toText !== undefined ||
     action.text !== undefined ||
-    action.button !== undefined;
+    action.button !== undefined ||
+    (action.modifiers !== undefined && action.modifiers.length > 0) ||
+    (action.fields !== undefined && action.fields.length > 0) ||
+    action.expression !== undefined ||
+    action.promptText !== undefined;
   return hasBinding
     ? fn.call(policy, action.type, action.selector, value, action.key ?? action.dialogAction, {
         x: action.x,
         y: action.y,
         toX: action.toX,
         toY: action.toY,
+        toRef: action.toRef,
+        toSelector: action.toSelector,
+        toText: action.toText,
         text: action.text,
         button: action.button,
+        modifiers: action.modifiers,
+        fields: action.fields,
+        expression: action.expression,
+        promptText: action.promptText,
       })
     : fn.call(policy, action.type, action.selector, value, action.key ?? action.dialogAction);
 }
@@ -686,16 +727,181 @@ export async function resolveTextTarget(
   }
   const INTERACTIVE_SEL =
     'a, button, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="row"], [role="listitem"], [role="gridcell"], label, input[type="submit"], input[type="button"], [tabindex="0"]';
-  const handles = await page.$$(INTERACTIVE_SEL).catch(() => []);
   const MAX_SCAN = 300;
+  const needleLower = needle.toLowerCase();
+  const overlaySel = `[${AGENT_OVERLAY_ATTR}="1"]`;
+
+  // Fast single-round-trip CDP pass: scan & rank inside the page (including open Shadow DOM up to depth 4)
+  // in ONE evaluateHandle call instead of up to 300 N+1 handle.evaluate() round trips.
+  if (typeof page.evaluateHandle === "function") {
+    const resHandle = await page
+      .evaluateHandle(
+        ({ sel, q, maxScan, ovSel }: { sel: string; q: string; maxScan: number; ovSel: string }) => {
+          const closestAcrossShadow = (el: Element, targetSel: string): Element | null => {
+            let cur: Element | null = el;
+            for (let d = 0; cur && d < 32; d += 1) {
+              const hit = cur.closest(targetSel);
+              if (hit) return hit;
+              const rootNode = cur.getRootNode();
+              if (rootNode instanceof ShadowRoot && rootNode.host) {
+                cur = rootNode.host;
+              } else {
+                break;
+              }
+            }
+            return null;
+          };
+
+          const collectDeep = (startRoot: ParentNode, selector: string, cap: number): Element[] => {
+            const collected: Element[] = [];
+            const stack: Array<{ node: ParentNode; depth: number }> = [{ node: startRoot, depth: 0 }];
+            const visited = new Set<ParentNode>();
+            while (stack.length > 0 && collected.length < cap) {
+              const { node, depth } = stack.pop()!;
+              if (visited.has(node)) continue;
+              visited.add(node);
+              const matched = node.querySelectorAll(selector);
+              for (let i = 0; i < matched.length && collected.length < cap; i += 1) {
+                collected.push(matched[i]!);
+              }
+              if (depth < 4) {
+                const descendants = node.querySelectorAll("*");
+                const shadowScanLimit = Math.min(descendants.length, 2_000);
+                for (let i = shadowScanLimit - 1; i >= 0; i -= 1) {
+                  const candidate = descendants[i]!;
+                  if (candidate.getAttribute?.("data-hansonhub-overlay") === "1") continue;
+                  if (candidate.shadowRoot) {
+                    stack.push({ node: candidate.shadowRoot, depth: depth + 1 });
+                  }
+                }
+              }
+            }
+            return collected;
+          };
+
+          const nodes = collectDeep(document, sel, maxScan);
+          const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+          const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+          const matches: Array<{ el: Element; tier: number; role: string; name: string }> = [];
+          const seen = new Set<Element>();
+          const limit = Math.min(nodes.length, maxScan);
+          for (let i = 0; i < limit; i += 1) {
+            const el = nodes[i]!;
+            if (seen.has(el)) continue;
+            seen.add(el);
+            if (closestAcrossShadow(el, ovSel)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const st = getComputedStyle(el);
+            if (st.visibility === "hidden" || st.display === "none" || st.opacity === "0") continue;
+            const aria = (el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+            const vis = (el.textContent || "").replace(/\s+/g, " ").trim();
+            const val =
+              el instanceof HTMLInputElement && (el.type === "submit" || el.type === "button")
+                ? (el.value || "").trim()
+                : "";
+            const candidates = [aria, vis, val].filter(Boolean);
+            const exact = candidates.some((c) => c.toLowerCase() === q);
+            const partial = !exact && candidates.some((c) => c.toLowerCase().includes(q));
+            if (!exact && !partial) continue;
+            const inMain = Boolean(closestAcrossShadow(el, 'main, [role="main"]'));
+            const inViewport =
+              vw > 0 && vh > 0
+                ? rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw
+                : true;
+            const tier = exact
+              ? inMain && inViewport
+                ? 1
+                : inViewport
+                  ? 2
+                  : 3
+              : inMain && inViewport
+                ? 4
+                : 5;
+            const role = (el.getAttribute("role") || el.tagName.toLowerCase()).toLowerCase();
+            const name = (aria || vis || val).slice(0, 60);
+            matches.push({ el, tier, role, name });
+          }
+          if (matches.length === 0) {
+            return { winner: null as Element | null, totalCount: 0, hints: [] as Array<{ role: string; name: string }> };
+          }
+          let bestTier = matches[0]!.tier;
+          for (const m of matches) {
+            if (m.tier < bestTier) bestTier = m.tier;
+          }
+          const winners = matches.filter((m) => m.tier === bestTier);
+          return {
+            winner: winners.length === 1 ? winners[0]!.el : null,
+            totalCount: winners.length,
+            hints: winners.slice(0, 5).map((w) => ({ role: w.role, name: w.name })),
+          };
+        },
+        { sel: INTERACTIVE_SEL, q: needleLower, maxScan: MAX_SCAN, ovSel: overlaySel },
+      )
+      .catch(() => null);
+
+    if (resHandle) {
+      try {
+        const summary = await resHandle.evaluate((r) => ({
+          totalCount: r.totalCount,
+          hints: r.hints,
+        }));
+        if (summary.totalCount === 0) {
+          throw new HansonError(
+            "ELEMENT_NOT_INTERACTABLE",
+            `No visible interactive element matched text "${needle.slice(0, 60)}"`,
+            { actionType, reasonCode: "TEXT_NOT_FOUND" },
+          );
+        }
+        if (summary.totalCount > 1) {
+          throw new HansonError(
+            "SELECTOR_AMBIGUOUS",
+            `Text "${needle.slice(0, 60)}" matched ${summary.totalCount} visible elements; narrow the text or use a @e... ref`,
+            {
+              actionType,
+              reasonCode: "SELECTOR_AMBIGUOUS",
+              matchCount: summary.totalCount,
+              candidates: JSON.stringify(summary.hints),
+            },
+          );
+        }
+        const winnerProp = await resHandle.getProperty("winner");
+        const chosen = winnerProp.asElement() as TargetHandle | null;
+        if (!chosen) {
+          await winnerProp.dispose().catch(() => {});
+          throw new HansonError(
+            "ELEMENT_NOT_INTERACTABLE",
+            "Target element is detached from the page",
+            { actionType, reasonCode: "ELEMENT_DETACHED" },
+          );
+        }
+        const ownerFrame = await chosen.ownerFrame().catch(() => null);
+        if (!ownerFrame) {
+          await chosen.dispose().catch(() => {});
+          throw new HansonError(
+            "ELEMENT_NOT_INTERACTABLE",
+            "Target element is detached from the page",
+            { actionType, reasonCode: "ELEMENT_DETACHED" },
+          );
+        }
+        const targetUrl = ownerFrame === page.mainFrame() ? page.url() : ownerFrame.url();
+        return { handle: chosen, targetUrl };
+      } finally {
+        void resHandle.dispose().catch(() => {});
+      }
+    }
+  }
+
+  // Fallback for lightweight mock pages in unit tests without `evaluateHandle`.
+  const handles = await page.$$(INTERACTIVE_SEL).catch(() => []);
   const scanned = handles.slice(0, MAX_SCAN);
   for (const h of handles.slice(MAX_SCAN)) void h.dispose().catch(() => {});
 
-  const needleLower = needle.toLowerCase();
   const ranked = await Promise.all(
     scanned.map(async (handle) => {
       const info = await handle
-        .evaluate((el, q) => {
+        .evaluate((el, { q, ovSel }) => {
+          if (el.closest?.(ovSel)) return null;
           const rect = el.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) return null;
           const st = getComputedStyle(el);
@@ -729,7 +935,7 @@ export async function resolveTextTarget(
           const role = (el.getAttribute("role") || el.tagName.toLowerCase()).toLowerCase();
           const name = (aria || vis || val).slice(0, 60);
           return { tier, role, name };
-        }, needleLower)
+        }, { q: needleLower, ovSel: overlaySel })
         .catch(() => null);
       return info ? { handle, ...info } : null;
     }),

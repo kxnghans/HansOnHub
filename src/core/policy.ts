@@ -21,11 +21,12 @@ import type {
 
 const ACTION_HASH_DOMAIN = "hansonhub:action:v1";
 
-/** Built-in baseline defaults: read/wait/scroll auto, sensitive credential/account mutations hard-blocked. */
+/** Built-in baseline defaults: read/wait/scroll auto, arbitrary JS evaluate ask, sensitive credential/account mutations hard-blocked. */
 export const DEFAULT_GLOBAL_ACTION_RULES: Readonly<ActionRuleMap> = {
   read: "auto",
   wait: "auto",
   scroll: "auto",
+  evaluate: "ask",
   password_change: "block",
   account_delete: "block",
 };
@@ -34,16 +35,22 @@ export const DEFAULT_GLOBAL_ACTION_RULES: Readonly<ActionRuleMap> = {
 export function mapInteractActionToCategory(actionType: InteractActionType): ActionCategory {
   switch (actionType) {
     case "hover":
+    case "copy":
       return "read";
     case "wheel":
       return "scroll";
     case "double_click":
     case "right_click":
     case "drag":
-    case "copy":
       return "click";
+    case "evaluate":
+      return "evaluate";
     case "paste":
+    case "fill_form":
       return "fill";
+    case "check":
+    case "uncheck":
+      return "select";
     case "upload_file":
       return "upload";
     case "capture_download":
@@ -123,6 +130,12 @@ function resolveActionPermissionTier(params: {
     return globalDefaults[category] ?? "auto";
   }
 
+  // 3b. Arbitrary page JS `evaluate` NEVER auto-escalates from `interactMode: "allow"`;
+  // it defaults strictly to `"ask"` unless explicitly overridden per-origin or globally.
+  if (category === "evaluate") {
+    return globalDefaults.evaluate ?? "ask";
+  }
+
   // 4. Derive base tier from origin `interactMode`, then apply stricter global defaults if configured.
   const baseTier: PermissionTier =
     policy.interactMode === "allow"
@@ -187,11 +200,18 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       y?: number;
       toX?: number;
       toY?: number;
+      toRef?: string;
+      toSelector?: string;
+      toText?: string;
       text?: string;
       button?: "left" | "right" | "middle";
+      modifiers?: readonly string[];
+      fields?: readonly unknown[];
+      expression?: string;
+      promptText?: string;
     }
   ): string {
-    const payload: Record<string, string | number | null> = {
+    const payload: Record<string, unknown> = {
       domain: ACTION_HASH_DOMAIN,
       actionType,
       selector: selector.trim(),
@@ -203,8 +223,19 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       if (target.y !== undefined) payload.y = target.y;
       if (target.toX !== undefined) payload.toX = target.toX;
       if (target.toY !== undefined) payload.toY = target.toY;
+      if (target.toRef !== undefined) payload.toRef = target.toRef;
+      if (target.toSelector !== undefined) payload.toSelector = target.toSelector;
+      if (target.toText !== undefined) payload.toText = target.toText;
       if (target.text !== undefined) payload.text = target.text;
       if (target.button !== undefined) payload.button = target.button;
+      if (target.modifiers !== undefined && target.modifiers.length > 0) {
+        payload.modifiers = [...target.modifiers];
+      }
+      if (target.fields !== undefined && target.fields.length > 0) {
+        payload.fields = target.fields;
+      }
+      if (target.expression !== undefined) payload.expression = target.expression;
+      if (target.promptText !== undefined) payload.promptText = target.promptText;
     }
     return createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
   }
@@ -378,7 +409,14 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
     // Protected profiles never fall back to opt-out, client-wide, or open-browsing read access.
     if (profile.isProtected !== true && globalDefaults.read !== "block") {
-      // Strict Mode always requires an explicit matching site grant, even on open_browsing profiles.
+      // Opt-out default (strictMode === false): sites are accessible unless explicitly denied,
+      // locked by guardrails, or read is disabled at this scope. Evaluate opt-out BEFORE legacy
+      // open_browsing so Write/Files/Submit toggles remain effective on open_browsing profiles too.
+      if (resolved && !resolved.strictMode) {
+        return { ok: true, origin, policy: null, grantKind: "opt_out" };
+      }
+
+      // Legacy fallback when controls store is absent on open_browsing profiles.
       if (!resolved?.strictMode && profile.browseMode === "open_browsing") {
         const profilePolicies = this.store.listPolicies({
           clientId,
@@ -388,12 +426,6 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         if (profilePolicies.some((item) => item.readAllowed)) {
           return { ok: true, origin, policy: null, grantKind: "open_browsing" };
         }
-      }
-
-      // Opt-out default (strictMode === false): sites are accessible unless explicitly denied,
-      // locked by guardrails, or read is disabled at this scope.
-      if (resolved && !resolved.strictMode) {
-        return { ok: true, origin, policy: null, grantKind: "opt_out" };
       }
     }
 
@@ -544,6 +576,20 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
+    // Arbitrary JS `evaluate` requires explicit Advanced client enrollment regardless of Write=On.
+    if (category === "evaluate" && this.store.controls) {
+      const advancedClients = this.store.controls.read().controls.advanced ?? [];
+      if (!advancedClients.includes(params.clientId)) {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "ADVANCED_CLIENT_REQUIRED",
+          policyId: policy?.id ?? null,
+          origin,
+        };
+      }
+    }
+
     // Scope-wide and open-browsing grants are read-only; opt-out mode enforces inherited Read/Write/Files/Submit&Delete toggles.
     if (!policy) {
       if (category === "password_change" || category === "account_delete" ||
@@ -571,6 +617,26 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
           clientId: params.clientId,
         });
+        const requireOptOutApproval = (policyId: string | null): PolicyDecision => {
+          const approvalId = params.approvalId?.trim();
+          if (!approvalId) {
+            return { allowed: false, requiresApproval: true, reasonCode: "APPROVAL_REQUIRED", policyId, origin };
+          }
+          const consumed = this.store.consumeApproval({
+            approvalId,
+            clientId: params.clientId,
+            profileId: params.profileId,
+            origin,
+            actionType: params.actionType,
+            targetHash: params.targetHash,
+          });
+          return consumed
+            ? { allowed: true, requiresApproval: false, reasonCode: "APPROVAL_CONSUMED", policyId, origin }
+            : { allowed: false, requiresApproval: false, reasonCode: "APPROVAL_INVALID", policyId, origin };
+        };
+        const explicitAsk = globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
+        const askPolicyId = actionCascade?.tier === "ask" ? actionCascade.matchedRuleId : null;
+
         // Write=Off (e.g. a read-only client) always blocks mutating actions (including staged cleanup) before category checks.
         if (
           !resolved.write &&
@@ -582,30 +648,27 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
         }
         if (category === "upload" || category === "download") {
-          if (resolved.files) {
-            return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
+          if (!resolved.files) {
+            return { allowed: false, requiresApproval: false, reasonCode: "FILES_DISABLED", policyId: null, origin };
           }
-          return { allowed: false, requiresApproval: false, reasonCode: "FILES_DISABLED", policyId: null, origin };
+          if (explicitAsk) {
+            return requireOptOutApproval(askPolicyId);
+          }
+          return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
         }
         if (category === "submit") {
-          if (resolved.submitAndDelete) {
+          if (resolved.submitAndDelete && !explicitAsk) {
             return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
           }
-          const approvalId = params.approvalId?.trim();
-          if (!approvalId) {
-            return { allowed: false, requiresApproval: true, reasonCode: "APPROVAL_REQUIRED", policyId: null, origin };
-          }
-          const consumed = this.store.consumeApproval({
-            approvalId,
-            clientId: params.clientId,
-            profileId: params.profileId,
-            origin,
-            actionType: params.actionType,
-            targetHash: params.targetHash,
-          });
-          return consumed
-            ? { allowed: true, requiresApproval: false, reasonCode: "APPROVAL_CONSUMED", policyId: null, origin }
-            : { allowed: false, requiresApproval: false, reasonCode: "APPROVAL_INVALID", policyId: null, origin };
+          return requireOptOutApproval(askPolicyId);
+        }
+        // Arbitrary page JS `evaluate` defaults strictly to Ask unless explicitly overridden to Auto.
+        if (category === "evaluate" && globalDefaults.evaluate !== "auto" && actionCascade?.tier !== "auto") {
+          return requireOptOutApproval(askPolicyId);
+        }
+        // Honor explicit global or cascade "ask" overrides in opt-out mode (parity with packages/policy).
+        if (explicitAsk) {
+          return requireOptOutApproval(askPolicyId);
         }
         // Standard writes: click, fill, select, press, dialog
         return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
@@ -619,8 +682,15 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
-    // A scoped Write=Off (for example a read-only client) outranks an explicit site policy.
-    if (this.store.controls && category !== "read" && category !== "wait" && category !== "scroll") {
+    // A scoped Write=Off (for example a read-only client) outranks an explicit site policy for mutating actions.
+    // Downloads (capture_download / print_to_pdf) are governed by Files, not Write, matching opt-out & packages/policy.
+    if (
+      this.store.controls &&
+      category !== "read" &&
+      category !== "wait" &&
+      category !== "scroll" &&
+      (category !== "download" || params.actionType === "cleanup_staged_file")
+    ) {
       const scoped = resolveControls(this.store.controls.read().controls, {
         profileId: params.profileId,
         origin,

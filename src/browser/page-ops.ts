@@ -8,6 +8,7 @@ export {
   isSoftAuthRedirect,
 } from "./page/auth-observation";
 export {
+  inspectPage,
   navigatePage,
   readPage,
 } from "./page/navigation-read";

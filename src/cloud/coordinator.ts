@@ -1317,6 +1317,8 @@ export class CloudSyncCoordinator {
         autoLaunch: profile.autoLaunch === true,
         stagingEnabled: profile.stagingEnabled === true,
         isProtected: profile.isProtected === true,
+        browserRunning: isRunning,
+        streamMode: this.browser.getTakeoverStreamMode?.(profile.id) ?? null,
       };
     });
 

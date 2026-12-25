@@ -2,7 +2,8 @@ import { CommandSetupActions } from "./CommandSetupActions";
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BYO_TUNNELS } from "../data/catalog";
-import type { PortalMode } from "../types";import { PortalIcon, type IconName } from "./Icons";
+import type { PortalMode } from "../types";
+import { PortalIcon, type IconName } from "./Icons";
 import { McpConnectBox } from "./McpConnectBox";
 import { SegmentedControl } from "./SegmentedControl";
 

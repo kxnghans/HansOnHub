@@ -311,6 +311,7 @@ export class SupabaseControlPlaneClient {
   private supportsAccountVaultBindings = false;
   private supportsAccountVaultBindingsV2 = false;
   private supportsNotificationsV2 = false;
+  private supportsRuntimeStreamMetadata = false;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
     if (config !== null) {
@@ -697,6 +698,14 @@ export class SupabaseControlPlaneClient {
         auto_launch: profile.autoLaunch === true,
         staging_enabled: profile.stagingEnabled === true,
         ...(this.supportsPortalMetadata ? { is_protected: profile.isProtected ?? null } : {}),
+        ...(this.supportsRuntimeStreamMetadata
+          ? {
+              ...(typeof profile.browserRunning === "boolean"
+                ? { browser_running: profile.browserRunning }
+                : {}),
+              ...(profile.streamMode !== undefined ? { stream_mode: profile.streamMode } : {}),
+            }
+          : {}),
         updated_at: snapshot.syncedAt,
       }));
       const { response: profilesRes } = await this.request(
@@ -751,6 +760,7 @@ export class SupabaseControlPlaneClient {
         action_type: this.supportsNotificationsV2
           ? approval.actionType
           : toLegacyCloudActionType(approval.actionType),
+        ...(this.supportsNotificationsV2 ? { challenge_kind: "action" } : {}),
         target_summary: approval.targetSummary,
         status: approval.status,
         expires_at: approval.expiresAt,
@@ -1653,6 +1663,8 @@ export class SupabaseControlPlaneClient {
       isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings_v2 === true;
     this.supportsNotificationsV2 =
       isPairingToken(trimmedToken) && firstRaw?.notifications_v2 === true;
+    this.supportsRuntimeStreamMetadata =
+      isPairingToken(trimmedToken) && firstRaw?.runtime_stream_metadata === true;
     const profileSyncSeq =
       typeof firstRaw?.profile_sync_seq === "number" &&
       Number.isSafeInteger(firstRaw.profile_sync_seq) &&

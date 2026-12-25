@@ -337,12 +337,16 @@ describe("PolicyEvaluator", () => {
 
   it("maps generalized human-grade actions to Read/Write/Files categories and binds pointer targets in hashActionTarget", () => {
     expect(mapInteractActionToCategory("hover")).toBe("read");
+    expect(mapInteractActionToCategory("copy")).toBe("read");
     expect(mapInteractActionToCategory("wheel")).toBe("scroll");
     expect(mapInteractActionToCategory("double_click")).toBe("click");
     expect(mapInteractActionToCategory("right_click")).toBe("click");
     expect(mapInteractActionToCategory("drag")).toBe("click");
-    expect(mapInteractActionToCategory("copy")).toBe("click");
+    expect(mapInteractActionToCategory("evaluate")).toBe("evaluate");
     expect(mapInteractActionToCategory("paste")).toBe("fill");
+    expect(mapInteractActionToCategory("fill_form")).toBe("fill");
+    expect(mapInteractActionToCategory("check")).toBe("select");
+    expect(mapInteractActionToCategory("uncheck")).toBe("select");
     expect(mapInteractActionToCategory("print_to_pdf")).toBe("download");
 
     const store = new SqliteStateStore(":memory:");
@@ -362,7 +366,7 @@ describe("PolicyEvaluator", () => {
         hub: { strictMode: false, read: true, write: false, files: false, submitAndDelete: false },
       });
 
-      // hover & wheel remain allowed under Read-only posture
+      // hover, copy & wheel remain allowed under Read-only posture (Principle #2: copy is pure in-page read)
       expect(
         evaluator.evaluateInteraction({
           clientId: client.id,
@@ -377,13 +381,22 @@ describe("PolicyEvaluator", () => {
           clientId: client.id,
           profileId: profile.id,
           currentUrl: "https://app.test/docs",
+          actionType: "copy",
+          targetHash: evaluator.hashActionTarget("copy", "#item"),
+        }).allowed,
+      ).toBe(true);
+      expect(
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://app.test/docs",
           actionType: "wheel",
           targetHash: evaluator.hashActionTarget("wheel", ""),
         }).allowed,
       ).toBe(true);
 
       // Write actions are blocked when Write=Off
-      for (const writeAction of ["double_click", "right_click", "drag", "copy", "paste"] as const) {
+      for (const writeAction of ["double_click", "right_click", "drag", "paste", "fill_form", "check", "uncheck"] as const) {
         const res = evaluator.evaluateInteraction({
           clientId: client.id,
           profileId: profile.id,
@@ -394,6 +407,17 @@ describe("PolicyEvaluator", () => {
         expect(res.allowed).toBe(false);
         expect(res.reasonCode).toBe("WRITE_DISABLED");
       }
+
+      // evaluate is strictly Advanced-only (P0 #1)
+      const evalDenied = evaluator.evaluateInteraction({
+        clientId: client.id,
+        profileId: profile.id,
+        currentUrl: "https://app.test/docs",
+        actionType: "evaluate",
+        targetHash: evaluator.hashActionTarget("evaluate", "", undefined, undefined, { expression: "1+1" }),
+      });
+      expect(evalDenied.allowed).toBe(false);
+      expect(evalDenied.reasonCode).toBe("ADVANCED_CLIENT_REQUIRED");
 
       // print_to_pdf is governed by Files (not Write)
       const pdfFilesOff = evaluator.evaluateInteraction({

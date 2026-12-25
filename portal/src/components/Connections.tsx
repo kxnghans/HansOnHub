@@ -202,16 +202,29 @@ function Connection({
           return (
             <PortalModal icon="shield" open title="Review client change" onClose={() => { if (!feedback) cancelReview(); }}>
               <div className="modal-body">
-                <p><strong>{review.client.name}</strong> on {node.name}: {setting.label} → {value}.</p>
-                <p>Global, device, profile, and site restrictions still apply.</p>
-                {error && <p role="alert">{error}</p>}
-                <div className="row-actions">
-                  <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={cancelReview}>Cancel</button>
-                  <button type="button" className="btn-primary" disabled={Boolean(feedback) || state?.revision !== review.revision} onClick={() => {
-                    void setClientOverride(node.id, review.client.id, review.revision, review.key, review.enabled)
-                      .then((saved) => { if (saved) cancelReview(); });
-                  }}>Apply change</button>
+                <div className="modal-section-card">
+                  <div className="site-review-head">
+                    <strong>{review.client.name}</strong>
+                    <span className="badge is-muted">{node.name}</span>
+                  </div>
+                  <div className="impact-delta-pill is-neutral">
+                    <span className="impact-delta-label">{setting.label}</span>
+                    <strong className="impact-delta-transition">{value}</strong>
+                  </div>
+                  <p className="card-sub">Global, device, profile, and site restrictions still apply.</p>
                 </div>
+                {error && (
+                  <div className="inline-alert is-danger" role="alert">
+                    <span>{error}</span>
+                  </div>
+                )}
+              </div>
+              <div className="modal-footer-actions">
+                <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={cancelReview}>Cancel</button>
+                <button type="button" className="btn-primary" disabled={Boolean(feedback) || state?.revision !== review.revision} onClick={() => {
+                  void setClientOverride(node.id, review.client.id, review.revision, review.key, review.enabled)
+                    .then((saved) => { if (saved) cancelReview(); });
+                }}>Apply change</button>
               </div>
             </PortalModal>
           );
@@ -227,12 +240,14 @@ function Connection({
             {active ? (feedback?.saved ? "Saved ✓" : "Saving…") : "Reset all"}
           </button>
         </div>
-        {error && <p role="alert">{error}</p>}
+        {error && <p className="inline-notice is-danger" role="alert">{error}</p>}
         {!rows.length && <small>{controls ? "Inheriting" : "No controls synced"}</small>}
         {rows.map((r) => (
           <div className="line-row" key={r.key}>
-            <span>
-              <b className="amber" aria-hidden="true">●</b> {r.label} · {r.value}
+            <span className="override-row-label">
+              <span className="override-row-dot" aria-hidden="true" />
+              <span>{r.label}</span>
+              <span className="badge is-warn">{r.value}</span>
             </span>
             <button
               type="button"

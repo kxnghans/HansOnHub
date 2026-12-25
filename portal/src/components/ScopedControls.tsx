@@ -483,18 +483,6 @@ export function ScopedControls({
     }, scope === "hub");
   };
 
-  const setInternalPages = (mode: TriStatePermission) => {
-    if (mode !== "block") return;
-    change((c) => {
-      const target = getLayer(c);
-      if (scope !== "hub" && parentEffective.internalPages === "block") {
-        delete target.internalPages;
-      } else {
-        target.internalPages = "block";
-      }
-    }, scope === "hub");
-  };
-
   const setAutoUpdate = (enabled: boolean) => {
     change((c) => {
       const target = scope === "node" ? c.node : c.hub;
@@ -591,8 +579,6 @@ export function ScopedControls({
 
   return (
     <div className="scoped-controls">
-      <h2 className="card-title">Hub controls</h2>
-
       {/* Permissions preset + bare Details disclosure */}
       <div className="hub-permissions-block" role="group" aria-label="Permissions">
         <div className="hub-permissions-head">
@@ -662,36 +648,21 @@ export function ScopedControls({
 
             </div>
             <section className="hub-advanced-rules" aria-labelledby="hub-advanced-rules-heading">
-              <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Advanced rules</h3>
-              <p className="card-sub">Global hard stops · Override all site and device policies</p>
-              <div className="hub-runtime-row">
-                <strong className="hub-toggle-label">Internal browser pages</strong>
-                <SegmentedControl
-                  className="compact-seg"
-                  ariaLabel="Non-sensitive internal browser pages"
-                  role="radiogroup"
-                  display="text-only"
-                  size="sm"
-                  equalWidth
-                  disabled={isProfileLocked}
-                  value="block"
-                  onChange={setInternalPages}
-                  options={[
-                    { value: "block", label: "Block", tone: "deny" },
-                    { value: "ask", label: "Ask", tone: "approve", disabled: true, title: "Internal browser pages are blocked by the origin allowlist" },
-                    { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Internal browser pages are blocked by the origin allowlist" },
-                  ]}
-                />
+              <div className="hub-advanced-rules-head">
+                <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Locked guardrails</h3>
+                <span className="card-sub">Always enforced across every scope</span>
               </div>
-              {["Password changes", "Account deletion"].map((label) => (
-                <div className="hub-advanced-rule" key={label}>
-                  <span>{label}</span>
-                  <span className="badge is-danger">
-                    <PortalIcon name="lock" size={12} />
-                    Block · Locked
-                  </span>
-                </div>
-              ))}
+              <div className="hub-guardrails-list">
+                {["Internal browser pages", "Password changes", "Account deletion"].map((label) => (
+                  <div className="hub-advanced-rule" key={label}>
+                    <span>{label}</span>
+                    <span className="badge is-danger">
+                      <PortalIcon name="lock" size={11} />
+                      Block · Locked
+                    </span>
+                  </div>
+                ))}
+              </div>
             </section>
           </div>
         )}
@@ -946,6 +917,7 @@ export function ScopedControls({
 
       {profile && !profile.isProtected && scope === "profile" && (
         <button
+          type="button"
           className="btn-secondary"
           onClick={() =>
             change((c) => {
@@ -953,11 +925,16 @@ export function ScopedControls({
             })
           }
         >
-          Reset selected profile to inherit
+          <PortalIcon name="rotateCcw" size={14} />
+          <span>Reset selected profile to inherit</span>
         </button>
       )}
-      {pending && <p className="amber">Pending sync</p>}
-      {message && <p role="alert">{message}</p>}
+      {pending && <p className="inline-notice is-warn">Pending sync</p>}
+      {message && (
+        <p className={message === "Applied" ? "inline-notice" : "inline-notice is-danger"} role="alert">
+          {message}
+        </p>
+      )}
       {draft && impactOpen && (
         <ControlImpact
           {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy }}

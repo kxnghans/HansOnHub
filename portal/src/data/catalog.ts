@@ -106,8 +106,8 @@ export const MCP_CLIENT_CATALOG: readonly McpClientCatalogEntry[] = [
     name: "Gemini CLI",
     shortName: "Gemini CLI",
     aliases: ["gemini-cli", "gemini cli", "geminicli", "gemini"],
-    accent: "var(--muted)",
-    accentLight: "var(--muted)",
+    accent: "var(--client-gemini)",
+    accentLight: "var(--client-gemini-light)",
   },
 ] as const;
 
@@ -189,7 +189,7 @@ export function buildMcpJsonConfig(endpoint: string): string {
 }
 
 export function buildMcpAgentPrompt(endpoint: string): string {
-  return `Connect to my HansOnHub MCP gateway at ${endpoint}. Read granted sites first, use sign_in or insert_secret for vault auth, and pause on approvals.`;
+  return `Connect to my HansOnHub MCP gateway at ${endpoint}. Use granted browser sessions to read and act, use sign_in or insert_secret for vault auth, and pause whenever an approval or takeover is requested.`;
 }
 
 export const SITE_NAV_LINKS = [

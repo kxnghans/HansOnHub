@@ -49,8 +49,8 @@ describe("embedded numbered SQLite migrations", () => {
     const dbPath = createTempDbPath();
     const db = openDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBe(5);
-      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5]);
+      expect(SCHEMA_VERSION).toBe(6);
+      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6]);
       expect(getSchemaVersion(db)).toBe(SCHEMA_VERSION);
 
       const journalMode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
@@ -381,6 +381,87 @@ describe("embedded numbered SQLite migrations", () => {
     const checkDb = openDatabase(dbPath);
     try {
       expect(getSchemaVersion(checkDb)).toBe(SCHEMA_VERSION);
+      const indexes = checkDb
+        .query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'write_approvals'`)
+        .all()
+        .map((r) => r.name);
+      expect(indexes).toContain("idx_write_approvals_origin_lookup");
+      expect(indexes).toContain("idx_write_approvals_status_expiry");
+      expect(indexes).toContain("idx_write_approvals_client_status");
+    } finally {
+      checkDb.close();
+    }
+  });
+
+  it("upgrades v5 databases to v6 preserving existing rows and enabling approvals for all interact action types (P0 #2)", () => {
+    const dbPath = createLegacyDbPath();
+    const v5Db = new Database(dbPath, { create: true });
+    try {
+      applyMigrations(v5Db, SCHEMA_MIGRATIONS.filter((m) => m.version <= 5));
+      const nowIso = new Date().toISOString();
+      const expIso = new Date(Date.now() + 300_000).toISOString();
+      v5Db.run(
+        "INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        ["v5p", "V5", "/tmp/v5p", nowIso, nowIso],
+      );
+      v5Db.run(
+        "INSERT INTO clients (id, name, token_hash, token_prefix, created_at) VALUES (?, ?, ?, ?, ?)",
+        ["cli_v5", "V5 Client", "hash_v5", "hsn_v5", nowIso],
+      );
+      v5Db.run(
+        "INSERT INTO write_approvals (id, client_id, profile_id, origin, action_type, target_summary, target_hash, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ["appr_existing", "cli_v5", "v5p", "https://example.com", "click", "click(#old)", "h-old", "pending", nowIso, expIso],
+      );
+    } finally {
+      v5Db.close();
+    }
+
+    const store = new SqliteStateStore(dbPath);
+    try {
+      // Pre-existing v5 row survived intact.
+      expect(store.getApproval("appr_existing")?.actionType).toBe("click");
+
+      // Every expanded interact action type persists, approves, and consumes cleanly in SQLite.
+      const expandedTypes = [
+        "double_click",
+        "right_click",
+        "drag",
+        "fill_form",
+        "paste",
+        "check",
+        "uncheck",
+        "evaluate",
+        "print_to_pdf",
+      ] as const;
+      for (const actionType of expandedTypes) {
+        const created = store.createApproval({
+          clientId: "cli_v5",
+          profileId: "v5p",
+          origin: "https://example.com",
+          actionType,
+          targetSummary: `${actionType}(#target)`,
+          targetHash: `h-${actionType}`,
+        });
+        expect(created.actionType).toBe(actionType);
+        const approved = store.decideApproval(created.id, "approved");
+        expect(approved.status).toBe("approved");
+        const consumed = store.consumeApproval({
+          approvalId: created.id,
+          clientId: "cli_v5",
+          profileId: "v5p",
+          origin: "https://example.com",
+          actionType,
+          targetHash: `h-${actionType}`,
+        });
+        expect(consumed?.status).toBe("consumed");
+      }
+    } finally {
+      store.close();
+    }
+
+    const checkDb = openDatabase(dbPath);
+    try {
+      expect(getSchemaVersion(checkDb)).toBe(6);
       const indexes = checkDb
         .query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'write_approvals'`)
         .all()

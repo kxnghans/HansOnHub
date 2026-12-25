@@ -69,7 +69,7 @@ type Props = Pick<
   save: (next: States) => void;
 };
 
-interface ChangeChip {
+interface ChangeDelta {
   id: string;
   icon: IconName;
   label: string;
@@ -176,11 +176,11 @@ function iconForControlKey(key: CanonicalControlKey): IconName {
   }
 }
 
-function chipForControlKey(
+function deltaForControlKey(
   key: CanonicalControlKey,
   beforeResolved: ResolvedControls | undefined,
   resolved: ResolvedControls,
-): ChangeChip {
+): ChangeDelta {
   const fromValue = beforeResolved ? formatControlValue(key, beforeResolved) : undefined;
   if (key === "runInBackground") {
     const val = resolved.runInBackground;
@@ -215,11 +215,85 @@ function chipForControlKey(
   };
 }
 
+const PERMISSION_PRESET_KEYS: ReadonlyArray<CanonicalControlKey> = [
+  "strictMode",
+  "read",
+  "write",
+  "files",
+  "submitAndDelete",
+  "allowAgentsToAddSites",
+  "agentSecretsSignIn",
+];
+
+const AGENT_ACTIONS_PRESET_KEYS: ReadonlyArray<CanonicalControlKey> = [
+  "allowAgentsToAddSites",
+  "agentSecretsSignIn",
+  "systemManagement",
+  "securityConfig",
+];
+
+function writeLayerKeyFromResolved(
+  layer: ControlState["controls"]["profiles"][string],
+  key: CanonicalControlKey,
+  resolved: ResolvedControls,
+): void {
+  if (key === "runInBackground") {
+    layer.runInBackground = resolved.runInBackground;
+  } else if (key === "agentSecretsSignIn") {
+    layer.agentSecretsSignIn = resolved.agentSecretsSignIn;
+  } else if (key === "systemManagement") {
+    layer.systemManagement = resolved.systemManagement;
+  } else if (key === "securityConfig") {
+    layer.securityConfig = resolved.securityConfig;
+  } else if (key === "agentPayments") {
+    layer.agentPayments = resolved.agentPayments;
+  } else if (key === "internalPages") {
+    layer.internalPages = resolved.internalPages;
+  } else if (key === "autoLaunchBrowser") {
+    layer.autoLaunchBrowser = resolved.autoLaunchBrowser;
+    layer.autoLaunch = resolved.autoLaunch;
+  } else {
+    layer[key] = resolved[key];
+  }
+}
+
 function clearLayerOverrideKeys(
   layer: ControlState["controls"]["profiles"][string],
   keys: readonly CanonicalControlKey[],
-  options?: { clearKeepAwake?: boolean; clearAutoUpdate?: boolean },
+  options?: {
+    preserveResolved?: ResolvedControls;
+    parentResolved?: ResolvedControls;
+    clearKeepAwake?: boolean;
+    clearAutoUpdate?: boolean;
+  },
 ): void {
+  const clearingSet = new Set(keys);
+  const preserve = options?.preserveResolved;
+  const parent = options?.parentResolved;
+
+  // Before dropping a preset field on this layer, materialize any unrelated keys governed by that
+  // preset whose resolved value differs from the parent so adopting one key never widens another.
+  if (layer.permissionsPreset && keys.some((k) => PERMISSION_PRESET_KEYS.includes(k))) {
+    if (preserve && parent) {
+      for (const other of PERMISSION_PRESET_KEYS) {
+        if (!clearingSet.has(other) && preserve[other] !== parent[other]) {
+          writeLayerKeyFromResolved(layer, other, preserve);
+        }
+      }
+    }
+    delete layer.permissionsPreset;
+  }
+  if (layer.agentActionsPreset && keys.some((k) => AGENT_ACTIONS_PRESET_KEYS.includes(k))) {
+    if (preserve && parent) {
+      for (const other of AGENT_ACTIONS_PRESET_KEYS) {
+        if (!clearingSet.has(other) && preserve[other] !== parent[other]) {
+          writeLayerKeyFromResolved(layer, other, preserve);
+        }
+      }
+    }
+    delete layer.agentActionsPreset;
+  }
+
   for (const k of keys) {
     if (k === "autoLaunchBrowser") {
       delete layer.autoLaunchBrowser;
@@ -230,6 +304,7 @@ function clearLayerOverrideKeys(
       delete layer.stagingEnabled;
     } else if (k === "submitAndDelete") {
       delete layer.submitAndDelete;
+      delete layer.submitDelete;
       delete layer.submitAndDestructive;
       delete layer.destructive;
     } else if (k === "runInBackground") {
@@ -238,12 +313,6 @@ function clearLayerOverrideKeys(
     } else {
       delete layer[k];
     }
-  }
-  if (keys.some((k) => k === "strictMode" || k === "read" || k === "write" || k === "files" || k === "submitAndDelete")) {
-    delete layer.permissionsPreset;
-  }
-  if (keys.some((k) => k === "allowAgentsToAddSites" || k === "agentSecretsSignIn" || k === "systemManagement" || k === "securityConfig")) {
-    delete layer.agentActionsPreset;
   }
   if (options?.clearKeepAwake) {
     delete layer.keepAwake;
@@ -254,14 +323,43 @@ function clearLayerOverrideKeys(
   }
 }
 
+function getRequestedChangedKeysForScope(
+  draft: States,
+  states: States,
+  scope: string,
+  machine?: string,
+): CanonicalControlKey[] {
+  const changed = new Set<CanonicalControlKey>();
+  const entries =
+    scope === "hub"
+      ? Object.entries(draft)
+      : machine && draft[machine]
+        ? ([[machine, draft[machine]!]] as Array<[string, ControlState]>)
+        : Object.entries(draft);
+  for (const [m, state] of entries) {
+    const before = states[m]?.controls;
+    if (!before) continue;
+    const prevParent = resolveTargetParent(before, scope);
+    const nextParent = resolveTargetParent(state.controls, scope);
+    for (const k of activeControlKeys) {
+      if (prevParent[k] !== nextParent[k]) {
+        changed.add(k);
+      }
+    }
+  }
+  return activeControlKeys.filter((k) => changed.has(k));
+}
+
 function getNodeOverrideMask(
   before: ControlState["controls"],
   after: ControlState["controls"],
+  requestedHubKeys?: readonly CanonicalControlKey[],
 ): { keys: CanonicalControlKey[]; keepAwake: boolean; autoUpdate: boolean } {
   const prevHub = resolveControls({ ...before, node: {}, profiles: {} });
   const nextHub = resolveControls({ ...after, node: {}, profiles: {} });
   const nextNode = resolveControls({ ...after, profiles: {} });
-  const changedHubKeys = activeControlKeys.filter((k) => prevHub[k] !== nextHub[k]);
+  const changedHubKeys =
+    requestedHubKeys ?? activeControlKeys.filter((k) => prevHub[k] !== nextHub[k]);
   const maskedKeys = changedHubKeys.filter((k) => nextNode[k] !== nextHub[k]);
   const keepAwake = prevHub.keepAwake !== nextHub.keepAwake && nextNode.keepAwake !== nextHub.keepAwake;
   const autoUpdate = prevHub.autoUpdate !== nextHub.autoUpdate && nextNode.autoUpdate !== nextHub.autoUpdate;
@@ -285,15 +383,26 @@ export function applyControlImpactSelection(params: {
 }): States {
   const { draft, states, profiles, scope, excluded, adoptOverrides, adoptNodeOverrides = [] } = params;
   const next = structuredClone(draft);
+  const globalChangedKeys =
+    scope === "hub" ? getRequestedChangedKeysForScope(draft, states, "hub") : undefined;
+
   for (const [machine, state] of Object.entries(next)) {
     const before = states[machine]?.controls;
     if (!before) continue;
+    const scopedChangedKeys =
+      scope === "hub"
+        ? (globalChangedKeys ?? [])
+        : getRequestedChangedKeysForScope(draft, states, scope, machine);
 
-    // Clear conflicting device-level overrides when the user explicitly activates the device override tile.
+    // Clear ONLY conflicting device-level overrides for keys changed in this Global edit.
     if (scope === "hub" && adoptNodeOverrides.includes(machine)) {
-      const mask = getNodeOverrideMask(before, state.controls);
+      const mask = getNodeOverrideMask(before, state.controls, scopedChangedKeys);
       if (mask.keys.length > 0 || mask.keepAwake || mask.autoUpdate) {
+        const nodeBeforeAdopt = resolveControls({ ...state.controls, profiles: {} });
+        const hubTarget = resolveControls({ ...state.controls, node: {}, profiles: {} });
         clearLayerOverrideKeys(state.controls.node, mask.keys, {
+          preserveResolved: nodeBeforeAdopt,
+          parentResolved: hubTarget,
           clearKeepAwake: mask.keepAwake,
           clearAutoUpdate: mask.autoUpdate,
         });
@@ -305,14 +414,22 @@ export function applyControlImpactSelection(params: {
     for (const p of profiles.filter((p) => p.nodeId === machine)) {
       const token = `${machine}:${p.id}`;
 
-      // Clear conflicting profile overrides when the user explicitly activates an overridden tile.
+      // Clear ONLY conflicting profile overrides for keys actually changed in the requested edit,
+      // preserving every unrelated profile override (e.g. Files stays Off when editing Write).
       if (adoptOverrides.includes(token) && !p.isProtected) {
         const existingLayer = state.controls.profiles[p.id];
         if (existingLayer) {
           const afterWithOverride = resolveControls(state.controls, { profileId: p.id });
-          const conflictingKeys = activeControlKeys.filter((k) => afterWithOverride[k] !== targetParent[k]);
+          const effectiveKeysToCheck =
+            scopedChangedKeys.length > 0 ? scopedChangedKeys : activeControlKeys;
+          const conflictingKeys = effectiveKeysToCheck.filter(
+            (k) => afterWithOverride[k] !== targetParent[k],
+          );
           if (conflictingKeys.length > 0) {
-            clearLayerOverrideKeys(existingLayer, conflictingKeys);
+            clearLayerOverrideKeys(existingLayer, conflictingKeys, {
+              preserveResolved: afterWithOverride,
+              parentResolved: targetParent,
+            });
             if (Object.keys(existingLayer).length === 0) {
               delete state.controls.profiles[p.id];
             }
@@ -321,31 +438,14 @@ export function applyControlImpactSelection(params: {
         continue;
       }
 
-      // Preserve prior values as a profile override when the user deselects an inheriting tile.
+      // Preserve prior values as a profile override when the user detaches an inheriting branch.
       if (!excluded.includes(token)) continue;
       const old = resolveControls(before, { profileId: p.id });
       const after = resolveControls(state.controls, { profileId: p.id });
       for (const k of activeControlKeys) {
         if (old[k] !== after[k]) {
           const target = (state.controls.profiles[p.id] ??= {});
-          if (k === "runInBackground") {
-            target.runInBackground = old.runInBackground;
-          } else if (k === "agentSecretsSignIn") {
-            target.agentSecretsSignIn = old.agentSecretsSignIn;
-          } else if (k === "systemManagement") {
-            target.systemManagement = old.systemManagement;
-          } else if (k === "securityConfig") {
-            target.securityConfig = old.securityConfig;
-          } else if (k === "agentPayments") {
-            target.agentPayments = old.agentPayments;
-          } else if (k === "internalPages") {
-            target.internalPages = old.internalPages;
-          } else if (k === "autoLaunchBrowser") {
-            target.autoLaunchBrowser = old.autoLaunchBrowser;
-            target.autoLaunch = old.autoLaunch;
-          } else {
-            target[k] = old[k];
-          }
+          writeLayerKeyFromResolved(target, k, old);
         }
       }
     }
@@ -371,63 +471,59 @@ export function ControlImpactBody({
   const [adoptOverrides, setAdoptOverrides] = useState<string[]>([]);
   const [adoptNodeOverrides, setAdoptNodeOverrides] = useState<string[]>([]);
 
-  const { summaryChips, unchangedSummary } = useMemo(() => {
-    const seen = new Map<string, ChangeChip>();
-    const changedKeys = new Set<CanonicalControlKey>();
-    let sampleAfter: ResolvedControls | undefined;
-    for (const [machine, state] of Object.entries(draft)) {
+  // Single authoritative resolved selection driving Delta Ribbon, Topology preview, and Save.
+  const resolvedSelection = useMemo(
+    () =>
+      applyControlImpactSelection({
+        draft,
+        states,
+        profiles,
+        scope,
+        excluded,
+        adoptOverrides,
+        adoptNodeOverrides,
+      }),
+    [draft, states, profiles, scope, excluded, adoptOverrides, adoptNodeOverrides],
+  );
+
+  // Delta Ribbon: derives from the resolved selection + requested scope edit so every effective
+  // permission change (including any adopted override) is surfaced accurately before saving.
+  const deltaItems = useMemo<ChangeDelta[]>(() => {
+    const seen = new Map<string, ChangeDelta>();
+    const recordResolvedDiff = (beforeResolved: ResolvedControls, afterResolved: ResolvedControls) => {
+      const prevPreset = deriveResolvedPermissionPreset(beforeResolved);
+      const nextPreset = deriveResolvedPermissionPreset(afterResolved);
+      if (prevPreset !== nextPreset) {
+        const presetTone = nextPreset === "allow" ? "allow" : nextPreset === "block" ? "deny" : "warn";
+        seen.set(`preset:${prevPreset}:${nextPreset}`, {
+          id: `preset:${prevPreset}:${nextPreset}`,
+          icon: "sliders",
+          label: "Preset",
+          fromValue: formatPresetLabel(prevPreset),
+          value: formatPresetLabel(nextPreset),
+          tone: presetTone,
+        });
+      }
+      for (const k of activeControlKeys) {
+        if (beforeResolved[k] !== afterResolved[k]) {
+          const delta = deltaForControlKey(k, beforeResolved, afterResolved);
+          seen.set(delta.id, delta);
+        }
+      }
+    };
+
+    for (const [machine, state] of Object.entries(resolvedSelection)) {
       const before = states[machine]?.controls;
       if (!before) continue;
       if (scope !== "profile") {
         const prevParent = resolveTargetParent(before, scope);
         const nextParent = resolveTargetParent(state.controls, scope);
-        sampleAfter ??= nextParent;
-        const prevPreset = deriveResolvedPermissionPreset(prevParent);
-        const nextPreset = deriveResolvedPermissionPreset(nextParent);
-        if (prevPreset !== nextPreset) {
-          const presetTone = nextPreset === "allow" ? "allow" : nextPreset === "block" ? "deny" : "warn";
-          seen.set(`preset:${prevPreset}:${nextPreset}`, {
-            id: `preset:${prevPreset}:${nextPreset}`,
-            icon: "sliders",
-            label: "Preset",
-            fromValue: formatPresetLabel(prevPreset),
-            value: formatPresetLabel(nextPreset),
-            tone: presetTone,
-          });
-        }
-        for (const k of activeControlKeys) {
-          if (prevParent[k] !== nextParent[k]) {
-            changedKeys.add(k);
-            const chip = chipForControlKey(k, prevParent, nextParent);
-            seen.set(chip.id, chip);
-          }
-        }
-      } else {
-        for (const p of profiles.filter((item) => item.nodeId === machine)) {
-          const old = resolveControls(before, { profileId: p.id });
-          const after = resolveControls(state.controls, { profileId: p.id });
-          sampleAfter ??= after;
-          const prevPreset = deriveResolvedPermissionPreset(old);
-          const nextPreset = deriveResolvedPermissionPreset(after);
-          if (prevPreset !== nextPreset) {
-            const presetTone = nextPreset === "allow" ? "allow" : nextPreset === "block" ? "deny" : "warn";
-            seen.set(`preset:${prevPreset}:${nextPreset}`, {
-              id: `preset:${prevPreset}:${nextPreset}`,
-              icon: "sliders",
-              label: "Preset",
-              fromValue: formatPresetLabel(prevPreset),
-              value: formatPresetLabel(nextPreset),
-              tone: presetTone,
-            });
-          }
-          for (const k of activeControlKeys) {
-            if (old[k] !== after[k]) {
-              changedKeys.add(k);
-              const chip = chipForControlKey(k, old, after);
-              seen.set(chip.id, chip);
-            }
-          }
-        }
+        recordResolvedDiff(prevParent, nextParent);
+      }
+      for (const p of profiles.filter((item) => item.nodeId === machine)) {
+        const old = resolveControls(before, { profileId: p.id });
+        const after = resolveControls(state.controls, { profileId: p.id });
+        recordResolvedDiff(old, after);
       }
       const beforeNode = resolveControls(before);
       const afterNode = resolveControls(state.controls);
@@ -465,49 +561,36 @@ export function ControlImpactBody({
         });
       }
     }
-    const coreKeys: ReadonlyArray<CanonicalControlKey> = [
-      "read",
-      "write",
-      "strictMode",
-      "files",
-      "submitAndDelete",
-    ];
-    const unchangedParts = sampleAfter
-      ? coreKeys
-          .filter((k) => !changedKeys.has(k))
-          .map((k) => `${labels[k]} ${formatControlValue(k, sampleAfter!)}`)
-      : [];
-    return {
-      summaryChips: Array.from(seen.values()),
-      unchangedSummary: unchangedParts.length > 0 ? `Unchanged: ${unchangedParts.join(", ")}` : "",
-    };
-  }, [draft, states, scope, profiles, grantText]);
+    return Array.from(seen.values());
+  }, [resolvedSelection, states, scope, profiles, grantText]);
 
-  const devicePreviews = useMemo(() => {
+  const topology = useMemo(() => {
     let totalSelectedProfiles = 0;
-    const rows = Object.entries(draft).map(([machine, state]) => {
+    const globalChangedKeys =
+      scope === "hub" ? getRequestedChangedKeysForScope(draft, states, "hub") : undefined;
+
+    const nodesPreview = Object.entries(draft).map(([machine, state]) => {
       const machineInfo = nodes.find((n) => n.id === machine);
       const before = states[machine]?.controls;
+      const resolvedControlsState = resolvedSelection[machine]?.controls ?? state.controls;
       const isOffline = machineInfo?.status === "offline";
+      const scopedChangedKeys =
+        scope === "hub"
+          ? (globalChangedKeys ?? [])
+          : getRequestedChangedKeysForScope(draft, states, scope, machine);
       const nodeMask =
         scope === "hub" && before
-          ? getNodeOverrideMask(before, state.controls)
+          ? getNodeOverrideMask(before, state.controls, scopedChangedKeys)
           : { keys: [] as CanonicalControlKey[], keepAwake: false, autoUpdate: false };
       const hasNodeOverride = nodeMask.keys.length > 0 || nodeMask.keepAwake || nodeMask.autoUpdate;
       const nodeOverrideCleared = hasNodeOverride && adoptNodeOverrides.includes(machine);
-      const effectiveControlsForPreview = nodeOverrideCleared
-        ? (() => {
-            const preview = structuredClone(state.controls);
-            clearLayerOverrideKeys(preview.node, nodeMask.keys, {
-              clearKeepAwake: nodeMask.keepAwake,
-              clearAutoUpdate: nodeMask.autoUpdate,
-            });
-            return preview;
-          })()
-        : state.controls;
-      const targetParent = resolveTargetParent(effectiveControlsForPreview, scope);
+      const previewBaseControls = {
+        ...state.controls,
+        node: nodeOverrideCleared ? resolvedControlsState.node : state.controls.node,
+      };
+      const targetParent = resolveTargetParent(previewBaseControls, scope);
 
-      const deviceChanges: ChangeChip[] = [];
+      const deviceChanges: ChangeDelta[] = [];
       for (const c of clients.filter(
         (c) =>
           c.nodeId === machine &&
@@ -541,17 +624,20 @@ export function ControlImpactBody({
       const machineProfiles = profiles.filter((p) => p.nodeId === machine);
       const profileEntries = machineProfiles.map((p) => {
         const token = `${machine}:${p.id}`;
-        const after = resolveControls(effectiveControlsForPreview, { profileId: p.id });
+        const afterBeforeProfileChoice = resolveControls(previewBaseControls, { profileId: p.id });
+        const afterResolved = resolveControls(resolvedControlsState, { profileId: p.id });
         const old = before ? resolveControls(before, { profileId: p.id }) : undefined;
-        const changed = activeControlKeys.filter((k) => old?.[k] !== after[k]);
+        const changed = activeControlKeys.filter((k) => old?.[k] !== afterBeforeProfileChoice[k]);
         const hasProfileOverride = Boolean(
           before?.profiles[p.id] && Object.keys(before.profiles[p.id]!).length > 0,
         );
-        const differsFromTarget =
+        const overrideCheckKeys =
+          scopedChangedKeys.length > 0 ? scopedChangedKeys : activeControlKeys;
+        const differsFromTargetOnEditedKeys =
           scope !== "profile" &&
           !p.isProtected &&
           hasProfileOverride &&
-          activeControlKeys.some((k) => after[k] !== targetParent[k]);
+          overrideCheckKeys.some((k) => afterBeforeProfileChoice[k] !== targetParent[k]);
         const maskedByNodeOnly =
           !hasProfileOverride &&
           hasNodeOverride &&
@@ -560,7 +646,7 @@ export function ControlImpactBody({
           changed.length === 0;
 
         const canExclude = scope !== "profile" && changed.length > 0 && !p.isProtected;
-        const canAdoptOverride = !canExclude && differsFromTarget;
+        const canAdoptOverride = !canExclude && differsFromTargetOnEditedKeys;
         const isInteractive = canExclude || canAdoptOverride;
         const isSelected = canExclude
           ? !excluded.includes(token)
@@ -568,7 +654,16 @@ export function ControlImpactBody({
             ? adoptOverrides.includes(token)
             : false;
 
+        const effectiveChanged = activeControlKeys.some((k) => old?.[k] !== afterResolved[k]);
         const isUnchanged = !p.isProtected && !canExclude && !canAdoptOverride && !maskedByNodeOnly;
+
+        const flowKind: "flowing" | "forked" | "locked" | "settled" = p.isProtected
+          ? "locked"
+          : isSelected
+            ? "flowing"
+            : canExclude || canAdoptOverride || maskedByNodeOnly
+              ? "forked"
+              : "settled";
 
         const statusMeta: { label: string; tone: "allow" | "warn" | "muted" | "locked" } = p.isProtected
           ? { label: "Protected", tone: "locked" }
@@ -578,7 +673,7 @@ export function ControlImpactBody({
               : { label: "Keep current", tone: "warn" }
             : canAdoptOverride
               ? isSelected
-                ? { label: "Clear override", tone: "allow" }
+                ? { label: effectiveChanged ? "Inheriting change" : "Clear override", tone: "allow" }
                 : { label: "Override", tone: "warn" }
               : maskedByNodeOnly
                 ? { label: "Device override", tone: "warn" }
@@ -592,6 +687,7 @@ export function ControlImpactBody({
           isInteractive,
           isSelected,
           isUnchanged,
+          flowKind,
           statusMeta,
         };
       });
@@ -614,241 +710,269 @@ export function ControlImpactBody({
         selectedCount,
       };
     });
-    return { rows, totalSelectedProfiles };
-  }, [draft, states, nodes, profiles, clients, scope, excluded, adoptOverrides, adoptNodeOverrides]);
+    return { nodesPreview, totalSelectedProfiles };
+  }, [draft, states, resolvedSelection, nodes, profiles, clients, scope, excluded, adoptOverrides, adoptNodeOverrides]);
 
   function apply() {
-    save(
-      applyControlImpactSelection({
-        draft,
-        states,
-        profiles,
-        scope,
-        excluded,
-        adoptOverrides,
-        adoptNodeOverrides,
-      }),
-    );
+    save(resolvedSelection);
   }
 
   const ctaLabel = busy
     ? "Saving…"
-    : devicePreviews.totalSelectedProfiles > 0
-      ? `Apply to ${devicePreviews.totalSelectedProfiles} ${devicePreviews.totalSelectedProfiles === 1 ? "profile" : "profiles"}`
+    : topology.totalSelectedProfiles > 0
+      ? `Apply to ${topology.totalSelectedProfiles} ${topology.totalSelectedProfiles === 1 ? "profile" : "profiles"}`
       : "Apply change";
 
   return (
-      <div className="modal-body impact-modal-body">
-        {conflictError && (
-          <div className="impact-conflict-banner" role="alert">
-            <div className="impact-conflict-copy">
-              <PortalIcon name="alert" size={15} />
-              <span>{conflictError}</span>
-            </div>
-            {onReloadLatest && (
-              <button
-                type="button"
-                className="btn-secondary btn-sm"
-                disabled={busy}
-                onClick={onReloadLatest}
-              >
-                <PortalIcon name="refresh" size={13} />
-                <span>Reload latest controls</span>
-              </button>
-            )}
+    <div className="modal-body impact-inspector">
+      {conflictError && (
+        <div className="impact-conflict-banner" role="alert">
+          <div className="impact-conflict-copy">
+            <PortalIcon name="alert" size={15} />
+            <span>{conflictError}</span>
           </div>
-        )}
+          {onReloadLatest && (
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              disabled={busy}
+              onClick={onReloadLatest}
+            >
+              <PortalIcon name="refresh" size={13} />
+              <span>Reload latest controls</span>
+            </button>
+          )}
+        </div>
+      )}
 
-        {summaryChips.length > 0 && (
-          <div className="impact-summary-block">
-            <div className="impact-chip-strip" aria-label="Changes">
-              {summaryChips.map((chip) => (
-                <span key={chip.id} className={`impact-change-chip is-${chip.tone}`}>
-                  <PortalIcon name={chip.icon} size={13} />
-                  <span>{chip.label}</span>
-                  {chip.value && (
-                    <strong>
-                      {chip.fromValue && chip.fromValue !== chip.value
-                        ? `${chip.fromValue} → ${chip.value}`
-                        : chip.value}
-                    </strong>
-                  )}
-                </span>
-              ))}
+      {deltaItems.length > 0 && (
+        <section className="impact-delta-ribbon" aria-label="Changes">
+          {deltaItems.map((delta) => (
+            <div key={delta.id} className={`impact-delta-pill is-${delta.tone}`}>
+              <span className="impact-delta-icon" aria-hidden="true">
+                <PortalIcon name={delta.icon} size={13} />
+              </span>
+              <span className="impact-delta-label">{delta.label}</span>
+              {delta.value && (
+                <strong className="impact-delta-transition">
+                  {delta.fromValue && delta.fromValue !== delta.value
+                    ? `${delta.fromValue} → ${delta.value}`
+                    : delta.value}
+                </strong>
+              )}
             </div>
-            {unchangedSummary && (
-              <p className="impact-unchanged-summary">{unchangedSummary}</p>
-            )}
-          </div>
-        )}
+          ))}
+        </section>
+      )}
 
-        <div className="impact-device-list">
-          {devicePreviews.rows.map(({
-            machine,
-            machineInfo,
-            isOffline,
-            hasNodeOverride,
-            nodeOverrideCleared,
-            deviceChanges,
-            visibleEntries,
-            unchangedEntries,
-            totalProfiles,
-            eligibleCount,
-            selectedCount,
-          }) => {
-            const countLabel =
-              eligibleCount > 0
-                ? `${selectedCount} of ${eligibleCount} ${eligibleCount === 1 ? "profile" : "profiles"}`
-                : `0 of ${totalProfiles} ${totalProfiles === 1 ? "profile" : "profiles"}`;
+      <div className="impact-topology">
+        {topology.nodesPreview.map(({
+          machine,
+          machineInfo,
+          isOffline,
+          hasNodeOverride,
+          nodeOverrideCleared,
+          deviceChanges,
+          visibleEntries,
+          unchangedEntries,
+          totalProfiles,
+          eligibleCount,
+          selectedCount,
+        }) => {
+          const countLabel =
+            eligibleCount > 0
+              ? `${selectedCount} of ${eligibleCount} ${eligibleCount === 1 ? "profile" : "profiles"}`
+              : `0 of ${totalProfiles} ${totalProfiles === 1 ? "profile" : "profiles"}`;
+          const nodeFlowActive = selectedCount > 0 || nodeOverrideCleared;
 
-            const renderProfileTile = (entry: (typeof visibleEntries)[number]) => {
-              const { profile: p, token, canExclude, canAdoptOverride, isInteractive, isSelected, statusMeta } = entry;
-              const toggle = () => {
-                if (canExclude) {
-                  setExcluded((prev) =>
-                    prev.includes(token) ? prev.filter((item) => item !== token) : [...prev, token],
-                  );
-                } else if (canAdoptOverride) {
-                  setAdoptOverrides((prev) =>
-                    prev.includes(token) ? prev.filter((item) => item !== token) : [...prev, token],
-                  );
-                }
-              };
+          const renderProfileBranch = (entry: (typeof visibleEntries)[number]) => {
+            const {
+              profile: p,
+              token,
+              canExclude,
+              canAdoptOverride,
+              isInteractive,
+              isSelected,
+              flowKind,
+              statusMeta,
+            } = entry;
 
-              if (isInteractive) {
-                return (
+            const toggle = () => {
+              if (canExclude) {
+                setExcluded((prev) =>
+                  prev.includes(token) ? prev.filter((item) => item !== token) : [...prev, token],
+                );
+              } else if (canAdoptOverride) {
+                setAdoptOverrides((prev) =>
+                  prev.includes(token) ? prev.filter((item) => item !== token) : [...prev, token],
+                );
+              }
+            };
+
+            if (isInteractive) {
+              return (
+                <div key={p.id} className={`impact-topo-branch is-${flowKind}`}>
                   <button
-                    key={p.id}
                     type="button"
                     role="checkbox"
                     aria-checked={isSelected}
                     aria-label={`${p.name} — ${statusMeta.label}`}
-                    className={`impact-tile is-interactive ${isSelected ? "is-selected" : "is-unselected"}`}
+                    className={`impact-topo-row is-interactive is-${flowKind} ${isSelected ? "is-selected" : "is-unselected"}`}
                     onClick={toggle}
                   >
-                    <span className="impact-tile-icon" aria-hidden="true">
-                      <PortalIcon name="user" size={15} />
+                    <span className={`impact-branch-node is-${flowKind}`} aria-hidden="true" />
+                    <span className="impact-topo-copy">
+                      <strong className="impact-topo-name">{p.name}</strong>
+                      <span className={`impact-state-pill is-${statusMeta.tone}`}>
+                        {statusMeta.label}
+                      </span>
                     </span>
-                    <span className="impact-tile-copy">
-                      <strong className="impact-tile-name">{p.name}</strong>
-                      <span className={`impact-tile-tag is-${statusMeta.tone}`}>{statusMeta.label}</span>
-                    </span>
-                    <span className="impact-tile-check" aria-hidden="true">
-                      {isSelected && <PortalIcon name="check" size={12} />}
+                    <span className="impact-topo-right">
+                      {canAdoptOverride && !isSelected && (
+                        <span className="impact-reset-cue">
+                          <PortalIcon name="rotateCcw" size={11} />
+                          <span>Reset to inherit</span>
+                        </span>
+                      )}
+                      <span className="impact-topo-check" aria-hidden="true">
+                        {isSelected && <PortalIcon name="check" size={11} />}
+                      </span>
                     </span>
                   </button>
-                );
-              }
-
-              return (
-                <div
-                  key={p.id}
-                  className={`impact-tile is-static ${p.isProtected ? "is-locked" : "is-synced"}`}
-                >
-                  <span className="impact-tile-icon" aria-hidden="true">
-                    <PortalIcon name={p.isProtected ? "lock" : "check"} size={15} />
-                  </span>
-                  <span className="impact-tile-copy">
-                    <strong className="impact-tile-name">{p.name}</strong>
-                    <span className={`impact-tile-tag is-${statusMeta.tone}`}>{statusMeta.label}</span>
-                  </span>
                 </div>
               );
-            };
+            }
 
             return (
-              <section key={machine} className="impact-device-card" aria-label={machineInfo?.name ?? machine}>
-                <header className="impact-device-head">
-                  <div className="impact-device-title">
-                    <span className="impact-device-icon" aria-hidden="true">
-                      <OsIdentityIcon platform={machineInfo?.platform} size={14} decorative />
+              <div key={p.id} className={`impact-topo-branch is-${flowKind}`}>
+                <div className={`impact-topo-row is-static is-${flowKind}`}>
+                  <span className={`impact-branch-node is-${flowKind}`} aria-hidden="true">
+                    {p.isProtected && <PortalIcon name="lock" size={10} />}
+                  </span>
+                  <span className="impact-topo-copy">
+                    <strong className="impact-topo-name">{p.name}</strong>
+                    <span className={`impact-state-pill is-${statusMeta.tone}`}>
+                      {statusMeta.label}
                     </span>
-                    <strong>{machineInfo?.name ?? machine}</strong>
-                  </div>
-                  <div className="impact-device-meta">
-                    {totalProfiles > 0 && (
-                      <span className="impact-device-count">{countLabel}</span>
-                    )}
-                    <span className={isOffline ? "impact-device-status is-offline" : "impact-device-status is-online"}>
-                      <span className="impact-status-dot" aria-hidden="true" />
-                      {isOffline ? "Syncs online" : "Online"}
+                  </span>
+                  {p.isProtected && (
+                    <span className="impact-lock-glyph" aria-hidden="true">
+                      <PortalIcon name="lock" size={13} />
                     </span>
-                  </div>
-                </header>
+                  )}
+                </div>
+              </div>
+            );
+          };
 
+          return (
+            <section
+              key={machine}
+              className={nodeFlowActive ? "impact-topo-node is-flowing" : "impact-topo-node"}
+              aria-label={machineInfo?.name ?? machine}
+            >
+              <header className="impact-topo-node-head">
+                <div className="impact-device-title">
+                  <span className="impact-device-icon" aria-hidden="true">
+                    <OsIdentityIcon platform={machineInfo?.platform} size={14} decorative />
+                  </span>
+                  <strong>{machineInfo?.name ?? machine}</strong>
+                </div>
+                <div className="impact-device-meta">
+                  {totalProfiles > 0 && (
+                    <span className="impact-device-count">{countLabel}</span>
+                  )}
+                  <span className={isOffline ? "impact-device-status is-offline" : "impact-device-status is-online"}>
+                    <span className="impact-status-dot" aria-hidden="true" />
+                    {isOffline ? "Syncs online" : "Online"}
+                  </span>
+                </div>
+              </header>
+
+              {deviceChanges.length > 0 && (
+                <div className="impact-device-deltas">
+                  {deviceChanges.map((chip) => (
+                    <span key={chip.id} className={`impact-delta-pill is-compact is-${chip.tone}`}>
+                      <PortalIcon name={chip.icon} size={12} />
+                      <span className="impact-delta-label">{chip.label}</span>
+                      <strong className="impact-delta-transition">{chip.value}</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="impact-topo-rail">
                 {hasNodeOverride && (
-                  <button
-                    type="button"
-                    role="checkbox"
-                    aria-checked={nodeOverrideCleared}
-                    aria-label={`${machineInfo?.name ?? machine} — ${nodeOverrideCleared ? "Clear device override" : "Device override"}`}
-                    className={`impact-tile impact-node-override-tile is-interactive ${nodeOverrideCleared ? "is-selected" : "is-unselected"}`}
-                    onClick={() =>
-                      setAdoptNodeOverrides((prev) =>
-                        prev.includes(machine) ? prev.filter((item) => item !== machine) : [...prev, machine],
-                      )
-                    }
-                  >
-                    <span className="impact-tile-icon" aria-hidden="true">
-                      <PortalIcon name="sliders" size={14} />
-                    </span>
-                    <span className="impact-tile-copy">
-                      <strong className="impact-tile-name">Device override</strong>
-                      <span className={`impact-tile-tag ${nodeOverrideCleared ? "is-allow" : "is-warn"}`}>
-                        {nodeOverrideCleared ? "Clear override" : "Overrides global"}
+                  <div className={nodeOverrideCleared ? "impact-topo-branch is-flowing" : "impact-topo-branch is-forked"}>
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={nodeOverrideCleared}
+                      aria-label={`${machineInfo?.name ?? machine} — ${nodeOverrideCleared ? "Clear device override" : "Device override"}`}
+                      className={`impact-topo-row impact-topo-gate is-interactive ${nodeOverrideCleared ? "is-flowing is-selected" : "is-forked is-unselected"}`}
+                      onClick={() =>
+                        setAdoptNodeOverrides((prev) =>
+                          prev.includes(machine) ? prev.filter((item) => item !== machine) : [...prev, machine],
+                        )
+                      }
+                    >
+                      <span className={nodeOverrideCleared ? "impact-branch-node is-flowing" : "impact-branch-node is-forked"} aria-hidden="true" />
+                      <span className="impact-topo-copy">
+                        <strong className="impact-topo-name">Device override</strong>
+                        <span className={`impact-state-pill ${nodeOverrideCleared ? "is-allow" : "is-warn"}`}>
+                          {nodeOverrideCleared ? "Clear override" : "Overrides global"}
+                        </span>
                       </span>
-                    </span>
-                    <span className="impact-tile-check" aria-hidden="true">
-                      {nodeOverrideCleared && <PortalIcon name="check" size={12} />}
-                    </span>
-                  </button>
-                )}
-
-                {deviceChanges.length > 0 && (
-                  <div className="impact-chip-strip">
-                    {deviceChanges.map((chip) => (
-                      <span key={chip.id} className={`impact-change-chip is-${chip.tone}`}>
-                        <PortalIcon name={chip.icon} size={12} />
-                        <span>{chip.label}</span>
-                        <strong>{chip.value}</strong>
+                      <span className="impact-topo-right">
+                        {!nodeOverrideCleared && (
+                          <span className="impact-reset-cue">
+                            <PortalIcon name="rotateCcw" size={11} />
+                            <span>Reset to inherit</span>
+                          </span>
+                        )}
+                        <span className="impact-topo-check" aria-hidden="true">
+                          {nodeOverrideCleared && <PortalIcon name="check" size={11} />}
+                        </span>
                       </span>
-                    ))}
+                    </button>
                   </div>
                 )}
 
                 {visibleEntries.length > 0 && (
-                  <div className="impact-tile-grid" role="group" aria-label={`${machineInfo?.name ?? machine} profiles`}>
-                    {visibleEntries.map(renderProfileTile)}
+                  <div className="impact-topo-group" role="group" aria-label={`${machineInfo?.name ?? machine} profiles`}>
+                    {visibleEntries.map(renderProfileBranch)}
                   </div>
                 )}
 
                 {unchangedEntries.length > 0 && (
                   <details className="impact-unchanged-disclosure">
                     <summary className="impact-unchanged-summary-btn">
-                      <span>
-                        {unchangedEntries.length} unchanged · Already set
+                      <span className="impact-unchanged-label">
+                        <span className="impact-branch-node is-settled" aria-hidden="true" />
+                        <span>{unchangedEntries.length} unchanged · Already set</span>
                       </span>
                       <PortalIcon name="chevronDown" size={13} className="disclosure-caret" />
                     </summary>
-                    <div className="impact-tile-grid">
-                      {unchangedEntries.map(renderProfileTile)}
+                    <div className="impact-topo-group">
+                      {unchangedEntries.map(renderProfileBranch)}
                     </div>
                   </details>
                 )}
-              </section>
-            );
-          })}
-        </div>
-
-        <div className="impact-modal-actions">
-          <button type="button" className="btn-secondary" disabled={busy} onClick={close}>
-            Cancel
-          </button>
-          <button type="button" className="btn-primary" disabled={busy} onClick={apply}>
-            {ctaLabel}
-          </button>
-        </div>
+              </div>
+            </section>
+          );
+        })}
       </div>
+
+      <div className="impact-modal-actions">
+        <button type="button" className="btn-secondary" disabled={busy} onClick={close}>
+          Cancel
+        </button>
+        <button type="button" className="btn-primary" disabled={busy} onClick={apply}>
+          {ctaLabel}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -864,6 +988,7 @@ export function ControlImpact(props: Props) {
   return (
     <PortalModal
       open
+      wide
       title="Apply changes"
       icon="shield"
       headerActions={<span className="impact-scope-chip">{chipLabel}</span>}

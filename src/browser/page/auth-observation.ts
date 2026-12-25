@@ -4,8 +4,12 @@ import type {
   SessionHealthStatus,
 } from "../../contracts";
 import {
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_SUBDOMAIN_PATTERN,
+  AUTH_USERNAME_INPUT_SELECTOR,
   GENERIC_2FA_TEXT_SOURCE,
   OTP_INPUT_SELECTOR,
+  PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
   QR_CHALLENGE_SELECTOR,
@@ -39,8 +43,7 @@ export function isSignInRoute(url: string): boolean {
   return (
     LOGIN_PATH_PATTERN.test(parsed.pathname) ||
     (hashPath.length > 0 && LOGIN_PATH_PATTERN.test(hashPath)) ||
-    parsed.hostname === "login.yahoo.com" ||
-    (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname))
+    AUTH_SUBDOMAIN_PATTERN.test(parsed.hostname)
   );
 }
 
@@ -113,7 +116,7 @@ export async function observePageAuth(
   try {
     const readSignals = () =>
       retryOnContextDestroyed(page, () =>
-      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource }: { otpSel: string; qrSel: string; pushSel: string; pushTextSource: string }) => {
+      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource, pushPathSource }: { otpSel: string; qrSel: string; pushSel: string; pushTextSource: string; pushPathSource: string }) => {
         const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
         const hasVisiblePassword = passwordInputs.some((el) => {
           const htmlEl = el as HTMLElement;
@@ -164,8 +167,7 @@ export async function observePageAuth(
         const hasFederatedLogin = !hasExplicitAuthSignal &&
           Array.from(document.querySelectorAll('button, [role="button"], a[href]')).some((el) => {
             const label = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
-            return (/^(?:sign in|log in|continue) with (?:google|apple|microsoft|github|sso)$/i.test(label)
-              || (location.hostname === "gemini.google.com" && /^sign in$/i.test(label)))
+            return /^(?:sign in|log in|continue) with (?:google|apple|microsoft|github|sso)$/i.test(label)
               && isVisibleEl(el);
           });
 
@@ -221,7 +223,7 @@ export async function observePageAuth(
         const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
         const hasVisiblePush =
           Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
-          /\/challenge\/dp\b/i.test(location.pathname) ||
+          new RegExp(pushPathSource, "i").test(location.pathname) ||
           (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(trimmedText));
 
         // Detect Cloudflare Turnstile / hCaptcha / reCAPTCHA anti-bot walls so they are NEVER
@@ -323,6 +325,7 @@ export async function observePageAuth(
         qrSel: QR_CHALLENGE_SELECTOR,
         pushSel: PUSH_CHALLENGE_SELECTOR,
         pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+        pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
       })
     );
     let signals = await readSignals();
@@ -381,6 +384,8 @@ export async function observePageAuth(
             qrSel,
             pushSel,
             pushTextSource,
+            userSel,
+            passSel,
           }: {
             otpSel: string;
             splitOtpSel: string;
@@ -388,6 +393,8 @@ export async function observePageAuth(
             qrSel: string;
             pushSel: string;
             pushTextSource: string;
+            userSel: string;
+            passSel: string;
           }) => {
             const isVisibleEl = (el: Element): boolean => {
               const htmlEl = el as HTMLElement;
@@ -399,12 +406,10 @@ export async function observePageAuth(
               );
             };
             const hasVisiblePassword = Array.from(
-              document.querySelectorAll('#password_text_field,input[type="password"]'),
+              document.querySelectorAll(passSel),
             ).some(isVisibleEl);
             const hasVisibleUsername = Array.from(
-              document.querySelectorAll(
-                '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"]',
-              ),
+              document.querySelectorAll(userSel),
             ).some(isVisibleEl);
             const trimmedText = (document.body?.innerText ?? "").slice(0, 4000);
             const hasVisibleOtp = Array.from(document.querySelectorAll(`${otpSel},${splitOtpSel}`)).some(
@@ -429,6 +434,8 @@ export async function observePageAuth(
             qrSel: QR_CHALLENGE_SELECTOR,
             pushSel: PUSH_CHALLENGE_SELECTOR,
             pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+            userSel: AUTH_USERNAME_INPUT_SELECTOR,
+            passSel: AUTH_PASSWORD_INPUT_SELECTOR,
           },
         )
         .catch(() => null);

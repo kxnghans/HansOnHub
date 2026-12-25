@@ -45,6 +45,12 @@ export type IconName =
   | "expand"
   | "minimize"
   | "keyboard"
+  | "bell"
+  | "bellOff"
+  | "hand"
+  | "radio"
+  | "signal"
+  | "rotateCcw"
   | "osMacos"
   | "osWindows"
   | "osLinux"
@@ -196,6 +202,18 @@ export function PortalIcon({
       return <svg {...common}><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" /></svg>;
     case "keyboard":
       return <svg {...common}><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8" /></svg>;
+    case "bell":
+      return <svg {...common}><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.73 21a2 2 0 0 1-3.46 0" /></svg>;
+    case "bellOff":
+      return <svg {...common}><path d="M13.73 21a2 2 0 0 1-3.46 0" /><path d="M18.63 13A17.89 17.89 0 0 1 18 8" /><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" /><path d="M18 8a6 6 0 0 0-9.33-5" /><line x1="2" y1="2" x2="22" y2="22" /></svg>;
+    case "hand":
+      return <svg {...common}><path d="M18 11V6a2 2 0 0 0-4 0v4" /><path d="M14 10V4a2 2 0 0 0-4 0v6" /><path d="M10 10.5V6a2 2 0 0 0-4 0v8" /><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>;
+    case "radio":
+      return <svg {...common}><circle cx="12" cy="12" r="2" /><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14" /></svg>;
+    case "signal":
+      return <svg {...common}><path d="M4 18v-3M9 18v-6M14 18V9M19 18V5" /></svg>;
+    case "rotateCcw":
+      return <svg {...common}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>;
     case "osMacos":
       return (
         <svg {...common}>

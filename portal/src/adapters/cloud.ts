@@ -565,19 +565,49 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (!token) throw new Error("Sign in to use remote interactive takeover.");
     if (!input.nodeId) throw new Error("Select a paired device to use remote interactive takeover.");
     const sessionKey = `${input.nodeId}::${id}`;
+    const effectiveLockId = input.lockId ?? this.takeoverE2eeKeys.get(sessionKey)?.lockId;
     let payload: Record<string, unknown> | undefined;
     if (action === "start") {
       payload = {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(input.bandwidthProfile ? { bandwidthProfile: input.bandwidthProfile } : {}),
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.handoffId ? { handoffId: input.handoffId } : {}),
         ...(input.viewport ? { viewport: input.viewport } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.force ? { force: true } : {}),
       };
     } else if (action === "frame") {
       if (typeof input.ifNoneMatch === "string" && input.ifNoneMatch.length > 0) {
         payload = { ifNoneMatch: input.ifNoneMatch };
       }
+    } else if (action === "set_mode" || action === "take_control" || action === "release_control") {
+      const nextMode =
+        action === "take_control"
+          ? "control"
+          : action === "release_control"
+            ? "watch"
+            : (input.mode ?? "control");
+      payload = {
+        mode: nextMode,
+        ...(input.force ? { force: true } : {}),
+        ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      };
+    } else if (action === "set_bandwidth") {
+      payload = {
+        bandwidthProfile: input.bandwidthProfile ?? "balanced",
+        ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      };
+    } else if (action === "stop") {
+      payload = {
+        ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.force ? { force: true } : {}),
+      };
     } else if (action === "input") {
       const rawEvent = input.event as (Record<string, unknown> | undefined);
       if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste")) {
@@ -607,9 +637,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         payload = {
           type: "sealed_input",
           sealedCiphertext,
+          ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         };
       } else {
-        payload = rawEvent ? { ...rawEvent } : undefined;
+        payload = rawEvent
+          ? {
+              ...rawEvent,
+              ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+              ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            }
+          : undefined;
       }
     } else if (action === "autofill") {
       payload = input.origin ? { origin: input.origin } : {};
@@ -750,6 +788,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private prefillEmail: string | null = null;
   private lastKnownNodeIds: string[] = [];
   private lastKnownProfiles: Array<{ nodeId: string; profileId: string }> = [];
+  private consecutiveChallengeFailures = 0;
   // Cache slow-changing endpoints across background polls (invalidated on force refresh or session change) (HH-49).
   private slowCache: {
     gen: number;
@@ -1349,7 +1388,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
 
     const nowIsoEncoded = encodeURIComponent(new Date().toISOString());
-    const activeToken = this.session.access_token;
 
     const failedNotificationSources: string[] = [];
     const recordNotificationFailure = (label: string) => {
@@ -1376,7 +1414,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       audit,
       waitlistRaw,
       analyticsRaw,
-      subRaw,
     ] = await Promise.all([
       this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
       this.supa<Array<Record<string, unknown>>>(
@@ -1410,7 +1447,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
@@ -1527,14 +1568,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             method: "POST",
             body: JSON.stringify({ p_days: 14 }),
           }).catch(() => null),
-      reuseSlow
-        ? Promise.resolve(this.slowCache!.subRaw)
-        : fetch("/api/billing/subscription", {
-            headers: { Authorization: `Bearer ${activeToken}` },
-          })
-            .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
-            .catch(() => null),
     ]);
+
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    if (!this.session?.access_token) {
+      return this.signedOutSnapshot(env, providers);
+    }
+
+    // Read the freshest JWT AFTER parallel this.supa() calls so a rotated token is always used.
+    const freshToken = this.session.access_token;
+    const subRaw = reuseSlow
+      ? this.slowCache!.subRaw
+      : await fetch("/api/billing/subscription", {
+          headers: { Authorization: `Bearer ${freshToken}` },
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
+          .catch(() => null);
 
     if (!reuseSlow && this.sessionGeneration === gen) {
       this.slowCache = {
@@ -1675,41 +1726,62 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
+    let challengeFetchHadError = false;
+    let challengeFetchHadTransient = false;
+    const onlineNodes = portalNodes.filter((node) => node.status === "online");
     const liveChallengesByNode = await Promise.all(
-      portalNodes
-        .filter((node) => node.status === "online")
-        .map(async (node) => {
-          try {
-            const res = await fetch(
-              `${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`,
-              {
-                method: "GET",
-                headers: { Authorization: `Bearer ${activeToken}` },
-              },
-            );
-            if (res.status === 503) {
-              return [] as PortalLiveChallenge[];
+      onlineNodes.map(async (node) => {
+        const fetchNodeChallenges = async (token: string) =>
+          fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        try {
+          let tokenToUse = this.session?.access_token ?? freshToken;
+          let res = await fetchNodeChallenges(tokenToUse);
+          if (res.status === 401 && this.session?.refresh_token && this.sessionGeneration === gen) {
+            const refreshed = await this.refreshSessionOnce(env, gen, this.session.refresh_token);
+            if (refreshed?.access_token && this.sessionGeneration === gen) {
+              tokenToUse = refreshed.access_token;
+              res = await fetchNodeChallenges(tokenToUse);
             }
-            if (!res.ok) {
-              recordNotificationFailure("live challenges");
-              return [] as PortalLiveChallenge[];
-            }
-            const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
-            return Array.isArray(data?.challenges)
-              ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
-              : [];
-          } catch {
-            recordNotificationFailure("live challenges");
+          }
+          if (res.status === 503) {
             return [] as PortalLiveChallenge[];
           }
-        }),
+          if (res.status === 502 || res.status === 504) {
+            challengeFetchHadTransient = true;
+            return [] as PortalLiveChallenge[];
+          }
+          if (!res.ok) {
+            challengeFetchHadError = true;
+            return [] as PortalLiveChallenge[];
+          }
+          const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+          return Array.isArray(data?.challenges)
+            ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+            : [];
+        } catch {
+          challengeFetchHadTransient = true;
+          return [] as PortalLiveChallenge[];
+        }
+      }),
     );
+    if (challengeFetchHadError || challengeFetchHadTransient) {
+      this.consecutiveChallengeFailures += 1;
+      // Avoid flashing a scary warning banner on a single transient 502/504 hiccup.
+      if (challengeFetchHadError || this.consecutiveChallengeFailures >= 2) {
+        recordNotificationFailure("live challenges");
+      }
+    } else {
+      this.consecutiveChallengeFailures = 0;
+    }
     const liveChallenges = liveChallengesByNode.flat();
     const notificationSyncWarning =
       failedNotificationSources.length === 0
         ? null
         : failedNotificationSources.length === 1 && failedNotificationSources[0] === "live challenges"
-          ? "Live alerts unavailable — retrying."
+          ? "Live alerts temporarily unavailable — retrying."
           : "Sync delayed — retrying.";
 
     // Hydrate non-secret vault & payment readiness badges from nodes.vault_health (`0028`).
@@ -1853,21 +1925,34 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })(),
       usageAnalytics,
       nodes: portalNodes,
-      profiles: profiles.map((p) => ({
-        id: String(p.profile_id),
-        nodeId: String(p.node_id),
-        name: String(p.display_name || p.profile_id),
-        healthStatus: String(p.health_status || "unknown"),
-        updatedAt:
-          typeof p.health_changed_at === "string"
-            ? p.health_changed_at
-            : typeof p.updated_at === "string"
-              ? p.updated_at
-              : null,
-        autoLaunch: p.auto_launch === true,
-        stagingEnabled: p.staging_enabled === true,
-        isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
-      })),
+      profiles: profiles.map((p) => {
+        const nodeId = String(p.node_id);
+        const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
+        const healthStatus = String(p.health_status || "unknown");
+        const browserRunning =
+          typeof p.browser_running === "boolean"
+            ? p.browser_running
+            : nodeOnline && healthStatus !== "browser_stopped";
+        const streamMode =
+          p.stream_mode === "watch" || p.stream_mode === "control" ? p.stream_mode : null;
+        return {
+          id: String(p.profile_id),
+          nodeId,
+          name: String(p.display_name || p.profile_id),
+          healthStatus,
+          browserRunning,
+          streamMode,
+          updatedAt:
+            typeof p.health_changed_at === "string"
+              ? p.health_changed_at
+              : typeof p.updated_at === "string"
+                ? p.updated_at
+                : null,
+          autoLaunch: p.auto_launch === true,
+          stagingEnabled: p.staging_enabled === true,
+          isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
+        };
+      }),
       profileDomains: profileDomains.map((d) => ({
         nodeId: String(d.node_id),
         profileId: String(d.profile_id),

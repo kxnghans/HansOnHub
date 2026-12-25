@@ -298,7 +298,7 @@ export function UsageAnalyticsBoard({
                 role="img"
                 aria-label={
                   decisionsTotal > 0
-                    ? `${decisionsTotal} evaluated actions: ${autoReads} allowed reads, ${approvedWrites} approved writes, ${blocked} blocked`
+                    ? `${decisionsTotal} evaluated actions: ${autoReads} allowed reads, ${approvedWrites} allowed actions, ${blocked} blocked`
                     : "Safety gate armed with built-in blocks active"
                 }
               >
@@ -363,7 +363,7 @@ export function UsageAnalyticsBoard({
                 <div className="donut-row">
                   <span className="donut-label">
                     <span className="dot dot-approved" aria-hidden="true" />
-                    <span>Approved writes</span>
+                    <span>Allowed actions</span>
                   </span>
                   <strong className="tabular-nums">
                     {approvedWrites.toLocaleString()} ({Math.round((approvedWrites / decisionsTotal) * 100)}%)

@@ -421,6 +421,7 @@ export const ActionCategorySchema = z.enum([
   "submit",
   "wait",
   "dialog",
+  "evaluate",
   "upload",
   "download",
   "password_change",
@@ -430,6 +431,19 @@ export const ActionCategorySchema = z.enum([
 export const ProposableActionCategorySchema = ActionCategorySchema.exclude(["password_change", "account_delete"]);
 
 export const ActionRuleMapSchema = z.partialRecord(ActionCategorySchema, PermissionTierSchema);
+
+export const KeyModifierSchema = z.enum(["Alt", "Control", "Meta", "Shift"]);
+
+export const NavigateActionSchema = z.enum(["goto", "back", "forward", "reload"]);
+
+export const FormFieldInputSchema = z
+  .object({
+    ref: z.string().regex(/^@e[0-9]+$/).optional(),
+    selector: z.string().trim().min(1).max(512).optional(),
+    value: z.string().max(16_384).optional(),
+    type: z.enum(["fill", "select", "check", "uncheck"]).optional(),
+  })
+  .strict();
 
 export const InteractActionTypeSchema = z.enum([
   "click",
@@ -442,12 +456,16 @@ export const InteractActionTypeSchema = z.enum([
   "paste",
   "print_to_pdf",
   "fill",
+  "fill_form",
+  "check",
+  "uncheck",
   "select",
   "press",
   "submit",
   "wait",
   "scroll",
   "dialog",
+  "evaluate",
   "upload_file",
   "capture_download",
   "cleanup_staged_file",
@@ -656,7 +674,8 @@ export const SessionStatusInputSchema = z.object({
 
 export const NavigateInputSchema = z.object({
   profileId: SafeIdentifierSchema,
-  url: HttpUrlInputSchema,
+  url: HttpUrlInputSchema.optional(),
+  action: NavigateActionSchema.optional(),
   tabId: SafeIdentifierSchema.optional(),
 });
 
@@ -676,6 +695,22 @@ export const ReadPageInputSchema = z.object({
   maxSnapshotChars: z.number().int().min(256).max(65536).optional(),
   includeSnapshot: z.boolean().optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  query: z.string().trim().min(1).max(200).optional(),
+  selector: z.string().trim().min(1).max(512).optional(),
+});
+
+export const InspectPageInputSchema = z.object({
+  profileId: SafeIdentifierSchema,
+  tabId: SafeIdentifierSchema.optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
+  includeConsole: z.boolean().optional(),
+  includeNetwork: z.boolean().optional(),
+  consoleLevels: z.array(z.enum(["error", "warning", "info", "log", "debug"])).min(1).max(5).optional(),
+  onlyFailedNetwork: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  clear: z.boolean().optional(),
+  selector: z.string().trim().min(1).max(512).optional(),
+  ref: z.string().regex(/^@e[0-9]+$/).optional(),
 });
 
 export const ScreenshotInputSchema = z.object({
@@ -685,12 +720,15 @@ export const ScreenshotInputSchema = z.object({
   quality: z.number().int().min(10).max(100).optional(),
   maxBytes: z.number().int().min(4096).max(4 * 1024 * 1024).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  fullPage: z.boolean().optional(),
+  ref: z.string().regex(/^@e[0-9]+$/).optional(),
+  selector: z.string().trim().min(1).max(512).optional(),
 });
 
 /**
  * Shared Zod field shape for the MCP `interact` tool (accepts ergonomic `"type"` alias for `"fill"`
- * alongside pointer/fallback controls and `wait`, `dialog`, `upload_file`, `capture_download`,
- * `print_to_pdf` primitives).
+ * alongside pointer/fallback controls, atomic `fill_form`, `check`/`uncheck`, target-based `drag`,
+ * rich `wait`, `dialog`, governed `evaluate`, `upload_file`, `capture_download`, and `print_to_pdf`).
  */
 export const InteractToolInputShape = {
   destination: SafeIdentifierSchema.optional(),
@@ -708,6 +746,9 @@ export const InteractToolInputShape = {
     "paste",
     "print_to_pdf",
     "fill",
+    "fill_form",
+    "check",
+    "uncheck",
     "type",
     "select",
     "press",
@@ -715,6 +756,7 @@ export const InteractToolInputShape = {
     "wait",
     "scroll",
     "dialog",
+    "evaluate",
     "upload_file",
     "capture_download",
     "cleanup_staged_file",
@@ -725,7 +767,18 @@ export const InteractToolInputShape = {
   y: z.number().finite().min(0).max(10_000).optional(),
   toX: z.number().finite().min(0).max(10_000).optional(),
   toY: z.number().finite().min(0).max(10_000).optional(),
+  toRef: z.string().regex(/^@e[0-9]+$/).optional(),
+  toSelector: z.string().trim().min(1).max(512).optional(),
+  toText: z.string().trim().min(1).max(240).optional(),
   text: z.string().trim().max(240).optional(),
+  textGone: z.string().trim().min(1).max(240).optional(),
+  url: z.string().trim().min(1).max(512).optional(),
+  timeMs: z.number().int().min(50).max(15_000).optional(),
+  waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
+  fields: z.array(FormFieldInputSchema).min(1).max(25).optional(),
+  modifiers: z.array(KeyModifierSchema).max(4).optional(),
+  promptText: z.string().max(1_024).optional(),
+  expression: z.string().trim().min(1).max(4_096).optional(),
   button: z.enum(["left", "right", "middle"]).optional(),
   steps: z.number().int().min(1).max(50).optional(),
   value: z.string().max(16_384).optional(),

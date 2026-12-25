@@ -26,7 +26,6 @@ import type {
   Navigate,
   PortalAdapter,
   PortalPage,
-  PortalVaultPluginProposal,
   ThemeMode,
 } from "./types";
 import {
@@ -52,7 +51,6 @@ import {
   readBrowserAlertsEnabled,
   writeBrowserAlertsEnabled,
 } from "./utils/notifications";
-import { jsonEqual } from "./utils/snapshot-diff";
 import { resolveSiteReview } from "./utils/site-policy";
 import { parseTakeoverFocus } from "./utils/takeover-target";
 import {
@@ -132,7 +130,7 @@ function PortalAppContent({
     { browserAlertsEnabled: browserAlertsEnabled && browserAlertsPermission === "granted" }
   );
 
-  const [vaultPluginProposals, setVaultPluginProposals] = useState<PortalVaultPluginProposal[]>([]);
+  const [dismissedPluginIds, setDismissedPluginIds] = useState<Record<string, true>>({});
   const [dismissedRecoverySignatures, setDismissedRecoverySignatures] = useState<Set<string>>(() =>
     loadDismissedNotificationSignatures()
   );
@@ -151,30 +149,24 @@ function PortalAppContent({
     });
   }, [snapshot.challenges]);
 
-  // Poll local vault plugin proposals on the regular snapshot cadence (not only the 30s clock tick).
   useEffect(() => {
-    if (loading || snapshot.auth.requiresSignIn) return;
-    if (!adapter.listVaultPluginProposals) {
-      setVaultPluginProposals((prev) => (prev.length === 0 ? prev : []));
-      return;
-    }
-    let cancelled = false;
-    void adapter
-      .listVaultPluginProposals()
-      .then((items) => {
-        if (!cancelled) {
-          setVaultPluginProposals((prev) => (jsonEqual(prev, items) ? prev : items));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setVaultPluginProposals((prev) => (prev.length === 0 ? prev : []));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [adapter, loading, snapshot.auth.requiresSignIn, snapshot]);
+    const present = new Set((snapshot.vaultPluginProposals ?? []).map((item) => item.id));
+    setDismissedPluginIds((prev) => {
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const id of Object.keys(prev)) {
+        if (present.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [snapshot.vaultPluginProposals]);
+
+  // Vault plugin proposals now load in parallel inside local.ts:loadSnapshot() (zero sequential poll storms).
+  const vaultPluginProposals = useMemo(
+    () => (snapshot.vaultPluginProposals ?? []).filter((item) => !dismissedPluginIds[item.id]),
+    [snapshot.vaultPluginProposals, dismissedPluginIds]
+  );
 
   const handleToggleBrowserAlerts = useCallback(async () => {
     const currentPermission = getBrowserNotificationPermission();
@@ -598,6 +590,23 @@ function PortalAppContent({
         : "HansOnHub Control Portal";
   }, [snapshot.auth.requiresSignIn, unresolvedPendingCount]);
 
+  const handleSearchJump = useCallback(
+    (jump: WorkspaceJumpTarget) => {
+      if (jump.profileKey) {
+        manualProfileRef.current = true;
+        setSelectedProfileKey(jump.profileKey);
+      }
+      userTouchedTabRef.current = true;
+      if (jump.tab === "reviewed") actions.clearResolvedPending();
+      setWorkspaceTab(jump.tab);
+      selectPage("workspace");
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+      setHighlightId(jump.focusId);
+      highlightTimerRef.current = window.setTimeout(() => setHighlightId(null), 2200);
+    },
+    [actions.clearResolvedPending, selectPage]
+  );
+
   const prevNotificationIdsRef = useRef<Set<string> | null>(null);
   useEffect(() => {
     if (loading || snapshot.auth.requiresSignIn) return;
@@ -617,26 +626,38 @@ function PortalAppContent({
       fireBrowserNotification(alert.title, alert.message, {
         tag: alert.focusId ?? "hansonhub-alert",
         onClick: () => {
-          selectPage("workspace");
           if (alert.focusId?.startsWith("takeover:")) {
             const takeover = parseTakeoverFocus(alert.focusId);
+            selectPage("workspace");
             if (takeover) {
               setTarget({ takeover: takeover.profileId, device: takeover.nodeId, takeoverHandoffId: takeover.handoffId });
               return;
             }
           }
           if (alert.focusId) {
+            const resolved = resolvePortalFocus(snapshot, alert.focusId);
+            if (resolved) {
+              handleSearchJump(resolved);
+              return;
+            }
+            userTouchedTabRef.current = true;
+            setWorkspaceTab("pending");
+            selectPage("workspace");
             setHighlightId(alert.focusId);
             if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
             highlightTimerRef.current = window.setTimeout(() => setHighlightId(null), 2200);
+            return;
           }
+          userTouchedTabRef.current = true;
+          setWorkspaceTab("pending");
+          selectPage("workspace");
         },
       });
       playNotificationChime(alert.urgent);
     }
   }, [
     loading,
-    snapshot.auth.requiresSignIn,
+    snapshot,
     derivedNotifications,
     activePage,
     workspaceTab,
@@ -644,6 +665,7 @@ function PortalAppContent({
     browserAlertsEnabled,
     browserAlertsPermission,
     selectPage,
+    handleSearchJump,
   ]);
 
   useEffect(() => {
@@ -651,23 +673,6 @@ function PortalAppContent({
     if (activeProfilePendingCount > 0) setWorkspaceTab("pending");
     else if (actions.totalResolvedCount === 0) setWorkspaceTab("reviewed");
   }, [loading, activeProfilePendingCount, actions.totalResolvedCount]);
-
-  const handleSearchJump = useCallback(
-    (jump: WorkspaceJumpTarget) => {
-      if (jump.profileKey) {
-        manualProfileRef.current = true;
-        setSelectedProfileKey(jump.profileKey);
-      }
-      userTouchedTabRef.current = true;
-      if (jump.tab === "reviewed") actions.clearResolvedPending();
-      setWorkspaceTab(jump.tab);
-      selectPage("workspace");
-      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-      setHighlightId(jump.focusId);
-      highlightTimerRef.current = window.setTimeout(() => setHighlightId(null), 2200);
-    },
-    [actions.clearResolvedPending, selectPage]
-  );
 
   const focusAttempts = useRef(0);
   useEffect(() => {
@@ -983,8 +988,18 @@ function PortalAppContent({
                 onCopyCommand={actions.handleCopy}
                 onRefresh={() => void refresh(true)}
                 onNotify={(message, tone = "good") => showToast({ message, tone })}
+                derivedNotifications={derivedNotifications}
                 vaultPluginProposals={vaultPluginProposals}
-                onVaultPluginProposalsChange={setVaultPluginProposals}
+                onVaultPluginProposalsChange={(items) => {
+                  const kept = new Set(items.map((item) => item.id));
+                  setDismissedPluginIds((prev) => {
+                    const next = { ...prev };
+                    for (const entry of snapshot.vaultPluginProposals ?? []) {
+                      if (!kept.has(entry.id)) next[entry.id] = true;
+                    }
+                    return next;
+                  });
+                }}
                 dismissedRecoverySignatures={dismissedRecoverySignatures}
                 onDismissedRecoverySignaturesChange={setDismissedRecoverySignatures}
                 resolvedChallengeIds={resolvedChallengeIds}

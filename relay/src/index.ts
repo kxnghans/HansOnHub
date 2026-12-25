@@ -1374,7 +1374,12 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       }
       bodyBytes = bodyResult.bytes;
     } else {
-      // Supabase JWT path: check positive 15s cache before buffering; only idle `frame` polls may use cache.
+      // Supabase JWT path: check positive 15s cache before buffering; high-frequency streaming
+      // actions (`frame`, `input`, `set_bandwidth`) may reuse the short-TTL cache, while
+      // session/privilege lifecycle actions (`start`, `stop`, `resume`, `autofill`, `set_mode`,
+      // `take_control`, `release_control`) always perform live Supabase verification.
+      const isCacheableStreamAction = (action: unknown): boolean =>
+        action === "frame" || action === "input" || action === "set_bandwidth";
       const tokenHash = await sha256Hex(bearerToken);
       jwtCacheKey = `${nodeId}:${tokenHash}`;
       const cached = getCachedTakeoverJwt(jwtCacheKey, now());
@@ -1385,11 +1390,11 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           return withTakeoverCors(request, bodyResult.response);
         }
         bodyBytes = bodyResult.bytes;
-        if (bodyResult.action === "frame") {
+        if (isCacheableStreamAction(bodyResult.action)) {
           authResult = { ok: true, relayTier: cached.relayTier };
           usedJwtCache = true;
         } else {
-          // Mutating/non-frame action: perform live verification before forwarding to the Durable Object.
+          // Lifecycle/privilege action: perform live verification before forwarding to the Durable Object.
           authResult = await authenticateTakeoverWithSupabaseJwt(
             supabase.origin,
             supabase.serviceRoleKey,
@@ -1418,7 +1423,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           return withTakeoverCors(request, bodyResult.response);
         }
         bodyBytes = bodyResult.bytes;
-        if (bodyResult.action === "frame") {
+        if (isCacheableStreamAction(bodyResult.action)) {
           setCachedTakeoverJwt(jwtCacheKey, authResult.relayTier, now());
           usedJwtCache = true;
         }

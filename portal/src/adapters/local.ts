@@ -80,25 +80,71 @@ export class LocalDaemonAdapter implements PortalAdapter {
         body: JSON.stringify({
           remote: input.remote ?? true,
           confirm: input.confirm ?? true,
+          ...(input.mode ? { mode: input.mode } : {}),
+          ...(input.bandwidthProfile ? { bandwidthProfile: input.bandwidthProfile } : {}),
           ...(input.origin ? { origin: input.origin } : {}),
           ...(input.handoffId ? { handoffId: input.handoffId } : {}),
           ...(input.viewport ? { viewport: input.viewport } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.force ? { force: true } : {}),
         }),
       });
     }
     if (action === "frame") {
-      return localFetch(base + "/takeover/frame", { method: "GET" });
+      const qs =
+        typeof input.ifNoneMatch === "string" && input.ifNoneMatch.length > 0
+          ? `?ifNoneMatch=${encodeURIComponent(input.ifNoneMatch)}`
+          : "";
+      return localFetch(base + "/takeover/frame" + qs, {
+        method: "GET",
+        ...(input.ifNoneMatch ? { headers: { "If-None-Match": input.ifNoneMatch } } : {}),
+      });
+    }
+    if (action === "set_mode" || action === "take_control" || action === "release_control") {
+      const nextMode =
+        action === "take_control"
+          ? "control"
+          : action === "release_control"
+            ? "watch"
+            : (input.mode ?? "control");
+      return localFetch(base + "/takeover/mode", {
+        method: "POST",
+        body: JSON.stringify({
+          mode: nextMode,
+          ...(input.force ? { force: true } : {}),
+          ...(input.lockId ? { lockId: input.lockId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        }),
+      });
+    }
+    if (action === "set_bandwidth") {
+      return localFetch(base + "/takeover/bandwidth", {
+        method: "POST",
+        body: JSON.stringify({
+          bandwidthProfile: input.bandwidthProfile ?? "balanced",
+          ...(input.lockId ? { lockId: input.lockId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        }),
+      });
     }
     if (action === "input") {
       return localFetch(base + "/takeover/input", {
         method: "POST",
-        body: JSON.stringify(input.event ?? {}),
+        body: JSON.stringify({
+          ...(input.event ?? {}),
+          ...(input.lockId ? { lockId: input.lockId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        }),
       });
     }
     if (action === "stop") {
       return localFetch(base + "/takeover/stop", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          ...(input.lockId ? { lockId: input.lockId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.force ? { force: true } : {}),
+        }),
       });
     }
     if (action === "autofill") {
@@ -239,6 +285,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       settingProposalsRes,
       blockedRes,
       auditRes,
+      vaultPluginProposalsRes,
     ] = await Promise.all([
       localFetch<{
         version: string;
@@ -269,6 +316,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           consoleErrors?:number;
           networkErrors?:number;
           recovery?: PortalProfile["recovery"];
+          streamMode?: PortalProfile["streamMode"];
           browserRunning?: boolean;
           autoLaunch?: boolean;
           stagingEnabled?: boolean;
@@ -295,6 +343,9 @@ export class LocalDaemonAdapter implements PortalAdapter {
         "/api/blocked-origins?includeTrackers=1"
       ).catch(() => ({ blockedOrigins: [] })),
       localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
+      localFetch<{ proposals: import("../types").PortalVaultPluginProposal[] }>("/api/vaults/plugin-proposals").catch(
+        () => ({ proposals: [] }),
+      ),
     ]);
 
     let guest = {displayName:"Local Guest Operator",username:"localhost"};
@@ -313,6 +364,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
       local:{unmanaged:!!p.unmanaged, browserKind:p.browserKind, fallback:p.fallback,
         consoleErrors:p.consoleErrors ?? 0, networkErrors:p.networkErrors ?? 0},
       recovery:p.recovery,
+      browserRunning: Boolean(p.running || p.browserRunning),
+      streamMode: p.streamMode ?? null,
       healthStatus: p.recovery?.paused ? "waiting_for_login" : p.running || p.browserRunning ? "authenticated" : "browser_stopped",
       isProtected: p.isProtected,
       browseMode: p.browseMode,
@@ -337,13 +390,14 @@ export class LocalDaemonAdapter implements PortalAdapter {
     const audit = (auditRes.auditLogs ?? []).map((event) => ({ ...event, nodeId: "local-node" }));
     this.lastKnownProfileIds = profiles.map((p) => p.id);
 
+    const keepAwake = (statusRes.settings?.keepAwake ?? statusRes.keepAwake) === true;
     const hubControls: PortalHubControls = {
       agentAutoApprove: agentControls.agentAutoApprove === true,
       agentAutoApproveExpiresAt: agentControls.agentAutoApproveExpiresAt ?? null,
       autoLaunch: profiles.some((p) => p.autoLaunch === true),
       headlessMode: agentControls.headlessMode !== false,
       fileStaging: profiles.some((p) => p.stagingEnabled === true),
-      keepAwake: statusRes.settings?.keepAwake === true,
+      keepAwake,
     };
 
     return {
@@ -397,10 +451,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
           name: "This device (Guest Mode)",
           platform: "local",
           daemonVersion: statusRes.version,
-          status: statusRes.settings?.paused ? "paused" : "online",
+          status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",
           transport: "local",
           lastSeenAt: new Date().toISOString(),
-          keepAwake: statusRes.settings?.keepAwake === true,
+          keepAwake,
         },
       ],
       profiles,
@@ -409,6 +463,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       policies,
       approvals: (approvalsRes.approvals ?? []).map((a) => ({ ...a, nodeId: a.nodeId ?? "local-node" })),
       challenges: (challengesRes.challenges ?? []).map((ch) => ({ ...ch, nodeId: ch.nodeId ?? "local-node" })),
+      vaultPluginProposals: vaultPluginProposalsRes.proposals ?? [],
       proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: "local-node" })),
       settingProposals: (settingProposalsRes.proposals ?? []).map((sp) => ({
         ...sp,
@@ -482,9 +537,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
   }
 
   public async revokeClient(clientId: string): Promise<void> {
-    await localFetch(`/api/clients/${encodeURIComponent(clientId)}/revoke`, {
-      method: "POST",
-      body: JSON.stringify({}),
+    await localFetch(`/api/clients/${encodeURIComponent(clientId)}`, {
+      method: "DELETE",
     });
   }
 
@@ -667,7 +721,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
   public async purgeOrResetData(): Promise<void> {
     await localFetch("/api/privacy/reset", {
       method: "POST",
-      body: JSON.stringify({ confirm: true }),
+      body: JSON.stringify({ confirm: "RESET_LOCAL_DATA" }),
     });
   }
 }

@@ -46,6 +46,7 @@ const ACTION_LABEL: Readonly<Record<ActionCategory, string>> = {
   submit: "Submitting or deleting",
   wait: "Waiting",
   dialog: "Handling dialogs",
+  evaluate: "Evaluating page JavaScript",
   upload: "File uploads",
   download: "File downloads",
   password_change: "Password changes",

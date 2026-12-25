@@ -284,6 +284,8 @@ export const CloudNodeProfileSnapshotSchema = z.object({
   profileId: SafeIdentifierSchema,
   displayName: DisplayNameSchema,
   healthStatus: CloudProfileHealthStatusSchema,
+  browserRunning: z.boolean().optional(),
+  streamMode: z.enum(["watch", "control"]).nullable().optional(),
   lastHealthCheckAt: UtcIsoTimestampSchema.nullable(),
   isProtected: z.boolean().optional(),
   autoLaunch: z.boolean().optional(),

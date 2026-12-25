@@ -157,10 +157,18 @@ export function summarizeActionTarget(action: InteractAction): string {
   const selectorSnippet = action.selector.trim().slice(0, 120);
   if (action.type === "capture_download") return "Download to "+(action.destination??"local staging")+" via "+selectorSnippet;
   if (action.type === "print_to_pdf") return "Print page to PDF";
+  if (action.type === "fill_form") {
+    const count = action.fields?.length ?? 0;
+    return `fill_form(${count} ${count === 1 ? "field" : "fields"})`;
+  }
+  if (action.type === "evaluate") {
+    return "evaluate([script])";
+  }
   if (action.type === "press" && action.key) {
+    const mods = action.modifiers?.length ? `${action.modifiers.join("+")}+` : "";
     return selectorSnippet
-      ? `${action.type}(${selectorSnippet}, key=${action.key.slice(0, 32)})`
-      : `${action.type}(key=${action.key.slice(0, 32)})`;
+      ? `${action.type}(${selectorSnippet}, key=${(mods + action.key).slice(0, 48)})`
+      : `${action.type}(key=${(mods + action.key).slice(0, 48)})`;
   }
   if ((action.type === "fill" && action.redact) || action.type === "paste") {
     return `${action.type}(${selectorSnippet || (action.x !== undefined && action.y !== undefined ? `${action.x},${action.y}` : "focused")}, [redacted])`;
@@ -171,9 +179,17 @@ export function summarizeActionTarget(action: InteractAction): string {
       ? `upload_file(${selectorSnippet}, ${count} files)`
       : `upload_file(${selectorSnippet})`;
   }
-  if (action.type === "drag" && action.toX !== undefined && action.toY !== undefined) {
-    const from = selectorSnippet || (action.x !== undefined && action.y !== undefined ? `${action.x},${action.y}` : "");
-    return `drag(${from} -> ${action.toX},${action.toY})`;
+  if (action.type === "drag") {
+    const from =
+      selectorSnippet ||
+      (action.text ? `text=${action.text.trim().slice(0, 40)}` : "") ||
+      (action.x !== undefined && action.y !== undefined ? `${action.x},${action.y}` : "");
+    const to =
+      action.toRef?.trim() ||
+      action.toSelector?.trim().slice(0, 60) ||
+      (action.toText ? `text=${action.toText.trim().slice(0, 40)}` : "") ||
+      (action.toX !== undefined && action.toY !== undefined ? `${action.toX},${action.toY}` : "");
+    if (to) return `drag(${from} -> ${to})`;
   }
   if (!selectorSnippet && action.x !== undefined && action.y !== undefined) {
     return `${action.type}(${action.x},${action.y}${action.button ? `, ${action.button}` : ""})`;

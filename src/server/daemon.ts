@@ -45,6 +45,7 @@ import {
   type KeychainBackend,
 } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
+import { LocalNotificationEventBus } from "./event-bus";
 import { VaultHealthMonitor } from "./vault-health-monitor";
 import { dispatchApprovalWebhook } from "./approval-webhook.ts";
 import {
@@ -199,15 +200,26 @@ export class DaemonServer implements IDaemonServer {
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
   private readonly lifecycleGate = new ProfileLifecycleGate();
+  private readonly eventBus = new LocalNotificationEventBus();
   private static readonly PASSIVE_POLLING_GET_PATHS = new Set([
     "/api/health",
     "/api/status",
+    "/api/events",
     "/api/challenges",
+    "/api/approvals",
+    "/api/policies",
+    "/api/policies/defaults",
+    "/api/policy-cascade",
+    "/api/clients",
+    "/api/hub-controls",
+    "/api/blocked-origins",
+    "/api/companion-presets",
+    "/api/vaults/keys",
     "/api/vaults/plugin-proposals",
     "/api/policy-proposals",
     "/api/setting-proposals",
     "/api/profiles",
-    "/api/audit",
+    "/api/privacy/audit",
     "/api/controls",
   ]);
   private inFlightRequests = 0;
@@ -374,6 +386,7 @@ export class DaemonServer implements IDaemonServer {
         this.env.HANSONHUB_TRUSTED_ELICITATION_CLIENTS?.split(",").map((id) => id.trim())
       ),
       onPendingRequestCreated: () => {
+        this.eventBus.publish("proposal");
         this.cloudSyncCoordinator?.nudgeSync();
       },
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
@@ -397,20 +410,18 @@ export class DaemonServer implements IDaemonServer {
             : null,
         };
       },
-      ...(this.approvalWebhookUrl
-        ? {
-            onApprovalCreated: (approval) => {
-              if (!this.approvalWebhookUrl) {
-                return;
-              }
-              void dispatchApprovalWebhook({
-                webhookUrl: this.approvalWebhookUrl,
-                approval,
-                fetchImpl: this.webhookFetchImpl,
-              });
-            },
-          }
-        : {}),
+      onApprovalCreated: (approval) => {
+        this.eventBus.publish("approval");
+        this.cloudSyncCoordinator?.nudgeSync();
+        if (!this.approvalWebhookUrl) {
+          return;
+        }
+        void dispatchApprovalWebhook({
+          webhookUrl: this.approvalWebhookUrl,
+          approval,
+          fetchImpl: this.webhookFetchImpl,
+        });
+      },
     });
 
     const vaultSetupEnrollment = this.relayConfig ? new VaultSetupEnrollment(this.relayConfig.nodeId) : undefined;
@@ -537,6 +548,7 @@ export class DaemonServer implements IDaemonServer {
                 code: typeof payload?.code === "string" ? payload.code : undefined,
                 encryptedCode: typeof payload?.encryptedCode === "string" ? payload.encryptedCode : undefined,
                 viaRelay: true,
+                rememberAccount: payload?.rememberAccount === true,
                 accountHandle:
                   typeof payload?.accountHandle === "string"
                     ? payload.accountHandle
@@ -560,6 +572,9 @@ export class DaemonServer implements IDaemonServer {
                 decision: result?.ok ? "allow" : "deny",
                 reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
               });
+              if (result?.ok) {
+                this.eventBus.publish("challenge");
+              }
               const failStatus =
                 result?.status === "invalid_action" ||
                 result?.status === "invalid_otp_response" ||
@@ -591,6 +606,9 @@ export class DaemonServer implements IDaemonServer {
                 decision: "allow",
                 reasonCode: canceled ? "CHALLENGE_CANCELED" : "CHALLENGE_NOT_FOUND",
               });
+              if (canceled) {
+                this.eventBus.publish("challenge");
+              }
               return { status: 200, ok: true, data: { canceled, challengeId } };
             }
 
@@ -613,6 +631,15 @@ export class DaemonServer implements IDaemonServer {
               data: { outcome: rejected.outcome },
               error: { code: rejected.code, message: rejected.message },
             });
+            const ownershipOpts: { lockId?: string; sessionId?: string; force?: boolean } = {
+              ...(input.data.lockId ? { lockId: input.data.lockId } : {}),
+              ...(input.data.sessionId ? { sessionId: input.data.sessionId } : {}),
+              ...(input.data.force !== undefined ? { force: input.data.force } : {}),
+            };
+            const hasOwnershipOpts =
+              ownershipOpts.lockId !== undefined ||
+              ownershipOpts.sessionId !== undefined ||
+              ownershipOpts.force !== undefined;
             try {
               if (action === "start") {
                 if (!this.browser.takeOver) {
@@ -622,48 +649,117 @@ export class DaemonServer implements IDaemonServer {
                   const gateCheck = checkFresh();
                   if (gateCheck) return expiredResponse(gateCheck);
                   const confirm = input.data.confirm === true;
+                  const requestedMode = input.data.mode ?? "control";
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
-                  await this.browser.takeOver!(profileId, confirm, origin, {
+                  const startedFrame = await this.browser.takeOver!(profileId, confirm, origin, {
                     remote: true,
                     handoffId: input.data.handoffId,
+                    mode: requestedMode,
+                    ...ownershipOpts,
+                    ...(input.data.bandwidthProfile ? { bandwidthProfile: input.data.bandwidthProfile } : {}),
                     ...(input.data.viewport ? { viewport: input.data.viewport } : {}),
                   });
-                  const snapshot = await this.browser.getTakeoverFrame?.(profileId);
-                  const publicKeyPem = snapshot?.publicKeyPem ?? browserExt.getTakeoverPublicKeyPem?.(profileId) ?? null;
+                  const snapshot =
+                    startedFrame !== undefined
+                      ? startedFrame
+                      : ((await this.browser.getTakeoverFrame?.(profileId)) ?? null);
+                  const publicKeyPem =
+                    (snapshot && typeof snapshot === "object" && "publicKeyPem" in snapshot
+                      ? (snapshot as { publicKeyPem?: string }).publicKeyPem
+                      : undefined) ??
+                    browserExt.getTakeoverPublicKeyPem?.(profileId) ??
+                    null;
+                  const frameLockId =
+                    snapshot && typeof snapshot === "object" && "lockId" in snapshot && typeof (snapshot as { lockId?: unknown }).lockId === "string"
+                      ? (snapshot as { lockId: string }).lockId
+                      : undefined;
+                  const frameLockExpiresAt =
+                    snapshot && typeof snapshot === "object" && "lockExpiresAt" in snapshot && typeof (snapshot as { lockExpiresAt?: unknown }).lockExpiresAt === "string"
+                      ? (snapshot as { lockExpiresAt: string }).lockExpiresAt
+                      : undefined;
+                  const activeMode = this.browser.getTakeoverStreamMode?.(profileId) ?? requestedMode;
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
+                  this.eventBus.publish("takeover");
                   return {
                     status: 200,
                     ok: true,
                     data: {
                       profileId,
-                      paused: true,
+                      mode: activeMode,
+                      suspendedAgents: activeMode === "control",
+                      paused: this.store.recovery?.state(profileId).paused ?? activeMode === "control",
                       origin: this.store.recovery?.state(profileId).origin ?? origin,
                       pending: this.store.recovery?.state(profileId).pending ?? null,
+                      ...(frameLockId ? { lockId: frameLockId } : {}),
+                      ...(frameLockExpiresAt ? { lockExpiresAt: frameLockExpiresAt } : {}),
                       ...(publicKeyPem ? { publicKeyPem } : {}),
-                      frame: snapshot ?? null,
+                      frame: snapshot,
                     },
                   };
                 });
               }
               if (action === "frame") {
+                const gateCheck = checkFresh();
+                if (gateCheck) return expiredResponse(gateCheck);
                 const ifNoneMatch =
                   typeof payload?.ifNoneMatch === "string" ? payload.ifNoneMatch : undefined;
                 const lastFrameHash =
                   typeof payload?.lastFrameHash === "string" ? payload.lastFrameHash : undefined;
                 const frameOpts =
                   ifNoneMatch || lastFrameHash ? { ifNoneMatch, lastFrameHash } : undefined;
-                const snapshot = await this.lifecycleGate.runForProfile(profileId, async () => {
-                  const gateCheck = checkFresh();
-                  if (gateCheck) return gateCheck;
-                  return browserExt.getTakeoverFrame?.(profileId, frameOpts);
-                });
-                if (snapshot && "outcome" in snapshot) {
-                  return expiredResponse(snapshot);
-                }
+                // Passive frame reads bypass lifecycleGate so live streaming never stalls behind profile mutations.
+                const snapshot = await browserExt.getTakeoverFrame?.(profileId, frameOpts);
                 if (!snapshot) {
                   return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
                 }
                 return { status: 200, ok: true, data: snapshot };
+              }
+              if (action === "set_mode" || action === "take_control" || action === "release_control") {
+                if (!this.browser.setTakeoverMode) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Live mode switching unavailable" } };
+                }
+                const targetMode =
+                  action === "take_control"
+                    ? "control"
+                    : action === "release_control"
+                      ? "watch"
+                      : payload?.mode === "watch" || payload?.mode === "control"
+                        ? payload.mode
+                        : null;
+                if (!targetMode) {
+                  return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: 'mode must be "watch" or "control"' } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return expiredResponse(gateCheck);
+                  const switched = await this.browser.setTakeoverMode!(profileId, targetMode, {
+                    ...ownershipOpts,
+                    ...(input.data.bandwidthProfile ? { bandwidthProfile: input.data.bandwidthProfile } : {}),
+                  });
+                  this.store.appendAudit({
+                    profileId,
+                    action: `relay.profile.takeover.${targetMode}`,
+                    decision: "allow",
+                    reasonCode: "OK",
+                  });
+                  this.eventBus.publish("takeover");
+                  return { status: 200, ok: true, data: { ok: true, ...switched } };
+                });
+              }
+              if (action === "set_bandwidth") {
+                if (!this.browser.setTakeoverBandwidth) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Stream bandwidth control unavailable" } };
+                }
+                const bw = payload?.bandwidthProfile;
+                if (bw !== "high" && bw !== "balanced" && bw !== "low" && bw !== "cellular") {
+                  return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid bandwidthProfile" } };
+                }
+                const gateCheck = checkFresh();
+                if (gateCheck) return expiredResponse(gateCheck);
+                const updated = hasOwnershipOpts
+                  ? await this.browser.setTakeoverBandwidth(profileId, bw, ownershipOpts)
+                  : await this.browser.setTakeoverBandwidth(profileId, bw);
+                return { status: 200, ok: true, data: { ok: true, profileId, ...updated } };
               }
               if (action === "input") {
                 if (!this.browser.sendTakeoverInput) {
@@ -693,7 +789,9 @@ export class DaemonServer implements IDaemonServer {
                   const gateResult = await this.lifecycleGate.runForProfile(profileId, async () => {
                     const gateCheck = checkFresh();
                     if (gateCheck) return { expired: gateCheck };
-                    const frameSnap = await this.browser.sendTakeoverInput!(profileId, sealedEvent.data);
+                    const frameSnap = hasOwnershipOpts
+                      ? await this.browser.sendTakeoverInput!(profileId, sealedEvent.data, ownershipOpts)
+                      : await this.browser.sendTakeoverInput!(profileId, sealedEvent.data);
                     return { frameSnap };
                   });
                   if ("expired" in gateResult && gateResult.expired) {
@@ -706,7 +804,17 @@ export class DaemonServer implements IDaemonServer {
                     data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) },
                   };
                 }
-                const parsed = TakeoverInputEventSchema.safeParse(payload);
+                const sanitizedInputPayload =
+                  payload && typeof payload === "object"
+                    ? (() => {
+                        const copy = { ...payload };
+                        delete copy.lockId;
+                        delete copy.sessionId;
+                        delete copy.force;
+                        return copy;
+                      })()
+                    : payload;
+                const parsed = TakeoverInputEventSchema.safeParse(sanitizedInputPayload);
                 if (!parsed.success) {
                   return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
                 }
@@ -723,7 +831,9 @@ export class DaemonServer implements IDaemonServer {
                 const gateResult = await this.lifecycleGate.runForProfile(profileId, async () => {
                   const gateCheck = checkFresh();
                   if (gateCheck) return { expired: gateCheck };
-                  const frameSnap = await this.browser.sendTakeoverInput!(profileId, parsed.data);
+                  const frameSnap = hasOwnershipOpts
+                    ? await this.browser.sendTakeoverInput!(profileId, parsed.data, ownershipOpts)
+                    : await this.browser.sendTakeoverInput!(profileId, parsed.data);
                   return { frameSnap };
                 });
                 if ("expired" in gateResult && gateResult.expired) {
@@ -781,7 +891,11 @@ export class DaemonServer implements IDaemonServer {
                 const stopped = await this.lifecycleGate.runForProfile(profileId, async () => {
                   const gateCheck = checkFresh();
                   if (gateCheck) return gateCheck;
-                  await this.browser.stopTakeoverStream?.(profileId);
+                  if (hasOwnershipOpts) {
+                    await this.browser.stopTakeoverStream?.(profileId, ownershipOpts);
+                  } else {
+                    await this.browser.stopTakeoverStream?.(profileId);
+                  }
                   return null;
                 });
                 if (stopped) return expiredResponse(stopped);
@@ -789,18 +903,33 @@ export class DaemonServer implements IDaemonServer {
               }
               return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
             } catch (err) {
-              const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
-                ? err.code
-                : "TAKEOVER_ERROR";
+              const details =
+                err && typeof err === "object" && "details" in err
+                  ? (err as { details?: Record<string, unknown> }).details
+                  : undefined;
+              const reasonCode = typeof details?.reasonCode === "string" ? details.reasonCode : undefined;
+              const isConflictReason =
+                reasonCode === "WATCH_MODE_READ_ONLY" ||
+                reasonCode === "TAKEOVER_ACTIVE" ||
+                reasonCode === "PENDING_RECOVERY_REQUIRES_CONFIRM";
+              const code =
+                isConflictReason || reasonCode === "NODES_PAUSED" || reasonCode === "PROFILE_PROTECTED"
+                  ? reasonCode
+                  : err && typeof err === "object" && "code" in err && typeof err.code === "string"
+                    ? err.code
+                    : "TAKEOVER_ERROR";
               const message = err instanceof Error ? err.message : "Remote takeover operation failed";
-              const status =
-                code === "FORBIDDEN"
-                  ? 403
-                  : code === "SESSION_EXPIRED"
-                    ? 410
-                    : code === "BROWSER_UNAVAILABLE"
-                      ? 503
-                      : 400;
+              const status = isConflictReason
+                ? 409
+                : reasonCode === "NODES_PAUSED"
+                  ? 503
+                  : reasonCode === "PROFILE_PROTECTED" || code === "FORBIDDEN"
+                    ? 403
+                    : code === "SESSION_EXPIRED"
+                      ? 410
+                      : code === "BROWSER_UNAVAILABLE"
+                        ? 503
+                        : 400;
               return { status, ok: false, error: { code, message } };
             }
           }),
@@ -841,10 +970,14 @@ export class DaemonServer implements IDaemonServer {
         },
       });
       this.cloudSyncCoordinator.start();
-      this.browser.setPendingRequestHandler?.(() => {
-        this.cloudSyncCoordinator?.nudgeSync();
-      });
     }
+
+    // Wire pending-request notifications unconditionally so both local SSE (Guest Mode)
+    // and optional Cloud Sync nudge fire instantaneously when approvals/challenges are created.
+    this.browser.setPendingRequestHandler?.(() => {
+      this.eventBus.publish("challenge");
+      this.cloudSyncCoordinator?.nudgeSync();
+    });
 
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
@@ -864,6 +997,7 @@ export class DaemonServer implements IDaemonServer {
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
+      eventBus: this.eventBus,
       onPendingRequestCreated: () => {
         this.cloudSyncCoordinator?.nudgeSync();
       },
@@ -976,8 +1110,9 @@ export class DaemonServer implements IDaemonServer {
           this.idleUpdater = null;
         }
 
+        this.browser.setPendingRequestHandler?.(undefined);
+        this.eventBus.closeAll();
         if (this.cloudSyncCoordinator) {
-          this.browser.setPendingRequestHandler?.(undefined);
           this.cloudSyncCoordinator.stop();
           this.cloudSyncCoordinator = null;
         }
@@ -1061,6 +1196,16 @@ export class DaemonServer implements IDaemonServer {
   }
 
   private async handleFetch(request: Request): Promise<Response> {
+    // Long-lived local notification SSE streams must never hold inFlightRequests or defeat idle detection.
+    if (request.method.toUpperCase() === "GET") {
+      try {
+        if (new URL(request.url).pathname === "/api/events") {
+          return this.handleFetchInner(request);
+        }
+      } catch {
+        // Fall through to standard request handling.
+      }
+    }
     return this.trackInFlight(
       () => this.handleFetchInner(request),
       { countsAsActivity: !this.isPassivePollingRequest(request) },

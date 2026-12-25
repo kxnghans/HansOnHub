@@ -2,11 +2,15 @@ import jsQR from "jsqr";
 import type { Page } from "playwright-core";
 import type { AgentAuthBlockerPayload, QrChallengeMetadata } from "../../contracts";
 import {
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_USERNAME_INPUT_SELECTOR,
   GENERIC_2FA_TEXT_SOURCE,
   OTP_INPUT_SELECTOR,
   PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+  PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
+  PUSH_NUMBER_ELEMENT_SELECTOR,
   QR_CHALLENGE_SELECTOR,
   SPLIT_OTP_INPUT_SELECTOR,
   getTrustedAuthFrameRuleForChildOrigin,
@@ -194,6 +198,10 @@ async function detectAuthWallOnTarget(
       qrSel,
       pushSel,
       pushTextSource,
+      pushPathSource,
+      pushNumberSel,
+      userSel,
+      passSel,
     }: {
       origin: string;
       otpSel: string;
@@ -203,6 +211,10 @@ async function detectAuthWallOnTarget(
       qrSel: string;
       pushSel: string;
       pushTextSource: string;
+      pushPathSource: string;
+      pushNumberSel: string;
+      userSel: string;
+      passSel: string;
     }): DetectedAuthWall & {
       qrPixels?: { width: number; height: number; data: number[] } | null;
       bodyTextSample?: string;
@@ -347,7 +359,7 @@ async function detectAuthWallOnTarget(
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
-        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        new RegExp(pushPathSource, "i").test(document.location.pathname) ||
         (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(bodyText));
       let pushNumber: string | null = null;
       if (hasPush) {
@@ -356,7 +368,7 @@ async function detectAuthWallOnTarget(
         if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
           pushNumber = attrNum.trim();
         } else {
-          const sampEl = Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong")).find(
+          const sampEl = Array.from(document.querySelectorAll(pushNumberSel)).find(
             (el) => isVisible(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim()),
           );
           if (sampEl) {
@@ -381,15 +393,13 @@ async function detectAuthWallOnTarget(
           (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
         );
 
-      const hasUsername = Array.from(
-        document.querySelectorAll(
-          '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]',
-        ),
-      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+      const hasUsername = Array.from(document.querySelectorAll(userSel)).some(
+        (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
+      );
 
-      const hasPassword = Array.from(
-        document.querySelectorAll('#password_text_field,input[type="password"],input[autocomplete="current-password" i]'),
-      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+      const hasPassword = Array.from(document.querySelectorAll(passSel)).some(
+        (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
+      );
 
       const hasAccountChooser =
         /accountchooser/i.test(document.location.pathname) ||
@@ -499,6 +509,10 @@ async function detectAuthWallOnTarget(
       qrSel: QR_CHALLENGE_SELECTOR,
       pushSel: PUSH_CHALLENGE_SELECTOR,
       pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+      pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
+      pushNumberSel: PUSH_NUMBER_ELEMENT_SELECTOR,
+      userSel: AUTH_USERNAME_INPUT_SELECTOR,
+      passSel: AUTH_PASSWORD_INPUT_SELECTOR,
     },
   );
 

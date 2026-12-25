@@ -426,7 +426,7 @@ export function derivePortalNotifications(
 
     if (newApprovals.length > 0) {
       const top = newApprovals[0]!;
-      const msg = `${top.actionType.replaceAll("_", " ")} approval needed on ${formatHost(top.origin)}`;
+      const msg = `${(top.actionType || "action").replaceAll("_", " ")} approval needed on ${formatHost(top.origin)}`;
       return {
         count,
         title: count === 1 ? "Approval needed" : `${count} new notifications`,

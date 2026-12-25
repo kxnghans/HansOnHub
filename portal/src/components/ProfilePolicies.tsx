@@ -288,7 +288,7 @@ export function ProfilePolicies({
                           {formatRelativeTime(item.createdAt)}
                         </span>
                       )}
-                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
+                      <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                   </div>

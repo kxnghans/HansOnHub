@@ -151,6 +151,8 @@ export interface PortalProfile {
   groupSubdomains?:boolean;
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
+  browserRunning?: boolean;
+  streamMode?: TakeoverMode | null;
   updatedAt?: string | null;
   id: string;
   nodeId?: string;
@@ -396,6 +398,7 @@ export interface PortalSnapshot {
   policies: PortalOriginPolicy[];
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
+  vaultPluginProposals?: PortalVaultPluginProposal[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
@@ -414,7 +417,20 @@ export interface LocalProfileChoice {
   inspectUrl?: string;
 }
 
-export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
+export type TakeoverMode = "watch" | "control";
+export type TakeoverBandwidthProfile = "high" | "balanced" | "low" | "cellular";
+
+export type TakeoverAction =
+  | "start"
+  | "frame"
+  | "input"
+  | "autofill"
+  | "resume"
+  | "stop"
+  | "set_mode"
+  | "take_control"
+  | "release_control"
+  | "set_bandwidth";
 
 export interface TakeoverOpenPageSummary {
   index: number;
@@ -422,6 +438,25 @@ export interface TakeoverOpenPageSummary {
   title: string;
   active: boolean;
   isPopup: boolean;
+}
+
+export interface TakeoverAgentAction {
+  type: string;
+  label: string;
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  ts: number;
+  tabUrl?: string;
+}
+
+export interface TakeoverBarrierClassification {
+  barrierKind: "hardware_key" | "passkey" | "os_biometric" | "os_native_dialog";
+  title: string;
+  message: string;
+  remoteCompletable: false;
+  guidance: string[];
 }
 
 export interface TakeoverFrameSnapshot {
@@ -435,6 +470,15 @@ export interface TakeoverFrameSnapshot {
   title: string;
   timestamp: string;
   hasVaultEntry: boolean;
+  frameHash?: string;
+  frameRevision?: number;
+  mode?: TakeoverMode;
+  suspendedAgents?: boolean;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  lockId?: string;
+  lockExpiresAt?: string;
+  agentAction?: TakeoverAgentAction | null;
+  barrier?: TakeoverBarrierClassification | null;
   activeInput?: { editable: boolean; inputType?: string } | null;
   openPages?: TakeoverOpenPageSummary[];
   copiedText?: string;
@@ -457,7 +501,8 @@ export type TakeoverInputEvent =
   | { type: "clipboard_read" }
   | { type: "key"; key: string; code?: string; modifiers?: number }
   | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean }
-  | { type: "switch_page"; pageIndex: number };
+  | { type: "switch_page"; pageIndex: number }
+  | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
 
 export interface TakeoverCallInput {
   handoffId?: string;
@@ -467,6 +512,11 @@ export interface TakeoverCallInput {
   confirm?: boolean;
   remote?: boolean;
   force?: boolean;
+  mode?: TakeoverMode;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  lockId?: string;
+  sessionId?: string;
+  ifNoneMatch?: string;
   viewport?: TakeoverViewportSpec;
   event?: TakeoverInputEvent;
 }
@@ -478,8 +528,31 @@ export type TakeoverCallResult =
       paused?: boolean;
       pending?: string | null;
       origin?: string;
+      mode?: TakeoverMode;
+      suspendedAgents?: boolean;
+      bandwidthProfile?: TakeoverBandwidthProfile;
+      lockId?: string;
+      lockExpiresAt?: string;
+      sessionId?: string;
+      agentAction?: TakeoverAgentAction | null;
+      openPages?: TakeoverOpenPageSummary[];
       frame?: TakeoverFrameSnapshot | null;
-      data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null; copiedText?: string; redacted?: boolean } | null;
+      data?:
+        | TakeoverFrameSnapshot
+        | {
+            frame?: TakeoverFrameSnapshot | null;
+            copiedText?: string;
+            redacted?: boolean;
+            mode?: TakeoverMode;
+            suspendedAgents?: boolean;
+            bandwidthProfile?: TakeoverBandwidthProfile;
+            lockId?: string;
+            lockExpiresAt?: string;
+            sessionId?: string;
+            agentAction?: TakeoverAgentAction | null;
+            openPages?: TakeoverOpenPageSummary[];
+          }
+        | null;
       copiedText?: string;
       redacted?: boolean;
       ok?: boolean;

@@ -1,5 +1,6 @@
 import type { BrowserContext, Page } from "playwright-core";
 import {
+  AUTH_SUBDOMAIN_PATTERN,
   detectAndSurfaceActiveChallenge,
   detectAuthWallHeuristics,
   getPageId,
@@ -30,6 +31,8 @@ import {
   type BrowserRuntimeState,
   type DiscoveredBrowser,
   type IBrowserRuntime,
+  type InspectPageOptions,
+  type InspectPageResult,
   type InteractAction,
   type InteractResult,
   type IPolicyEvaluator,
@@ -66,18 +69,29 @@ import {
   captureLazyReviewScreenshot,
   checkSessionStatus,
   executeInteraction,
+  inspectPage,
   navigatePage,
   readPage,
   setPageViewport,
   takeScreenshot,
 } from "./page-ops";
+import {
+  buildSafeAgentActionLabel,
+  createAgentVisualActionEvent,
+  showAgentVisualAction,
+  type AgentVisualActionEvent,
+  type ShowOverlayActionInput,
+} from "./page/agent-visual-overlay";
 import { InteractionPacer, resolvePaceMinIntervalMs } from "./pacing";
 import { resolveControls } from "../contracts/controls";
 import { SessionKeepAlive } from "./session-keepalive";
 import {
   TakeoverSessionManager,
+  type TakeoverBandwidthProfile,
   type TakeoverFrameQueryOptions,
   type TakeoverFrameSnapshot,
+  type TakeoverMode,
+  type TakeoverModeSwitchResult,
   type TakeoverInputEvent,
   type TakeoverResumeResult,
   type TakeoverStreamOptions,
@@ -196,6 +210,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.opQueueTimeoutMs = options.opQueueTimeoutMs ?? DEFAULT_OP_QUEUE_TIMEOUT_MS;
     this.onPendingRequestCreated = options.onPendingRequestCreated;
     this.takeoverSessions = new TakeoverSessionManager({
+      onPageSwitched: (profileId, page) => {
+        this.takeoverPages.set(profileId, page);
+      },
       onSessionExpired: ({ profileId, idleTimeoutMs }) => {
         this.store?.appendAudit({
           profileId,
@@ -407,7 +424,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       this.takeoverPages.set(id, page);
       await page.bringToFront();
       check();
-      await this.takeoverSessions.start(id, page, {
+      return await this.takeoverSessions.start(id, page, {
+        mode: "control",
         hasVaultEntry: Boolean(currentOrigin && this.hasTakeoverVaultEntry(id, currentOrigin)),
         ...(viewport ? { viewport } : {}),
       });
@@ -419,6 +437,28 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
+  private assertTakeoverAllowed(id: string) {
+    if (this.store?.getPaused()) {
+      throw new HansonError(
+        "PROFILE_PAUSED",
+        "All HansOnHub nodes are currently paused by the operator.",
+        { reasonCode: "NODES_PAUSED", profileId: id },
+      );
+    }
+    const profile = this.store?.getProfile(id);
+    if (!profile || !this.store?.recovery || profile.unmanaged) {
+      throw new HansonError("FORBIDDEN", "Take over requires a managed profile.");
+    }
+    if (profile.isProtected) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Take over and live streaming are blocked on Protected profiles.",
+        { reasonCode: "PROFILE_PROTECTED", profileId: id },
+      );
+    }
+    return profile;
+  }
+
   public async takeOver(
     id: string,
     confirm: boolean,
@@ -426,20 +466,72 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     options?: {
       remote?: boolean;
       handoffId?: string;
+      mode?: TakeoverMode;
+      bandwidthProfile?: TakeoverBandwidthProfile;
+      lockId?: string;
+      sessionId?: string;
+      force?: boolean;
       viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
     },
-  ) {
-    const profile = this.store?.getProfile(id);
-    if (!profile || !this.store?.recovery || profile.unmanaged) {
-      throw new HansonError("FORBIDDEN", "Take over requires a managed profile.");
-    }
+  ): Promise<TakeoverFrameSnapshot | undefined> {
+    this.assertTakeoverAllowed(id);
+    const mode: TakeoverMode = options?.mode ?? "control";
     if (options?.handoffId) {
       if (!options.remote) throw new HansonError("FORBIDDEN", "Use the remote operator handoff for this sign-in tab.");
       return this.takeOverObservedTab(id, options.handoffId, confirm, origin, options.viewport);
     }
+
+    // Enforce active Control lock ownership BEFORE touching browser tabs or recovery pause state.
+    this.takeoverSessions.assertCanAcquire(id, {
+      lockId: options?.lockId,
+      sessionId: options?.sessionId,
+      force: options?.force,
+    });
+
+    // Watch mode: stream the live browser without pausing agents, cancelling downloads, or overriding viewport.
+    if (mode === "watch") {
+      const runtime = await this.attachProfile(id);
+      if (!runtime) {
+        await this.launchProfile(id, { headless: true });
+      }
+      const context = this.launcher.getAttachedHandle(id)?.context;
+      if (!context) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Browser is not running for this profile.");
+      }
+      const activeAgentPage = this.tabs.getMostRecentActivePage(id);
+      const contextPages = context.pages().filter((p) => !p.isClosed());
+      const nonBlankPage = contextPages.find((p) => {
+        const u = p.url();
+        return Boolean(u && u !== "about:blank" && !u.startsWith("chrome://"));
+      });
+      const existingTakeover = this.takeoverPages.get(id);
+      const existingValid =
+        existingTakeover && !existingTakeover.isClosed() && existingTakeover.context() === context
+          ? existingTakeover
+          : null;
+      const borrowedCandidate = activeAgentPage ?? nonBlankPage ?? existingValid ?? contextPages[0] ?? null;
+      const page = borrowedCandidate ?? (await context.newPage());
+      if (borrowedCandidate) {
+        this.borrowedTakeoverPages.add(page);
+      }
+      this.takeoverPages.set(id, page);
+      const pageOrigin = this.policy.normalizeOrigin(page.url()) ?? origin;
+      const hasVaultEntry = Boolean(pageOrigin && this.hasTakeoverVaultEntry(id, pageOrigin));
+      const snap = await this.takeoverSessions.start(id, page, {
+        mode: "watch",
+        hasVaultEntry,
+        ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(options?.lockId ? { lockId: options.lockId } : {}),
+        ...(options?.force ? { forceTakeover: true } : {}),
+        ...(options?.bandwidthProfile ? { bandwidthProfile: options.bandwidthProfile } : {}),
+      });
+      this.onPendingRequestCreated?.();
+      return snap;
+    }
+
     const work = [...this.opQueues].filter(([key]) => key.startsWith(id + ":"));
     if (work.length && !confirm) throw new HansonError("PROFILE_PAUSED", "Another client is active. Confirm to wait for it.");
-    this.store.recovery.pause(id, origin);
+    this.store!.recovery!.pause(id, origin);
     this.onPendingRequestCreated?.();
     cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
     await Promise.allSettled(work.map(([, task]) => task));
@@ -475,11 +567,101 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     await page.bringToFront();
     if (remote) {
       const hasVaultEntry = Boolean(origin && this.hasTakeoverVaultEntry(id, origin));
-      await this.takeoverSessions.start(id, page, {
+      return await this.takeoverSessions.start(id, page, {
+        mode: "control",
         hasVaultEntry,
+        ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(options?.lockId ? { lockId: options.lockId } : {}),
+        ...(options?.force ? { forceTakeover: true } : {}),
+        ...(options?.bandwidthProfile ? { bandwidthProfile: options.bandwidthProfile } : {}),
         ...(options?.viewport ? { viewport: options.viewport } : {}),
       });
     }
+    return undefined;
+  }
+
+  public getTakeoverStreamMode(id: string): TakeoverMode | null {
+    return this.takeoverSessions.getMode(id);
+  }
+
+  public async setTakeoverMode(
+    id: string,
+    mode: TakeoverMode,
+    options?: {
+      operatorId?: string;
+      lockId?: string;
+      sessionId?: string;
+      force?: boolean;
+      bandwidthProfile?: TakeoverBandwidthProfile;
+    },
+  ): Promise<TakeoverModeSwitchResult & { paused: boolean; frame: TakeoverFrameSnapshot | null }> {
+    this.assertTakeoverAllowed(id);
+    // Validate ownership BEFORE touching recovery pause/resume state so concurrent tabs cannot hijack or unpause.
+    this.takeoverSessions.assertOwnership(id, options, "switch stream mode");
+
+    const recovery = this.store?.recovery;
+    if (mode === "watch" && recovery && recovery.state(id).pending !== null) {
+      throw new HansonError(
+        "UNKNOWN_OUTCOME",
+        "An interrupted write is pending review. Confirm or resume it before releasing Control mode.",
+        {
+          reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
+          profileId: id,
+          paused: true,
+        },
+      );
+    }
+
+    if (mode === "control") {
+      const info = this.takeoverSessions.getSessionInfo(id);
+      if (recovery && !recovery.state(id).paused) {
+        recovery.pause(id, info?.origin ?? undefined);
+      }
+      cancelDownloads((owner) => owner.homeDir === this.homeDir && owner.profileId === id);
+      const work = [...this.opQueues].filter(([key]) => key.startsWith(id + ":"));
+      if (work.length > 0) {
+        await Promise.allSettled(work.map(([, task]) => task));
+      }
+    } else if (mode === "watch") {
+      if (recovery && recovery.state(id).paused && recovery.state(id).pending === null) {
+        recovery.resume(id, null);
+      }
+    }
+    const switched = this.takeoverSessions.setMode(id, mode, options);
+    if (options?.bandwidthProfile) {
+      await this.takeoverSessions.setBandwidthProfile(id, options.bandwidthProfile, {
+        ...options,
+        lockId: switched.lockId,
+      });
+    }
+    this.onPendingRequestCreated?.();
+    const latest = await this.takeoverSessions.getLatestFrame(id).catch(() => null);
+    const frame = latest && !("unchanged" in latest) ? latest : null;
+    return {
+      ...switched,
+      paused: recovery?.state(id).paused ?? mode === "control",
+      frame,
+    };
+  }
+
+  public async setTakeoverBandwidth(
+    id: string,
+    bandwidthProfile: TakeoverBandwidthProfile,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean },
+  ): Promise<{
+    bandwidthProfile: TakeoverBandwidthProfile;
+    quality: number;
+    maxWidth: number;
+    maxHeight: number;
+    everyNthFrame: number;
+    minFrameIntervalMs: number;
+  }> {
+    this.assertTakeoverAllowed(id);
+    const preset = await this.takeoverSessions.setBandwidthProfile(id, bandwidthProfile, options);
+    return {
+      bandwidthProfile,
+      ...preset,
+    };
   }
 
   public async getTakeoverTargetId(id: string): Promise<string | undefined> {
@@ -491,17 +673,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     id: string,
     options?: TakeoverStreamOptions,
   ): Promise<TakeoverFrameSnapshot> {
-    if (!this.store?.recovery?.state(id).paused) {
+    this.assertTakeoverAllowed(id);
+    const mode: TakeoverMode = options?.mode ?? "control";
+    if (mode === "control" && !this.store?.recovery?.state(id).paused) {
       throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to stream frames.");
     }
     const page = this.getDedicatedTakeoverPage(id);
     if (!page || page.isClosed()) {
       throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover tab available.");
     }
-    const origin = this.policy.normalizeOrigin(page.url()) ?? this.store.recovery.state(id).origin ?? undefined;
+    const origin = this.policy.normalizeOrigin(page.url()) ?? this.store?.recovery?.state(id).origin ?? undefined;
     const hasVaultEntry =
       options?.hasVaultEntry ?? Boolean(origin && this.hasTakeoverVaultEntry(id, origin));
-    return this.takeoverSessions.start(id, page, { ...options, hasVaultEntry });
+    return this.takeoverSessions.start(id, page, { ...options, mode, hasVaultEntry });
   }
 
   public getTakeoverPublicKeyPem(id: string): string | null {
@@ -517,7 +701,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     id: string,
     options?: TakeoverFrameQueryOptions,
   ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null> {
-    if (!this.store?.recovery?.state(id).paused) {
+    if (!this.takeoverSessions.isActive(id) && !this.store?.recovery?.state(id).paused) {
       return null;
     }
     return this.takeoverSessions.getLatestFrame(id, options);
@@ -526,20 +710,29 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async sendTakeoverInput(
     id: string,
     event: TakeoverInputEvent,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean },
   ): Promise<TakeoverFrameSnapshot | null> {
-    if (!this.store?.recovery?.state(id).paused) {
+    this.assertTakeoverAllowed(id);
+    if (!this.takeoverSessions.isActive(id) && !this.store?.recovery?.state(id).paused) {
       throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
     }
     if (event.type === "sealed_input") {
       return this.takeoverSessions.dispatchSealedInput(id, event.ciphertext, {
         e2eeBox: this.challengeE2ee,
+        ...options,
       });
     }
-    return this.takeoverSessions.dispatchInput(id, event);
+    return this.takeoverSessions.dispatchInput(id, event, options);
   }
 
-  public async stopTakeoverStream(id: string): Promise<void> {
-    await this.takeoverSessions.stop(id);
+  public async stopTakeoverStream(
+    id: string,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean },
+  ): Promise<void> {
+    await this.takeoverSessions.stop(id, {
+      ...options,
+      enforceOwnership: true,
+    });
     const page = this.getDedicatedTakeoverPage(id);
     this.takeoverPages.delete(id);
     if (!page || this.borrowedTakeoverPages.has(page)) return;
@@ -651,8 +844,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private getDedicatedTakeoverPage(id: string): Page | undefined {
+    const attachedContext = this.launcher.getAttachedHandle(id)?.context;
+    const activeStreamPage = this.takeoverSessions.getActivePage(id);
+    if (activeStreamPage && !activeStreamPage.isClosed() && activeStreamPage.context() === attachedContext) {
+      return activeStreamPage;
+    }
     const page = this.takeoverPages.get(id);
-    if (page && !page.isClosed() && page.context() === this.launcher.getAttachedHandle(id)?.context) return page;
+    if (page && !page.isClosed() && page.context() === attachedContext) return page;
     return undefined;
   }
 
@@ -700,13 +898,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const fromHost = new URL(fromOrigin).hostname.toLowerCase();
       const toHost = new URL(toOrigin).hostname.toLowerCase();
       const isIdpHost =
-        fromHost === "accounts.google.com" ||
-        fromHost === "login.yahoo.com" ||
-        fromHost === "login.microsoftonline.com" ||
-        fromHost === "login.live.com" ||
-        fromHost === "appleid.apple.com" ||
-        fromHost === "idmsa.apple.com" ||
-        /^(accounts|login|auth|sso|signin)\./.test(fromHost);
+        AUTH_SUBDOMAIN_PATTERN.test(fromHost) ||
+        fromHost === "appleid.apple.com";
       const fromParts = fromHost.split(".");
       const toParts = toHost.split(".");
       const sameRegistrableSite =
@@ -1285,6 +1478,38 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
+  /**
+   * Render the zero-interference live agent visual overlay when the profile is running headed
+   * OR has an active Watch/Takeover stream, and push live `agentAction` telemetry to the stream HUD.
+   */
+  private async emitAgentVisualAction(
+    profileId: string,
+    page: Page,
+    overlay: ShowOverlayActionInput,
+    telemetry?: AgentVisualActionEvent,
+  ): Promise<void> {
+    const streamActive = this.takeoverSessions.isActive(profileId);
+    const event =
+      telemetry ??
+      createAgentVisualActionEvent({
+        type: overlay.type,
+        label: overlay.label,
+        x: overlay.x,
+        y: overlay.y,
+        toX: overlay.toX,
+        toY: overlay.toY,
+        tabUrl: typeof page.url === "function" ? page.url() : undefined,
+      });
+    if (streamActive) {
+      this.takeoverSessions.recordAgentAction(profileId, event);
+    }
+    const handle = this.launcher.getAttachedHandle(profileId);
+    const isHeaded = Boolean(handle && !handle.state.headless);
+    if (isHeaded || streamActive) {
+      await showAgentVisualAction(page, overlay).catch(() => {});
+    }
+  }
+
   public async navigate(
     clientId: string,
     profileId: string,
@@ -1294,28 +1519,42 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     assertRequestNotAborted("navigate");
     const safeId = assertSafeProfileId(profileId);
     const tabId = options?.tabId;
+    const navAction = options?.action ?? "goto";
     return this.enqueueClientOp(safeId, clientId, async () => {
       assertRequestNotAborted("navigate");
-      // Check navigation policy before spawning or touching a browser tab.
-      const preflight = this.policy.evaluateNavigation(clientId, safeId, url);
-      if (!preflight.allowed) {
-        throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation blocked by origin policy", {
-          origin: preflight.origin,
-          reasonCode: preflight.reasonCode,
-        });
+      let preflightOrigin: string | undefined;
+      if (navAction === "goto") {
+        // Check navigation policy before spawning or touching a browser tab.
+        const preflight = this.policy.evaluateNavigation(clientId, safeId, url);
+        if (!preflight.allowed) {
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation blocked by origin policy", {
+            origin: preflight.origin,
+            reasonCode: preflight.reasonCode,
+          });
+        }
+        preflightOrigin = preflight.origin ?? undefined;
       }
 
-      let tab = tabId
-        ? await this.requireExistingClientTab(clientId, safeId, tabId)
-        : await this.requireClientTab(clientId, safeId, {
-            allowAutoLaunch: true,
-            origin: preflight.origin ?? undefined,
-          });
+      let tab =
+        tabId || navAction !== "goto"
+          ? await this.requireExistingClientTab(clientId, safeId, tabId)
+          : await this.requireClientTab(clientId, safeId, {
+              allowAutoLaunch: true,
+              origin: preflightOrigin,
+            });
       tab.lastActivityMs = Date.now();
       await this.yieldForHumanActivity(tab);
       assertRequestNotAborted("navigate");
-      let result = await navigatePage({ tab, policy: this.policy, url });
-      const allowHeadedFallback = !tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1;
+      void this.takeoverSessions.followActivePage(safeId, tab.page);
+      await this.emitAgentVisualAction(safeId, tab.page, {
+        type: "navigate",
+        label: buildSafeAgentActionLabel({
+          type: "navigate",
+          targetLabel: navAction === "goto" ? preflightOrigin ?? url : navAction,
+        }),
+      });
+      let result = await navigatePage({ tab, policy: this.policy, url, action: navAction });
+      const allowHeadedFallback = navAction === "goto" && !tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1;
       const headedTab = allowHeadedFallback
         ? await this.tryAutoHeadedFallback(clientId, safeId, {
             origin: result.origin,
@@ -1325,12 +1564,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (headedTab) {
         tab = headedTab;
         assertRequestNotAborted("navigate");
-        result = await navigatePage({ tab, policy: this.policy, url });
+        result = await navigatePage({ tab, policy: this.policy, url, action: navAction });
       }
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
         this.clearPassiveAndResetBreakers(safeId, result.origin, tab.page);
-      } else if (result.signal_reason === "visible_login_form") {
+      } else if (result.signal_reason === "visible_login_form" && navAction === "goto") {
         const recovered = await this.tryZeroTapLocalLogin(clientId, safeId, tab, result.origin, url);
         if (recovered) {
           const retried = await navigatePage({ tab, policy: this.policy, url });
@@ -1430,6 +1669,23 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }, { tabId });
   }
 
+  /** Inspect bounded, secret-redacted console logs and origin+pathname-only network activity. */
+  public async inspectPage(
+    clientId: string,
+    profileId: string,
+    options?: InspectPageOptions,
+  ): Promise<InspectPageResult> {
+    assertRequestNotAborted("inspect_page");
+    const safeId = assertSafeProfileId(profileId);
+    const tabId = options?.tabId;
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      assertRequestNotAborted("inspect_page");
+      const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
+      const res = await inspectPage({ tab, policy: this.policy, options });
+      return { ...res, tabId: tab.tabId };
+    }, { tabId });
+  }
+
   /** Built-in viewport resize (always allowed, no permission toggle). */
   public async setViewport(
     clientId: string,
@@ -1484,6 +1740,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     originInput: string,
     options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
+    const safeId = assertSafeProfileId(profileId);
+    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    if (existingTab && !existingTab.page.isClosed()) {
+      await this.emitAgentVisualAction(safeId, existingTab.page, {
+        type: "blind_fill",
+        label: buildSafeAgentActionLabel({ type: "blind_fill", blind: true }),
+        blind: true,
+      });
+    }
     return runtimeSignInWithVault(this.vaultSignInHost(), clientId, profileId, originInput, options);
   }
 
@@ -1494,6 +1759,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     secretHandle: string,
     options?: { challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
+    const safeId = assertSafeProfileId(profileId);
+    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    if (existingTab && !existingTab.page.isClosed()) {
+      await this.emitAgentVisualAction(safeId, existingTab.page, {
+        type: "blind_fill",
+        label: buildSafeAgentActionLabel({ type: "blind_fill", blind: true }),
+        blind: true,
+      });
+    }
     return runtimeInsertVaultSecret(this.vaultChallengesHost(), clientId, profileId, originInput, secretHandle, options);
   }
 
@@ -1504,6 +1778,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     paymentHandle: string,
     options?: { challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
   ) {
+    const safeId = assertSafeProfileId(profileId);
+    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    if (existingTab && !existingTab.page.isClosed()) {
+      await this.emitAgentVisualAction(safeId, existingTab.page, {
+        type: "blind_fill",
+        label: buildSafeAgentActionLabel({ type: "blind_fill", blind: true }),
+        blind: true,
+      });
+    }
     return runtimeFillPaymentMethod(this.vaultChallengesHost(), clientId, profileId, originInput, paymentHandle, options);
   }
 
@@ -1641,6 +1924,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         }
         assertRequestNotAborted(`interact.${action.type}`);
         let targetPage: Page = initialTargetPage;
+        void this.takeoverSessions.followActivePage(safeId, initialTargetPage);
         const res = await executeInteraction({
           tab,
           policy: this.policy,
@@ -1652,6 +1936,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             targetPage = page;
           },
           beforeDispatch: action.type === "wait" ? undefined : verifyTargetStable,
+          onVisualAction: (page, overlay, telemetry) =>
+            this.emitAgentVisualAction(safeId, page, overlay, telemetry),
         });
         if (res.status === "executed" && res.origin) {
           const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, targetPage, res.origin);
@@ -1931,6 +2217,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             accountHandle: launchHandle,
             promptText: "Approve launching this browser profile",
           });
+          this.onPendingRequestCreated?.();
           throw new HansonError(
             "APPROVAL_REQUIRED",
             "Approve launching the browser for this profile in the Control Portal.",
@@ -2008,7 +2295,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const profile = this.store.getProfile(profileId);
     if (!profile) throw new HansonError("PROFILE_NOT_FOUND", "Browser profile does not exist.");
     if (this.store.getPaused() || this.store.recovery?.state(profileId).paused ||
-        this.takeoverSessions.isActive(profileId)) {
+        this.takeoverSessions.getMode(profileId) === "control") {
       throw new HansonError("PROFILE_PAUSED", "Browser operations are paused.");
     }
     if (changesSelection && (profile.isProtected || profile.unmanaged)) {

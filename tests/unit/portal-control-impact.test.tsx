@@ -134,7 +134,7 @@ describe("ControlImpact tile modal & override handling", () => {
     expect(html).toContain("Preset");
     expect(html).toContain("Ask → Allow");
     expect(html).toContain("Off → On");
-    expect(html).toContain("Unchanged: Read On, Write On, Strict mode Off");
+    expect(html).not.toContain("Unchanged: Read On, Write On, Strict mode Off");
     expect(html).toContain("Revision conflict detected on another session.");
     expect(html).toContain("Reload latest controls");
     expect(html).toContain("Apply to 1 profile");
@@ -292,5 +292,71 @@ describe("ControlImpact tile modal & override handling", () => {
     });
     expect(unifiedRows[0]?.hasMixedModes).toBe(false);
     expect(unifiedRows[0]?.interactMode).toBe("allow");
+  });
+
+  test("P0 #3: adopting a profile or device override clears ONLY changed keys and preserves unrelated overrides", () => {
+    // Explicit profile override: both `write: false` and `files: false`, while Global enables `write: true` (files stays true).
+    const states: Record<string, ControlState> = {
+      mac: makeControlState({
+        hub: { strictMode: false, read: true, write: false, files: true, submitAndDelete: false },
+        profiles: {
+          studio: { write: false, files: false, submitAndDelete: false },
+        },
+      }),
+    };
+    const draft: Record<string, ControlState> = {
+      mac: makeControlState({
+        hub: { strictMode: false, read: true, write: true, files: true, submitAndDelete: false },
+        profiles: {
+          studio: { write: false, files: false, submitAndDelete: false },
+        },
+      }),
+    };
+
+    const adopted = applyControlImpactSelection({
+      draft,
+      states,
+      profiles,
+      scope: "hub",
+      excluded: [],
+      adoptOverrides: ["mac:studio"],
+    });
+    const studioResolved = resolveControls(adopted.mac!.controls, { profileId: "studio" });
+    // Edited key (`write`) adopts the new Global value (`true`), while unrelated `files: false` stays strictly preserved!
+    expect(studioResolved.write).toBe(true);
+    expect(studioResolved.files).toBe(false);
+    expect(studioResolved.submitAndDelete).toBe(false);
+    expect(adopted.mac!.controls.profiles.studio?.files).toBe(false);
+
+    // Preset-backed profile override (`permissionsPreset: "block"`): editing only `write` must materialize
+    // unrelated keys (files/submitAndDelete/strictMode) before clearing the preset so zero silent widening occurs!
+    const presetStates: Record<string, ControlState> = {
+      mac: makeControlState({
+        hub: { strictMode: false, read: true, write: false, files: true, submitAndDelete: true },
+        profiles: {
+          studio: { permissionsPreset: "block" },
+        },
+      }),
+    };
+    const presetDraft: Record<string, ControlState> = {
+      mac: makeControlState({
+        hub: { strictMode: false, read: true, write: true, files: true, submitAndDelete: true },
+        profiles: {
+          studio: { permissionsPreset: "block" },
+        },
+      }),
+    };
+    const presetAdopted = applyControlImpactSelection({
+      draft: presetDraft,
+      states: presetStates,
+      profiles,
+      scope: "hub",
+      excluded: [],
+      adoptOverrides: ["mac:studio"],
+    });
+    const presetResolved = resolveControls(presetAdopted.mac!.controls, { profileId: "studio" });
+    expect(presetResolved.write).toBe(true);
+    expect(presetResolved.files).toBe(false);
+    expect(presetResolved.submitAndDelete).toBe(false);
   });
 });

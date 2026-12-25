@@ -135,6 +135,19 @@ export function PortalHeader({
         <div className="portal-header-right">
           {!requiresSignIn && activePage !== "oauth" && activePage !== "pair" && (
             <>
+              {pendingCount > 0 && (
+                <button
+                  type="button"
+                  className="header-alert-pill mobile-only-flex"
+                  aria-label={`${pendingCount} pending ${pendingCount === 1 ? "notification" : "notifications"}`}
+                  title="Jump to pending notifications"
+                  onClick={() => onSelectPage("workspace")}
+                >
+                  <PortalIcon name="bell" size={13} />
+                  <span className="tabular-nums">{pendingCount}</span>
+                </button>
+              )}
+
               {searchSlot}
 
               <button

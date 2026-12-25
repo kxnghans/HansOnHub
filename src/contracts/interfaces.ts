@@ -7,7 +7,15 @@ import type {
   SetViewportResult,
 } from "./agent-secrets";
 import type { Recovery } from "../core/recovery";
-import type { TakeoverFrameSnapshot, TakeoverInputEvent, TakeoverStreamOptions } from "../browser/takeover-session";
+import type {
+  TakeoverBandwidthProfile,
+  TakeoverFrameQueryOptions,
+  TakeoverFrameSnapshot,
+  TakeoverInputEvent,
+  TakeoverMode,
+  TakeoverStreamOptions,
+  TakeoverUnchangedFrame,
+} from "../browser/takeover-session";
 import type {
   PolicyCascadeLevel,
   PolicyCascadeRule,
@@ -32,6 +40,8 @@ import type {
   InteractActionType,
   InteractMode,
   InteractResult,
+  InspectPageOptions,
+  InspectPageResult,
   LaunchProfileOptions,
   NavigateOptions,
   NavigateResult,
@@ -286,8 +296,15 @@ export interface IPolicyEvaluator {
       y?: number;
       toX?: number;
       toY?: number;
+      toRef?: string;
+      toSelector?: string;
+      toText?: string;
       text?: string;
       button?: "left" | "right" | "middle";
+      modifiers?: readonly string[];
+      fields?: readonly unknown[];
+      expression?: string;
+      promptText?: string;
     }
   ): string;
   evaluateNavigation(clientId: string, profileId: string, targetUrl: string): PolicyDecision;
@@ -334,18 +351,62 @@ export interface IBrowserRuntime {
     origin?: string,
     options?: {
       remote?: boolean;
+      mode?: TakeoverMode;
+      bandwidthProfile?: TakeoverBandwidthProfile;
       handoffId?: string;
+      lockId?: string;
+      sessionId?: string;
+      force?: boolean;
       viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
     },
-  ): Promise<void>;
+  ): Promise<TakeoverFrameSnapshot | undefined | void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
+  getTakeoverStreamMode?(profileId: string): TakeoverMode | null;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
-  getTakeoverFrame?(profileId: string): Promise<TakeoverFrameSnapshot | null>;
+  getTakeoverFrame?(
+    profileId: string,
+    options?: TakeoverFrameQueryOptions
+  ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null>;
+  setTakeoverMode?(
+    profileId: string,
+    mode: TakeoverMode,
+    options?: {
+      operatorId?: string;
+      lockId?: string;
+      sessionId?: string;
+      force?: boolean;
+      bandwidthProfile?: TakeoverBandwidthProfile;
+    }
+  ): Promise<{
+    profileId: string;
+    mode: TakeoverMode;
+    paused?: boolean;
+    suspendedAgents: boolean;
+    lockId?: string;
+    lockExpiresAt?: string;
+    frame?: TakeoverFrameSnapshot | null;
+  }>;
+  setTakeoverBandwidth?(
+    profileId: string,
+    profile: TakeoverBandwidthProfile,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
+  ): Promise<{
+    bandwidthProfile?: TakeoverBandwidthProfile;
+    quality: number;
+    maxWidth: number;
+    maxHeight: number;
+    everyNthFrame?: number;
+    minFrameIntervalMs?: number;
+  }>;
   sendTakeoverInput?(
     profileId: string,
-    event: TakeoverInputEvent
+    event: TakeoverInputEvent,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
   ): Promise<TakeoverFrameSnapshot | null | void>;
-  stopTakeoverStream?(profileId: string): Promise<void>;
+  stopTakeoverStream?(
+    profileId: string,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
+  ): Promise<void>;
   hasActiveTakeover?(): boolean;
   hasActiveBackgroundWork?(): boolean;
   resumeProfile?(profileId: string, pending: string|null, origin?: string, options?: { force?: boolean }): Promise<void>;
@@ -368,6 +429,7 @@ export interface IBrowserRuntime {
   // Client-scoped, policy-enforced operations on per-client isolated tabs
   navigate(clientId: string, profileId: string, url: string, options?: NavigateOptions): Promise<NavigateResult>;
   readPage(clientId: string, profileId: string, options?: ReadPageOptions): Promise<ReadPageResult>;
+  inspectPage?(clientId: string, profileId: string, options?: InspectPageOptions): Promise<InspectPageResult>;
   screenshot(
     clientId: string,
     profileId: string,

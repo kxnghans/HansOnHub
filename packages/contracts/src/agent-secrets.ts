@@ -9,6 +9,9 @@ export type ViewportPreset = (typeof VIEWPORT_PRESETS)[number];
 export const COLOR_SCHEMES = ["light", "dark", "no-preference"] as const;
 export type ColorScheme = (typeof COLOR_SCHEMES)[number];
 
+export const REDUCED_MOTION_MODES = ["reduce", "no-preference"] as const;
+export type ReducedMotionMode = (typeof REDUCED_MOTION_MODES)[number];
+
 export const VIEWPORT_MIN_WIDTH = 240;
 export const VIEWPORT_MAX_WIDTH = 3840;
 export const VIEWPORT_MIN_HEIGHT = 240;
@@ -43,6 +46,10 @@ export interface SetViewportOptions {
   device_scale_factor?: number;
   popupIndex?: number;
   color_scheme?: ColorScheme;
+  reducedMotion?: ReducedMotionMode;
+  offline?: boolean;
+  timezoneId?: string;
+  locale?: string;
 }
 
 export interface ResolvedViewportSpec {
@@ -54,12 +61,19 @@ export interface ResolvedViewportSpec {
   reset: boolean;
   popupIndex?: number;
   color_scheme?: ColorScheme;
+  reducedMotion?: ReducedMotionMode;
+  offline?: boolean;
+  timezoneId?: string;
+  locale?: string;
 }
 
 export interface SetViewportResult extends ResolvedViewportSpec {
   profile: string;
   tabId?: string;
 }
+
+const TIMEZONE_ID_PATTERN = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){0,3}$/;
+const LOCALE_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/;
 
 export const SetViewportInputSchema = z.object({
   profile: z
@@ -84,6 +98,10 @@ export const SetViewportInputSchema = z.object({
   device_scale_factor: z.number().min(0.5).max(4).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
   color_scheme: z.enum(COLOR_SCHEMES).optional(),
+  reducedMotion: z.enum(REDUCED_MOTION_MODES).optional(),
+  offline: z.boolean().optional(),
+  timezoneId: z.string().trim().min(1).max(64).regex(TIMEZONE_ID_PATTERN, "Invalid IANA timezoneId").optional(),
+  locale: z.string().trim().min(2).max(35).regex(LOCALE_PATTERN, "Invalid BCP-47 locale").optional(),
 });
 
 export const ListVaultAccountsInputSchema = z.object({

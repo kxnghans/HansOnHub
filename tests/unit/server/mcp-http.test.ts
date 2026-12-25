@@ -271,6 +271,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(toolNames).toEqual([
         "fill_payment_method",
         "insert_secret",
+        "inspect_page",
         "interact",
         "list_payment_methods",
         "list_profiles",

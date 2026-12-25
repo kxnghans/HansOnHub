@@ -16,6 +16,7 @@ interface LiveChallengeBannerProps {
   challenges: PortalLiveChallenge[];
   adapter: PortalAdapter;
   formatClientName: (clientId: string) => string;
+  highlightId?: string | null;
   onRefresh: () => void;
   onChallengeResolved?: (id: string) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
@@ -58,6 +59,7 @@ function ChallengeCard({
   challenge,
   adapter,
   clientLabel,
+  highlighted,
   onRefresh,
   onResolved,
   onNotify,
@@ -65,10 +67,16 @@ function ChallengeCard({
   challenge: PortalLiveChallenge;
   adapter: PortalAdapter;
   clientLabel: string;
+  highlighted?: boolean;
   onRefresh: () => void;
   onResolved: (id: string) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }) {
+  const focusId = `challenge:${challenge.id}`;
+  const cardCls = (extra?: string) =>
+    ["panel-card needs-you-strip", extra ?? "", highlighted ? "is-search-highlight" : ""]
+      .filter(Boolean)
+      .join(" ");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [otpCode, setOtpCode] = useState("");
@@ -114,7 +122,7 @@ function ChallengeCard({
     const maxLen = Math.max(digits, 12);
     const cleanCode = otpCode.replace(/\s+/g, "");
     return (
-      <section className="panel-card needs-you-strip" aria-label="Sign-in code challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in code challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -214,7 +222,7 @@ function ChallengeCard({
     };
 
     return (
-      <section className="panel-card needs-you-strip" aria-label="Choose account challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Choose account challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -310,7 +318,7 @@ function ChallengeCard({
   /* 04: Insert Secret (single API key / PAT) */
   if (challenge.kind === "secret_insert") {
     return (
-      <section className="panel-card needs-you-strip" aria-label="Insert secret challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Insert secret challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -369,7 +377,7 @@ function ChallengeCard({
   if (challenge.kind === "secret_select") {
     const groups = groupByVault(challenge.secrets);
     return (
-      <section className="panel-card needs-you-strip" aria-label="Choose secret challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Choose secret challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -450,7 +458,8 @@ function ChallengeCard({
     const displayHost = extractUrlHost(challenge.url, challenge.host);
     return (
       <section
-        className={challenge.vetted ? "panel-card needs-you-strip" : "panel-card needs-you-strip is-warn-edge"}
+        data-focus-id={focusId}
+        className={cardCls(challenge.vetted ? "is-urgent-challenge" : "is-warn-edge is-urgent-challenge")}
         aria-label="QR link sign-in challenge"
       >
         <div className="needs-you-head is-single-line">
@@ -536,7 +545,7 @@ function ChallengeCard({
   /* 08: QR Opaque (WhatsApp) */
   if (challenge.kind === "qr_opaque") {
     return (
-      <section className="panel-card needs-you-strip" aria-label="Opaque QR sign-in challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Opaque QR sign-in challenge">
         <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon is-accent" aria-hidden="true">
@@ -602,7 +611,7 @@ function ChallengeCard({
         ? `Tap ${challenge.challengeNumber} in your ${challenge.appName}`
         : "Approve sign-in on your phone");
     return (
-      <section className="panel-card needs-you-strip" aria-label="Phone push approval">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Phone push approval">
         <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -654,7 +663,7 @@ function ChallengeCard({
         ? `${challenge.expMonth}/${challenge.expYear.slice(-2)}`
         : "";
     return (
-      <section className="panel-card needs-you-strip" aria-label="Fill payment card approval">
+      <section data-focus-id={focusId} className={cardCls("is-warn-edge is-urgent-challenge")} aria-label="Fill payment card approval">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -738,7 +747,7 @@ function ChallengeCard({
                 ? "Restart browser"
                 : "Launch browser";
   return (
-    <section className="panel-card needs-you-strip" aria-label={`${systemActionTitle} approval`}>
+    <section data-focus-id={focusId} className={cardCls()} aria-label={`${systemActionTitle} approval`}>
       <div className="needs-you-head">
         <div className="needs-you-title-row">
           <span className="needs-you-icon" aria-hidden="true">
@@ -794,6 +803,7 @@ export function LiveChallengeBanner({
   challenges,
   adapter,
   formatClientName,
+  highlightId,
   onRefresh,
   onChallengeResolved,
   onNotify,
@@ -824,6 +834,7 @@ export function LiveChallengeBanner({
           challenge={challenge}
           adapter={adapter}
           clientLabel={challenge.clientName ?? (challenge.clientId ? formatClientName(challenge.clientId) : "MCP Client")}
+          highlighted={highlightId === `challenge:${challenge.id}`}
           onRefresh={onRefresh}
           onResolved={markResolved}
           onNotify={onNotify}

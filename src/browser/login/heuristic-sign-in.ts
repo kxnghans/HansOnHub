@@ -20,6 +20,8 @@ import type {
   SignInCircuitBreaker,
 } from "./challenge-registry";
 import {
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_USERNAME_INPUT_SELECTOR,
   OTP_INPUT_SELECTOR,
   PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
   SPLIT_OTP_INPUT_SELECTOR,
@@ -514,12 +516,8 @@ export async function executeHeuristicSignIn(params: {
   const parsedLoginSecret = parseLoginSecretValue(secretOutcome.value, binding.username);
   const username = parsedLoginSecret.username ?? "";
   const password = parsedLoginSecret.password;
-  const userSelector =
-    binding.usernameSelector ??
-    '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]';
-  const passSelector =
-    binding.passwordSelector ??
-    '#password_text_field,input[type="password"],input[autocomplete="current-password" i]';
+  const userSelector = binding.usernameSelector ?? AUTH_USERNAME_INPUT_SELECTOR;
+  const passSelector = binding.passwordSelector ?? AUTH_PASSWORD_INPUT_SELECTOR;
 
   // Ensure we target the trusted auth frame if the login fields live inside it (and not top-level).
   const topHasLoginInput = await page

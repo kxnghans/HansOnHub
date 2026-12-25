@@ -184,11 +184,13 @@ function resolveEffectiveSiteTier(params: {
   let tier: PermissionTier =
     category === "wait" || category === "scroll"
       ? (globalDefaults[category] ?? "auto")
-      : policy.interactMode === "allow"
-        ? "auto"
-        : policy.interactMode === "approve"
-          ? "ask"
-          : "block";
+      : category === "evaluate"
+        ? (globalDefaults.evaluate ?? "ask")
+        : policy.interactMode === "allow"
+          ? "auto"
+          : policy.interactMode === "approve"
+            ? "ask"
+            : "block";
 
   if (cascadeTier) {
     tier = cascadeTier;
@@ -229,6 +231,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     read: "auto",
     wait: "auto",
     scroll: "auto",
+    evaluate: "ask",
     password_change: "block",
     account_delete: "block",
   };
@@ -645,12 +648,25 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
   }
 
   if (action === "upload" || action === "download") {
-    if (resolved.files) {
+    if (!resolved.files) {
+      if (activeTempGrant) {
+        return makeDecision({
+          allowed: true,
+          requiresApproval: false,
+          tier: "auto",
+          reasonCode: "TEMPORARY_GRANT_ALLOWED",
+          winningScope: "temporary_grant",
+          action,
+          origin: normalizedOrigin,
+          policyId: activeTempGrant.id,
+          provenance,
+        });
+      }
       return makeDecision({
-        allowed: true,
+        allowed: false,
         requiresApproval: false,
-        tier: "auto",
-        reasonCode: "ALLOWED",
+        tier: "block",
+        reasonCode: "FILES_DISABLED",
         winningScope: provenance.files.sourceScope,
         action,
         origin: normalizedOrigin,
@@ -658,24 +674,37 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
         provenance,
       });
     }
-    if (activeTempGrant) {
+    if (globalDefaults[action] === "ask" || actionCascade?.tier === "ask") {
+      if (activeTempGrant) {
+        return makeDecision({
+          allowed: true,
+          requiresApproval: false,
+          tier: "auto",
+          reasonCode: "TEMPORARY_GRANT_ALLOWED",
+          winningScope: "temporary_grant",
+          action,
+          origin: normalizedOrigin,
+          policyId: activeTempGrant.id,
+          provenance,
+        });
+      }
       return makeDecision({
-        allowed: true,
-        requiresApproval: false,
-        tier: "auto",
-        reasonCode: "TEMPORARY_GRANT_ALLOWED",
-        winningScope: "temporary_grant",
+        allowed: false,
+        requiresApproval: true,
+        tier: "ask",
+        reasonCode: "APPROVAL_REQUIRED",
+        winningScope: actionCascade?.tier === "ask" ? mapCascadeLevelToScope(actionCascade.effectiveLevel) : "global",
         action,
         origin: normalizedOrigin,
-        policyId: activeTempGrant.id,
+        policyId: actionCascade?.matchedRuleId ?? null,
         provenance,
       });
     }
     return makeDecision({
-      allowed: false,
+      allowed: true,
       requiresApproval: false,
-      tier: "block",
-      reasonCode: "FILES_DISABLED",
+      tier: "auto",
+      reasonCode: "ALLOWED",
       winningScope: provenance.files.sourceScope,
       action,
       origin: normalizedOrigin,
@@ -685,7 +714,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
   }
 
   if (action === "submit") {
-    if (resolved.submitAndDelete) {
+    if (resolved.submitAndDelete && globalDefaults.submit !== "ask" && actionCascade?.tier !== "ask") {
       return makeDecision({
         allowed: true,
         requiresApproval: false,
@@ -716,10 +745,43 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
       requiresApproval: true,
       tier: "ask",
       reasonCode: "APPROVAL_REQUIRED",
-      winningScope: provenance.submitAndDelete.sourceScope,
+      winningScope:
+        actionCascade?.tier === "ask"
+          ? mapCascadeLevelToScope(actionCascade.effectiveLevel)
+          : globalDefaults.submit === "ask"
+            ? "global"
+            : provenance.submitAndDelete.sourceScope,
       action,
       origin: normalizedOrigin,
+      policyId: actionCascade?.matchedRuleId ?? null,
       conflict: provenance.submitAndDelete.conflict,
+      provenance,
+    });
+  }
+
+  if (action === "evaluate" && globalDefaults.evaluate !== "auto" && actionCascade?.tier !== "auto") {
+    if (activeTempGrant) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "TEMPORARY_GRANT_ALLOWED",
+        winningScope: "temporary_grant",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeTempGrant.id,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: false,
+      requiresApproval: true,
+      tier: "ask",
+      reasonCode: "APPROVAL_REQUIRED",
+      winningScope: actionCascade?.tier === "ask" ? mapCascadeLevelToScope(actionCascade.effectiveLevel) : "global",
+      action,
+      origin: normalizedOrigin,
+      policyId: actionCascade?.matchedRuleId ?? null,
       provenance,
     });
   }

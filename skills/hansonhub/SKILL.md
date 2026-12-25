@@ -1,6 +1,6 @@
 ---
 name: hansonhub
-description: Install, pair, troubleshoot, and operate authenticated browser sessions through HansOnHub's CLI and policy-enforced MCP tools (list_profiles, session_status, navigate, read_page, screenshot, set_viewport, interact, manage_tabs, restart_profile, read_daemon_logs, list_vault_accounts, sign_in, insert_secret, submit_otp, read_staged_file, request_policy_change, node_diagnostics, propose_vault_plugin). Use when an agent needs to research, log in via local vaults, transfer large files on-node, or safely act on logged-in websites without handling passwords or raw cookies.
+description: Install, pair, troubleshoot, and operate authenticated browser sessions through HansOnHub's CLI and 21 policy-enforced MCP tools (list_profiles, session_status, navigate, read_page, screenshot, inspect_page, set_viewport, interact, manage_tabs, restart_profile, read_daemon_logs, list_vault_accounts, sign_in, insert_secret, submit_otp, list_payment_methods, fill_payment_method, read_staged_file, request_policy_change, node_diagnostics, propose_vault_plugin). Use when an agent needs to research, inspect console/network diagnostics, fill forms, log in via local vaults, fill approved payment methods, transfer large files on-node, or safely act on logged-in websites without handling passwords, card numbers, or raw cookies.
 ---
 
 # HansOnHub Browser Session Operator
@@ -35,15 +35,17 @@ Operate authenticated websites through the operator's running browser profiles u
 ### 2. Orient, Research & Investigate
 
 1. Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop.
-2. Open targets with `navigate`, then inspect with `read_page` (use `maxTextChars` / `includeSnapshot: true` only when structure is needed; use `set_viewport` + `screenshot` only for visual checks).
-3. Use `manage_tabs` (`list`, `open`, `switch`, `close`) to investigate multiple pages in parallel without losing your active page. Agent tabs persist across ungraceful daemon restarts automatically.
-4. On `classification: "blocked_companion"`, share `portalUrl` so the operator can review blocked background hosts before retrying.
+2. Open targets with `navigate` (`action: "goto" | "back" | "forward" | "reload"`), then inspect with `read_page` (supports `query` search, `selector` scoping, `activeDialog`, `recentConsoleErrors`; use `includeSnapshot: true` only when structure is needed; use `set_viewport` with `color_scheme`/`reducedMotion`/`offline`/`timezoneId`/`locale` + `screenshot` with `fullPage`/`ref`/`selector` only for visual checks).
+3. Use `inspect_page` for declarative DOM/style inspection (`selector` or `@e...` `ref` -> tag, role, visibility, rect, safe computed styles, non-secret attributes), sanitized bounded console errors/warnings/logs, and origin+pathname-only network requests (zero arbitrary JS, headers, cookies, query strings, or bodies).
+4. Use `manage_tabs` (`list`, `open`, `switch`, `close`) to investigate multiple pages in parallel without losing your active page. Agent tabs persist across ungraceful daemon restarts automatically.
+5. On `classification: "blocked_companion"`, share `portalUrl` so the operator can review blocked background hosts before retrying.
 
 ### 3. Act Safely & Co-Browse
 
-1. Pass a fresh `@e...` `ref` from `read_page` (or narrow selector) to `interact`. On `STALE_REF`, `ELEMENT_NOT_INTERACTABLE`, or `BLOCKED_BY_OVERLAY`, call `read_page` first; dismiss only clearly harmless overlays.
-2. **Co-browsing (`HUMAN_ACTIVE`):** On visible or attached everyday browsers, if the operator moves the mouse or types, pause briefly until they finish, call `read_page` to inspect their updated state, and continue seamlessly.
-3. **`UNKNOWN_OUTCOME`:** Never replay an interrupted write automatically. Reconcile with `read_page` and `read_daemon_logs` first.
+1. Pass a fresh `@e...` `ref` from `read_page` (or narrow selector, `(x, y)` coordinates, or visible `text`) to `interact`. Use `fill_form` to atomically fill/select/check/uncheck multiple fields in one call, `check`/`uncheck` for toggles, target-based `drag` (`toRef`/`toSelector`/`toText`), rich `wait` (`text`/`textGone`/`selector`/`ref`/`url`/`timeMs`/`waitUntil`), `modifiers` on `click`/`double_click`/`press`, and `promptText` on `dialog` (Advanced clients can also request approval-gated `evaluate` when declarative `inspect_page` is not enough). On `STALE_REF`, `ELEMENT_NOT_INTERACTABLE`, or `BLOCKED_BY_OVERLAY`, call `read_page` first; dismiss only clearly harmless overlays.
+2. **Co-browsing (`HUMAN_ACTIVE` & Live Watch):** Operators can watch live agent activity in Watch mode without pausing agents, or grab Control instantaneously. On visible or attached everyday browsers, if the operator moves the mouse or types, pause briefly until they finish, call `read_page` to inspect their updated state, and continue seamlessly.
+3. **Payments:** Call `list_payment_methods` for masked descriptors, then `fill_payment_method` (always requires 1-tap Portal approval; never clicks Pay; never ask for card numbers or CVVs in chat).
+4. **`UNKNOWN_OUTCOME`:** Never replay an interrupted write automatically. Reconcile with `read_page` and `read_daemon_logs` first.
 
 ### 4. Sign-In, Google & Local Vaults
 

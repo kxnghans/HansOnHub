@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import type { BrowserContext, Dialog, Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import {
   ContextPolicyCoordinator,
@@ -8,6 +8,11 @@ import {
 } from "./interceptor";
 import { TabHumanActivityTracker } from "./human-activity";
 import { getPageTargetId } from "./launcher";
+import {
+  disposePageTelemetry,
+  getOrAttachPageTelemetry,
+  type PageTelemetryBuffer,
+} from "./page/page-telemetry";
 
 export type BlockingTabDescriptor = {
   category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
@@ -43,6 +48,13 @@ export interface OwnedClientTab {
   lastHttpStatus: number | null;
   softAuthRedirectUrl?: string;
   errors?: {consoleErrors:number; networkErrors:number};
+  telemetry?: PageTelemetryBuffer;
+  /** Persistent per-tab CDP session for emulation overrides (offline, timezone, locale, DPR). */
+  emulationCdp?: CDPSession | null;
+  /** Persistent per-popup CDP sessions for emulation overrides (detached on popup/tab close or reset). */
+  popupEmulationCdp?: WeakMap<Page, CDPSession>;
+  /** Tracked active popup emulation CDP sessions so tab teardown cleanly detaches all of them. */
+  popupEmulationSessions?: Set<CDPSession>;
   pendingDialog: Dialog | null;
   armedDialog: ArmedDialogRule | null;
   lastHandledDialog: HandledDialogSummary | null;
@@ -109,9 +121,15 @@ export class ClientTabManager {
   public localErrors(profileId: string) {
     const totals = {consoleErrors:0, networkErrors:0};
     for (const tab of this.tabsById.values()) {
-      if (tab.profileId !== profileId || !tab.errors) continue;
-      totals.consoleErrors += tab.errors.consoleErrors;
-      totals.networkErrors += tab.errors.networkErrors;
+      if (tab.profileId !== profileId) continue;
+      if (tab.telemetry) {
+        const counts = tab.telemetry.getErrorCounts();
+        totals.consoleErrors += counts.consoleErrors;
+        totals.networkErrors += counts.networkErrors;
+      } else if (tab.errors) {
+        totals.consoleErrors += tab.errors.consoleErrors;
+        totals.networkErrors += tab.errors.networkErrors;
+      }
     }
     return totals;
   }
@@ -173,6 +191,18 @@ export class ClientTabManager {
   public ownedTabs(profileId: string, clientId: string): OwnedClientTab[] {
     return [...this.tabsById.values()].filter(tab =>
       tab.profileId === profileId && tab.clientId === clientId && !tab.isPopup && !tab.page.isClosed());
+  }
+
+  /** Return the most recently active live agent page on `profileId`, if any (used by Watch mode). */
+  public getMostRecentActivePage(profileId: string): Page | null {
+    let best: OwnedClientTab | null = null;
+    for (const tab of this.tabsById.values()) {
+      if (tab.profileId !== profileId || tab.page.isClosed()) continue;
+      if (!best || tab.lastActivityMs >= best.lastActivityMs) {
+        best = tab;
+      }
+    }
+    return best?.page ?? null;
   }
 
   /** Return true if a live (non-closed) tab with `tabId` exists in memory or quarantine. */
@@ -613,12 +643,18 @@ export class ClientTabManager {
     const { tabId, targetId, profileId, clientId, page, interceptor, headless, persist, isPopup, activate } = params;
     const key = ClientTabManager.makeKey(profileId, clientId);
 
-    // Keep counts for the lifetime of this tab only. Never retain console text or request URLs.
+    // Keep bounded, secret-redacted console & origin+pathname network ring buffers per Page
+    // (attached ONLY after interceptor.ensureAttached() succeeds so failed attaches leak zero listeners — HH-60).
     const errors = {consoleErrors:0, networkErrors:0};
+    const popupEmulationCdp = new WeakMap<Page, CDPSession>();
+    const popupEmulationSessions = new Set<CDPSession>();
     const ownedTab: OwnedClientTab = {
       tabId,
       ...(targetId ? { targetId } : {}),
       errors,
+      emulationCdp: null,
+      popupEmulationCdp,
+      popupEmulationSessions,
       profileId,
       clientId,
       page,
@@ -646,20 +682,15 @@ export class ClientTabManager {
       throw error;
     }
 
+    const telemetry = getOrAttachPageTelemetry(page);
+    ownedTab.telemetry = telemetry;
     this.tabsById.set(ownedTab.tabId, ownedTab);
     this.ownerByPage.set(page, { profileId, clientId });
 
-    const onConsole = (message: { type: () => string }) => {
-      if (message.type() === "error") errors.consoleErrors++;
-    };
-    const onPageError = () => {
-      errors.consoleErrors++;
-    };
-    const onRequestFailed = () => {
-      errors.networkErrors++;
-    };
-    const onResponseError = (response: { status: () => number }) => {
-      if (response.status() >= 400) errors.networkErrors++;
+    const syncErrorCounts = () => {
+      const counts = telemetry.getErrorCounts();
+      errors.consoleErrors = counts.consoleErrors;
+      errors.networkErrors = counts.networkErrors;
     };
     const onDialog = (dialog: Dialog) => {
       if (ownedTab.armedDialog) {
@@ -701,10 +732,19 @@ export class ClientTabManager {
     const disposeListeners = () => {
       if (disposed) return;
       disposed = true;
-      page.off?.("console", onConsole);
-      page.off?.("pageerror", onPageError);
-      page.off?.("requestfailed", onRequestFailed);
-      page.off?.("response", onResponseError);
+      disposePageTelemetry(page);
+      syncErrorCounts();
+      if (ownedTab.emulationCdp) {
+        const cdp = ownedTab.emulationCdp;
+        ownedTab.emulationCdp = null;
+        void cdp.detach().catch(() => {});
+      }
+      if (ownedTab.popupEmulationSessions && ownedTab.popupEmulationSessions.size > 0) {
+        for (const cdp of ownedTab.popupEmulationSessions) {
+          void cdp.detach().catch(() => {});
+        }
+        ownedTab.popupEmulationSessions.clear();
+      }
       page.off?.("dialog", onDialog);
       page.off?.("framenavigated", onFrameNavigated);
       page.off?.("response", onMainResponse);
@@ -712,10 +752,6 @@ export class ClientTabManager {
       if (onClose) page.off?.("close", onClose);
     };
 
-    page.on("console", onConsole);
-    page.on("pageerror", onPageError);
-    page.on("requestfailed", onRequestFailed);
-    page.on("response", onResponseError);
     page.on("dialog", onDialog);
     this.listenerDisposers.set(ownedTab, disposeListeners);
 
@@ -743,15 +779,21 @@ export class ClientTabManager {
 
     // On headed / attached browser tabs, arm lightweight zero-PII human activity detection
     // so co-browsing automatically yields to the operator and seamlessly auto-resumes on idle.
+    let tracker: TabHumanActivityTracker | null = null;
     if (headless !== true) {
-      const tracker = new TabHumanActivityTracker();
+      tracker = new TabHumanActivityTracker();
       ownedTab.humanActivity = tracker;
       await tracker.attachToPage(page).catch(() => {});
-      onPopup = (popup: Page) => {
-        void tracker.attachToPage(popup).catch(() => {});
-      };
-      page.on("popup", onPopup);
     }
+    // Always attach dedicated per-popup telemetry immediately on popup creation (headed OR headless)
+    // so popup console/network activity is captured cleanly in isolation from the opener tab.
+    onPopup = (popup: Page) => {
+      getOrAttachPageTelemetry(popup);
+      if (tracker) {
+        void tracker.attachToPage(popup).catch(() => {});
+      }
+    };
+    page.on?.("popup", onPopup);
 
     page.on("framenavigated", onFrameNavigated);
 
