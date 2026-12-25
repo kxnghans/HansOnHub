@@ -8,7 +8,9 @@ import {
 export {
   deriveWildcardBaseOrigin,
   isMultiTenantBaseDomain,
+  isSafeSameSiteHttpsOrigin,
   isWildcardPolicyOrigin,
+  matchSafeSameSiteVaultOrigin,
   matchesPolicyOrigin,
 } from "@hansonhub/contracts/origin-scope";
 

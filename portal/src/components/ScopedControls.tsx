@@ -10,10 +10,10 @@ import type {
 } from "../types";
 import { useEffect, useRef, useState } from "react";
 import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
-import { resolveControls } from "../../../src/contracts/resolve-controls";
+import { PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
-import { sanitizeControlsForDaemon, supportsExtendedControls } from "../utils/controls-compat";
+import { sanitizeControlsForDaemon, supportsExtendedControls, supportsStagingAllowanceControls } from "../utils/controls-compat";
 import { jsonEqual } from "../utils/snapshot-diff";
 
 const SLIDE_BEFORE_MODAL_MS = 220;
@@ -43,28 +43,21 @@ interface PermissionBundle {
   submitAndDelete: boolean;
 }
 
+function toPermissionBundle(preset: Exclude<PermissionsPreset, "custom">): PermissionBundle {
+  const cfg = PERMISSION_PRESET_CONFIGS[preset];
+  return {
+    strictMode: cfg.strictMode,
+    read: cfg.read,
+    write: cfg.write,
+    files: cfg.files,
+    submitAndDelete: cfg.submitAndDelete,
+  };
+}
+
 const PRESET_BUNDLES: Record<Exclude<PermissionsPreset, "custom">, PermissionBundle> = {
-  block: {
-    strictMode: true,
-    read: true,
-    write: false,
-    files: false,
-    submitAndDelete: false,
-  },
-  ask: {
-    strictMode: false,
-    read: true,
-    write: true,
-    files: false,
-    submitAndDelete: false,
-  },
-  allow: {
-    strictMode: false,
-    read: true,
-    write: true,
-    files: true,
-    submitAndDelete: true,
-  },
+  block: toPermissionBundle("block"),
+  ask: toPermissionBundle("ask"),
+  allow: toPermissionBundle("allow"),
 };
 
 function matchesBundle(current: PermissionBundle, target: PermissionBundle): boolean {
@@ -100,6 +93,7 @@ export function ScopedControls({
   const [states, setStates] = useState<Record<string, ControlState>>({});
   const [draft, setDraft] = useState<typeof states>();
   const [impactOpen, setImpactOpen] = useState(false);
+  const [impactConflict, setImpactConflict] = useState<string | null>(null);
   const impactTimerRef = useRef<number | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -123,7 +117,12 @@ export function ScopedControls({
   const available = profiles.filter((p) => p.nodeId === id);
   const profile = available.find((p) => p.id === profileId);
   const key = nodes.map((n) => n.id).join(",");
-  const pending = Object.values(states).some((s) => s.applied !== undefined && s.applied !== s.revision);
+  const pendingNodes = nodes.filter((n) => {
+    const st = states[n.id];
+    return st && st.applied !== undefined && st.applied !== st.revision;
+  });
+  const pending = pendingNodes.length > 0;
+  const offlinePendingCount = pendingNodes.filter((n) => n.status !== "online").length;
   const scopeExtKey =
     scope === "profile" && profile ? `profile:${id}:${profile.id}` : scope === "node" ? `node:${id}` : "hub";
 
@@ -140,17 +139,7 @@ export function ScopedControls({
             node: {},
             advanced: [],
             grants: [],
-            profiles: Object.fromEntries(
-              profiles
-                .filter((p) => p.nodeId === nodeKey)
-                .map((p) => [
-                  p.id,
-                  {
-                    autoLaunch: !!p.autoLaunch,
-                    files: !!p.stagingEnabled,
-                  },
-                ])
-            ),
+            profiles: {},
           },
         };
         return [nodeKey, state ?? initial] as const;
@@ -206,14 +195,39 @@ export function ScopedControls({
     submitAndDelete: effective.submitAndDelete,
   };
 
-  const hubStates = scope === "hub" ? Object.values(draft ?? states) : [];
+  const hubEntries =
+    scope === "hub"
+      ? Object.entries(draft ?? states).map(([nodeKey, s]) => ({
+          nodeKey,
+          online: nodes.find((n) => n.id === nodeKey)?.status === "online",
+          extended: local || supportsExtendedControls(nodes.find((n) => n.id === nodeKey)?.daemonVersion),
+          paymentsSupported: local || supportsStagingAllowanceControls(nodes.find((n) => n.id === nodeKey)?.daemonVersion),
+          resolved: resolveControls({ ...s.controls, node: {}, profiles: {} }),
+        }))
+      : [];
+  const hubDriftFor = <T,>(
+    pick: (r: ReturnType<typeof resolveControls>) => T,
+    options?: { extendedOnly?: boolean; paymentsOnly?: boolean },
+  ): boolean => {
+    if (scope !== "hub") return false;
+    const pool = options?.paymentsOnly
+      ? hubEntries.filter((e) => e.paymentsSupported)
+      : options?.extendedOnly
+        ? hubEntries.filter((e) => e.extended)
+        : hubEntries;
+    return pool.length > 1 && new Set(pool.map((e) => pick(e.resolved))).size > 1;
+  };
+
+  // Prefer capability-compatible nodes when checking Global permission drift so an offline or
+  // older <= beta.16 node with stripped fields never locks the Global selector on "Custom".
+  const capablePermEntries = hubEntries.filter((e) => e.paymentsSupported);
+  const permDriftPool = capablePermEntries.length > 0 ? capablePermEntries : hubEntries;
   const hubPermDrift =
     scope === "hub" &&
-    hubStates.length > 1 &&
+    permDriftPool.length > 1 &&
     new Set(
-      hubStates.map((s) => {
-        const eff = resolveControls({ ...s.controls, node: {}, profiles: {} });
-        return derivePreset(
+      permDriftPool.map(({ resolved: eff }) =>
+        derivePreset(
           {
             strictMode: eff.strictMode,
             read: eff.read,
@@ -222,21 +236,66 @@ export function ScopedControls({
             submitAndDelete: eff.submitAndDelete,
           },
           false,
-        );
-      }),
+        ),
+      ),
     ).size > 1;
   const hubAgentDrift =
     scope === "hub" &&
-    hubStates.length > 1 &&
+    hubEntries.length > 1 &&
     new Set(
-      hubStates.map((s) => agentActionsPreset(resolveControls({ ...s.controls, node: {}, profiles: {} }))),
+      hubEntries.map(({ extended, resolved: eff }) =>
+        extended
+          ? agentActionsPreset(eff)
+          : !eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "block"
+            ? "block"
+            : eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "ask"
+              ? "ask"
+              : eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "allow"
+                ? "allow"
+                : "custom",
+      ),
     ).size > 1;
+  const hubAddSitesDrift = hubDriftFor((eff) => eff.allowAgentsToAddSites);
+  const hubSecretsDrift = hubDriftFor((eff) => eff.agentSecretsSignIn);
+  const hubSysMgmtDrift = hubDriftFor((eff) => eff.systemManagement, { extendedOnly: true });
+  const hubSecConfigDrift = hubDriftFor((eff) => eff.securityConfig, { extendedOnly: true });
+  const hubPaymentsDrift = hubDriftFor((eff) => eff.agentPayments, { paymentsOnly: true });
+  const hubAutoLaunchDrift = hubDriftFor((eff) => eff.autoLaunchBrowser);
+  const hubRunInBgDrift = hubDriftFor((eff) => eff.runInBackground);
+  const hubKeepAwakeDrift = hubDriftFor((eff) => eff.keepAwake);
+  const hubAutoUpdateDrift = hubDriftFor((eff) => eff.autoUpdate, { extendedOnly: true });
+
+  // Prefer an online, capability-current node as Global baseline so older/offline nodes never
+  // force stripped post-beta.15/16 controls to stick on Custom.
+  const primaryHubPerm =
+    scope === "hub"
+      ? (hubEntries.find((e) => e.paymentsSupported && e.online) ??
+          hubEntries.find((e) => e.paymentsSupported) ??
+          hubEntries.find((e) => e.online))?.resolved ?? effective
+      : effective;
+  const primaryHubExtended =
+    scope === "hub"
+      ? (hubEntries.find((e) => e.extended && e.online) ??
+          hubEntries.find((e) => e.extended) ??
+          hubEntries.find((e) => e.online))?.resolved ?? effective
+      : effective;
+  const displayedPermEffective = scope === "hub" ? primaryHubPerm : effective;
+  const displayedAgentEffective = scope === "hub" ? primaryHubExtended : effective;
+  const displayedPermissions: PermissionBundle = {
+    strictMode: displayedPermEffective.strictMode,
+    read: displayedPermEffective.read,
+    write: displayedPermEffective.write,
+    files: displayedPermEffective.files,
+    submitAndDelete: displayedPermEffective.submitAndDelete,
+  };
 
   const activePreset = hubPermDrift
     ? "custom"
-    : derivePreset(currentPermissions, customActiveScope === scopeExtKey);
+    : derivePreset(displayedPermissions, customActiveScope === scopeExtKey);
   const activeAgentPreset =
-    hubAgentDrift || agentCustomScope === scopeExtKey ? "custom" : agentActionsPreset(effective);
+    hubAgentDrift || agentCustomScope === scopeExtKey
+      ? "custom"
+      : agentActionsPreset(displayedAgentEffective);
 
   const clearDraftModal = () => {
     if (impactTimerRef.current !== null) {
@@ -244,6 +303,7 @@ export function ScopedControls({
       impactTimerRef.current = null;
     }
     setImpactOpen(false);
+    setImpactConflict(null);
     setDraft(undefined);
   };
 
@@ -291,6 +351,12 @@ export function ScopedControls({
         ? c.node
         : c.hub;
 
+  const cleanupEmptyProfileLayer = (c: ControlState["controls"]) => {
+    if (scope === "profile" && profile && c.profiles[profile.id] && Object.keys(c.profiles[profile.id]!).length === 0) {
+      delete c.profiles[profile.id];
+    }
+  };
+
   const applyPermissionPreset = (preset: PermissionsPreset) => {
     if (preset === "custom") {
       setDetailsOpen(true);
@@ -299,32 +365,55 @@ export function ScopedControls({
     }
 
     const bundle = PRESET_BUNDLES[preset];
-    setCustomActiveScope(null);
+    // If user only clicked Custom to peek at Details without changing anything (and no cross-node drift), exit Custom cleanly.
+    if (!hubPermDrift && matchesBundle(currentPermissions, bundle)) {
+      setCustomActiveScope(null);
+      return;
+    }
+
     change((c) => {
       const before = atScope(c);
       const target = getLayer(c);
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
       delete target.stagingEnabled;
       delete target.filesAndStaging;
       delete target.destructive;
       delete target.submitAndDestructive;
-      target.strictMode = bundle.strictMode;
-      target.read = bundle.read;
-      target.write = bundle.write;
-      target.files = bundle.files;
-      target.submitAndDelete = bundle.submitAndDelete;
-      // Do not set the legacy combined preset: it would change agent-action
-      // defaults at this layer. Keep its effective agent values if materializing it.
+      // Do not keep the legacy combined preset: it would alter agent-action defaults at this layer.
       if (target.permissionsPreset && target.permissionsPreset !== "custom") {
         writeAgentActions(target, before);
       }
       delete target.permissionsPreset;
+
+      const permKeys: readonly PermissionBooleanKey[] = [
+        "strictMode",
+        "read",
+        "write",
+        "files",
+        "submitAndDelete",
+      ];
+      for (const k of permKeys) {
+        if (scope !== "hub" && bundle[k] === parent[k]) {
+          delete target[k];
+        } else {
+          target[k] = bundle[k];
+        }
+      }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
   const setPermissionBoolFlag = (field: PermissionBooleanKey, nextValue: boolean) => {
-    setCustomActiveScope(null);
     change((c) => {
+      const before = atScope(c);
       const target = getLayer(c);
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
       if (field === "files") {
         delete target.stagingEnabled;
         delete target.filesAndStaging;
@@ -333,12 +422,30 @@ export function ScopedControls({
         delete target.destructive;
         delete target.submitAndDestructive;
       }
-      if (scope !== "hub" && nextValue === parentEffective[field] &&
-          (!target.permissionsPreset || target.permissionsPreset === "custom")) {
+      // Materialize legacy combined preset before mutating an individual flag so sibling flags stay intact.
+      if (target.permissionsPreset && target.permissionsPreset !== "custom") {
+        writeAgentActions(target, before);
+        const permKeys: readonly PermissionBooleanKey[] = [
+          "strictMode",
+          "read",
+          "write",
+          "files",
+          "submitAndDelete",
+        ];
+        for (const k of permKeys) {
+          if (k !== field) {
+            if (scope !== "hub" && before[k] === parent[k]) delete target[k];
+            else target[k] = before[k];
+          }
+        }
+        delete target.permissionsPreset;
+      }
+      if (scope !== "hub" && nextValue === parent[field]) {
         delete target[field];
       } else {
         target[field] = nextValue;
       }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
@@ -348,43 +455,62 @@ export function ScopedControls({
       setAgentCustomScope(scopeExtKey);
       return;
     }
-    setAgentCustomScope(null);
-    change((c) => writeAgentActions(getLayer(c), preset), scope === "hub");
+    if (!hubAgentDrift && agentActionsPreset(displayedAgentEffective) === preset) {
+      setAgentCustomScope(null);
+      return;
+    }
+    change((c) => {
+      const target = getLayer(c);
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
+      writeAgentActions(target, preset);
+      if (scope !== "hub") {
+        delete target.agentActionsPreset;
+        if (target.allowAgentsToAddSites === parent.allowAgentsToAddSites) delete target.allowAgentsToAddSites;
+        if (target.agentSecretsSignIn === parent.agentSecretsSignIn) delete target.agentSecretsSignIn;
+        if (target.systemManagement === parent.systemManagement) delete target.systemManagement;
+        if (target.securityConfig === parent.securityConfig) delete target.securityConfig;
+      }
+      cleanupEmptyProfileLayer(c);
+    }, scope === "hub");
   };
 
   const setAgentAction = <
-    K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig",
+    K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig" | "agentPayments",
   >(
     field: K,
-    value: K extends "allowAgentsToAddSites" ? boolean : TriStatePermission,
+    value: ResolvedControls[K],
   ) => {
-    setAgentCustomScope(scopeExtKey);
     change((c) => {
+      const before = atScope(c);
       const target = getLayer(c);
-      delete target.agentActionsPreset;
-      if (scope !== "hub" && value === parentEffective[field] &&
-          (!target.permissionsPreset || target.permissionsPreset === "custom")) {
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
+      if (field !== "agentPayments") {
+        if (target.agentActionsPreset && target.agentActionsPreset !== "custom") {
+          writeAgentActions(target, before);
+        }
+        delete target.agentActionsPreset;
+      }
+      if (scope !== "hub" && value === parent[field] &&
+          (field === "agentPayments" || !target.permissionsPreset || target.permissionsPreset === "custom")) {
         delete target[field];
       } else if (field === "allowAgentsToAddSites" && typeof value === "boolean") {
         target.allowAgentsToAddSites = value;
       } else if (field === "agentSecretsSignIn" && typeof value === "string") {
-        target.agentSecretsSignIn = value;
+        target.agentSecretsSignIn = value as TriStatePermission;
       } else if (field === "systemManagement" && typeof value === "string") {
-        target.systemManagement = value;
-      } else if (field === "securityConfig" && typeof value === "string") {
+        target.systemManagement = value as TriStatePermission;
+      } else if (field === "securityConfig" && (value === "block" || value === "ask")) {
         target.securityConfig = value;
+      } else if (field === "agentPayments" && (value === "block" || value === "ask" || value === "allow")) {
+        target.agentPayments = value;
       }
-    }, scope === "hub");
-  };
-
-  const setInternalPages = (mode: TriStatePermission) => {
-    change((c) => {
-      const target = getLayer(c);
-      if (scope !== "hub" && mode === parentEffective.internalPages) {
-        delete target.internalPages;
-      } else {
-        target.internalPages = mode;
-      }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
@@ -484,8 +610,6 @@ export function ScopedControls({
 
   return (
     <div className="scoped-controls">
-      <h2 className="card-title">Hub controls</h2>
-
       {/* Permissions preset + bare Details disclosure */}
       <div className="hub-permissions-block" role="group" aria-label="Permissions">
         <div className="hub-permissions-head">
@@ -555,36 +679,21 @@ export function ScopedControls({
 
             </div>
             <section className="hub-advanced-rules" aria-labelledby="hub-advanced-rules-heading">
-              <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Advanced rules</h3>
-              <p className="card-sub">Global hard stops · Override all site and device policies</p>
-              <div className="hub-runtime-row">
-                <strong className="hub-toggle-label">Internal browser pages</strong>
-                <SegmentedControl
-                  className="compact-seg"
-                  ariaLabel="Non-sensitive internal browser pages"
-                  role="radiogroup"
-                  display="text-only"
-                  size="sm"
-                  equalWidth
-                  disabled={isProfileLocked}
-                  value="block"
-                  onChange={setInternalPages}
-                  options={[
-                    { value: "block", label: "Block", tone: "deny" },
-                    { value: "ask", label: "Ask", tone: "approve", disabled: true, title: "Internal browser pages are blocked by the origin allowlist" },
-                    { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Internal browser pages are blocked by the origin allowlist" },
-                  ]}
-                />
+              <div className="hub-advanced-rules-head">
+                <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Locked guardrails</h3>
+                <span className="card-sub">Always enforced across every scope</span>
               </div>
-              {["Password changes", "Account deletion"].map((label) => (
-                <div className="hub-advanced-rule" key={label}>
-                  <span>{label}</span>
-                  <span className="badge is-danger">
-                    <PortalIcon name="lock" size={12} />
-                    Block · Locked
-                  </span>
-                </div>
-              ))}
+              <div className="hub-guardrails-list">
+                {["Internal browser pages", "Password changes", "Account deletion"].map((label) => (
+                  <div className="hub-advanced-rule" key={label}>
+                    <span>{label}</span>
+                    <span className="badge is-danger">
+                      <PortalIcon name="lock" size={11} />
+                      Block · Locked
+                    </span>
+                  </div>
+                ))}
+              </div>
             </section>
           </div>
         )}
@@ -642,7 +751,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.allowAgentsToAddSites ? "on" : "off"}
+                value={hubAddSitesDrift ? null : effective.allowAgentsToAddSites ? "on" : "off"}
                 onChange={(value) => setAgentAction("allowAgentsToAddSites", value === "on")}
                 options={[
                   { value: "off", label: "Off", tone: "deny" },
@@ -660,7 +769,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={agentSecretsSignIn}
+                value={hubSecretsDrift ? null : agentSecretsSignIn}
                 onChange={(value) => setAgentAction("agentSecretsSignIn", value)}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
@@ -679,7 +788,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.systemManagement}
+                value={hubSysMgmtDrift ? null : displayedAgentEffective.systemManagement}
                 onChange={(value) => setAgentAction("systemManagement", value)}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
@@ -698,12 +807,41 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.securityConfig === "allow" ? "ask" : effective.securityConfig}
-                onChange={(value) => setAgentAction("securityConfig", value)}
+                value={hubSecConfigDrift ? null : displayedAgentEffective.securityConfig}
+                onChange={(value) => {
+                  if (value === "block" || value === "ask") {
+                    setAgentAction("securityConfig", value);
+                  }
+                }}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
                   { value: "ask", label: "Ask", tone: "approve" },
                   { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Security changes always require operator review" },
+                ]}
+              />
+            </div>
+            <div className="hub-runtime-row">
+              <div className="hub-runtime-copy">
+                <strong className="hub-toggle-label">Payments <span className="muted">(safe blind-fill)</span></strong>
+              </div>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="Payments"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                disabled={isProfileLocked}
+                value={hubPaymentsDrift ? null : displayedAgentEffective.agentPayments}
+                onChange={(value) => {
+                  if (value === "block" || value === "ask" || value === "allow") {
+                    setAgentAction("agentPayments", value);
+                  }
+                }}
+                options={[
+                  { value: "block", label: "Block", tone: "deny" },
+                  { value: "ask", label: "Ask", tone: "approve" },
+                  { value: "allow", label: "Allow", tone: "allow" },
                 ]}
               />
             </div>
@@ -731,7 +869,7 @@ export function ScopedControls({
             size="sm"
             equalWidth
             disabled={isProfileLocked}
-            value={autoLaunchMode}
+            value={hubAutoLaunchDrift ? null : autoLaunchMode}
             onChange={setAutoLaunchMode}
             options={[
               { value: "block", label: "Block", tone: "deny" },
@@ -753,7 +891,7 @@ export function ScopedControls({
             size="sm"
             equalWidth
             disabled={isProfileLocked}
-            value={effective.runInBackground}
+            value={hubRunInBgDrift ? null : effective.runInBackground}
             onChange={setRunInBackground}
             options={[
               { value: "off", label: "Off", tone: "deny" },
@@ -777,7 +915,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={busy}
-                value={effective.keepAwake}
+                value={hubKeepAwakeDrift ? null : effective.keepAwake}
                 onChange={setKeepAwake}
                 options={[
                   { value: "off", label: "Off", tone: "deny" },
@@ -788,17 +926,18 @@ export function ScopedControls({
             </div>
             <div className="hub-runtime-row">
               <div className="hub-runtime-copy">
-                <strong>Auto-update</strong>
+                <strong>Update checks</strong>
+                <span className="muted">Notify when a new release is out (never auto-installs)</span>
               </div>
               <SegmentedControl
                 className="compact-seg"
-                ariaLabel="Auto-update"
+                ariaLabel="Update checks"
                 role="radiogroup"
                 display="text-only"
                 size="sm"
                 equalWidth
                 disabled={busy}
-                value={effective.autoUpdate ? "on" : "off"}
+                value={hubAutoUpdateDrift ? null : displayedAgentEffective.autoUpdate ? "on" : "off"}
                 onChange={(value) => setAutoUpdate(value === "on")}
                 options={[
                   { value: "off", label: "Off", tone: "deny" },
@@ -812,6 +951,7 @@ export function ScopedControls({
 
       {profile && !profile.isProtected && scope === "profile" && (
         <button
+          type="button"
           className="btn-secondary"
           onClick={() =>
             change((c) => {
@@ -819,35 +959,140 @@ export function ScopedControls({
             })
           }
         >
-          Reset selected profile to inherit
+          <PortalIcon name="rotateCcw" size={14} />
+          <span>Reset selected profile to inherit</span>
         </button>
       )}
-      {pending && <p className="amber">Pending sync</p>}
-      {message && <p role="alert">{message}</p>}
+      {pending && (
+        <p className="inline-notice is-warn">
+          {offlinePendingCount > 0
+            ? `Saved · will sync to ${offlinePendingCount} offline ${offlinePendingCount === 1 ? "device" : "devices"} when online`
+            : `Syncing to ${pendingNodes.length} ${pendingNodes.length === 1 ? "device" : "devices"}…`}
+        </p>
+      )}
+      {message && (
+        <p className={message === "Applied" ? "inline-notice" : "inline-notice is-danger"} role="alert">
+          {message}
+        </p>
+      )}
       {draft && impactOpen && (
         <ControlImpact
           {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy }}
+          scopeLabel={
+            scope === "hub"
+              ? "Global"
+              : scope === "node"
+                ? `Device · ${node?.name ?? id}`
+                : `Profile · ${profile?.name ?? profileId}`
+          }
+          conflictError={impactConflict}
+          onReloadLatest={() => {
+            clearDraftModal();
+            setMessage("");
+            refresh();
+            reload((n) => n + 1);
+          }}
           grantText="Updated agent access settings."
           close={clearDraftModal}
           save={(next) =>
             void run(async () => {
-              if (!adapter.saveControls) return;
+              if (!adapter.saveControls && !adapter.saveHubControls) return;
+              let keepModalOpen = false;
+              setImpactConflict(null);
               try {
-                for (const [machine, state] of Object.entries(next)) {
-                  const targetNode = nodes.find((n) => n.id === machine);
-                  const compatibleState = local || supportsExtendedControls(targetNode?.daemonVersion)
-                    ? state
-                    : {
+                const entries = Object.entries(next);
+                // In cloud Global scope, persist canonically to operator_accounts + fan out atomically
+                // across ALL online & offline devices in one RPC so offline devices catch up automatically.
+                // Pick the capability-current node's edited hub (matching `primaryHubPerm`, never blindly
+                // `entries[0]` which may be an older daemon with stripped keys) merged over the canonical
+                // account hub from migration 0030, and pass optimistic revision concurrency.
+                if (scope === "hub" && !local && adapter.saveHubControls && entries.length > 0) {
+                  const preferredEntry =
+                    hubEntries.find((e) => e.paymentsSupported && e.online && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.paymentsSupported && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.extended && e.online && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.online && next[e.nodeKey]);
+                  const chosenState = preferredEntry ? next[preferredEntry.nodeKey]! : entries[0]![1];
+                  const canonicalHub = {
+                    ...(status.accountHubControls ?? {}),
+                    ...chosenState.controls.hub,
+                  };
+                  const fleetSaved = await adapter.saveHubControls(
+                    canonicalHub,
+                    status.accountHubControlsRevision,
+                  );
+                  if (fleetSaved !== null) {
+                    const updated: Record<string, ControlState> = { ...states };
+                    for (const [machine, state] of entries) {
+                      updated[machine] = {
                         ...state,
-                        controls: sanitizeControlsForDaemon(state.controls, targetNode?.daemonVersion),
+                        controls: { ...state.controls, hub: canonicalHub },
+                        revision: state.revision + 1,
                       };
-                  await adapter.saveControls(machine, compatibleState);
+                    }
+                    setStates(updated);
+                    setCustomActiveScope(null);
+                    setAgentCustomScope(null);
+                    setMessage("");
+                    return;
+                  }
                 }
-                setStates(next);
+                if (!adapter.saveControls) return;
+                const results = await Promise.allSettled(
+                  entries.map(async ([machine, state]) => {
+                    const targetNode = nodes.find((n) => n.id === machine);
+                    const compatibleState = local || supportsStagingAllowanceControls(targetNode?.daemonVersion)
+                      ? state
+                      : {
+                          ...state,
+                          controls: sanitizeControlsForDaemon(state.controls, targetNode?.daemonVersion),
+                        };
+                    const res = await adapter.saveControls!(machine, compatibleState);
+                    const nextRevision =
+                      typeof res === "number" && Number.isFinite(res)
+                        ? res
+                        : res && typeof res === "object" && "revision" in res && typeof (res as { revision?: unknown }).revision === "number"
+                          ? (res as { revision: number }).revision
+                          : state.revision + 1;
+                    return [machine, { ...compatibleState, revision: nextRevision }] as const;
+                  })
+                );
+                const updated: Record<string, ControlState> = { ...states };
+                let failedCount = 0;
+                let firstError: unknown;
+                for (const result of results) {
+                  if (result.status === "fulfilled") {
+                    const [machine, savedState] = result.value;
+                    updated[machine] = savedState;
+                  } else {
+                    failedCount += 1;
+                    firstError ??= result.reason;
+                  }
+                }
+                setStates(updated);
+                setCustomActiveScope(null);
+                setAgentCustomScope(null);
+                if (failedCount > 0) {
+                  const errMsg =
+                    firstError instanceof Error
+                      ? firstError.message
+                      : "Some devices could not save controls. Please refresh and try again.";
+                  const isRevisionConflict = /revision|conflict|stale|VALIDATION_ERROR|409/i.test(errMsg);
+                  if (isRevisionConflict) {
+                    keepModalOpen = true;
+                    setImpactConflict(
+                      "These controls changed on another session before your save finished. Reload the latest controls to review and retry.",
+                    );
+                  }
+                  throw firstError instanceof Error ? firstError : new Error(errMsg);
+                }
                 setMessage(local ? "Applied" : "");
               } finally {
-                clearDraftModal();
-                reload((n) => n + 1);
+                if (!keepModalOpen) {
+                  clearDraftModal();
+                  reload((n) => n + 1);
+                }
               }
             })
           }

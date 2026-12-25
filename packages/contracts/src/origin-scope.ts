@@ -4,14 +4,18 @@ import {
   WILDCARD_BASE_RE,
   deriveWildcardBaseOrigin,
   isMultiTenantBaseDomain,
+  isSafeSameSiteHttpsOrigin,
   isWildcardPolicyOrigin,
+  matchSafeSameSiteVaultOrigin,
   matchesPolicyOrigin,
 } from "./origin-scope-pure";
 
 export {
   deriveWildcardBaseOrigin,
   isMultiTenantBaseDomain,
+  isSafeSameSiteHttpsOrigin,
   isWildcardPolicyOrigin,
+  matchSafeSameSiteVaultOrigin,
   matchesPolicyOrigin,
 };
 

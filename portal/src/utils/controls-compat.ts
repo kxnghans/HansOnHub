@@ -14,13 +14,14 @@ const POST_BETA15_KEYS = [
 ] as const;
 
 /**
- * Advanced local staging allowance keys added after v0.1.0-beta.17 that fail strict Zod validation
- * on released <= beta.17 daemons.
+ * Advanced local staging allowance and payment keys added after v0.1.0-beta.17 that fail strict
+ * Zod validation on released <= beta.17 daemons.
  */
 const POST_BETA17_KEYS = [
   "maxStagingFileBytes",
   "stagingDiskReserveBytes",
   "stagingRetentionMs",
+  "agentPayments",
 ] as const;
 
 function parseDaemonVersion(daemonVersion?: string | null): {
@@ -122,7 +123,7 @@ export function sanitizeControlsForDaemon(
         ]),
       )
     : undefined;
-  return {
+  const sanitized: Controls = {
     ...controls,
     hub: stripKeysFromScope(controls.hub, keysToStrip),
     node: stripKeysFromScope(controls.node, keysToStrip),
@@ -130,4 +131,8 @@ export function sanitizeControlsForDaemon(
     ...(cleanSites ? { sites: cleanSites } : {}),
     ...(cleanClients ? { clients: cleanClients } : {}),
   };
+  if (!supportsStagingAllowanceControls(daemonVersion) && "payments" in sanitized) {
+    delete (sanitized as { payments?: unknown }).payments;
+  }
+  return sanitized;
 }

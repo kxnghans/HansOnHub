@@ -25,7 +25,7 @@ export interface LocalRuntimeBundle {
 export interface LocalDaemonHandle {
   readonly daemon: IDaemonServer;
   readonly runtime: LocalRuntimeBundle;
-  stop(options?: { stopBrowsers?: boolean }): Promise<void>;
+  stop(options?: { stopBrowsers?: boolean; reason?: DaemonStopReason }): Promise<void>;
 }
 
 export interface CreateLocalRuntimeOptions {
@@ -44,6 +44,7 @@ export interface StartLocalDaemonOptions {
   env?: NodeJS.ProcessEnv;
   enableRssWatchdog?: boolean;
   rssWatchdogThresholdBytes?: number;
+  rssWatchdogMinIdleDurationMs?: number;
   rssWatchdogIntervalMs?: number;
   getRssBytes?: () => number;
   pruneIntervalMs?: number;
@@ -125,7 +126,7 @@ export async function startLocalDaemon(
       cleanupSignals.length = 0;
 
       try {
-        await daemon.stop({ stopBrowsers: stopOptions?.stopBrowsers ?? false });
+        await daemon.stop({ stopBrowsers: stopOptions?.stopBrowsers ?? false, reason });
       } finally {
         runtime.store.close();
         options.onStopped?.(reason);
@@ -147,6 +148,7 @@ export async function startLocalDaemon(
     env: options.env,
     enableRssWatchdog: options.enableRssWatchdog,
     rssWatchdogThresholdBytes: options.rssWatchdogThresholdBytes,
+    rssWatchdogMinIdleDurationMs: options.rssWatchdogMinIdleDurationMs,
     rssWatchdogIntervalMs: options.rssWatchdogIntervalMs,
     getRssBytes: options.getRssBytes,
     pruneIntervalMs: options.pruneIntervalMs,

@@ -1,3 +1,4 @@
+import { buildCommandAgentPrompt } from "../data/catalog";
 import { PortalIcon } from "./Icons";
 
 interface Props {
@@ -23,10 +24,7 @@ export function CommandSetupActions({ command, label, action, onCopy }: Props) {
         type="button"
         className="btn-secondary btn-sm"
         aria-label={"Copy " + label + " agent prompt"}
-        onClick={() => onCopy(
-          action + " Verify the intended device and prerequisites first. Explain and request approval before changing network or device permissions. Never ask me to paste credentials or tokens into chat. The Portal command is: " + command,
-          label + " agent prompt",
-        )}
+        onClick={() => onCopy(buildCommandAgentPrompt(action, command), label + " agent prompt")}
       >
         <PortalIcon name="zap" size={14} />
         Agent prompt

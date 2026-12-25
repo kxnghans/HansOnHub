@@ -179,7 +179,8 @@ describe("privacy-safe MCP recovery guidance", () => {
     expect(pushSummary).not.toBeNull();
     expect(pushSummary?.kind).toBe("phone_push");
     expect(pushSummary?.status).toBe("push_approval_required");
-    const { id: pushId, ...pushRest } = pushSummary!;
+    const { id: pushId, createdAt: _createdAt, ...pushRest } = pushSummary!;
+    expect(Object.keys(pushSummary!).sort()).toEqual(["createdAt", "id", "kind", "status"]);
     expect(JSON.stringify(pushRest)).not.toContain("87");
     expect(registry.get(pushId)?.challengeNumber).toBe("87");
 
@@ -351,5 +352,41 @@ describe("privacy-safe MCP recovery guidance", () => {
         "MY_LOGIN",
       ]),
     ).toThrow(/exact HTTPS origin/i);
+  });
+
+  it("nudges agents through non-secret sign-in steps, 2FA pickers, and blind payment bridges", async () => {
+    const { MCP_RECOVERY_INSTRUCTIONS } = await import("../../../src/contracts/mcp-guidance");
+    expect(MCP_RECOVERY_INSTRUCTIONS).toContain("Try another way");
+    expect(MCP_RECOVERY_INSTRUCTIONS).toContain("Tap Yes on your phone or tablet");
+    expect(MCP_RECOVERY_INSTRUCTIONS).toContain("list_payment_methods");
+    expect(MCP_RECOVERY_INSTRUCTIONS).toContain("fill_payment_method");
+
+    const registry = new SignInChallengeRegistry();
+    // Google's 2FA method picker (/v3/signin/challenge/selection) lists "Tap Yes on your phone or tablet"
+    // as an unselected menu option; it must NOT emit a false phone_push Portal card before clicked.
+    const fakeSelectionPage = {
+      url: () => "https://accounts.google.com/v3/signin/challenge/selection",
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: null,
+        qrRawPayload: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+        hasChallengeRoute: true,
+        isChallengeSelectionPage: true,
+      }),
+    } as unknown as Page;
+
+    const surfaced = await detectAndSurfaceActiveChallenge({
+      page: fakeSelectionPage,
+      expectedOrigin: "https://accounts.google.com",
+      clientId: "cli_1",
+      profileId: "mac",
+      challenges: registry,
+    });
+    expect(surfaced).toBeNull();
+    expect(registry.listPending()).toHaveLength(0);
   });
 });

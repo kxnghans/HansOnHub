@@ -454,7 +454,7 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
     ] });
     expect(await runtime.listTabs(clientId, profileId.toUpperCase())).toEqual(listed);
     expect(await runtime.listBlockingTabs(clientId, profileId)).toEqual([
-      { category: "extra_owned_tab" }, { category: "another_client" },
+      { category: "extra_owned_tab", tabId: first.tabId }, { category: "another_client" },
     ]);
     expect((await runtime.readPage(clientId, profileId)).text).toContain("NOT_CLICKED");
     await expect(runtime.switchTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });

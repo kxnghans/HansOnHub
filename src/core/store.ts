@@ -172,6 +172,10 @@ export class SqliteStateStore implements IStateStore {
     return this.clientsRepo.setClientScope(clientId, scopeMode);
   }
 
+  public renameClient(clientId: string, name: string): ClientRecord | null {
+    return this.clientsRepo.renameClient(clientId, name);
+  }
+
   public ensureExternalClient(clientId: string, name: string): ClientRecord {
     return this.clientsRepo.ensureExternalClient(clientId, name);
   }
@@ -489,16 +493,34 @@ export class SqliteStateStore implements IStateStore {
   }): void {
     const now = new Date().toISOString();
     const isActive = params.isActive ? 1 : 0;
-    this.db
-      .query(
-        `INSERT INTO agent_tabs (tab_id, profile_id, client_id, target_id, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(tab_id) DO UPDATE SET
-           target_id = excluded.target_id,
-           is_active = excluded.is_active,
-           updated_at = excluded.updated_at`
-      )
-      .run(params.tabId, params.profileId, params.clientId, params.targetId, isActive, now, now);
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      if (isActive === 1) {
+        this.db
+          .query(
+            "UPDATE agent_tabs SET is_active = 0, updated_at = ? WHERE profile_id = ? AND client_id = ? AND tab_id != ?"
+          )
+          .run(now, params.profileId, params.clientId, params.tabId);
+      }
+      this.db
+        .query(
+          `INSERT INTO agent_tabs (tab_id, profile_id, client_id, target_id, is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(tab_id) DO UPDATE SET
+             target_id = excluded.target_id,
+             is_active = excluded.is_active,
+             updated_at = excluded.updated_at`
+        )
+        .run(params.tabId, params.profileId, params.clientId, params.targetId, isActive, now, now);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error.
+      }
+      throw err;
+    }
   }
 
   public setActiveAgentTab(profileId: string, clientId: string, tabId: string): void {

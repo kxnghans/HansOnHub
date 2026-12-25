@@ -1,11 +1,14 @@
 import type {
+  AgentPaymentsMode,
   Controls,
   KeepAwakeMode,
   PermissionsPreset,
   RunInBackgroundMode,
   ScopeFlags,
+  SecurityConfigMode,
   TriStateControlMode,
 } from "./controls";
+import { matchesPolicyOrigin } from "./origin-scope-pure";
 
 /** The 7 permission controls governed by `permissionsPreset` (isolated from runtime controls). */
 export interface PermissionControlSet {
@@ -55,7 +58,7 @@ export interface AgentActionControlSet {
   allowAgentsToAddSites: boolean;
   agentSecretsSignIn: TriStateControlMode;
   systemManagement: TriStateControlMode;
-  securityConfig: TriStateControlMode;
+  securityConfig: SecurityConfigMode;
 }
 
 export const AGENT_ACTIONS_PRESET_CONFIGS: Readonly<
@@ -94,7 +97,8 @@ export interface ResolvedControls extends PermissionControlSet {
   permissionsPreset: PermissionsPreset;
   agentActionsPreset: PermissionsPreset;
   systemManagement: TriStateControlMode;
-  securityConfig: TriStateControlMode;
+  securityConfig: SecurityConfigMode;
+  agentPayments: AgentPaymentsMode;
   internalPages: TriStateControlMode;
 
   // Shorthand mirror for submitAndDelete
@@ -124,7 +128,7 @@ export const defaults: ResolvedControls = {
   autoLaunchBrowser: "allow",
   runInBackground: "auto",
   keepAwake: "running",
-  autoUpdate: false,
+  autoUpdate: true,
 
   // Permission defaults (matches `ask` preset)
   permissionsPreset: "ask",
@@ -141,7 +145,8 @@ export const defaults: ResolvedControls = {
   agentActionsPreset: "ask",
   systemManagement: "ask",
   securityConfig: "ask",
-  internalPages: "ask",
+  agentPayments: "ask",
+  internalPages: "block",
 
   // Legacy mirrors
   headlessMode: true,
@@ -177,6 +182,19 @@ export function normalizeAutoLaunchBrowser(value: unknown): TriStateControlMode 
 /** Normalize 3-state `agentSecretsSignIn` (`block | ask | allow`). */
 export function normalizeAgentSecretsSignIn(value: unknown): TriStateControlMode | undefined {
   if (value === "block" || value === "ask" || value === "allow") return value;
+  return undefined;
+}
+
+/** Normalize 3-state `agentPayments` (`block | ask | allow`; defaults to `ask`). */
+export function normalizeAgentPayments(value: unknown): AgentPaymentsMode | undefined {
+  if (value === "block" || value === "ask" || value === "allow") return value;
+  return undefined;
+}
+
+/** Normalize 2-state `securityConfig` (`block | ask`; coerce legacy `"allow"` to `"ask"`). */
+export function normalizeSecurityConfig(value: unknown): SecurityConfigMode | undefined {
+  if (value === "block" || value === "ask") return value;
+  if (value === "allow") return "ask";
   return undefined;
 }
 
@@ -413,9 +431,14 @@ function applyScopeLayer(
     acc.systemManagement = nextSystemManagement;
   }
 
-  const nextSecurityConfig = normalizeAgentSecretsSignIn(layer.securityConfig);
+  const nextSecurityConfig = normalizeSecurityConfig(layer.securityConfig);
   if (nextSecurityConfig !== undefined) {
     acc.securityConfig = nextSecurityConfig;
+  }
+
+  const nextAgentPayments = normalizeAgentPayments(layer.agentPayments);
+  if (nextAgentPayments !== undefined) {
+    acc.agentPayments = nextAgentPayments;
   }
 
   const nextInternalPages = normalizeAgentSecretsSignIn(layer.internalPages);
@@ -424,9 +447,259 @@ function applyScopeLayer(
   }
 }
 
+const TRI_STATE_STRICTNESS = {
+  block: 3,
+  ask: 2,
+  allow: 1,
+} as const;
+
+/**
+ * Deterministic specificity-ordered site override lookup matching `@hansonhub/policy`:
+ * 1. Exact origin match wins first.
+ * 2. Matching wildcard origin (`https://*.example.com`) with longest pattern wins.
+ * 3. Lexicographical tie-break guarantees determinism across object insertion order.
+ */
+function findMatchingSiteLayer(
+  sites: Controls["sites"],
+  origin: string | undefined,
+): ScopeFlags | undefined {
+  if (!sites || !origin) return undefined;
+  const exact = sites[origin];
+  if (exact) return exact;
+
+  const wildcardMatches = Object.entries(sites)
+    .filter(([pattern]) => pattern.includes("*") && matchesPolicyOrigin(pattern, origin))
+    .sort(([a], [b]) => {
+      if (b.length !== a.length) return b.length - a.length;
+      return a.localeCompare(b);
+    });
+
+  return wildcardMatches[0]?.[1];
+}
+
+interface ExtractedSiblingOverrides {
+  autoLaunchBrowser?: TriStateControlMode;
+  runInBackground?: RunInBackgroundMode;
+  keepAwake?: KeepAwakeMode;
+  strictMode?: boolean;
+  read?: boolean;
+  write?: boolean;
+  files?: boolean;
+  maxStagingFileBytes?: number | null;
+  stagingDiskReserveBytes?: number;
+  stagingRetentionMs?: number;
+  submitAndDelete?: boolean;
+  allowAgentsToAddSites?: boolean;
+  agentSecretsSignIn?: TriStateControlMode;
+  systemManagement?: TriStateControlMode;
+  securityConfig?: SecurityConfigMode;
+  agentPayments?: AgentPaymentsMode;
+  internalPages?: TriStateControlMode;
+}
+
+function extractSiblingOverrides(layer?: ScopeFlags): ExtractedSiblingOverrides {
+  const out: ExtractedSiblingOverrides = {};
+  if (!layer) return out;
+
+  const nextAutoLaunchBrowser =
+    normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
+    normalizeAutoLaunchBrowser(layer.autoLaunch);
+  if (nextAutoLaunchBrowser !== undefined) out.autoLaunchBrowser = nextAutoLaunchBrowser;
+
+  const nextBg =
+    normalizeRunInBackground(layer.runInBackground) ??
+    (layer.headlessMode !== undefined ? (layer.headlessMode ? "on" : "off") : undefined);
+  if (nextBg !== undefined) out.runInBackground = nextBg;
+
+  const nextAwake = normalizeKeepAwake(layer.keepAwake ?? layer.awake);
+  if (nextAwake !== undefined) out.keepAwake = nextAwake;
+
+  if (
+    layer.permissionsPreset === "block" ||
+    layer.permissionsPreset === "ask" ||
+    layer.permissionsPreset === "allow"
+  ) {
+    const presetValues = PERMISSION_PRESET_CONFIGS[layer.permissionsPreset];
+    out.strictMode = presetValues.strictMode;
+    out.read = presetValues.read;
+    out.write = presetValues.write;
+    out.files = presetValues.files;
+    out.submitAndDelete = presetValues.submitAndDelete;
+    out.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
+    out.agentSecretsSignIn = presetValues.agentSecretsSignIn;
+  }
+
+  if (
+    layer.agentActionsPreset === "block" ||
+    layer.agentActionsPreset === "ask" ||
+    layer.agentActionsPreset === "allow"
+  ) {
+    const presetValues = AGENT_ACTIONS_PRESET_CONFIGS[layer.agentActionsPreset];
+    out.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
+    out.agentSecretsSignIn = presetValues.agentSecretsSignIn;
+    out.systemManagement = presetValues.systemManagement;
+    out.securityConfig = presetValues.securityConfig;
+  }
+
+  if (layer.strictMode !== undefined) out.strictMode = layer.strictMode;
+  if (layer.read !== undefined) out.read = layer.read;
+  if (layer.write !== undefined) out.write = layer.write;
+
+  const nextFiles = layer.files ?? layer.filesAndStaging ?? layer.stagingEnabled;
+  if (nextFiles !== undefined) out.files = nextFiles;
+
+  if (layer.maxStagingFileBytes !== undefined) out.maxStagingFileBytes = layer.maxStagingFileBytes;
+  if (layer.stagingDiskReserveBytes !== undefined) {
+    out.stagingDiskReserveBytes = layer.stagingDiskReserveBytes;
+  }
+  if (layer.stagingRetentionMs !== undefined) out.stagingRetentionMs = layer.stagingRetentionMs;
+
+  const nextSubmitAndDelete =
+    layer.submitAndDelete ??
+    layer.submitDelete ??
+    layer.submitAndDestructive ??
+    layer.destructive;
+  if (nextSubmitAndDelete !== undefined) out.submitAndDelete = nextSubmitAndDelete;
+
+  if (layer.allowAgentsToAddSites !== undefined) {
+    out.allowAgentsToAddSites = layer.allowAgentsToAddSites;
+  }
+
+  const nextSecretsSignIn = normalizeAgentSecretsSignIn(layer.agentSecretsSignIn);
+  if (nextSecretsSignIn !== undefined) out.agentSecretsSignIn = nextSecretsSignIn;
+
+  const nextSystemManagement = normalizeAgentSecretsSignIn(layer.systemManagement);
+  if (nextSystemManagement !== undefined) out.systemManagement = nextSystemManagement;
+
+  const nextSecurityConfig = normalizeSecurityConfig(layer.securityConfig);
+  if (nextSecurityConfig !== undefined) out.securityConfig = nextSecurityConfig;
+
+  const nextAgentPayments = normalizeAgentPayments(layer.agentPayments);
+  if (nextAgentPayments !== undefined) out.agentPayments = nextAgentPayments;
+
+  const nextInternalPages = normalizeAgentSecretsSignIn(layer.internalPages);
+  if (nextInternalPages !== undefined) out.internalPages = nextInternalPages;
+
+  return out;
+}
+
+function mergeRestrictiveTriState<T extends TriStateControlMode>(
+  siteVal: T | undefined,
+  clientVal: T | undefined,
+): T | undefined {
+  if (siteVal !== undefined && clientVal !== undefined) {
+    return TRI_STATE_STRICTNESS[siteVal] > TRI_STATE_STRICTNESS[clientVal] ? siteVal : clientVal;
+  }
+  return siteVal ?? clientVal;
+}
+
+function mergeRestrictiveBool(
+  siteVal: boolean | undefined,
+  clientVal: boolean | undefined,
+  stricterValue: boolean,
+): boolean | undefined {
+  if (siteVal !== undefined && clientVal !== undefined) {
+    return siteVal === stricterValue || clientVal === stricterValue ? stricterValue : siteVal;
+  }
+  return siteVal ?? clientVal;
+}
+
+function applyMergedSiteAndClient(
+  acc: ResolvedControls,
+  siteLayer?: ScopeFlags,
+  clientLayer?: ScopeFlags,
+): void {
+  if (!siteLayer && !clientLayer) return;
+
+  const site = extractSiblingOverrides(siteLayer);
+  const client = extractSiblingOverrides(clientLayer);
+
+  // Security & capability controls: deny-wins across sibling Site / Client scopes.
+  const autoLaunchBrowser = mergeRestrictiveTriState(site.autoLaunchBrowser, client.autoLaunchBrowser);
+  if (autoLaunchBrowser !== undefined) {
+    acc.autoLaunchBrowser = autoLaunchBrowser;
+    acc.autoLaunch = autoLaunchBrowser === "allow";
+  }
+
+  // Non-security runtime preferences: deterministic tie-break favors client.
+  const runInBackground = client.runInBackground ?? site.runInBackground;
+  if (runInBackground !== undefined) {
+    acc.runInBackground = runInBackground;
+    acc.headlessMode = runInBackground !== "off";
+  }
+
+  const keepAwake = client.keepAwake ?? site.keepAwake;
+  if (keepAwake !== undefined) {
+    acc.keepAwake = keepAwake;
+    acc.awake = keepAwake;
+  }
+
+  const strictMode = mergeRestrictiveBool(site.strictMode, client.strictMode, true);
+  if (strictMode !== undefined) acc.strictMode = strictMode;
+
+  const read = mergeRestrictiveBool(site.read, client.read, false);
+  if (read !== undefined) acc.read = read;
+
+  const write = mergeRestrictiveBool(site.write, client.write, false);
+  if (write !== undefined) acc.write = write;
+
+  const files = mergeRestrictiveBool(site.files, client.files, false);
+  if (files !== undefined) {
+    acc.files = files;
+    acc.stagingEnabled = files;
+  }
+
+  const maxStagingFileBytes =
+    client.maxStagingFileBytes !== undefined ? client.maxStagingFileBytes : site.maxStagingFileBytes;
+  if (maxStagingFileBytes !== undefined) acc.maxStagingFileBytes = maxStagingFileBytes;
+
+  const stagingDiskReserveBytes =
+    client.stagingDiskReserveBytes !== undefined
+      ? client.stagingDiskReserveBytes
+      : site.stagingDiskReserveBytes;
+  if (stagingDiskReserveBytes !== undefined) acc.stagingDiskReserveBytes = stagingDiskReserveBytes;
+
+  const stagingRetentionMs =
+    client.stagingRetentionMs !== undefined ? client.stagingRetentionMs : site.stagingRetentionMs;
+  if (stagingRetentionMs !== undefined) acc.stagingRetentionMs = stagingRetentionMs;
+
+  const submitAndDelete = mergeRestrictiveBool(site.submitAndDelete, client.submitAndDelete, false);
+  if (submitAndDelete !== undefined) {
+    acc.submitAndDelete = submitAndDelete;
+    acc.submitDelete = submitAndDelete;
+  }
+
+  const allowAgentsToAddSites = mergeRestrictiveBool(
+    site.allowAgentsToAddSites,
+    client.allowAgentsToAddSites,
+    false,
+  );
+  if (allowAgentsToAddSites !== undefined) acc.allowAgentsToAddSites = allowAgentsToAddSites;
+
+  const agentSecretsSignIn = mergeRestrictiveTriState(
+    site.agentSecretsSignIn,
+    client.agentSecretsSignIn,
+  );
+  if (agentSecretsSignIn !== undefined) acc.agentSecretsSignIn = agentSecretsSignIn;
+
+  const systemManagement = mergeRestrictiveTriState(site.systemManagement, client.systemManagement);
+  if (systemManagement !== undefined) acc.systemManagement = systemManagement;
+
+  const securityConfig = mergeRestrictiveTriState(site.securityConfig, client.securityConfig);
+  if (securityConfig !== undefined) acc.securityConfig = securityConfig;
+
+  const agentPayments = mergeRestrictiveTriState(site.agentPayments, client.agentPayments);
+  if (agentPayments !== undefined) acc.agentPayments = agentPayments;
+
+  const internalPages = mergeRestrictiveTriState(site.internalPages, client.internalPages);
+  if (internalPages !== undefined) acc.internalPages = internalPages;
+}
+
 /**
  * Resolve effective controls down the unified inheritance chain:
- * Global (`hub`) -> Device (`node`) -> Profile -> Site -> Client.
+ * Global (`hub`) -> Device (`node`) -> Profile -> Site / Client.
+ * `Site` and `Client` are siblings: when both override a security or capability control
+ * and disagree, the more restrictive value wins (deny-wins), matching `@hansonhub/policy`.
  * Accepts either a legacy `profileId` string or a structured `ControlScopeTarget`.
  */
 export function resolveControls(
@@ -442,12 +715,9 @@ export function resolveControls(
   if (scopeTarget.profileId) {
     applyScopeLayer(resolved, c.profiles[scopeTarget.profileId]);
   }
-  if (scopeTarget.origin && c.sites) {
-    applyScopeLayer(resolved, c.sites[scopeTarget.origin]);
-  }
-  if (scopeTarget.clientId && c.clients) {
-    applyScopeLayer(resolved, c.clients[scopeTarget.clientId]);
-  }
+  const siteLayer = findMatchingSiteLayer(c.sites, scopeTarget.origin);
+  const clientLayer = scopeTarget.clientId && c.clients ? c.clients[scopeTarget.clientId] : undefined;
+  applyMergedSiteAndClient(resolved, siteLayer, clientLayer);
   resolved.permissionsPreset = derivePermissionsPreset(resolved);
   resolved.agentActionsPreset = deriveAgentActionsPreset(resolved);
   return resolved;

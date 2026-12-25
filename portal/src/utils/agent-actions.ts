@@ -1,11 +1,11 @@
-import type { Controls, TriStateControlMode } from "../../../src/contracts/controls";
+import type { Controls, SecurityConfigMode, TriStateControlMode } from "../../../src/contracts/controls";
 
 export type AgentActionsPreset = "block" | "ask" | "custom" | "allow";
 export type AgentActionSettings = {
   allowAgentsToAddSites: boolean;
   agentSecretsSignIn: TriStateControlMode;
   systemManagement?: TriStateControlMode;
-  securityConfig?: TriStateControlMode;
+  securityConfig?: SecurityConfigMode;
 };
 
 const settingsByPreset: Record<Exclude<AgentActionsPreset, "custom">, Required<AgentActionSettings>> = {

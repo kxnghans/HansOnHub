@@ -9,11 +9,11 @@ export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
 }
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
-  neutral: "bg-surface-alt text-ink-muted border-line-strong",
-  accent: "bg-accent-wash text-accent border-accent/35",
-  good: "bg-good-wash text-good border-good/35",
-  warm: "bg-warm-wash text-warm border-warm/40",
-  danger: "bg-danger-wash text-danger border-danger/40",
+  neutral: "bg-surface-alt text-ink-muted border-line",
+  accent: "bg-surface-alt text-ink border-line-strong",
+  good: "bg-surface-alt text-good border-line",
+  warm: "bg-surface-alt text-warm border-line",
+  danger: "bg-surface-alt text-danger border-line",
 };
 
 export function Badge({ className, tone = "neutral", mono = false, ...props }: BadgeProps) {

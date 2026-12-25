@@ -31,8 +31,8 @@ describe("local vault health", () => {
             ? '{"status":"locked","userEmail":"never-forward@example.test"}'
             : '{"status":"verified","unexpected":"never-forward"}';
         });
-      expect(calls).toEqual([["status"], ["health"]]);
-      expect(results.map((r) => r.verification)).toEqual(["locked", "unverified", "unverified"]);
+      expect(calls).toEqual([["status"], ["health"], ["whoami", "--format=json"]]);
+      expect(results.map((r) => r.verification)).toEqual(["locked", "unverified", "verified"]);
       expect(results[0]?.state).toBe("locked");
       expect(JSON.stringify(results)).not.toContain("never-forward");
     } finally { rmSync(root, { recursive: true, force: true }); }

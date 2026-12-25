@@ -14,8 +14,8 @@
   --surface-alt: #121417;
   --surface-elevated: #14161a;
   --surface-hover: #1c1f24;
-  --line: #1f2226;
-  --line-strong: #2a2d33;
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.135);
   --ink: #fafafa;
   --ink-muted: #a1a1aa;
   --status-idle: #71717a;
@@ -73,6 +73,16 @@
   --radius-lg: 12px;
   --radius-xl: 16px;
   --radius-pill: 999px;
+  /* Canonical spacing scale & minimum mobile touch target (shared 1:1 with hansonhub.dev). */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+  --s-8: 64px;
+  --touch-min: 44px;
   --header-h: 64px;
   --frame-max: 1200px;
   /* Focus: one accessible ring for every interactive surface on site + portal. */
@@ -81,20 +91,23 @@
   --focus-ring-color: var(--accent);
   /*
    * Motion system (shared verbatim with hansonhub.dev).
-   * ease-out   routine state change (hover, color, border)
-   * ease-silk  confident arrivals: overlays, reveals, page settle (expo-out)
-   * ease-glide indicators, thumbs and drawers that travel a distance (no overshoot)
-   * ease-exit  departures accelerate away and run shorter than entrances
+   * ease-out    routine state change (hover, color, border)
+   * ease-silk   confident arrivals: overlays, reveals, page settle (expo-out)
+   * ease-glide  indicators, thumbs and drawers that travel a distance (no overshoot)
+   * ease-spring tactile segmented thumbs and active tab lifts (unpack-inspired spring settle)
+   * ease-exit   departures accelerate away and run shorter than entrances
    */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-silk: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-glide: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-spring: cubic-bezier(0.22, 1.06, 0.36, 1);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --dur-instant: 90ms;
   --dur-fast: 140ms;
   --dur-med: 220ms;
   --dur-glide: 280ms;
+  --dur-spring: 360ms;
   --dur-slow: 360ms;
   --dur-exit: 160ms;
   --dur-focal: 640ms;

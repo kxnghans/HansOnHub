@@ -186,7 +186,13 @@ const DEFAULT_MAX_IN_FLIGHT_TAKEOVER = 4;
 const DEFAULT_MAX_IN_FLIGHT_TAKEOVER_CONTROL = 2;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
-const TAKEOVER_CONTROL_ACTIONS = new Set<RelayTakeoverAction>(["stop", "resume"]);
+const TAKEOVER_CONTROL_ACTIONS = new Set<RelayTakeoverAction>([
+  "stop",
+  "resume",
+  "set_mode",
+  "take_control",
+  "release_control",
+]);
 
 const NON_MUTATING_JSONRPC_METHODS = new Set([
   "initialize",
@@ -202,6 +208,7 @@ const NON_MUTATING_TAKEOVER_ACTIONS = new Set<RelayTakeoverAction>([
   "frame",
   "review_screenshot",
   "challenges_list",
+  "set_bandwidth",
 ]);
 
 const READ_ONLY_TOOL_NAME_PATTERN =
@@ -400,6 +407,7 @@ export class NodeRelayDO {
   private inFlightForwards = 0;
   private inFlightTakeover = 0;
   private inFlightTakeoverControl = 0;
+  private inFlightChallengesList = 0;
 
   constructor(ctx: RelayDurableObjectState, env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
     this.ctx = ctx;
@@ -1298,12 +1306,14 @@ export class NodeRelayDO {
     const requestId = crypto.randomUUID();
     const isMutating = !NON_MUTATING_TAKEOVER_ACTIONS.has(rec.action);
     const isControlAction = TAKEOVER_CONTROL_ACTIONS.has(rec.action);
+    const isChallengesPoll = rec.action === "challenges_list";
     const connectionGeneration = this.getSocketGeneration(daemonSocket);
     const deadlineMs = this.now() + this.requestTimeoutMs;
 
     // Dedicated per-node Takeover admission caps (separate from MCP). Control actions
-    // (`stop`/`resume`) use their own bounded lane so they still succeed when the
-    // interactive lane is saturated without allowing unbounded concurrent bypass.
+    // (`stop`/`resume`/`set_mode`/`take_control`/`release_control`) use their own bounded lane
+    // so they still succeed when the interactive lane is saturated. Read-only `challenges_list`
+    // polls use a separate ceiling so active screencast streaming never triggers 429s on notifications.
     if (isControlAction) {
       if (this.inFlightTakeoverControl >= this.maxInFlightTakeoverControl) {
         return jsonSecurityResponse(
@@ -1311,6 +1321,19 @@ export class NodeRelayDO {
             error: {
               code: "RELAY_BUSY",
               message: "Too many concurrent takeover control requests for this node",
+            },
+          },
+          429,
+          { "Retry-After": "1" }
+        );
+      }
+    } else if (isChallengesPoll) {
+      if (this.inFlightChallengesList >= 4) {
+        return jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_BUSY",
+              message: "Too many concurrent challenge list requests for this node",
             },
           },
           429,
@@ -1344,6 +1367,8 @@ export class NodeRelayDO {
 
     if (isControlAction) {
       this.inFlightTakeoverControl += 1;
+    } else if (isChallengesPoll) {
+      this.inFlightChallengesList += 1;
     } else {
       this.inFlightTakeover += 1;
     }
@@ -1445,6 +1470,8 @@ export class NodeRelayDO {
     } finally {
       if (isControlAction) {
         this.inFlightTakeoverControl = Math.max(0, this.inFlightTakeoverControl - 1);
+      } else if (isChallengesPoll) {
+        this.inFlightChallengesList = Math.max(0, this.inFlightChallengesList - 1);
       } else {
         this.inFlightTakeover = Math.max(0, this.inFlightTakeover - 1);
       }

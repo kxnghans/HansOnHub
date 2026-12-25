@@ -4,7 +4,7 @@ import { clientOverrideIsSet, type ClientOverrideKey, clientOverridesFor, device
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
-import { PortalIcon } from "./Icons";
+import { BrowserIdentityIcon, OsIdentityIcon, PortalIcon, resolveOsIdentity } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
 import { PortalModal } from "./Modals";
 import { SegmentedControl } from "./SegmentedControl";
@@ -48,13 +48,9 @@ const CLIENT_SETTING_OPTIONS = {
 } satisfies Record<ClientOverrideKey, { label: string; restricted: string; permissive: string; restrictiveSet: boolean }>;
 
 function platformLabel(platform: string): string {
-  switch (platform.toLowerCase()) {
-    case "win32": return "Windows";
-    case "darwin": return "macOS";
-    case "linux": return "Linux";
-    case "local": return "Local";
-    default: return platform;
-  }
+  if (platform.toLowerCase() === "local") return "Local";
+  const resolved = resolveOsIdentity(platform);
+  return resolved.id === "unknown" ? platform : resolved.label;
 }
 
 export function Connections(props: Props) {
@@ -144,7 +140,7 @@ function Connection({
             <ClientBadge client={client.name} iconOnly size="md" />
           ) : (
             <span className="icon-bay" aria-hidden="true">
-              <PortalIcon name={node.platform.toLowerCase() === "win32" || node.platform.toLowerCase() === "windows" ? "monitor" : "laptop"} size={16} />
+              <OsIdentityIcon platform={node.platform} size={16} decorative />
             </span>
           )}
           <div className="person">
@@ -206,16 +202,29 @@ function Connection({
           return (
             <PortalModal icon="shield" open title="Review client change" onClose={() => { if (!feedback) cancelReview(); }}>
               <div className="modal-body">
-                <p><strong>{review.client.name}</strong> on {node.name}: {setting.label} → {value}.</p>
-                <p>Global, device, profile, and site restrictions still apply.</p>
-                {error && <p role="alert">{error}</p>}
-                <div className="row-actions">
-                  <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={cancelReview}>Cancel</button>
-                  <button type="button" className="btn-primary" disabled={Boolean(feedback) || state?.revision !== review.revision} onClick={() => {
-                    void setClientOverride(node.id, review.client.id, review.revision, review.key, review.enabled)
-                      .then((saved) => { if (saved) cancelReview(); });
-                  }}>Apply change</button>
+                <div className="modal-section-card">
+                  <div className="site-review-head">
+                    <strong>{review.client.name}</strong>
+                    <span className="badge is-muted">{node.name}</span>
+                  </div>
+                  <div className="impact-delta-pill is-neutral">
+                    <span className="impact-delta-label">{setting.label}</span>
+                    <strong className="impact-delta-transition">{value}</strong>
+                  </div>
+                  <p className="card-sub">Global, device, profile, and site restrictions still apply.</p>
                 </div>
+                {error && (
+                  <div className="inline-alert is-danger" role="alert">
+                    <span>{error}</span>
+                  </div>
+                )}
+              </div>
+              <div className="modal-footer-actions">
+                <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={cancelReview}>Cancel</button>
+                <button type="button" className="btn-primary" disabled={Boolean(feedback) || state?.revision !== review.revision} onClick={() => {
+                  void setClientOverride(node.id, review.client.id, review.revision, review.key, review.enabled)
+                    .then((saved) => { if (saved) cancelReview(); });
+                }}>Apply change</button>
               </div>
             </PortalModal>
           );
@@ -231,12 +240,14 @@ function Connection({
             {active ? (feedback?.saved ? "Saved ✓" : "Saving…") : "Reset all"}
           </button>
         </div>
-        {error && <p role="alert">{error}</p>}
+        {error && <p className="inline-notice is-danger" role="alert">{error}</p>}
         {!rows.length && <small>{controls ? "Inheriting" : "No controls synced"}</small>}
         {rows.map((r) => (
           <div className="line-row" key={r.key}>
-            <span>
-              <b className="amber" aria-hidden="true">●</b> {r.label} · {r.value}
+            <span className="override-row-label">
+              <span className="override-row-dot" aria-hidden="true" />
+              <span>{r.label}</span>
+              <span className="badge is-warn">{r.value}</span>
             </span>
             <button
               type="button"
@@ -276,9 +287,14 @@ function Connection({
               (p) =>
                 p.local && (
                   <div key={p.id} className="line-row">
-                    <span>
-                      {p.name} · {p.local.unmanaged ? "Attached" : "Managed"} ·{" "}
-                      {p.local.browserKind || "Not launched"}
+                    <span className="inline-flex items-center gap-1.5">
+                      {p.local.browserKind && (
+                        <BrowserIdentityIcon browserKind={p.local.browserKind} size={13} decorative />
+                      )}
+                      <span>
+                        {p.name} · {p.local.unmanaged ? "Attached" : "Managed"} ·{" "}
+                        {p.local.browserKind || "Not launched"}
+                      </span>
                     </span>
                     <small>
                       {p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests

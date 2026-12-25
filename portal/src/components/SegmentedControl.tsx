@@ -111,7 +111,7 @@ export function SegmentedControl<T extends string>({
       } else {
         delete track.dataset.thumbInstant;
         if (typeof performance !== "undefined") {
-          animatingUntilRef.current = performance.now() + 280;
+          animatingUntilRef.current = performance.now() + 380;
         }
       }
 

@@ -57,6 +57,18 @@ export interface PortalUpdateSummary {
   releaseUrl: string | null;
 }
 
+export interface PortalDetectedPayment {
+  id: string;
+  label: string;
+  installed: boolean;
+  state?: PortalVaultHealthState;
+  configured?: boolean;
+  cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
+  custom?: boolean;
+  setupHint?: string;
+}
+
 export interface PortalStatusSummary {
   connected: boolean;
   mode: PortalMode;
@@ -73,6 +85,11 @@ export interface PortalStatusSummary {
   relayPeriodStart?: string | null;
   stripeStatus?: string | null;
   detectedVaults?: PortalDetectedVault[];
+  detectedPayments?: PortalDetectedPayment[];
+  /** Canonical account-level Global Hub controls from migration 0030 (`operator_accounts.hub_controls`). */
+  accountHubControls?: ControlState["controls"]["hub"] | null;
+  accountHubControlsRevision?: number | null;
+  notificationSyncWarning?: string | null;
   update?: PortalUpdateSummary | null;
 }
 
@@ -137,6 +154,8 @@ export interface PortalProfile {
   groupSubdomains?:boolean;
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
+  browserRunning?: boolean;
+  streamMode?: TakeoverMode | null;
   updatedAt?: string | null;
   id: string;
   nodeId?: string;
@@ -185,6 +204,7 @@ export interface PortalApproval {
   profileId: string;
   origin: string;
   actionType: string;
+  challengeKind?: string | null;
   targetSummary: string;
   status: string;
   createdAt?: string | null;
@@ -281,6 +301,19 @@ export type PortalLiveChallenge =
       profileName: string;
       promptText?: string;
       operation?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "payment_fill";
+      domain: string;
+      paymentHandle: string;
+      provider: string;
+      brand: string;
+      last4: string;
+      expMonth: string;
+      expYear: string;
+      label: string;
+      amountHint?: string;
+      merchantHint?: string;
     });
 
 export interface ChallengeResponsePayload {
@@ -368,6 +401,7 @@ export interface PortalSnapshot {
   policies: PortalOriginPolicy[];
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
+  vaultPluginProposals?: PortalVaultPluginProposal[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
@@ -386,7 +420,47 @@ export interface LocalProfileChoice {
   inspectUrl?: string;
 }
 
-export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
+export type TakeoverMode = "watch" | "control";
+export type TakeoverBandwidthProfile = "high" | "balanced" | "low" | "cellular";
+
+export type TakeoverAction =
+  | "start"
+  | "frame"
+  | "input"
+  | "autofill"
+  | "resume"
+  | "stop"
+  | "set_mode"
+  | "take_control"
+  | "release_control"
+  | "set_bandwidth";
+
+export interface TakeoverOpenPageSummary {
+  index: number;
+  origin: string | null;
+  title: string;
+  active: boolean;
+  isPopup: boolean;
+}
+
+export interface TakeoverAgentAction {
+  type: string;
+  label: string;
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  ts: number;
+  tabUrl?: string;
+}
+
+export interface TakeoverBarrierClassification {
+  barrierKind: "hardware_key" | "passkey" | "os_biometric" | "os_native_dialog";
+  title: string;
+  message: string;
+  remoteCompletable: false;
+  guidance: string[];
+}
 
 export interface TakeoverFrameSnapshot {
   profileId: string;
@@ -399,7 +473,19 @@ export interface TakeoverFrameSnapshot {
   title: string;
   timestamp: string;
   hasVaultEntry: boolean;
+  frameHash?: string;
+  frameRevision?: number;
+  mode?: TakeoverMode;
+  suspendedAgents?: boolean;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  lockId?: string;
+  lockExpiresAt?: string;
+  agentAction?: TakeoverAgentAction | null;
+  barrier?: TakeoverBarrierClassification | null;
   activeInput?: { editable: boolean; inputType?: string } | null;
+  openPages?: TakeoverOpenPageSummary[];
+  copiedText?: string;
+  redacted?: boolean;
 }
 
 export interface TakeoverViewportSpec {
@@ -414,8 +500,12 @@ export type TakeoverInputEvent =
   | { type: "move"; x: number; y: number }
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "type"; text: string }
+  | { type: "paste"; text: string }
+  | { type: "clipboard_read" }
   | { type: "key"; key: string; code?: string; modifiers?: number }
-  | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
+  | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean }
+  | { type: "switch_page"; pageIndex: number }
+  | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
 
 export interface TakeoverCallInput {
   handoffId?: string;
@@ -425,6 +515,11 @@ export interface TakeoverCallInput {
   confirm?: boolean;
   remote?: boolean;
   force?: boolean;
+  mode?: TakeoverMode;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  lockId?: string;
+  sessionId?: string;
+  ifNoneMatch?: string;
   viewport?: TakeoverViewportSpec;
   event?: TakeoverInputEvent;
 }
@@ -436,8 +531,33 @@ export type TakeoverCallResult =
       paused?: boolean;
       pending?: string | null;
       origin?: string;
+      mode?: TakeoverMode;
+      suspendedAgents?: boolean;
+      bandwidthProfile?: TakeoverBandwidthProfile;
+      lockId?: string;
+      lockExpiresAt?: string;
+      sessionId?: string;
+      agentAction?: TakeoverAgentAction | null;
+      openPages?: TakeoverOpenPageSummary[];
       frame?: TakeoverFrameSnapshot | null;
-      data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null } | null;
+      data?:
+        | TakeoverFrameSnapshot
+        | {
+            frame?: TakeoverFrameSnapshot | null;
+            copiedText?: string;
+            redacted?: boolean;
+            mode?: TakeoverMode;
+            suspendedAgents?: boolean;
+            bandwidthProfile?: TakeoverBandwidthProfile;
+            lockId?: string;
+            lockExpiresAt?: string;
+            sessionId?: string;
+            agentAction?: TakeoverAgentAction | null;
+            openPages?: TakeoverOpenPageSummary[];
+          }
+        | null;
+      copiedText?: string;
+      redacted?: boolean;
       ok?: boolean;
     }
   | void;
@@ -494,6 +614,10 @@ export interface PortalAdapter {
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
+  saveHubControls?(
+    hub: ControlState["controls"]["hub"],
+    expectedRevision?: number | null,
+  ): Promise<{ hubRevision?: number; updatedNodes?: number } | null>;
   takeover?(
     id: string,
     action: TakeoverAction,

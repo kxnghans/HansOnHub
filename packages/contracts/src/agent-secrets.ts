@@ -1,9 +1,16 @@
 import { z } from "zod";
 import type { TriStateControlMode } from "./controls";
+import { SafeIdentifierSchema } from "./schemas";
 
 /** Built-in viewport presets for `set_viewport` MCP tool (always allowed, no permission toggle). */
 export const VIEWPORT_PRESETS = ["mobile", "tablet", "desktop", "reset"] as const;
 export type ViewportPreset = (typeof VIEWPORT_PRESETS)[number];
+
+export const COLOR_SCHEMES = ["light", "dark", "no-preference"] as const;
+export type ColorScheme = (typeof COLOR_SCHEMES)[number];
+
+export const REDUCED_MOTION_MODES = ["reduce", "no-preference"] as const;
+export type ReducedMotionMode = (typeof REDUCED_MOTION_MODES)[number];
 
 export const VIEWPORT_MIN_WIDTH = 240;
 export const VIEWPORT_MAX_WIDTH = 3840;
@@ -31,11 +38,18 @@ export const VIEWPORT_PRESET_SPECS: Readonly<
 };
 
 export interface SetViewportOptions {
+  tabId?: string;
   width?: number;
   height?: number;
   preset?: ViewportPreset;
   is_mobile?: boolean;
   device_scale_factor?: number;
+  popupIndex?: number;
+  color_scheme?: ColorScheme;
+  reducedMotion?: ReducedMotionMode;
+  offline?: boolean;
+  timezoneId?: string;
+  locale?: string;
 }
 
 export interface ResolvedViewportSpec {
@@ -45,11 +59,21 @@ export interface ResolvedViewportSpec {
   is_mobile: boolean;
   device_scale_factor: number;
   reset: boolean;
+  popupIndex?: number;
+  color_scheme?: ColorScheme;
+  reducedMotion?: ReducedMotionMode;
+  offline?: boolean;
+  timezoneId?: string;
+  locale?: string;
 }
 
 export interface SetViewportResult extends ResolvedViewportSpec {
   profile: string;
+  tabId?: string;
 }
+
+const TIMEZONE_ID_PATTERN = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){0,3}$/;
+const LOCALE_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/;
 
 export const SetViewportInputSchema = z.object({
   profile: z
@@ -66,12 +90,29 @@ export const SetViewportInputSchema = z.object({
     .max(64)
     .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "Must start with alphanumeric and contain only letters, digits, _ or -")
     .optional(),
+  tabId: SafeIdentifierSchema.optional(),
   width: z.number().int().min(VIEWPORT_MIN_WIDTH).max(VIEWPORT_MAX_WIDTH).optional(),
   height: z.number().int().min(VIEWPORT_MIN_HEIGHT).max(VIEWPORT_MAX_HEIGHT).optional(),
   preset: z.enum(VIEWPORT_PRESETS).optional(),
   is_mobile: z.boolean().optional(),
   device_scale_factor: z.number().min(0.5).max(4).optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
+  color_scheme: z.enum(COLOR_SCHEMES).optional(),
+  reducedMotion: z.enum(REDUCED_MOTION_MODES).optional(),
+  offline: z.boolean().optional(),
+  timezoneId: z.string().trim().min(1).max(64).regex(TIMEZONE_ID_PATTERN, "Invalid IANA timezoneId").optional(),
+  locale: z.string().trim().min(2).max(35).regex(LOCALE_PATTERN, "Invalid BCP-47 locale").optional(),
 });
+
+export const ListVaultAccountsInputSchema = z.object({
+  profile: SafeIdentifierSchema.optional(),
+  profileId: SafeIdentifierSchema.optional(),
+  origin: z.string().trim().min(1).max(320),
+  includeFolderKeys: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  offset: z.number().int().min(0).max(1000).optional(),
+});
+export type ListVaultAccountsInput = z.infer<typeof ListVaultAccountsInputSchema>;
 
 /** Non-secret vault item descriptor returned by `list_vault_accounts`. Never contains passwords, TOTP seeds, or secret values. */
 export interface VaultAccountDescriptor {
@@ -135,6 +176,7 @@ export interface AgentAuthBlockerPayload {
   takeover_url: string;
   takeoverUrl?: string;
   takeoverHandoffId?: string;
+  tabId?: string;
   /** Fixed, non-secret diagnostic code when local vault retrieval fails. */
   error_code?: VaultReadErrorCode;
   qr_kind?: QrKind;

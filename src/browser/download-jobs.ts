@@ -556,6 +556,15 @@ export function cancelDownloadJob(id: string): void {
   }
 }
 
+/** Return true if any asynchronous or synchronous download transfer is currently in flight. */
+export function hasActiveDownloadJobs(): boolean {
+  if (activeTransfers.size > 0) return true;
+  for (const job of jobs.values()) {
+    if (job.result.status === "pending") return true;
+  }
+  return false;
+}
+
 export function cancelDownloads(revoked: (owner: CaptureOwner) => boolean) {
   for (const job of jobs.values()) {
     if (job.result.status === "pending" && revoked(job.owner)) {

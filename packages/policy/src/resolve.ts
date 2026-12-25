@@ -5,8 +5,10 @@ import {
   deriveAgentActionsPreset,
   derivePermissionsPreset,
   matchesPolicyOrigin,
+  normalizeAgentPayments,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
+  normalizeSecurityConfig,
   type Controls,
   type ResolvedControls,
   type ScopeFlags,
@@ -30,6 +32,7 @@ const POLICY_CONTROL_KEYS: readonly PolicyControlKey[] = [
   "agentSecretsSignIn",
   "systemManagement",
   "securityConfig",
+  "agentPayments",
   "internalPages",
 ];
 
@@ -126,9 +129,14 @@ function extractNormalizedOverrides(layer?: ScopeFlags): PartialControlOverrides
     out.systemManagement = nextSys;
   }
 
-  const nextSecurity = normalizeAgentSecretsSignIn(layer.securityConfig);
+  const nextSecurity = normalizeSecurityConfig(layer.securityConfig);
   if (nextSecurity !== undefined) {
     out.securityConfig = nextSecurity;
+  }
+
+  const nextPayments = normalizeAgentPayments(layer.agentPayments);
+  if (nextPayments !== undefined) {
+    out.agentPayments = nextPayments;
   }
 
   const nextInternal = normalizeAgentSecretsSignIn(layer.internalPages);
@@ -184,17 +192,24 @@ function findMatchingSiteEntry(
   return best ? { key: best[0], layer: best[1] } : null;
 }
 
-function applyRuntimeControls(acc: ResolvedControls, layer?: ScopeFlags, allowDaemonFlags = false): void {
+function applyRuntimeControls(
+  acc: ResolvedControls,
+  layer?: ScopeFlags,
+  allowDaemonFlags = false,
+  skipAutoLaunch = false,
+): void {
   if (!layer) {
     return;
   }
 
-  const nextAutoLaunch =
-    normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
-    normalizeAutoLaunchBrowser(layer.autoLaunch);
-  if (nextAutoLaunch !== undefined) {
-    acc.autoLaunchBrowser = nextAutoLaunch;
-    acc.autoLaunch = nextAutoLaunch === "allow";
+  if (!skipAutoLaunch) {
+    const nextAutoLaunch =
+      normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
+      normalizeAutoLaunchBrowser(layer.autoLaunch);
+    if (nextAutoLaunch !== undefined) {
+      acc.autoLaunchBrowser = nextAutoLaunch;
+      acc.autoLaunch = nextAutoLaunch === "allow";
+    }
   }
 
   if (layer.runInBackground !== undefined) {
@@ -213,6 +228,16 @@ function applyRuntimeControls(acc: ResolvedControls, layer?: ScopeFlags, allowDa
 
   if (allowDaemonFlags && layer.autoUpdate !== undefined) {
     acc.autoUpdate = layer.autoUpdate;
+  }
+
+  if (layer.maxStagingFileBytes !== undefined) {
+    acc.maxStagingFileBytes = layer.maxStagingFileBytes;
+  }
+  if (layer.stagingDiskReserveBytes !== undefined) {
+    acc.stagingDiskReserveBytes = layer.stagingDiskReserveBytes;
+  }
+  if (layer.stagingRetentionMs !== undefined) {
+    acc.stagingRetentionMs = layer.stagingRetentionMs;
   }
 }
 
@@ -266,8 +291,27 @@ export function resolvePolicyControls(
   const siteMatch = findMatchingSiteEntry(controls.sites, target.origin);
   const clientLayer = target.clientId ? controls.clients?.[target.clientId] : undefined;
 
-  applyRuntimeControls(resolved, siteMatch?.layer, false);
-  applyRuntimeControls(resolved, clientLayer, false);
+  const siteAutoLaunch =
+    normalizeAutoLaunchBrowser(siteMatch?.layer?.autoLaunchBrowser) ??
+    normalizeAutoLaunchBrowser(siteMatch?.layer?.autoLaunch);
+  const clientAutoLaunch =
+    normalizeAutoLaunchBrowser(clientLayer?.autoLaunchBrowser) ??
+    normalizeAutoLaunchBrowser(clientLayer?.autoLaunch);
+  if (siteAutoLaunch !== undefined && clientAutoLaunch !== undefined) {
+    const winner =
+      TRI_STATE_STRICTNESS[siteAutoLaunch] > TRI_STATE_STRICTNESS[clientAutoLaunch]
+        ? siteAutoLaunch
+        : clientAutoLaunch;
+    resolved.autoLaunchBrowser = winner;
+    resolved.autoLaunch = winner === "allow";
+  } else if (siteAutoLaunch !== undefined || clientAutoLaunch !== undefined) {
+    const next = siteAutoLaunch ?? clientAutoLaunch!;
+    resolved.autoLaunchBrowser = next;
+    resolved.autoLaunch = next === "allow";
+  }
+
+  applyRuntimeControls(resolved, siteMatch?.layer, false, true);
+  applyRuntimeControls(resolved, clientLayer, false, true);
 
   const siteOverrides = extractNormalizedOverrides(siteMatch?.layer);
   const clientOverrides = extractNormalizedOverrides(clientLayer);
@@ -330,6 +374,7 @@ export function resolvePolicyControls(
   resolved.agentSecretsSignIn = provenanceMutable.agentSecretsSignIn.value as ResolvedControls["agentSecretsSignIn"];
   resolved.systemManagement = provenanceMutable.systemManagement.value as ResolvedControls["systemManagement"];
   resolved.securityConfig = provenanceMutable.securityConfig.value as ResolvedControls["securityConfig"];
+  resolved.agentPayments = provenanceMutable.agentPayments.value as ResolvedControls["agentPayments"];
   resolved.internalPages = provenanceMutable.internalPages.value as ResolvedControls["internalPages"];
 
   resolved.permissionsPreset = derivePermissionsPreset(resolved);

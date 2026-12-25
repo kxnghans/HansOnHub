@@ -16,6 +16,7 @@ interface LiveChallengeBannerProps {
   challenges: PortalLiveChallenge[];
   adapter: PortalAdapter;
   formatClientName: (clientId: string) => string;
+  highlightId?: string | null;
   onRefresh: () => void;
   onChallengeResolved?: (id: string) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
@@ -58,6 +59,7 @@ function ChallengeCard({
   challenge,
   adapter,
   clientLabel,
+  highlighted,
   onRefresh,
   onResolved,
   onNotify,
@@ -65,10 +67,16 @@ function ChallengeCard({
   challenge: PortalLiveChallenge;
   adapter: PortalAdapter;
   clientLabel: string;
+  highlighted?: boolean;
   onRefresh: () => void;
   onResolved: (id: string) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }) {
+  const focusId = `challenge:${challenge.id}`;
+  const cardCls = (extra?: string) =>
+    ["panel-card needs-you-strip", extra ?? "", highlighted ? "is-search-highlight" : ""]
+      .filter(Boolean)
+      .join(" ");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [otpCode, setOtpCode] = useState("");
@@ -91,7 +99,9 @@ function ChallengeCard({
       onResolved(challenge.id);
       const toastMsg =
         payload.decision === "approve"
-          ? "Approved — agent can continue"
+          ? challenge.kind === "payment_fill"
+            ? "Card fill approved — review before paying"
+            : "Approved — agent can continue"
           : payload.decision === "submit"
             ? "Verification code submitted"
             : payload.decision === "deny"
@@ -112,7 +122,7 @@ function ChallengeCard({
     const maxLen = Math.max(digits, 12);
     const cleanCode = otpCode.replace(/\s+/g, "");
     return (
-      <section className="panel-card needs-you-strip" aria-label="Sign-in code challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in code challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -212,7 +222,7 @@ function ChallengeCard({
     };
 
     return (
-      <section className="panel-card needs-you-strip" aria-label="Choose account challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Choose account challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -308,7 +318,7 @@ function ChallengeCard({
   /* 04: Insert Secret (single API key / PAT) */
   if (challenge.kind === "secret_insert") {
     return (
-      <section className="panel-card needs-you-strip" aria-label="Insert secret challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Insert secret challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -367,7 +377,7 @@ function ChallengeCard({
   if (challenge.kind === "secret_select") {
     const groups = groupByVault(challenge.secrets);
     return (
-      <section className="panel-card needs-you-strip" aria-label="Choose secret challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Choose secret challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -448,7 +458,8 @@ function ChallengeCard({
     const displayHost = extractUrlHost(challenge.url, challenge.host);
     return (
       <section
-        className={challenge.vetted ? "panel-card needs-you-strip" : "panel-card needs-you-strip is-warn-edge"}
+        data-focus-id={focusId}
+        className={cardCls(challenge.vetted ? "is-urgent-challenge" : "is-warn-edge is-urgent-challenge")}
         aria-label="QR link sign-in challenge"
       >
         <div className="needs-you-head is-single-line">
@@ -534,7 +545,7 @@ function ChallengeCard({
   /* 08: QR Opaque (WhatsApp) */
   if (challenge.kind === "qr_opaque") {
     return (
-      <section className="panel-card needs-you-strip" aria-label="Opaque QR sign-in challenge">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Opaque QR sign-in challenge">
         <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon is-accent" aria-hidden="true">
@@ -600,7 +611,7 @@ function ChallengeCard({
         ? `Tap ${challenge.challengeNumber} in your ${challenge.appName}`
         : "Approve sign-in on your phone");
     return (
-      <section className="panel-card needs-you-strip" aria-label="Phone push approval">
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Phone push approval">
         <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
@@ -642,7 +653,85 @@ function ChallengeCard({
     );
   }
 
-  /* 10: Auto-Launch / System Management Browser Approval (Ask) */
+  /* 10: Blind Payment Card Fill Approval (ALWAYS requires explicit operator approval) */
+  if (challenge.kind === "payment_fill") {
+    const maskedCard = challenge.last4
+      ? `${challenge.brand || "Card"} •••• ${challenge.last4}`
+      : challenge.label || "Payment method";
+    const expiry =
+      challenge.expMonth && challenge.expYear
+        ? `${challenge.expMonth}/${challenge.expYear.slice(-2)}`
+        : "";
+    return (
+      <section data-focus-id={focusId} className={cardCls("is-warn-edge is-urgent-challenge")} aria-label="Fill payment card approval">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="creditCard" size={14} />
+            </span>
+            <strong>Fill payment card</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className="badge is-warn">Ask</span>
+        </div>
+
+        <div className="needs-you-meta-line">
+          <SiteFavicon
+            originOrHost={challenge.origin || challenge.domain}
+            mode={adapter.mode}
+            size={13}
+            className="site-favicon-inline"
+          />
+          <span className="mono">{formatHost(challenge.origin || challenge.domain)}</span>
+          {challenge.merchantHint && (
+            <>
+              <span className="needs-you-vdivider" aria-hidden="true" />
+              <span>{challenge.merchantHint}</span>
+            </>
+          )}
+        </div>
+
+        <div className="needs-you-inner-box needs-you-secret-row">
+          <div className="needs-you-choice-copy">
+            <strong>{maskedCard}</strong>
+            {expiry && <small className="mono">Exp {expiry}</small>}
+          </div>
+          {challenge.amountHint ? (
+            <code className="needs-you-secret-mask mono" aria-label="Amount hint">
+              {challenge.amountHint}
+            </code>
+          ) : (
+            <span className="badge is-muted">{challenge.provider}</span>
+          )}
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={busy}
+            onClick={() =>
+              void respond({ decision: "approve", selectedId: challenge.paymentHandle })
+            }
+          >
+            Fill card
+          </button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 11: Auto-Launch / System Management Browser Approval (Ask) */
   const systemActionTitle =
     challenge.operation === "system:stop"
       ? "Stop browser"
@@ -658,7 +747,7 @@ function ChallengeCard({
                 ? "Restart browser"
                 : "Launch browser";
   return (
-    <section className="panel-card needs-you-strip" aria-label={`${systemActionTitle} approval`}>
+    <section data-focus-id={focusId} className={cardCls()} aria-label={`${systemActionTitle} approval`}>
       <div className="needs-you-head">
         <div className="needs-you-title-row">
           <span className="needs-you-icon" aria-hidden="true">
@@ -714,6 +803,7 @@ export function LiveChallengeBanner({
   challenges,
   adapter,
   formatClientName,
+  highlightId,
   onRefresh,
   onChallengeResolved,
   onNotify,
@@ -744,6 +834,7 @@ export function LiveChallengeBanner({
           challenge={challenge}
           adapter={adapter}
           clientLabel={challenge.clientName ?? (challenge.clientId ? formatClientName(challenge.clientId) : "MCP Client")}
+          highlighted={highlightId === `challenge:${challenge.id}`}
           onRefresh={onRefresh}
           onResolved={markResolved}
           onNotify={onNotify}

@@ -4,7 +4,7 @@ import { Button } from "@hansonhub/ui/components/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
 import { Input } from "@hansonhub/ui/components/Input";
 import { Select } from "@hansonhub/ui/components/Select";
-import { PortalIcon } from "@hansonhub/ui/icons";
+import { OsIdentityIcon, PortalIcon, resolveOsIdentity } from "../components/Icons";
 import { ClientBadge } from "../components/ClientBadge";
 import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
 import type { PortalAdapter, PortalNode } from "../types";
@@ -352,7 +352,20 @@ export function OAuthConsentView({
                 </label>
 
                 <label className="field-group">
-                  <span className="field-label">Target device</span>
+                  <span className="field-label inline-flex items-center gap-1.5">
+                    <span>Target device</span>
+                    {(() => {
+                      const selectedNode = activeNodes.find((n) => n.id === selectedNodeId);
+                      if (!selectedNode) return null;
+                      const os = resolveOsIdentity(selectedNode.platform);
+                      return (
+                        <span className="inline-flex items-center gap-1 text-ink-muted font-normal">
+                          <OsIdentityIcon platform={selectedNode.platform} size={13} decorative />
+                          <span>{os.id === "unknown" ? selectedNode.platform : os.label}</span>
+                        </span>
+                      );
+                    })()}
+                  </span>
                   {activeNodes.length > 0 ? (
                     <Select
                       value={selectedNodeId}
@@ -387,7 +400,7 @@ export function OAuthConsentView({
                             }
                           }}
                         >
-                          <PortalIcon name="laptop" size={14} />
+                          <OsIdentityIcon platform={undefined} size={14} decorative />
                           <span>Pair a device</span>
                         </Button>
                       </div>

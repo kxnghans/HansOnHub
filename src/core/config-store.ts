@@ -144,7 +144,11 @@ export type LocalConfigKey = (typeof LOCAL_CONFIG_KEYS)[number];
 
 export const SECRET_CONFIG_KEYS = ["relaySecret", "cloudAccessToken"] as const;
 export type SecretConfigKey = (typeof SECRET_CONFIG_KEYS)[number];
-export type VaultSecretKey = "infisicalApiToken" | "infisicalClientId" | "infisicalClientSecret";
+export type VaultSecretKey =
+  | "infisicalApiToken"
+  | "infisicalClientId"
+  | "infisicalClientSecret"
+  | "bitwardenSession";
 export type KeychainSecretKey = SecretConfigKey | VaultSecretKey;
 
 export const ALL_CONFIG_KEYS = [...LOCAL_CONFIG_KEYS, ...SECRET_CONFIG_KEYS] as const;

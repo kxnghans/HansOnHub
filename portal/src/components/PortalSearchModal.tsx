@@ -21,7 +21,8 @@ import {
   makeProfileKey,
   type WorkspaceJumpTarget,
 } from "../utils/workspace";
-import { PortalIcon, type IconName } from "./Icons";
+import { PortalIcon, resolveOsIdentity, type IconName } from "./Icons";
+import { SiteFavicon } from "./SiteFavicon";
 
 interface PortalSearchModalProps {
   mode: PortalMode;
@@ -76,6 +77,7 @@ function highlightMatches(text: string, terms: readonly string[]) {
 
 /* Unified inline header search pill + anchored dropdown (and mobile top-bar sheet) matching hansonhub.dev. */
 export function PortalSearchModal({
+  mode,
   open,
   onOpenChange,
   nodes,
@@ -248,15 +250,17 @@ export function PortalSearchModal({
     // Devices (Nodes)
     for (const node of nodes) {
       const profileCount = profiles.filter((p) => (p.nodeId ?? "local-node") === node.id).length;
+      const os = resolveOsIdentity(node.platform);
+      const osLabel = os.id === "unknown" ? node.platform : os.label;
       items.push({
         id: `node-${node.id}`,
         group: "Devices",
-        icon: "laptop",
+        icon: os.icon,
         title: node.name,
-        breadcrumb: `${node.platform} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
+        breadcrumb: `${osLabel} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
         badgeLabel: node.status === "online" ? "Online" : node.status === "paused" ? "Paused" : "Offline",
         badgeTone: node.status === "online" ? "good" : node.status === "paused" ? "warn" : "muted",
-        searchText: `${node.name} ${node.id} ${node.platform} ${node.status} machine node`.toLowerCase(),
+        searchText: `${node.name} ${node.id} ${node.platform} ${osLabel} ${node.status} machine node`.toLowerCase(),
         target: {
           tab: "reviewed",
           focusId: `node:${node.id}`,
@@ -556,7 +560,11 @@ export function PortalSearchModal({
                         }}
                       >
                         <span className="hh-search-item-icon" aria-hidden="true">
-                          <PortalIcon name={item.origin ? "globe" : item.icon} size={13} />
+                          {item.origin ? (
+                            <SiteFavicon originOrHost={item.origin} mode={mode} size={13} />
+                          ) : (
+                            <PortalIcon name={item.icon} size={13} />
+                          )}
                         </span>
                         <span className="hh-search-item-body">
                           <span

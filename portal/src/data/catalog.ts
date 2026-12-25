@@ -14,9 +14,23 @@ export type McpClientGlyph =
   | "executor"
   | "t3-code"
   | "muse"
+  | "antigravity"
   | "windsurf"
   | "vs-code"
+  | "copilot"
+  | "cline"
   | "gemini-cli"
+  | "zed"
+  | "roo-code"
+  | "continue"
+  | "goose"
+  | "opencode"
+  | "raycast"
+  | "kiro"
+  | "chatgpt"
+  | "perplexity"
+  | "amp"
+  | "jetbrains"
   | "mcp";
 
 export interface McpClientCatalogEntry {
@@ -49,7 +63,7 @@ export const MCP_CLIENT_CATALOG: readonly McpClientCatalogEntry[] = [
     id: "cursor",
     name: "Cursor",
     shortName: "Cursor",
-    aliases: ["cursor", "cursor-ide", "cursor ide", "cursor-editor"],
+    aliases: ["cursor", "cursor-ide", "cursor ide", "cursor-editor", "cursor-vscode"],
     accent: "var(--client-cursor)",
     accentLight: "var(--client-cursor-light)",
   },
@@ -57,7 +71,7 @@ export const MCP_CLIENT_CATALOG: readonly McpClientCatalogEntry[] = [
     id: "codex",
     name: "Codex",
     shortName: "Codex",
-    aliases: ["codex", "openai-codex", "codex-cli", "codex cli", "openai"],
+    aliases: ["codex", "openai-codex", "codex-cli", "codex cli", "codex-mcp-client"],
     accent: "var(--accent)",
     accentLight: "var(--accent)",
   },
@@ -81,9 +95,17 @@ export const MCP_CLIENT_CATALOG: readonly McpClientCatalogEntry[] = [
     id: "muse",
     name: "Muse",
     shortName: "Muse",
-    aliases: ["muse", "muse-ai", "muse ai"],
+    aliases: ["muse", "muse-ai", "muse ai", "muse-code", "muse code"],
     accent: "var(--client-muse)",
     accentLight: "var(--client-muse-light)",
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    shortName: "Antigravity",
+    aliases: ["antigravity", "antigravity-acp", "google-antigravity", "google antigravity", "agy"],
+    accent: "var(--client-gemini)",
+    accentLight: "var(--client-gemini-light)",
   },
   {
     id: "windsurf",
@@ -97,17 +119,121 @@ export const MCP_CLIENT_CATALOG: readonly McpClientCatalogEntry[] = [
     id: "vs-code",
     name: "VS Code",
     shortName: "VS Code",
-    aliases: ["vs-code", "vscode", "vs code", "visual studio code", "github copilot", "copilot"],
+    aliases: ["vs-code", "vscode", "vs code", "visual studio code", "visual-studio-code"],
     accent: "var(--client-vscode)",
     accentLight: "var(--client-vscode-light)",
+  },
+  {
+    id: "copilot",
+    name: "GitHub Copilot",
+    shortName: "Copilot",
+    aliases: ["copilot", "github-copilot", "github copilot", "copilot-cli"],
+    accent: "var(--ink)",
+    accentLight: "var(--ink)",
+  },
+  {
+    id: "cline",
+    name: "Cline",
+    shortName: "Cline",
+    aliases: ["cline", "cline-bot", "cline bot"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
   },
   {
     id: "gemini-cli",
     name: "Gemini CLI",
     shortName: "Gemini CLI",
     aliases: ["gemini-cli", "gemini cli", "geminicli", "gemini"],
-    accent: "var(--muted)",
-    accentLight: "var(--muted)",
+    accent: "var(--client-gemini)",
+    accentLight: "var(--client-gemini-light)",
+  },
+  {
+    id: "zed",
+    name: "Zed",
+    shortName: "Zed",
+    aliases: ["zed", "zed-editor", "zed ide"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "roo-code",
+    name: "Roo Code",
+    shortName: "Roo Code",
+    aliases: ["roo-code", "roo code", "roo-cline", "roocode"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "continue",
+    name: "Continue",
+    shortName: "Continue",
+    aliases: ["continue", "continue-dev", "continue.dev"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "goose",
+    name: "Goose",
+    shortName: "Goose",
+    aliases: ["goose", "block-goose", "goose-cli"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    shortName: "OpenCode",
+    aliases: ["opencode", "open-code", "open code"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "raycast",
+    name: "Raycast",
+    shortName: "Raycast",
+    aliases: ["raycast", "raycast-ai"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "kiro",
+    name: "Kiro",
+    shortName: "Kiro",
+    aliases: ["kiro", "aws-kiro", "kiro-ide"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "chatgpt",
+    name: "ChatGPT",
+    shortName: "ChatGPT",
+    aliases: ["chatgpt", "chat-gpt", "openai"],
+    accent: "var(--ink)",
+    accentLight: "var(--ink)",
+  },
+  {
+    id: "perplexity",
+    name: "Perplexity",
+    shortName: "Perplexity",
+    aliases: ["perplexity", "perplexity-ai", "comet"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "amp",
+    name: "Amp",
+    shortName: "Amp",
+    aliases: ["amp", "sourcegraph-amp", "ampcode"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "jetbrains",
+    name: "JetBrains",
+    shortName: "JetBrains",
+    aliases: ["jetbrains", "intellij", "webstorm", "pycharm", "goland", "junie"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
   },
 ] as const;
 
@@ -147,12 +273,22 @@ export function resolveMcpClient(nameOrId?: string | null): McpClientCatalogEntr
     }
   }
 
-  // Substring match, checking longer aliases first (e.g. "claude code" before "claude").
+  // Token-aware prefix/segment match (handles suffixed names like "executor-mac-studio", "t3-work", "agy-home").
+  const tokens = normalized.split(/[-.]+/).filter(Boolean);
   const sortedBySpecificity = [...MCP_CLIENT_CATALOG].sort((a, b) => b.name.length - a.name.length);
   for (const entry of sortedBySpecificity) {
+    const entryKey = normalizeClientKey(entry.name);
     if (
       lower.includes(entry.name.toLowerCase()) ||
-      entry.aliases.some((alias) => alias.length >= 4 && (lower.includes(alias) || normalized.includes(normalizeClientKey(alias))))
+      tokens.includes(entry.id) ||
+      tokens.includes(entryKey) ||
+      entry.aliases.some((alias) => {
+        const aliasKey = normalizeClientKey(alias);
+        return (
+          tokens.includes(aliasKey) ||
+          (alias.length >= 4 && (lower.includes(alias) || normalized.includes(aliasKey)))
+        );
+      })
     ) {
       return { ...entry, displayLabel: raw };
     }
@@ -166,12 +302,26 @@ export const COMPATIBLE_MCP_CLIENTS = [
   "Claude Code",
   "Cursor",
   "Codex",
-  "Executor",
+  "Antigravity",
   "T3 Code",
+  "Executor",
   "Muse",
   "Windsurf",
   "VS Code",
+  "GitHub Copilot",
+  "Cline",
   "Gemini CLI",
+  "Zed",
+  "Roo Code",
+  "Continue",
+  "Goose",
+  "OpenCode",
+  "Raycast",
+  "Kiro",
+  "ChatGPT",
+  "Perplexity",
+  "Amp",
+  "JetBrains",
 ] as const;
 
 export function buildMcpJsonConfig(endpoint: string): string {
@@ -189,17 +339,34 @@ export function buildMcpJsonConfig(endpoint: string): string {
 }
 
 export function buildMcpAgentPrompt(endpoint: string): string {
-  return `Connect to my HansOnHub MCP gateway at ${endpoint}. Read granted sites first, use sign_in or insert_secret for vault auth, and pause on approvals.`;
+  return [
+    "Connect to my HansOnHub MCP gateway and keep me in the loop:",
+    "",
+    `1. Connect MCP endpoint: \`${endpoint}\``,
+    "2. Browse via granted sessions: use `sign_in` or `insert_secret` for local vault auth (never ask me for raw passwords)",
+    "3. Respect approvals & takeover: pause and share the Control Portal link whenever approval or takeover is requested",
+  ].join("\n");
+}
+
+export function buildCommandAgentPrompt(action: string, command: string): string {
+  const lead = action.trim().replace(/[.:]+$/, "");
+  return [
+    `${lead}:`,
+    "",
+    "1. Verify target: confirm the intended device and prerequisites first",
+    `2. Run command: \`${command}\``,
+    "3. Guardrails: explain and ask approval before changing network or device permissions, and never ask me to paste credentials or tokens into chat",
+  ].join("\n");
 }
 
 export const SITE_NAV_LINKS = [
-  { label: "Home", href: "/#home" },
-  { label: "How it works", href: "/#how" },
-  { label: "Docs", href: "/#docs" },
-  { label: "Security", href: "/#security" },
-  { label: "Pricing", href: "/#pricing" },
-  { label: "Releases", href: "/#releases" },
-  { label: "Roadmap", href: "/#roadmap" },
+  { label: "Home", href: "/" },
+  { label: "How it works", href: "/how" },
+  { label: "Docs", href: "/docs" },
+  { label: "Security", href: "/security" },
+  { label: "Pricing", href: "/pricing" },
+  { label: "Releases", href: "/releases" },
+  { label: "Roadmap", href: "/roadmap" },
 ] as const;
 
 export const SAMPLE_PREVIEW_SITES = [
@@ -254,7 +421,7 @@ export const WAITLIST_TIERS = [
     name: "HansOn Teams",
     price: "$25/seat/mo",
     badge: "Waitlist",
-    summary: "SAML 2.0 SSO vaults, org-wide 5-level policies, and 1-click offboarding.",
+    summary: "SAML 2.0 SSO vaults, org-wide 4-tier policies, and 1-click offboarding.",
     specs: [
       { label: "Identity", value: "SAML 2.0 SSO vaults" },
       { label: "Governance", value: "Organization-wide policy controls" },

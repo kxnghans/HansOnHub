@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
+import { resolveKeychainBackend } from "../../core/config-store";
 
 export const SAFE_VAULT_KEY_NAME = /^[a-zA-Z0-9_.-]{1,128}$/;
 export const VAULT_LOCKED_PATTERN =
@@ -374,7 +375,7 @@ export function detectPresetForSource(source?: CredentialProvider): VaultPresetI
  * and MCP providers only receive OS defaults plus any explicitly configured `envAllowlist` keys.
  */
 export function buildVaultSubprocessEnv(
-  source?: CredentialProvider,
+  source?: RuntimeCredentialProvider,
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {
@@ -405,6 +406,20 @@ export function buildVaultSubprocessEnv(
       env[k] = v;
     } else if (presetId === "keepassxc" && DESKTOP_KEYRING_ENV_KEYS.has(k)) {
       env[k] = v;
+    }
+  }
+
+  if (presetId === "bitwarden" && !env.BW_SESSION && source?._homeDir) {
+    try {
+      const keychain = resolveKeychainBackend(source._homeDir);
+      if (keychain.kind !== "file_0600_fallback") {
+        const session = keychain.getSecret("bitwardenSession")?.trim();
+        if (session) {
+          env.BW_SESSION = session;
+        }
+      }
+    } catch {
+      // Never surface keychain errors in subprocess env setup.
     }
   }
   return env;
@@ -522,9 +537,11 @@ export function resolveEnabledSourcesForEntry(
     ) {
       continue;
     }
-    const effectiveSrc = isInfisicalProvider(providerName, src)
+    const effectiveSrc: RuntimeCredentialProvider = isInfisicalProvider(providerName, src)
       ? applyInfisicalScopeToSource(src, data.infisicalScope, entryScope ?? {}, home)
-      : src;
+      : detectPresetForSource(src) === "bitwarden" && home
+        ? { ...src, _homeDir: home }
+        : src;
     primaryName ??= providerName;
     sources.push(effectiveSrc);
   }

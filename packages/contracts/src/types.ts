@@ -26,6 +26,7 @@ export type ActionCategory =
   | "submit"
   | "wait"
   | "dialog"
+  | "evaluate"
   | "upload"
   | "download"
   | "password_change"
@@ -45,16 +46,39 @@ export type SessionHealthStatus =
 
 export type InteractActionType =
   | "click"
+  | "double_click"
+  | "hover"
+  | "right_click"
+  | "drag"
+  | "wheel"
+  | "copy"
+  | "paste"
+  | "print_to_pdf"
   | "fill"
+  | "fill_form"
+  | "check"
+  | "uncheck"
   | "select"
   | "press"
   | "submit"
   | "wait"
   | "scroll"
   | "dialog"
+  | "evaluate"
   | "upload_file"
   | "capture_download"
   | "cleanup_staged_file";
+
+export type KeyModifier = "Alt" | "Control" | "Meta" | "Shift";
+
+export type NavigateAction = "goto" | "back" | "forward" | "reload";
+
+export interface FormFieldInput {
+  ref?: string;
+  selector?: string;
+  value?: string;
+  type?: "fill" | "select" | "check" | "uncheck";
+}
 
 export type NetworkResourceType =
   | "document"
@@ -236,7 +260,28 @@ export interface LaunchProfileOptions {
   initialUrl?: string;
 }
 
+export interface NavigateOptions {
+  tabId?: string;
+  action?: NavigateAction;
+}
+
+export interface OpenTabOptions {
+  activate?: boolean;
+}
+
+export type ManageTabsAction = "list" | "open" | "switch" | "close";
+
+export interface TabManagementInput {
+  profileId: string;
+  action: ManageTabsAction;
+  url?: string;
+  tabId?: string;
+  confirmUnowned?: boolean;
+  activate?: boolean;
+}
+
 export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
+  tabId?: string;
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
@@ -246,6 +291,12 @@ export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
   title: string;
   httpStatus: number | null;
   authStatus: SessionHealthStatus;
+}
+
+export interface OpenTabResult extends NavigateResult {
+  tabId: string;
+  active?: boolean;
+  activeTabId?: string;
 }
 
 export interface PopupTabSummary {
@@ -272,10 +323,99 @@ export interface DialogReceipt {
 }
 
 export interface ReadPageOptions {
+  tabId?: string;
   maxTextChars?: number;
   maxSnapshotChars?: number;
   includeSnapshot?: boolean;
   popupIndex?: number;
+  query?: string;
+  selector?: string;
+}
+
+export interface ReadPageQueryMatch {
+  ref?: string;
+  role: string;
+  name: string;
+  snippet: string;
+}
+
+export interface ActiveDialogSummary {
+  type: string;
+  message: string;
+}
+
+export interface InspectPageOptions {
+  tabId?: string;
+  popupIndex?: number;
+  includeConsole?: boolean;
+  includeNetwork?: boolean;
+  consoleLevels?: Array<"error" | "warning" | "info" | "log" | "debug">;
+  onlyFailedNetwork?: boolean;
+  limit?: number;
+  clear?: boolean;
+  /** Optional declarative element inspection target (CSS selector or `@e...` ref) — zero JS execution. */
+  selector?: string;
+  ref?: string;
+}
+
+export interface InspectElementSummary {
+  tag: string;
+  role: string;
+  accessibleName: string;
+  visible: boolean;
+  disabled: boolean;
+  checked?: boolean;
+  redactedValue?: boolean;
+  rect: { x: number; y: number; width: number; height: number } | null;
+  computedStyle: {
+    display: string;
+    visibility: string;
+    opacity: string;
+    color: string;
+    backgroundColor: string;
+    fontSize: string;
+    position: string;
+    zIndex: string;
+    overflow: string;
+    pointerEvents: string;
+  };
+  attributes: Record<string, string>;
+}
+
+export interface InspectConsoleEntry {
+  level: "error" | "warning" | "info" | "log" | "debug";
+  text: string;
+  ts: string;
+  source?: string;
+}
+
+export interface InspectNetworkEntry {
+  method: string;
+  origin: string;
+  pathname: string;
+  status: number | null;
+  resourceType: string;
+  durationMs: number | null;
+  failed: boolean;
+  failureText?: string;
+  ts: string;
+}
+
+export interface InspectPageResult {
+  tabId?: string;
+  url: string;
+  origin: string;
+  consoleMessages: InspectConsoleEntry[];
+  networkRequests: InspectNetworkEntry[];
+  counts: {
+    consoleTotal: number;
+    consoleErrors: number;
+    consoleWarnings: number;
+    networkTotal: number;
+    networkFailed: number;
+  };
+  truncated: boolean;
+  element?: InspectElementSummary | null;
 }
 
 /** Fixed, advisory metadata; never carries raw DOM, credentials, or redirect details. */
@@ -290,14 +430,19 @@ export interface ActiveChallengeHint {
   id: string;
   kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
   status: "otp_required" | "push_approval_required" | "qr_required";
+  createdAt?: string;
 }
 
 export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
+  tabId?: string;
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
   humanActive?: boolean;
   humanIdleInMs?: number;
+  activeDialog?: ActiveDialogSummary | null;
+  recentConsoleErrors?: number;
+  queryMatches?: ReadPageQueryMatch[];
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
@@ -313,12 +458,18 @@ export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
 }
 
 export interface ScreenshotOptions {
+  tabId?: string;
   format?: "png" | "jpeg";
   quality?: number;
   maxBytes?: number;
+  popupIndex?: number;
+  fullPage?: boolean;
+  ref?: string;
+  selector?: string;
 }
 
 export interface ScreenshotResult {
+  tabId?: string;
   url: string;
   origin: string;
   mimeType: "image/png" | "image/jpeg";
@@ -336,6 +487,7 @@ export interface SessionStatusResult {
   activeOrigin: string | null;
   status: SessionHealthStatus;
   operatorMessage: string;
+  takeoverHandoffId?: string;
   challengeDetected?: boolean;
   humanActive?: boolean;
   humanIdleInMs?: number;
@@ -365,11 +517,30 @@ export interface UploadReceipt {
 }
 
 export interface InteractAction {
+  tabId?: string;
   destination?:string;
   destinationBinding?:string;
   async?: boolean;
   type: InteractActionType;
   selector: string;
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  toRef?: string;
+  toSelector?: string;
+  toText?: string;
+  text?: string;
+  textGone?: string;
+  url?: string;
+  timeMs?: number;
+  waitState?: "visible" | "hidden" | "attached" | "detached";
+  fields?: FormFieldInput[];
+  modifiers?: KeyModifier[];
+  promptText?: string;
+  expression?: string;
+  button?: "left" | "right" | "middle";
+  steps?: number;
   value?: string;
   key?: string;
   approvalId?: string;
@@ -384,9 +555,29 @@ export interface InteractAction {
   deltaY?: number;
   deltaX?: number;
   redact?: boolean;
+  /** Optional post-action settle delay in milliseconds (0..10000) before finishing or snapshotting. */
+  settleMs?: number;
+  /** When true on an executed action, attach a compact post-action `snapshot` to avoid a follow-up `read_page` call. */
+  returnSnapshot?: boolean;
+}
+
+export interface InteractSnapshotSummary {
+  url: string;
+  origin: string;
+  title: string;
+  authStatus: SessionHealthStatus;
+  classification?: ReadPageResult["classification"];
+  refs?: Array<{ ref: string; role: string; name: string }>;
+  text: string;
+  truncated: boolean;
+  activeDialog?: { type: string; message: string };
+  recentConsoleErrors?: number;
+  challengeDetected?: boolean;
+  untrustedContentNotice?: string;
 }
 
 export interface InteractResult {
+  tabId?: string;
   executed: boolean;
   status: "executed" | "approval_required" | "denied";
   approvalId?: string;
@@ -398,6 +589,9 @@ export interface InteractResult {
   origin: string;
   reasonCode: string;
   message: string;
+  filledFields?: number;
+  evaluateResult?: unknown;
+  evaluateTruncated?: boolean;
   downloadReceipt?: DownloadReceipt;
   downloadId?: string;
   dialogReceipt?: DialogReceipt;
@@ -409,6 +603,8 @@ export interface InteractResult {
     freedBytes: number;
   };
   openPopups?: PopupTabSummary[];
+  /** Compact post-action page snapshot when `returnSnapshot: true` was requested. */
+  snapshot?: InteractSnapshotSummary;
 }
 
 export interface ProfileVisibilitySummary {
@@ -483,6 +679,47 @@ export interface DetectedVaultSummary {
   setupHint?: string;
 }
 
+/** Non-secret payment method descriptor returned by `list_payment_methods`. Never carries PAN or CVV. */
+export interface PaymentMethodDescriptor {
+  handle: string;
+  provider: string;
+  label: string;
+  brand: string;
+  last4: string;
+  expMonth: string;
+  expYear: string;
+  cardholderName?: string;
+}
+
+/** Strictly non-secret local payment bridge readiness summary exposed on `/api/status`. */
+/** Strictly non-secret local vault readiness summary for cross-stack health sync (zero secrets/UUIDs). */
+export interface DetectedVaultHealthSummary {
+  id: string;
+  state: VaultHealthState;
+  configured: boolean;
+  mappedCount?: number;
+}
+
+/** Strictly non-secret local payment bridge readiness summary for cross-stack health sync (zero secrets/UUIDs). */
+export interface DetectedPaymentHealthSummary {
+  id: string;
+  state: VaultHealthState;
+  configured: boolean;
+  cardCount?: number;
+}
+
+export interface DetectedPaymentSummary {
+  id: string;
+  label: string;
+  installed: boolean;
+  state?: VaultHealthState;
+  configured?: boolean;
+  cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
+  custom?: boolean;
+  setupHint?: string;
+}
+
 export interface DaemonUpdateStatus {
   currentVersion: string;
   latestVersion: string | null;
@@ -513,10 +750,16 @@ export interface DaemonStatusResponse {
   localPaused?: boolean;
   remotePaused?: boolean;
   keepAwake?: boolean;
+  settings?: {
+    paused: boolean;
+    telemetryEnabled: boolean;
+    keepAwake: boolean;
+  };
   keepAwakeStatus?: KeepAwakeStatusSummary;
   cloudSync?: { syncGap: boolean; syncGapHint: string | null } | null;
   relay?: RelayStatusSummary;
   detectedVaults?: DetectedVaultSummary[];
+  detectedPayments?: DetectedPaymentSummary[];
   update?: DaemonUpdateStatus | null;
 }
 

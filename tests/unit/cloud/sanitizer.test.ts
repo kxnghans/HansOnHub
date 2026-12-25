@@ -89,8 +89,8 @@ describe("sanitizeControlPlaneSnapshot", () => {
     expect(clean.policies[0]?.origin).toBe("https://portal.example.com:8443");
     expect(clean.policies[0]?.expiresAt).toBe("2026-06-02T12:00:00.000Z");
     expect(clean.approvals[0]?.origin).toBe("https://portal.example.com");
-    expect(clean.approvals[0]?.actionType).toBe("click");
-    expect(clean.approvals[0]?.targetSummary).toBe(CLOUD_APPROVAL_ACTION_SUMMARIES.click);
+    expect(clean.approvals[0]?.actionType).toBe("submit");
+    expect(clean.approvals[0]?.targetSummary).toBe(CLOUD_APPROVAL_ACTION_SUMMARIES.submit);
     expect(clean.approvals[0]?.targetSummary.length).toBeLessThanOrEqual(
       CLOUD_TARGET_SUMMARY_MAX_CHARS
     );
@@ -380,5 +380,80 @@ describe("sanitizeControlPlaneSnapshot", () => {
     expect(serialized).not.toContain("deadbeef1234567890abcdef");
     expect(serialized).not.toContain("hsn_plaintext_bearer_must_not_leak");
     expect(serialized).not.toContain("hsn_secret_token_99887766");
+  });
+
+  test("preserves real CloudActionType values and sanitizes vault/payment health strictly", () => {
+    const clean = sanitizeControlPlaneSnapshot({
+      nodeId: "node-1",
+      nodeName: "Node 1",
+      platform: "darwin",
+      daemonVersion: "0.2.0",
+      approvals: [
+        {
+          id: "apr_upload",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "upload_file",
+          status: "pending",
+          expiresAt: "2026-12-30T00:00:00.000Z",
+        },
+        {
+          id: "apr_dl",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "capture_download",
+          status: "pending",
+          expiresAt: "2026-12-30T00:00:00.000Z",
+        },
+        {
+          id: "apr_legacy",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "unknown_legacy_action" as unknown as "click",
+          status: "pending",
+          expiresAt: "2026-12-30T00:00:00.000Z",
+        },
+      ],
+      detectedVaults: [
+        {
+          id: "bitwarden",
+          label: "Bitwarden",
+          installed: true,
+          state: "ready",
+          configured: true,
+          mappedCount: 4,
+          setupHint: "/Users/me/.secret/path",
+        } as unknown as { id: string; label: string; installed: boolean; state: "ready"; configured: boolean; mappedCount: number },
+      ],
+      detectedPayments: [
+        {
+          id: "bitwarden",
+          label: "Bitwarden Cards",
+          installed: true,
+          state: "ready",
+          configured: true,
+          cardCount: 2,
+          setupHint: "secret-uuid-1234",
+        } as unknown as { id: string; label: string; installed: boolean; state: "ready"; configured: boolean; cardCount: number },
+      ],
+    });
+
+    expect(clean.approvals.map((a) => a.actionType)).toEqual([
+      "upload_file",
+      "capture_download",
+      "click",
+    ]);
+    expect(clean.detectedVaults).toEqual([
+      { id: "bitwarden", state: "ready", configured: true, mappedCount: 4 },
+    ]);
+    expect(clean.detectedPayments).toEqual([
+      { id: "bitwarden", state: "ready", configured: true, cardCount: 2 },
+    ]);
+    const raw = JSON.stringify(clean);
+    expect(raw).not.toContain("/Users/me/.secret/path");
+    expect(raw).not.toContain("secret-uuid-1234");
   });
 });

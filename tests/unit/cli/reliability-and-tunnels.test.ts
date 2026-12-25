@@ -386,11 +386,12 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
       browser,
       enableRssWatchdog: true,
       rssWatchdogThresholdBytes: 1024 * 1024,
+      rssWatchdogMinIdleDurationMs: 0,
       rssWatchdogIntervalMs: 50,
       getRssBytes: () => 2 * 1024 * 1024,
       onRequestStop: async (opts) => {
         observedReasons.push(opts?.reason);
-        await daemon.stop({ stopBrowsers: opts?.stopBrowsers ?? false });
+        await daemon.stop({ stopBrowsers: opts?.stopBrowsers ?? false, reason: opts?.reason });
       },
     });
     await daemon.start();
@@ -422,6 +423,7 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
         daemonOptions: {
           enableRssWatchdog: true,
           rssWatchdogThresholdBytes: 1024 * 1024,
+          rssWatchdogMinIdleDurationMs: 0,
           rssWatchdogIntervalMs: 50,
           getRssBytes: () => 2 * 1024 * 1024,
         },
@@ -446,6 +448,7 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
         daemonOptions: {
           enableRssWatchdog: true,
           rssWatchdogThresholdBytes: 1024 * 1024,
+          rssWatchdogMinIdleDurationMs: 0,
           rssWatchdogIntervalMs: 50,
           getRssBytes: () => 2 * 1024 * 1024,
         },

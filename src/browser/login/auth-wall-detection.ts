@@ -2,11 +2,15 @@ import jsQR from "jsqr";
 import type { Page } from "playwright-core";
 import type { AgentAuthBlockerPayload, QrChallengeMetadata } from "../../contracts";
 import {
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_USERNAME_INPUT_SELECTOR,
   GENERIC_2FA_TEXT_SOURCE,
   OTP_INPUT_SELECTOR,
   PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+  PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
+  PUSH_NUMBER_ELEMENT_SELECTOR,
   QR_CHALLENGE_SELECTOR,
   SPLIT_OTP_INPUT_SELECTOR,
   getTrustedAuthFrameRuleForChildOrigin,
@@ -101,6 +105,10 @@ export interface DetectedAuthWall {
   hasHeadlessRejection?: boolean;
   /** True when the settled URL/copy is still on a 2FA/verification challenge selector route (e.g. /account/challenge/challenge-selector). */
   hasChallengeRoute?: boolean;
+  /** True when the page is a 2FA method-selection menu ("Choose how you want to sign in") rather than an active push/OTP prompt. */
+  isChallengeSelectionPage?: boolean;
+  /** Redacted, enum-only auth rejection category detected on the wall (zero raw DOM text). */
+  authErrorCode?: "identity_verification_failed" | "invalid_credentials" | "rate_limited" | null;
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
@@ -192,6 +200,10 @@ async function detectAuthWallOnTarget(
       qrSel,
       pushSel,
       pushTextSource,
+      pushPathSource,
+      pushNumberSel,
+      userSel,
+      passSel,
     }: {
       origin: string;
       otpSel: string;
@@ -201,6 +213,10 @@ async function detectAuthWallOnTarget(
       qrSel: string;
       pushSel: string;
       pushTextSource: string;
+      pushPathSource: string;
+      pushNumberSel: string;
+      userSel: string;
+      passSel: string;
     }): DetectedAuthWall & {
       qrPixels?: { width: number; height: number; data: number[] } | null;
       bodyTextSample?: string;
@@ -226,12 +242,25 @@ async function detectAuthWallOnTarget(
 
       const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
       const cfChallengeText =
-        /\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human)\b/i.test(
+        /\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|(?:complete|pass|solve)\s+(?:the\s+)?(?:turnstile|captcha|human)\s+(?:verification|challenge))\b/i.test(
           bodyText,
         ) ||
         (/just a moment/i.test(document.title) &&
           /(?:__cf_chl_rt_tk=|\/cdn-cgi\/challenge-platform)/i.test(document.location.href));
       const hcaptchaText = /\babout hcaptcha\b/i.test(bodyText);
+
+      const isVisibleCaptchaWidget = (el: Element | null): boolean => {
+        if (!isVisible(el)) return false;
+        const rect = el.getBoundingClientRect();
+        if (el instanceof HTMLIFrameElement) {
+          // Ignore 0px / 1px invisible background recaptcha/turnstile telemetry iframes when a usable form exists;
+          // real visible challenge iframes (checkboxes, modals, interstitials) are always >= 24x24px.
+          return rect.width >= 24 && rect.height >= 24;
+        }
+        // Explicit visible CAPTCHA containers ([data-sitekey], #captchaimg, .cf-turnstile, .h-captcha, .g-recaptcha)
+        // count whenever rendered with non-zero dimensions.
+        return rect.width > 0 && rect.height > 0;
+      };
 
       const hasCaptcha =
         cfChallengeText ||
@@ -240,7 +269,7 @@ async function detectAuthWallOnTarget(
           document.querySelectorAll(
             'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha',
           ),
-        ).some(isVisible);
+        ).some(isVisibleCaptchaWidget);
 
       const hasPasskey = Array.from(
         document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
@@ -336,11 +365,17 @@ async function detectAuthWallOnTarget(
         }
       }
 
+      const isChallengeSelectionPage =
+        /\/challenge\/(?:selection|challenge-selector)\b/i.test(document.location.pathname) ||
+        /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
+          bodyText,
+        );
+
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
-        /\/challenge\/dp\b/i.test(document.location.pathname) ||
-        new RegExp(pushTextSource, "i").test(bodyText);
+        new RegExp(pushPathSource, "i").test(document.location.pathname) ||
+        (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(bodyText));
       let pushNumber: string | null = null;
       if (hasPush) {
         const attrNum =
@@ -348,7 +383,7 @@ async function detectAuthWallOnTarget(
         if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
           pushNumber = attrNum.trim();
         } else {
-          const sampEl = Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong")).find(
+          const sampEl = Array.from(document.querySelectorAll(pushNumberSel)).find(
             (el) => isVisible(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim()),
           );
           if (sampEl) {
@@ -373,15 +408,13 @@ async function detectAuthWallOnTarget(
           (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
         );
 
-      const hasUsername = Array.from(
-        document.querySelectorAll(
-          '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]',
-        ),
-      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+      const hasUsername = Array.from(document.querySelectorAll(userSel)).some(
+        (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
+      );
 
-      const hasPassword = Array.from(
-        document.querySelectorAll('#password_text_field,input[type="password"],input[autocomplete="current-password" i]'),
-      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+      const hasPassword = Array.from(document.querySelectorAll(passSel)).some(
+        (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
+      );
 
       const hasAccountChooser =
         /accountchooser/i.test(document.location.pathname) ||
@@ -391,15 +424,15 @@ async function detectAuthWallOnTarget(
       const seenSso = new Set<string>();
       for (const el of Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]'))) {
         if (!isVisible(el)) continue;
-        const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        const label = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
         if (
-          text.length > 0 &&
-          text.length <= 48 &&
-          /^(continue|sign in|log in)\s+with\s+(google|microsoft|github|apple|sso|okta|entra)/i.test(text) &&
-          !seenSso.has(text.toLowerCase())
+          label.length > 0 &&
+          label.length <= 48 &&
+          /^(continue|sign in|log in)\s+with\s+(google|microsoft|github|apple|sso|okta|entra)/i.test(label) &&
+          !seenSso.has(label.toLowerCase())
         ) {
-          seenSso.add(text.toLowerCase());
-          ssoOptions.push(text);
+          seenSso.add(label.toLowerCase());
+          ssoOptions.push(label);
           if (ssoOptions.length >= 6) break;
         }
       }
@@ -416,10 +449,31 @@ async function detectAuthWallOnTarget(
         return /^(next|continue|sign in|log in|verify|submit)$/i.test(text);
       });
 
+      const hasIdentityVerificationFailure =
+        /\b(?:failed to verify your identity|unable to verify your identity|cannot sign in at this time)\b/i.test(
+          bodyText,
+        );
+      const hasInvalidCredentialsError =
+        /\b(?:incorrect (?:email|username|password)|invalid (?:email|username|password|credentials)|wrong password|email or password is incorrect|your apple id or password was incorrect)\b/i.test(
+          bodyText,
+        );
+      const hasRateLimitError =
+        /\b(?:too many (?:attempts|requests|tries)|temporarily locked|try again later|rate limit)\b/i.test(
+          bodyText,
+        );
+      const authErrorCode: DetectedAuthWall["authErrorCode"] = hasRateLimitError
+        ? "rate_limited"
+        : hasIdentityVerificationFailure
+          ? "identity_verification_failed"
+          : hasInvalidCredentialsError
+            ? "invalid_credentials"
+            : null;
+
       const hasHeadlessRejection =
         /\/signin\/rejected\b/i.test(document.location.pathname) ||
         /this browser or app may not be secure/i.test(bodyText) ||
-        /your browser does not support the security verification/i.test(bodyText);
+        /your browser does not support the security verification/i.test(bodyText) ||
+        hasIdentityVerificationFailure;
 
       const hasChallengeRoute =
         /\/(?:account\/)?challenge(?:\/|$)|\/(?:mfa|2fa)(?:\/|$)/i.test(document.location.pathname) ||
@@ -427,7 +481,9 @@ async function detectAuthWallOnTarget(
           bodyText,
         );
 
-      const isOtpWall = (hasOtp && !hasPassword) || (!hasPassword && !hasUsername && hasTwoFactorText);
+      const isOtpWall =
+        (hasOtp && !hasPassword) ||
+        (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText);
 
       const isExplicitQrChallenge = Boolean(
         qrEl &&
@@ -477,6 +533,8 @@ async function detectAuthWallOnTarget(
         availableAuthOptions,
         hasHeadlessRejection,
         hasChallengeRoute,
+        isChallengeSelectionPage,
+        authErrorCode,
       };
     },
     {
@@ -488,6 +546,10 @@ async function detectAuthWallOnTarget(
       qrSel: QR_CHALLENGE_SELECTOR,
       pushSel: PUSH_CHALLENGE_SELECTOR,
       pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+      pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
+      pushNumberSel: PUSH_NUMBER_ELEMENT_SELECTOR,
+      userSel: AUTH_USERNAME_INPUT_SELECTOR,
+      passSel: AUTH_PASSWORD_INPUT_SELECTOR,
     },
   );
 
@@ -596,6 +658,8 @@ async function detectAuthWallOnTarget(
     availableAuthOptions: raw.availableAuthOptions,
     hasHeadlessRejection: raw.hasHeadlessRejection,
     hasChallengeRoute: raw.hasChallengeRoute,
+    isChallengeSelectionPage: raw.isChallengeSelectionPage,
+    authErrorCode: raw.authErrorCode ?? null,
   };
 }
 
@@ -607,10 +671,38 @@ async function detectAuthWallOnTarget(
 export async function detectAuthWallHeuristics(
   page: Page,
   expectedOrigin: string,
+  options?: { requiredChildOrigin?: string },
 ): Promise<DetectedAuthWall> {
   const top = await detectAuthWallOnTarget(page, expectedOrigin);
+  if (!top.originMatches) return top;
+  if (options?.requiredChildOrigin) {
+    const authFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin, options.requiredChildOrigin);
+    if (!authFrame) {
+      return {
+        originMatches: true,
+        blocker: null,
+        qrRawPayload: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+      };
+    }
+    const frameWall = await detectAuthWallOnTarget(authFrame.frame, authFrame.origin).catch(() => null);
+    if (!frameWall || !frameWall.originMatches) {
+      return {
+        originMatches: true,
+        blocker: null,
+        qrRawPayload: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+      };
+    }
+    return frameWall;
+  }
   if (
-    !top.originMatches ||
     top.blocker ||
     top.hasUsername ||
     top.hasPassword ||

@@ -12,11 +12,6 @@
   font-size: 13px;
 }
 
-.node-section-divider {
-  height: 1px;
-  background: var(--line);
-}
-
 .disclosure-title-inline,
 .disclosure-summary > .disclosure-title-inline {
   display: inline-flex;

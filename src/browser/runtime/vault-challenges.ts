@@ -8,7 +8,12 @@ import {
 } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
 import {
+  computeBindingFingerprint,
+  executeBlindPaymentFill,
   listResolvedVaultBindings,
+  readBitwardenCardForApprovedFill,
+  readOnePasswordCardForApprovedFill,
+  resolvePaymentMethodByHandle,
   resolveVaultBindingByHandleAsync,
 } from "../credential-provider";
 import {
@@ -19,7 +24,8 @@ import {
   type SignInCircuitBreaker,
 } from "../local-login";
 import type { SessionKeepAlive } from "../session-keepalive";
-import type { OwnedClientTab } from "../tab-manager";
+import type { ClientTabManager, OwnedClientTab } from "../tab-manager";
+import { resolveExactOriginPage, selectOwnedTabForOrigin } from "./vault-sign-in";
 import { allowedVaultPluginScope, listVaultPluginBindings } from "../vault-plugin-proposals";
 
 export interface RuntimeVaultChallengesHost {
@@ -31,12 +37,15 @@ export interface RuntimeVaultChallengesHost {
   challengeE2ee: ChallengeE2eeBox;
   challengeE2eePublicJwk: JsonWebKey | null;
   keepAlive: SessionKeepAlive;
+  tabs?: ClientTabManager;
   buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
-  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
-  requireExistingClientTab(clientId: string, profileId: string): Promise<OwnedClientTab>;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean; tabId?: string }): Promise<T>;
+  requireExistingClientTab(clientId: string, profileId: string, tabId?: string): Promise<OwnedClientTab>;
   resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null;
+  resolveBoundChallengeTabAndPage?(clientId: string, profileId: string, pageId?: string): { tab: OwnedClientTab; page: Page } | null;
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
+  onPendingRequestCreated?(): void;
 }
 
 export async function runtimeInsertVaultSecret(
@@ -46,13 +55,28 @@ export async function runtimeInsertVaultSecret(
     profileId: string,
     originInput: string,
     secretHandle: string,
-    options?: { challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; ref?: string; selector?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const origin = parseCanonicalOrigin(originInput);
+    const explicitTabId = options?.tabId?.trim() || undefined;
+    const explicitRef = options?.ref?.trim() || undefined;
+    const explicitSelector = options?.selector?.trim() || undefined;
     const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
     return host.enqueueClientOp(safeId, clientId, async () => {
+      const requireTargetTab = async (): Promise<OwnedClientTab> => {
+        if (explicitTabId) {
+          return host.requireExistingClientTab(clientId, safeId, explicitTabId);
+        }
+        if (host.tabs) {
+          const matched = selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
+          if (matched) {
+            return host.requireExistingClientTab(clientId, safeId, matched.tabId);
+          }
+        }
+        return host.requireExistingClientTab(clientId, safeId);
+      };
       const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
       if (!navDecision.allowed) {
         return {
@@ -138,6 +162,7 @@ export async function runtimeInsertVaultSecret(
               allSecrets.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
             ),
           });
+          host.onPendingRequestCreated?.();
           return {
             status: "secret_selection_required",
             challenge_id: selectChallenge.challengeId,
@@ -158,19 +183,33 @@ export async function runtimeInsertVaultSecret(
         };
       }
 
-      // Unbound flat vault-folder keys ALWAYS require 1-tap operator destination confirmation, even under Allow.
+      // Hub Controls are authoritative: `ask` requires 1-tap Portal confirmation, `allow` executes
+      // directly while preserving exact HTTPS origin, same-origin form, and field-redaction guards.
       // Any supplied challenge_id is always validated and consumed once, even under Allow.
+      const customTargetKey = explicitRef
+        ? `ref:${explicitRef}`
+        : explicitSelector && explicitSelector !== binding.selector
+          ? `sel:${explicitSelector}`
+          : "";
+      const effectiveFingerprint = customTargetKey
+        ? computeBindingFingerprint([binding.fingerprint ?? "", customTargetKey])
+        : (binding.fingerprint ?? null);
+      const effectiveSecretLabel = customTargetKey
+        ? `${binding.descriptor.label} (targeted field)`
+        : binding.descriptor.label;
+
       let tab: OwnedClientTab | null = null;
       if (suppliedChallengeId) {
-        tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        tab = await requireTargetTab();
+        const suppliedTarget = resolveExactOriginPage(tab, origin);
+        await host.yieldForHumanActivity?.(tab, suppliedTarget);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
           origin,
           kind: "insert_secret",
           expectedHandle: binding.descriptor.account_handle,
-          expectedFingerprint: binding.fingerprint ?? null,
+          expectedFingerprint: effectiveFingerprint,
         });
         if (!consumed.ok) {
           return {
@@ -182,7 +221,7 @@ export async function runtimeInsertVaultSecret(
             takeover_url: takeoverUrl,
           };
         }
-      } else if (decision.mode === "ask" || binding.requiresConfirmation === true) {
+      } else if (decision.mode === "ask") {
         const consent = host.authChallenges.create({
           clientId,
           profileId: safeId,
@@ -190,15 +229,16 @@ export async function runtimeInsertVaultSecret(
           kind: "insert_secret",
           portalKind: "secret_insert",
           accountHandle: binding.descriptor.account_handle,
-          bindingFingerprint: binding.fingerprint ?? null,
-          secretLabel: binding.descriptor.label,
+          bindingFingerprint: effectiveFingerprint,
+          secretLabel: effectiveSecretLabel,
           vaultName: binding.descriptor.vault,
         });
+        host.onPendingRequestCreated?.();
         return {
           status: "consent_required",
           challenge_id: consent.challengeId,
           origin,
-          summary: `User approval required before inserting "${binding.descriptor.label}" on ${origin}.`,
+          summary: `User approval required before inserting "${effectiveSecretLabel}" on ${origin}.`,
           next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
           takeover_url: takeoverUrl,
           accounts: [binding.descriptor],
@@ -206,21 +246,284 @@ export async function runtimeInsertVaultSecret(
       }
 
       if (!tab) {
-        tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        tab = await requireTargetTab();
+        const target = resolveExactOriginPage(tab, origin);
+        await host.yieldForHumanActivity?.(tab, target);
       }
       const activeTab = tab;
+      const targetPage = resolveExactOriginPage(activeTab, origin);
       const runInsert = () =>
         executeHeuristicInsertSecret({
-          page: activeTab.page,
+          page: targetPage,
           binding,
           expectedOrigin: origin,
           takeoverUrl,
+          ...(explicitRef ? { ref: explicitRef } : {}),
+          ...(explicitSelector ? { selector: explicitSelector } : {}),
           ...(isPlugin ? { authorize: () => resolvePlugin()?.fingerprint === binding.fingerprint } : {}),
         });
-      return activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert();
-    });
+      const result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert());
+      return { ...result, tabId: activeTab.tabId };
+    }, { tabId: explicitTabId });
   }
+
+export async function runtimeFillPaymentMethod(
+  host: RuntimeVaultChallengesHost,
+  clientId: string,
+  profileId: string,
+  originInput: string,
+  paymentHandle: string,
+  options?: {
+    tabId?: string;
+    challengeId?: string;
+    amountHint?: string;
+    merchantHint?: string;
+    dashboardBaseUrl?: string;
+  },
+): Promise<{
+  status: "payment_filled" | "consent_required" | "handoff_required" | "vault_locked" | "blocked";
+  challenge_id: string | null;
+  origin: string;
+  summary: string;
+  next_action: string;
+  takeover_url: string;
+  tabId?: string;
+  filled_fields?: string[];
+}> {
+  const safeId = assertSafeProfileId(profileId);
+  const origin = parseCanonicalOrigin(originInput);
+  const explicitTabId = options?.tabId?.trim() || undefined;
+  const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
+
+  return host.enqueueClientOp(safeId, clientId, async () => {
+    const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
+    if (!navDecision.allowed) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: `Destination origin is not authorized for payment fill (${navDecision.reasonCode}).`,
+        next_action: "Grant access to this origin first or complete checkout via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const paymentDecision = host.policy.evaluateAgentPayments
+      ? host.policy.evaluateAgentPayments(clientId, safeId, origin)
+      : {
+          mode: "ask" as const,
+          allowed: false,
+          requiresApproval: true,
+          reasonCode: "PAYMENT_APPROVAL_REQUIRED",
+          origin,
+        };
+
+    if (paymentDecision.mode === "block") {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: `Agent payment fill is blocked by policy (${paymentDecision.reasonCode}).`,
+        next_action: "Complete payment manually via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const paymentControls = host.store?.controls?.read().controls.payments;
+    const suppliedChallengeId = options?.challengeId?.trim();
+    const challengeRecord = suppliedChallengeId ? host.authChallenges.get(suppliedChallengeId) : null;
+    if (suppliedChallengeId && !challengeRecord) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: "Payment fill challenge could not be used (CHALLENGE_NOT_FOUND).",
+        next_action: "Request a fresh payment approval or complete checkout via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const approvedHandle =
+      challengeRecord?.selectedHandle?.trim() || challengeRecord?.accountHandle?.trim() || undefined;
+    const requestedHandle = paymentHandle.trim();
+    if (suppliedChallengeId && approvedHandle && requestedHandle && requestedHandle !== approvedHandle) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: "Requested payment_handle does not match the operator-approved payment method.",
+        next_action: "Retry with the approved handle or request fresh approval.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const effectiveHandle = approvedHandle ?? requestedHandle;
+    const method = await resolvePaymentMethodByHandle(host.homeDir, effectiveHandle, paymentControls);
+    if (!method) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: "Selected payment method is not available or disabled on this device.",
+        next_action: "Call list_payment_methods to inspect enabled local payment bridges.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const cleanAmountHint = options?.amountHint?.trim().slice(0, 40) || undefined;
+    const cleanMerchantHint = options?.merchantHint?.trim().slice(0, 80) || undefined;
+
+    // Hub Controls are authoritative: `ask` (default) requires 1-tap Portal approval; `allow` fills
+    // checkout fields blindly without prompting (still never exposing PAN/CVV and never clicking Pay).
+    if (!suppliedChallengeId && paymentDecision.mode !== "allow") {
+      const challenge = host.authChallenges.create({
+        clientId,
+        profileId: safeId,
+        origin,
+        kind: "payment_fill",
+        portalKind: "payment_fill",
+        accountHandle: method.descriptor.handle,
+        bindingFingerprint: method.fingerprint,
+        secretLabel: method.descriptor.label,
+        vaultName: method.descriptor.provider,
+        paymentProvider: method.descriptor.provider,
+        paymentBrand: method.descriptor.brand,
+        paymentLast4: method.descriptor.last4,
+        paymentExpMonth: method.descriptor.expMonth,
+        paymentExpYear: method.descriptor.expYear,
+        ...(cleanAmountHint ? { amountHint: cleanAmountHint } : {}),
+        ...(cleanMerchantHint ? { merchantHint: cleanMerchantHint } : {}),
+      });
+      host.onPendingRequestCreated?.();
+      const cardDisplay = method.descriptor.last4
+        ? `${method.descriptor.brand} •••• ${method.descriptor.last4}`
+        : method.descriptor.label;
+      return {
+        status: "consent_required",
+        challenge_id: challenge.challengeId,
+        origin,
+        summary: `Operator approval required before filling ${cardDisplay} on ${origin}.`,
+        next_action:
+          "Wait for explicit operator approval on this challenge_id in the Control Portal, then retry fill_payment_method once with challenge_id. Never ask for card numbers in chat.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const tab = explicitTabId
+      ? await host.requireExistingClientTab(clientId, safeId, explicitTabId)
+      : await (async () => {
+          if (host.tabs) {
+            const matched = selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
+            if (matched) return host.requireExistingClientTab(clientId, safeId, matched.tabId);
+          }
+          return host.requireExistingClientTab(clientId, safeId);
+        })();
+    const targetPage = resolveExactOriginPage(tab, origin);
+    await host.yieldForHumanActivity?.(tab, targetPage);
+
+    if (suppliedChallengeId) {
+      const consumed = host.authChallenges.consume(suppliedChallengeId, {
+        clientId,
+        profileId: safeId,
+        origin,
+        kind: "payment_fill",
+        expectedHandle: method.descriptor.handle,
+        expectedFingerprint: method.fingerprint,
+      });
+      if (!consumed.ok) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Payment fill challenge could not be used (${consumed.reason}).`,
+          next_action: "Request a fresh payment approval or complete checkout via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+    }
+
+    if (method.provider === "stripe_link") {
+      return {
+        status: "handoff_required",
+        challenge_id: null,
+        origin,
+        summary: "Stripe Link uses your browser wallet directly — no card number is read or filled.",
+        next_action: "Ask the operator to confirm the Stripe Link checkout step in Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    if ((method.provider !== "bitwarden" && method.provider !== "1password") || !method.itemId) {
+      return {
+        status: "handoff_required",
+        challenge_id: null,
+        origin,
+        summary: `Direct blind fill for provider "${method.provider}" is not yet configured on this device.`,
+        next_action: "Complete card entry directly inside Remote Takeover.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const providerLabel = method.provider === "1password" ? "1Password" : "Bitwarden";
+    const cardRead =
+      method.provider === "1password"
+        ? await readOnePasswordCardForApprovedFill(host.homeDir, method.itemId, paymentControls)
+        : await readBitwardenCardForApprovedFill(host.homeDir, method.itemId, paymentControls);
+    if (cardRead.locked) {
+      return {
+        status: "vault_locked",
+        challenge_id: null,
+        origin,
+        summary: `${providerLabel} is locked on the host device.`,
+        next_action: `Ask the operator to unlock ${providerLabel} locally or complete checkout in Take Over.`,
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (!cardRead.card) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: `Could not read approved card from local ${providerLabel} (${cardRead.errorCode ?? "UNAVAILABLE"}).`,
+        next_action: "Complete checkout manually in Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const cardPayload = cardRead.card;
+    const runFill = () =>
+      executeBlindPaymentFill({
+        page: targetPage,
+        expectedOrigin: origin,
+        card: cardPayload,
+      });
+    const outcome = await (tab.humanActivity ? tab.humanActivity.runAsAgent(runFill) : runFill());
+    if (!outcome.ok) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin,
+        summary: `No matching payment fields could be filled (${outcome.reason ?? "UNMATCHED_FIELDS"}).`,
+        next_action: "Confirm the checkout card form is visible or complete entry via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const cardDisplay = method.descriptor.last4
+      ? `${method.descriptor.brand} •••• ${method.descriptor.last4}`
+      : method.descriptor.label;
+    return {
+      status: "payment_filled",
+      challenge_id: null,
+      origin,
+      summary: `Filled ${cardDisplay} into checkout fields on ${origin}. Payment was NOT submitted.`,
+      next_action: "Ask the operator to review and click Pay / Place order, or follow Submit & delete policy.",
+      takeover_url: takeoverUrl,
+      tabId: tab.tabId,
+      filled_fields: outcome.filledFields,
+    };
+  }, { tabId: explicitTabId });
+}
 
 export async function runtimeSubmitAuthOtp(
   host: RuntimeVaultChallengesHost,
@@ -292,8 +595,13 @@ export async function runtimeSubmitAuthOtp(
         };
       }
 
-      const tab = await host.requireExistingClientTab(clientId, profileId);
-      const boundPage = host.resolveBoundChallengePage(tab, pending.pageId);
+      const resolvedBound = host.resolveBoundChallengeTabAndPage
+        ? host.resolveBoundChallengeTabAndPage(clientId, profileId, pending.pageId)
+        : null;
+      const tab = resolvedBound
+        ? await host.requireExistingClientTab(clientId, profileId, resolvedBound.tab.tabId)
+        : await host.requireExistingClientTab(clientId, profileId);
+      const boundPage = resolvedBound?.page ?? host.resolveBoundChallengePage(tab, pending.pageId);
       const boundOrigin = boundPage ? host.policy.normalizeOrigin(boundPage.url()) : null;
       if (!boundPage || !boundOrigin || !boundOrigin.startsWith("https://") || boundOrigin !== origin) {
         host.authChallenges.cancel(challengeId);
@@ -388,6 +696,7 @@ export function runtimeListAuthChallenges(
         origin: rec.origin,
         domain,
         status: "pending" as const,
+        createdAt: new Date(rec.createdAt).toISOString(),
         expiresAt: new Date(rec.expiresAt).toISOString(),
       };
       const mappedChoices = (rec.accounts ?? []).map((acct) => ({
@@ -408,14 +717,18 @@ export function runtimeListAuthChallenges(
             digits: 6,
             ...(host.challengeE2eePublicJwk ? { e2eePublicKey: host.challengeE2eePublicJwk } : {}),
           };
-        case "account_select":
+        case "account_select": {
+          const allowRemember = Boolean(
+            rec.accounts?.some((a) => a.scope !== "vault_folder" && a.requires_confirmation !== true),
+          );
           return {
             ...base,
             kind: "account_select",
             accounts: mappedChoices,
             multiSelect: mappedChoices.length >= 2,
-            rememberOrigin: rec.requestedOrigin ?? rec.origin,
+            ...(allowRemember ? { rememberOrigin: rec.requestedOrigin ?? rec.origin } : {}),
           };
+        }
         case "secret_select":
           return { ...base, kind: "secret_select", secrets: mappedChoices };
         case "secret_insert":
@@ -458,6 +771,20 @@ export function runtimeListAuthChallenges(
             profileName,
             ...(rec.promptText ? { promptText: rec.promptText } : {}),
             ...(rec.accountHandle ? { operation: rec.accountHandle } : {}),
+          };
+        case "payment_fill":
+          return {
+            ...base,
+            kind: "payment_fill",
+            paymentHandle: rec.accountHandle ?? rec.challengeId,
+            provider: rec.paymentProvider ?? rec.vaultName ?? "bitwarden",
+            brand: rec.paymentBrand ?? "Card",
+            last4: rec.paymentLast4 ?? "",
+            expMonth: rec.paymentExpMonth ?? "",
+            expYear: rec.paymentExpYear ?? "",
+            label: rec.secretLabel ?? "Payment card",
+            ...(rec.amountHint ? { amountHint: rec.amountHint } : {}),
+            ...(rec.merchantHint ? { merchantHint: rec.merchantHint } : {}),
           };
       }
     });

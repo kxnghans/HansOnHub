@@ -1,4 +1,4 @@
-import { relayCompletion } from "../core/recovery";
+import { mcpRequestSignal, relayCompletion } from "../core/recovery";
 import {
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_MAX_BASE64_CHARS,
@@ -23,9 +23,66 @@ const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 4;
+const DEFAULT_MAX_IN_FLIGHT_CONTROL_REQUESTS = 4;
+const DEFAULT_MCP_DISPATCH_TIMEOUT_MS = 30_000;
 const LOCAL_LOOPBACK_MCP_URL = "http://127.0.0.1/mcp";
 const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+const CONTROL_PLANE_RPC_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "ping",
+  "tools/list",
+]);
+
+const CONTROL_PLANE_TOOL_NAMES = new Set([
+  "list_profiles",
+  "session_status",
+  "read_daemon_logs",
+  "manage_tabs",
+  "restart_profile",
+  "list_vault_accounts",
+  "list_payment_methods",
+]);
+
+const MUTATING_MCP_TOOL_NAMES = new Set([
+  "interact",
+  "navigate",
+  "sign_in",
+  "submit_otp",
+  "insert_secret",
+  "fill_payment_method",
+]);
+
+function classifyMcpRequestBody(decodedBody?: Uint8Array): {
+  lane: "control" | "browser";
+  isMutatingWrite: boolean;
+} {
+  if (!decodedBody || decodedBody.byteLength === 0) {
+    return { lane: "browser", isMutatingWrite: false };
+  }
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(decodedBody)) as {
+      method?: unknown;
+      params?: { name?: unknown };
+    };
+    const method = typeof parsed?.method === "string" ? parsed.method : "";
+    if (CONTROL_PLANE_RPC_METHODS.has(method)) {
+      return { lane: "control", isMutatingWrite: false };
+    }
+    if (method === "tools/call") {
+      const toolName = typeof parsed?.params?.name === "string" ? parsed.params.name : "";
+      if (CONTROL_PLANE_TOOL_NAMES.has(toolName)) {
+        return { lane: "control", isMutatingWrite: false };
+      }
+      return { lane: "browser", isMutatingWrite: MUTATING_MCP_TOOL_NAMES.has(toolName) };
+    }
+  } catch {
+    // Malformed JSON routes to ordinary browser lane so MCP handler returns standard JSON-RPC parse error.
+  }
+  return { lane: "browser", isMutatingWrite: false };
+}
 
 const REQUEST_HEADER_ALLOWLIST = new Set<string>(RELAY_REQUEST_HEADER_ALLOWLIST);
 const RESPONSE_HEADER_ALLOWLIST = new Set<string>(RELAY_RESPONSE_HEADER_ALLOWLIST);
@@ -55,6 +112,15 @@ export interface NodeRelayClientOptions {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   maxInFlightRequests?: number;
+  maxInFlightControlRequests?: number;
+  mcpDispatchTimeoutMs?: number;
+}
+
+class RelayDispatchTimeoutError extends Error {
+  constructor(message = "Local MCP dispatch timed out") {
+    super(message);
+    this.name = "RelayDispatchTimeoutError";
+  }
 }
 
 class RelayBodyLimitError extends Error {
@@ -96,9 +162,11 @@ function filterAllowedHeaders(
   return result;
 }
 
+const RELAY_BODY_LIMIT_MIB = Math.max(1, Math.round(RELAY_MAX_BODY_BYTES / (1024 * 1024)));
+
 function decodeBase64Payload(base64: string): Uint8Array<ArrayBuffer> {
   if (base64.length > RELAY_MAX_BASE64_CHARS) {
-    throw new RelayBodyLimitError("MCP request body exceeds 8 MiB relay limit");
+    throw new RelayBodyLimitError(`MCP request body exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
   }
   if (base64.length === 0) {
     return new Uint8Array(new ArrayBuffer(0));
@@ -109,7 +177,7 @@ function decodeBase64Payload(base64: string): Uint8Array<ArrayBuffer> {
 
   const decoded = Buffer.from(base64, "base64");
   if (decoded.byteLength > RELAY_MAX_BODY_BYTES) {
-    throw new RelayBodyLimitError("MCP request body exceeds 8 MiB relay limit");
+    throw new RelayBodyLimitError(`MCP request body exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
   }
 
   const buffer = new ArrayBuffer(decoded.byteLength);
@@ -123,7 +191,7 @@ async function readBoundedResponseBytes(response: Response): Promise<Uint8Array<
   if (rawLength !== null) {
     const parsedLength = Number(rawLength);
     if (Number.isFinite(parsedLength) && parsedLength > RELAY_MAX_BODY_BYTES) {
-      throw new RelayBodyLimitError("Local MCP response exceeds 8 MiB relay limit");
+      throw new RelayBodyLimitError(`Local MCP response exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
     }
   }
 
@@ -147,7 +215,7 @@ async function readBoundedResponseBytes(response: Response): Promise<Uint8Array<
       totalBytes += value.byteLength;
       if (totalBytes > RELAY_MAX_BODY_BYTES) {
         await reader.cancel().catch(() => undefined);
-        throw new RelayBodyLimitError("Local MCP response exceeds 8 MiB relay limit");
+        throw new RelayBodyLimitError(`Local MCP response exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
       }
       chunks.push(value);
     }
@@ -213,6 +281,8 @@ export class NodeRelayClient {
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly maxInFlightRequests: number;
+  private readonly maxInFlightControlRequests: number;
+  private readonly mcpDispatchTimeoutMs: number;
   private readonly wsUrl: string;
   private readonly remoteMcpUrl: string;
   private readonly redactedSecrets: Set<string>;
@@ -230,11 +300,18 @@ export class NodeRelayClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private inFlightMcpRequests = 0;
+  private inFlightControlRequests = 0;
   private readonly waiting: Array<{
     ws: WebSocket;
     frame: RelayMcpRequestFrame;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
+  private readonly waitingControl: Array<{
+    ws: WebSocket;
+    frame: RelayMcpRequestFrame;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private readonly activeDispatches = new Set<AbortController>();
   private stopped = true;
 
   constructor(options: NodeRelayClientOptions) {
@@ -251,6 +328,14 @@ export class NodeRelayClient {
     this.maxInFlightRequests = Math.max(
       1,
       Math.floor(options.maxInFlightRequests ?? DEFAULT_MAX_IN_FLIGHT_REQUESTS)
+    );
+    this.maxInFlightControlRequests = Math.max(
+      1,
+      Math.floor(options.maxInFlightControlRequests ?? DEFAULT_MAX_IN_FLIGHT_CONTROL_REQUESTS)
+    );
+    this.mcpDispatchTimeoutMs = Math.max(
+      50,
+      Math.floor(options.mcpDispatchTimeoutMs ?? DEFAULT_MCP_DISPATCH_TIMEOUT_MS)
     );
     this.wsUrl = buildRelayWebSocketUrl(this.config.relayUrl, this.config.nodeId);
     this.remoteMcpUrl = buildRemoteMcpUrl(this.config.relayUrl, this.config.nodeId);
@@ -364,6 +449,9 @@ export class NodeRelayClient {
     this.catalogWaiters.clear();
     // Queued calls belong to this socket only. Never replay them after a reconnect.
     for (const item of this.waiting.splice(0)) clearTimeout(item.timer);
+    for (const item of this.waitingControl.splice(0)) clearTimeout(item.timer);
+    for (const controller of this.activeDispatches) controller.abort();
+    this.activeDispatches.clear();
     this.pendingPingTs = null;
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
@@ -650,71 +738,139 @@ export class NodeRelayClient {
 
   private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
     if (frame.method === "GET") return this.handleCatalogListen(ws, frame);
-    if (this.inFlightMcpRequests >= this.maxInFlightRequests) {
+
+    let decodedBody: Uint8Array<ArrayBuffer> | undefined;
+    if (frame.method === "POST" && frame.bodyBase64 !== null) {
+      try {
+        decodedBody = decodeBase64Payload(frame.bodyBase64);
+      } catch (err) {
+        if (err instanceof RelayBodyLimitError) {
+          this.safeSend(ws, buildJsonErrorFrame(frame.id, 413, "PAYLOAD_TOO_LARGE", err.message));
+          return;
+        }
+        this.safeSend(
+          ws,
+          buildJsonErrorFrame(frame.id, 400, "BAD_REQUEST", "Invalid relay request body encoding")
+        );
+        return;
+      }
+    }
+
+    const { lane, isMutatingWrite } = classifyMcpRequestBody(decodedBody);
+    const isControlLane = lane === "control";
+    const inFlight = isControlLane ? this.inFlightControlRequests : this.inFlightMcpRequests;
+    const limit = isControlLane ? this.maxInFlightControlRequests : this.maxInFlightRequests;
+    const queue = isControlLane ? this.waitingControl : this.waiting;
+
+    if (inFlight >= limit) {
       const busy = () => this.safeSend(ws, buildJsonErrorFrame(
         frame.id, 429, "RELAY_BUSY", "Local request queue full or timed out", { "retry-after": "1" }
       ));
-      if (this.waiting.length >= 8) {
+      if (queue.length >= 8) {
         busy();
         return;
       }
       const timer = setTimeout(() => {
-        const index = this.waiting.findIndex((entry) => entry.timer === timer);
+        const index = queue.findIndex((entry) => entry.timer === timer);
         if (index < 0) return;
-        this.waiting.splice(index, 1);
+        queue.splice(index, 1);
         if (this.socket === ws) busy();
       }, 2500);
-      this.waiting.push({ ws, frame, timer });
+      queue.push({ ws, frame, timer });
       return;
     }
 
-    this.inFlightMcpRequests += 1;
+    if (isControlLane) this.inFlightControlRequests += 1;
+    else this.inFlightMcpRequests += 1;
+
+    const controller = new AbortController();
+    this.activeDispatches.add(controller);
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
     try {
       const filteredRequestHeaders = filterAllowedHeaders(frame.headers, REQUEST_HEADER_ALLOWLIST);
-
-      let decodedBody: Uint8Array<ArrayBuffer> | undefined;
-      if (frame.method === "POST" && frame.bodyBase64 !== null) {
-        try {
-          decodedBody = decodeBase64Payload(frame.bodyBase64);
-        } catch (err) {
-          if (err instanceof RelayBodyLimitError) {
-            this.safeSend(ws, buildJsonErrorFrame(frame.id, 413, "PAYLOAD_TOO_LARGE", err.message));
-            return;
-          }
-          this.safeSend(
-            ws,
-            buildJsonErrorFrame(frame.id, 400, "BAD_REQUEST", "Invalid relay request body encoding")
-          );
-          return;
-        }
-      }
-
       const requestInit: RequestInit = {
         method: frame.method,
         headers: filteredRequestHeaders,
+        signal: controller.signal,
       };
       if (decodedBody !== undefined && decodedBody.byteLength > 0) {
         requestInit.body = decodedBody;
       }
 
       const syntheticRequest = new Request(LOCAL_LOOPBACK_MCP_URL, requestInit);
+      const connGen = this.catalogGeneration.get(ws)!;
 
       try {
-        const delivered:Array<()=>void>=[];
-        const localResponse = await relayCompletion.run(delivered,()=>this.dispatchLocalMcp(syntheticRequest, this.catalogGeneration.get(ws)!));
-        const responseBytes = await readBoundedResponseBytes(localResponse);
-        const responseHeaders = filterAllowedHeaders(localResponse.headers, RESPONSE_HEADER_ALLOWLIST);
+        const delivered: Array<() => void> = [];
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutTimer = setTimeout(() => {
+            controller.abort();
+            reject(new RelayDispatchTimeoutError());
+          }, this.mcpDispatchTimeoutMs);
+          timeoutTimer.unref?.();
+        });
+        const responseData = await Promise.race([
+          mcpRequestSignal.run(controller.signal, () =>
+            relayCompletion.run(delivered, async () => {
+              const localResponse = await this.dispatchLocalMcp(syntheticRequest, connGen);
+              const responseBytes = await readBoundedResponseBytes(localResponse);
+              return { localResponse, responseBytes };
+            })
+          ),
+          timeoutPromise,
+        ]);
+        const responseHeaders = filterAllowedHeaders(
+          responseData.localResponse.headers,
+          RESPONSE_HEADER_ALLOWLIST
+        );
         const responseFrame: RelayMcpResponseFrame = {
           type: "mcp_response",
           id: frame.id,
-          status: localResponse.status,
+          status: responseData.localResponse.status,
           headers: responseHeaders,
-          bodyBase64: Buffer.from(responseBytes).toString("base64"),
+          bodyBase64: Buffer.from(responseData.responseBytes).toString("base64"),
         };
         if (this.safeSend(ws, responseFrame)) for (const finish of delivered) finish();
       } catch (err) {
         if (err instanceof RelayBodyLimitError) {
           this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
+          return;
+        }
+        if (err instanceof RelayDispatchTimeoutError) {
+          if (isMutatingWrite) {
+            this.safeSend(
+              ws,
+              buildJsonErrorFrame(
+                frame.id,
+                504,
+                "UNKNOWN_OUTCOME",
+                "Browser operation timed out waiting for the tab. Reconcile with read_page and read_daemon_logs before retrying."
+              )
+            );
+          } else {
+            this.safeSend(
+              ws,
+              buildJsonErrorFrame(frame.id, 504, "RELAY_DISPATCH_TIMEOUT", "Local MCP dispatch timed out")
+            );
+          }
+          return;
+        }
+        const socketDropped = this.socket !== ws || ws.readyState !== WebSocket.OPEN;
+        if (socketDropped || controller.signal.aborted) {
+          if (!socketDropped) {
+            this.safeSend(
+              ws,
+              buildJsonErrorFrame(
+                frame.id,
+                503,
+                isMutatingWrite ? "UNKNOWN_OUTCOME" : "RELAY_DISCONNECTED",
+                isMutatingWrite
+                  ? "Relay connection interrupted mid-write. Reconcile with read_page and read_daemon_logs before retrying."
+                  : "Relay connection interrupted during dispatch; safe to retry."
+              )
+            );
+          }
           return;
         }
         // Return a static error message so internal paths, tokens, or stack details never leak.
@@ -724,8 +880,11 @@ export class NodeRelayClient {
         );
       }
     } finally {
-      this.inFlightMcpRequests -= 1;
-      const next = this.waiting.shift();
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+      this.activeDispatches.delete(controller);
+      if (isControlLane) this.inFlightControlRequests -= 1;
+      else this.inFlightMcpRequests -= 1;
+      const next = queue.shift();
       if (next) {
         clearTimeout(next.timer);
         if (this.socket === next.ws && !this.stopped) void this.handleMcpRequest(next.ws, next.frame);

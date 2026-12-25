@@ -18,16 +18,22 @@ import {
 } from "../../contracts";
 import { classifyBrowserInternalPage, describeBrowserInternalPage } from "../internal-page-hints";
 import {
+  PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
+  PUSH_NUMBER_ELEMENT_SELECTOR,
   QR_CHALLENGE_SELECTOR,
 } from "../local-login";
+import { withOverlayHiddenForScreenshot } from "./agent-visual-overlay";
 import {
   DEFAULT_SCREENSHOT_MAX_BYTES,
+  INTERACT_TIMEOUT_MS,
   clampInt,
+  resolveTargetPage,
   safeCanonicalOrigin,
 } from "./common";
 import { observePageAuth } from "./auth-observation";
+import { resolveInteractionTarget } from "./interaction-helpers";
 import type { OwnedClientTab } from "../tab-manager";
 
 export async function takeScreenshot(params: {
@@ -36,7 +42,8 @@ export async function takeScreenshot(params: {
   options?: ScreenshotOptions;
 }): Promise<ScreenshotResult> {
   const { tab, policy, options } = params;
-  const { page, clientId, profileId } = tab;
+  const { clientId, profileId } = tab;
+  const page = resolveTargetPage(tab, options?.popupIndex);
 
   const currentUrl = page.url();
   const origin = safeCanonicalOrigin(currentUrl);
@@ -65,11 +72,37 @@ export async function takeScreenshot(params: {
     4 * 1024 * 1024,
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
+  const fullPage = options?.fullPage === true;
+  const elementTarget = options?.ref?.trim() || options?.selector?.trim() || undefined;
+  if (options?.ref?.trim() && options?.selector?.trim()) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      'Specify either "ref" or "selector" for element screenshots, not both',
+    );
+  }
+  if (elementTarget && fullPage) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      'Cannot combine "fullPage" with element-scoped "ref" or "selector"',
+    );
+  }
 
   // Tag any live QR or push-number challenge elements before capture; fail closed if scanning fails.
   try {
     await page.evaluate(
-      ({ qrSel, pushSel, pushTextSource }: { qrSel: string; pushSel: string; pushTextSource: string }) => {
+      ({
+        qrSel,
+        pushSel,
+        pushTextSource,
+        pushPathSource,
+        pushNumberSel,
+      }: {
+        qrSel: string;
+        pushSel: string;
+        pushTextSource: string;
+        pushPathSource: string;
+        pushNumberSel: string;
+      }) => {
         const isVisibleEl = (el: Element | null): el is HTMLElement => {
           if (!(el instanceof HTMLElement)) return false;
           if (!el.getClientRects().length) return false;
@@ -83,12 +116,12 @@ export async function takeScreenshot(params: {
         const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
         const hasPush =
           pushEls.length > 0 ||
-          /\/challenge\/dp\b/i.test(document.location.pathname) ||
+          new RegExp(pushPathSource, "i").test(document.location.pathname) ||
           new RegExp(pushTextSource, "i").test(bodyText);
         if (hasPush) {
           for (const el of pushEls) el.setAttribute("data-hansonhub-challenge-redact", "1");
           const pushPhraseRe = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?\d{1,3}\b/i;
-          for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong,b,p,div,span,h1,h2,h3,h4,li,td,label"))) {
+          for (const el of Array.from(document.querySelectorAll(`${pushNumberSel},b,p,div,span,h1,h2,h3,h4,li,td,label`))) {
             if (!isVisibleEl(el)) continue;
             const text = (el.textContent ?? "").trim();
             if (!text || text.length > 160) continue;
@@ -104,6 +137,8 @@ export async function takeScreenshot(params: {
         qrSel: QR_CHALLENGE_SELECTOR,
         pushSel: PUSH_CHALLENGE_SELECTOR,
         pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+        pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
+        pushNumberSel: PUSH_NUMBER_ELEMENT_SELECTOR,
       },
     );
   } catch {
@@ -113,37 +148,77 @@ export async function takeScreenshot(params: {
     );
   }
 
-  // Always pass Playwright's native locator masks unconditionally on every capture (no check-then-capture race).
+  let clipBox: { x: number; y: number; width: number; height: number } | undefined;
+  if (elementTarget) {
+    const resolved = await resolveInteractionTarget(page, elementTarget, "click", INTERACT_TIMEOUT_MS);
+    try {
+      const targetOrigin = safeCanonicalOrigin(resolved.targetUrl);
+      const targetDecision = policy.evaluateScreenshot
+        ? policy.evaluateScreenshot(clientId, profileId, resolved.targetUrl)
+        : policy.evaluateNavigation(clientId, profileId, resolved.targetUrl);
+      if (!targetOrigin || !targetDecision.allowed) {
+        throw new HansonError(
+          targetDecision.reasonCode === "SCREENSHOT_BLOCKED" ? "FORBIDDEN" : "ORIGIN_NOT_ALLOWED",
+          "Element frame is not allowed for screenshot capture",
+          { origin: targetDecision.origin ?? targetOrigin, reasonCode: targetDecision.reasonCode },
+        );
+      }
+      await resolved.handle.scrollIntoViewIfNeeded().catch(() => {});
+      const box = await resolved.handle.boundingBox().catch(() => null);
+      if (!box || box.width <= 0 || box.height <= 0) {
+        throw new HansonError(
+          "ELEMENT_NOT_INTERACTABLE",
+          "Target element has no visible bounding box for screenshot capture",
+          { origin, reasonCode: "ELEMENT_HIDDEN" },
+        );
+      }
+      clipBox = {
+        x: Math.max(0, Math.floor(box.x)),
+        y: Math.max(0, Math.floor(box.y)),
+        width: Math.max(1, Math.ceil(box.width)),
+        height: Math.max(1, Math.ceil(box.height)),
+      };
+    } finally {
+      if (!elementTarget.startsWith("@e")) {
+        await resolved.handle.dispose().catch(() => {});
+      }
+    }
+  }
+
+  // Always pass Playwright's native locator masks unconditionally on every capture (no check-then-capture race),
+  // and cleanly hide the live agent visual overlay so agent screenshots stay crystal-clear.
   const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
   const challengeMask = page.locator(
     `[data-hansonhub-challenge-redact="1"],${QR_CHALLENGE_SELECTOR},${PUSH_CHALLENGE_SELECTOR}`,
   );
   const maskOpt = { mask: [secretFieldMask, challengeMask], maskColor: "#111111" };
-  let buffer = await page.screenshot({
-    type: format,
-    quality: initialQuality,
-    fullPage: false,
-    ...maskOpt,
-  });
+  const captureAtQuality = (q?: number) =>
+    page.screenshot({
+      type: format,
+      quality: q,
+      fullPage: clipBox ? false : fullPage,
+      ...(clipBox ? { clip: clipBox } : {}),
+      ...maskOpt,
+    });
 
-  // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
-  if (buffer.byteLength > maxBytes && format === "jpeg") {
-    const retryQualities = [
-      Math.max(20, Math.floor((initialQuality ?? 75) * 0.5)),
-      15,
-    ];
-    for (const quality of retryQualities) {
-      if (buffer.byteLength <= maxBytes) {
-        break;
+  const buffer = await withOverlayHiddenForScreenshot(page, async () => {
+    let buf = await captureAtQuality(initialQuality);
+
+    // Step down JPEG quality if the initial capture exceeds the caller's byte budget.
+    if (buf.byteLength > maxBytes && format === "jpeg") {
+      const retryQualities = [
+        Math.max(20, Math.floor((initialQuality ?? 75) * 0.5)),
+        15,
+      ];
+      for (const quality of retryQualities) {
+        if (buf.byteLength <= maxBytes) {
+          break;
+        }
+        buf = await captureAtQuality(quality);
       }
-      buffer = await page.screenshot({
-        type: "jpeg",
-        quality,
-        fullPage: false,
-        ...maskOpt,
-      });
     }
-  }
+    return buf;
+  });
 
   if (buffer.byteLength > maxBytes) {
     throw new HansonError("VALIDATION_ERROR", "Screenshot exceeds maximum allowed byte size", {
@@ -152,11 +227,12 @@ export async function takeScreenshot(params: {
     });
   }
 
-  const viewport =
-    page.viewportSize() ??
-    (await page
-      .evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
-      .catch(() => ({ width: 0, height: 0 })));
+  const viewport = clipBox
+    ? { width: clipBox.width, height: clipBox.height }
+    : (page.viewportSize() ??
+      (await page
+        .evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+        .catch(() => ({ width: 0, height: 0 }))));
 
   return {
     url: currentUrl,
@@ -305,13 +381,24 @@ export async function checkSessionStatus(params: {
 /**
  * Supports presets (`mobile`, `tablet`, `desktop`, `reset`) and custom bounds (240..3840 x 240..2160).
  */
-export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewportSpec {
+export function resolveViewportSpec(
+  options: SetViewportOptions,
+  fallbackViewport?: { width: number; height: number } | null,
+): ResolvedViewportSpec {
   const preset = options.preset;
   if (preset && !(preset in VIEWPORT_PRESET_SPECS)) {
     throw new HansonError("VALIDATION_ERROR", `Unsupported viewport preset "${String(preset)}"`);
   }
 
   const base = preset ? VIEWPORT_PRESET_SPECS[preset] : null;
+  const extras = {
+    ...(options.popupIndex !== undefined ? { popupIndex: options.popupIndex } : {}),
+    ...(options.color_scheme !== undefined ? { color_scheme: options.color_scheme } : {}),
+    ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
+    ...(options.offline !== undefined ? { offline: options.offline } : {}),
+    ...(options.timezoneId !== undefined ? { timezoneId: options.timezoneId } : {}),
+    ...(options.locale !== undefined ? { locale: options.locale } : {}),
+  };
   if (preset === "reset") {
     return {
       width: base!.width,
@@ -320,15 +407,28 @@ export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewpo
       is_mobile: base!.isMobile,
       device_scale_factor: base!.deviceScaleFactor,
       reset: true,
+      ...extras,
     };
   }
 
-  const width = options.width ?? base?.width;
-  const height = options.height ?? base?.height;
+  const hasEmulationOnlyOption =
+    options.color_scheme !== undefined ||
+    options.reducedMotion !== undefined ||
+    options.offline !== undefined ||
+    options.timezoneId !== undefined ||
+    options.locale !== undefined;
+  const width =
+    options.width ??
+    base?.width ??
+    (hasEmulationOnlyOption ? (fallbackViewport?.width ?? VIEWPORT_PRESET_SPECS.desktop.width) : undefined);
+  const height =
+    options.height ??
+    base?.height ??
+    (hasEmulationOnlyOption ? (fallbackViewport?.height ?? VIEWPORT_PRESET_SPECS.desktop.height) : undefined);
   if (width === undefined || height === undefined) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "Specify a preset (mobile, tablet, desktop, reset) or both width and height"
+      "Specify a preset (mobile, tablet, desktop, reset), width and height, or an emulation option (color_scheme, reducedMotion, offline, timezoneId, locale)"
     );
   }
   if (!Number.isInteger(width) || width < VIEWPORT_MIN_WIDTH || width > VIEWPORT_MAX_WIDTH) {
@@ -357,42 +457,145 @@ export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewpo
     is_mobile: Boolean(isMobile),
     device_scale_factor: dpr,
     reset: false,
+    ...extras,
   };
 }
 
 /**
- * Resize the client's active tab viewport (built-in, always allowed, no permission toggle).
- * Applies Playwright viewport size plus best-effort CDP device metrics override for mobile/DPR/reset.
+ * Resize the client's active tab viewport and/or apply CDP emulation overrides (built-in, always allowed).
+ * Keeps a persistent per-tab CDP session (`tab.emulationCdp`) so `offline`, `timezoneId`, `locale`,
+ * and device metrics stay active until changed or reset, and detaches cleanly on `preset: "reset"` or tab close.
  */
 export async function setPageViewport(params: {
   tab: OwnedClientTab;
   options: SetViewportOptions;
 }): Promise<SetViewportResult> {
   const { tab, options } = params;
-  const spec = resolveViewportSpec(options);
-  const page = tab.page;
+  const page = resolveTargetPage(tab, options.popupIndex);
+  const currentViewport = typeof page.viewportSize === "function" ? page.viewportSize() : null;
+  const spec = resolveViewportSpec(options, currentViewport);
 
-  await page.setViewportSize({ width: spec.width, height: spec.height });
+  const wantsResize =
+    options.preset !== undefined ||
+    options.width !== undefined ||
+    options.height !== undefined;
+  if (wantsResize) {
+    await page.setViewportSize({ width: spec.width, height: spec.height });
+  }
 
+  if (typeof page.emulateMedia === "function") {
+    if (spec.reset) {
+      await page
+        .emulateMedia({
+          colorScheme: options.color_scheme ?? null,
+          reducedMotion: options.reducedMotion ?? null,
+        })
+        .catch(() => {});
+    } else if (options.color_scheme !== undefined || options.reducedMotion !== undefined) {
+      await page
+        .emulateMedia({
+          ...(options.color_scheme !== undefined ? { colorScheme: options.color_scheme } : {}),
+          ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
+        })
+        .catch(() => {});
+    }
+  }
+
+  const needsPersistentCdp =
+    spec.reset ||
+    spec.is_mobile ||
+    spec.device_scale_factor !== 1 ||
+    options.offline !== undefined ||
+    options.timezoneId !== undefined ||
+    options.locale !== undefined;
   const ctx = typeof page.context === "function" ? page.context() : null;
-  if (ctx && typeof ctx.newCDPSession === "function") {
-    let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
+  if (needsPersistentCdp && ctx && typeof ctx.newCDPSession === "function") {
+    const isPrimaryTab = options.popupIndex === undefined;
+    let cdp = isPrimaryTab
+      ? (tab.emulationCdp ?? null)
+      : (tab.popupEmulationCdp?.get(page) ?? null);
     try {
-      cdp = await ctx.newCDPSession(page);
-      if (spec.reset) {
-        await cdp.send("Emulation.clearDeviceMetricsOverride");
-      } else if (spec.is_mobile || spec.device_scale_factor !== 1) {
-        await cdp.send("Emulation.setDeviceMetricsOverride", {
-          width: spec.width,
-          height: spec.height,
-          deviceScaleFactor: spec.device_scale_factor,
-          mobile: spec.is_mobile,
-        });
+      if (!cdp) {
+        cdp = await ctx.newCDPSession(page);
+        if (!spec.reset) {
+          if (isPrimaryTab) {
+            tab.emulationCdp = cdp;
+          } else {
+            if (!tab.popupEmulationCdp) {
+              tab.popupEmulationCdp = new WeakMap();
+            }
+            if (!tab.popupEmulationSessions) {
+              tab.popupEmulationSessions = new Set();
+            }
+            tab.popupEmulationCdp.set(page, cdp);
+            tab.popupEmulationSessions.add(cdp);
+            const popupCdp = cdp;
+            page.once?.("close", () => {
+              tab.popupEmulationCdp?.delete(page);
+              tab.popupEmulationSessions?.delete(popupCdp);
+              void popupCdp.detach().catch(() => {});
+            });
+          }
+        }
       }
-    } catch {
-      // CDP metrics override is best-effort; setViewportSize already applied the viewport dimensions.
+      if (spec.reset) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+        await cdp.send("Network.enable").catch(() => {});
+        await cdp
+          .send("Network.emulateNetworkConditions", {
+            offline: false,
+            latency: 0,
+            downloadThroughput: -1,
+            uploadThroughput: -1,
+          })
+          .catch(() => {});
+        await cdp.send("Emulation.setTimezoneOverride", { timezoneId: "" }).catch(() => {});
+        await cdp.send("Emulation.setLocaleOverride", { locale: "" }).catch(() => {});
+      } else {
+        if (spec.is_mobile || spec.device_scale_factor !== 1) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: spec.width,
+            height: spec.height,
+            deviceScaleFactor: spec.device_scale_factor,
+            mobile: spec.is_mobile,
+          });
+        }
+        if (options.offline !== undefined) {
+          await cdp.send("Network.enable").catch(() => {});
+          await cdp.send("Network.emulateNetworkConditions", {
+            offline: options.offline,
+            latency: 0,
+            downloadThroughput: -1,
+            uploadThroughput: -1,
+          });
+        }
+        if (options.timezoneId !== undefined) {
+          await cdp.send("Emulation.setTimezoneOverride", { timezoneId: options.timezoneId });
+        }
+        if (options.locale !== undefined) {
+          await cdp.send("Emulation.setLocaleOverride", { locale: options.locale });
+        }
+      }
+    } catch (err) {
+      if (options.timezoneId !== undefined || options.locale !== undefined) {
+        const msg = err instanceof Error ? err.message : "";
+        if (/invalid timezone|invalid locale/i.test(msg)) {
+          throw new HansonError("VALIDATION_ERROR", msg);
+        }
+      }
+      // CDP emulation overrides are best-effort for unsupported targets; setViewportSize already applied.
     } finally {
-      if (cdp) {
+      if (spec.reset && cdp) {
+        if (isPrimaryTab) {
+          if (tab.emulationCdp === cdp) {
+            tab.emulationCdp = null;
+          }
+        } else {
+          if (tab.popupEmulationCdp?.get(page) === cdp) {
+            tab.popupEmulationCdp.delete(page);
+          }
+          tab.popupEmulationSessions?.delete(cdp);
+        }
         await cdp.detach().catch(() => {});
       }
     }

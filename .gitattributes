@@ -1,3 +1,5 @@
-# Preserve LF line endings for packed Guest Portal dashboard assets so cross-OS
-# checkouts (including Windows with core.autocrlf=true) match embedded hashes.
+# Preserve LF line endings for Portal source and packed Guest Portal dashboard
+# assets so cross-OS checkouts and builds (including Windows with
+# core.autocrlf=true) stay byte-identical and match embedded hashes.
+portal/index.html text eol=lf
 src/dashboard/* text eol=lf

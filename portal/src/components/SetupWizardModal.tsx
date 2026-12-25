@@ -1,13 +1,14 @@
+import { useState } from "react";
+import { Select } from "@hansonhub/ui";
 import { CommandSetupActions } from "./CommandSetupActions";
 import { LAUNCH_COMMAND } from "../data/catalog";
 import { verifiedRead } from "../utils/access";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { siteRules } from "../utils/site-policy";
-import { useState } from "react";
-import { Select } from "@hansonhub/ui";
+import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
 import type { PortalAdapter, PortalSnapshot } from "../types";
-import { normalizeSiteOriginInput } from "../utils/workspace";
+import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 
 interface Props {
   adapter: PortalAdapter;
@@ -26,6 +27,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
   const [secure, setSecure] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
   const clients = snapshot.clients.filter((c) => !c.revokedAt);
   const clientKey = (c: PortalSnapshot["clients"][number]) => c.nodeId + "::" + c.id;
   const client = clients.find((c) => clientKey(c) === clientId) ?? clients[0];
@@ -33,6 +35,8 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
   const profile = profiles.find((p) => p.id === profileId) ?? profiles[0];
   const selectedKey = profile ? profile.nodeId + "::" + profile.id : "";
   const needsCheck = !!profile && profile.isProtected === undefined && selectedKey !== checkedProfile;
+  const pairedNode = snapshot.nodes.find((n) => n.id === client?.nodeId) ?? snapshot.nodes[0];
+
   const [task, setTask] = useState<{
     origin: string;
     start: number;
@@ -40,20 +44,23 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
     profile: string;
     node?: string;
   }>();
-  const complete =
+
+  const complete = Boolean(
     task &&
-    client?.id === task.client &&
-    profile?.id === task.profile &&
-    client.nodeId === task.node &&
-    snapshot.audit.some(
-      (a) =>
-        a.origin === task.origin &&
-        a.clientId === client?.id &&
-        a.profileId === profile?.id &&
-        (adapter.mode === "local" || a.nodeId === client?.nodeId) &&
-        Date.parse(a.ts) >= task.start &&
-        verifiedRead(a)
-    );
+      client?.id === task.client &&
+      profile?.id === task.profile &&
+      client.nodeId === task.node &&
+      snapshot.audit.some(
+        (a) =>
+          a.origin === task.origin &&
+          a.clientId === client?.id &&
+          a.profileId === profile?.id &&
+          (adapter.mode === "local" || a.nodeId === client?.nodeId) &&
+          Date.parse(a.ts) >= task.start &&
+          verifiedRead(a)
+      )
+  );
+
   const submit = async () => {
     if (needsCheck) return;
     setBusy(true);
@@ -69,8 +76,9 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
         return;
       }
       const site = normalizeSiteOriginInput(host);
-      if (!site.ok || site.isWildcard || !site.origin.startsWith("https://"))
+      if (!site.ok || site.isWildcard || !site.origin.startsWith("https://")) {
         throw new Error("Enter one exact HTTPS site.");
+      }
       if (
         snapshot.policies.some(
           (p) =>
@@ -105,148 +113,216 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
       setBusy(false);
     }
   };
+
   return (
-    <PortalModal open title={complete ? "Read verified" : "Run your first task"} icon="globe" onClose={close}>
+    <PortalModal
+      open
+      wide
+      title={complete ? "Read verified" : "Quick setup"}
+      icon={complete ? "check" : "sliders"}
+      onClose={close}
+    >
       <div className="modal-body">
         {!task ? (
           <>
-            <p className="card-sub">Pair a device, connect a client, and run a read-only check.</p>
-            <div className="line-row">
-              1 · Pair device{" "}
-              <strong>
-                {(snapshot.nodes.find((n) => n.id === client?.nodeId) ?? snapshot.nodes[0])?.name ??
-                  "Pending"}
-              </strong>
-            </div>
-            {!snapshot.nodes.length && (
-              <div className="cmd-well">
-                <code>{LAUNCH_COMMAND}</code>
-                <CommandSetupActions command={LAUNCH_COMMAND} label="HansOnHub launch"
-                  action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
+            <p className="card-sub">
+              Pair a device, connect an AI client, and verify your first live browser check.
+            </p>
+
+            <ol className="wizard-stepper">
+              <li className={pairedNode ? "wizard-step is-done" : "wizard-step is-active"}>
+                <span className="wizard-step-badge" aria-hidden="true">
+                  {pairedNode ? <PortalIcon name="check" size={12} /> : "1"}
+                </span>
+                <div className="wizard-step-body">
+                  <div className="wizard-step-head">
+                    <strong>Pair a device</strong>
+                    <span className={pairedNode ? "badge is-good" : "badge is-muted"}>
+                      {pairedNode?.name ?? "Pending"}
+                    </span>
+                  </div>
+                  {!snapshot.nodes.length && (
+                    <div className="cmd-well">
+                      <code>{LAUNCH_COMMAND}</code>
+                      <CommandSetupActions
+                        command={LAUNCH_COMMAND}
+                        label="HansOnHub launch"
+                        action="Help me pair the intended device with HansOnHub."
+                        onCopy={onCopy}
+                      />
+                    </div>
+                  )}
+                </div>
+              </li>
+
+              <li className={client ? "wizard-step is-done" : pairedNode ? "wizard-step is-active" : "wizard-step"}>
+                <span className="wizard-step-badge" aria-hidden="true">
+                  {client ? <PortalIcon name="check" size={12} /> : "2"}
+                </span>
+                <div className="wizard-step-body">
+                  <div className="wizard-step-head">
+                    <strong>Connect an AI client</strong>
+                    <span className={client ? "badge is-good" : "badge is-muted"}>
+                      {client?.name ?? "Pending"}
+                    </span>
+                  </div>
+                </div>
+              </li>
+
+              <li className={client ? "wizard-step is-active" : "wizard-step"}>
+                <span className="wizard-step-badge" aria-hidden="true">3</span>
+                <div className="wizard-step-body">
+                  <div className="wizard-step-head">
+                    <strong>{secure ? "Verify a signed-in site" : "Run a read-only check"}</strong>
+                  </div>
+                  <p className="card-sub">
+                    {secure
+                      ? "Test a signed-in session on your device. Sign in via vault or live takeover if prompted."
+                      : "Adds a scoped read-only test policy for this site. Global Read & Write defaults stay intact."}
+                  </p>
+                </div>
+              </li>
+            </ol>
+
+            {client && (
+              <div className="modal-section-card">
+                <div className="field-row-2">
+                  <label className="field-group">
+                    <span className="field-label">AI client</span>
+                    <Select
+                      className="select-input"
+                      value={clientKey(client)}
+                      onChange={(e) => setClient(e.target.value)}
+                    >
+                      {clients.map((c) => (
+                        <option key={clientKey(c)} value={clientKey(c)}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+
+                  {profile && (
+                    <label className="field-group">
+                      <span className="field-label">Profile</span>
+                      <Select
+                        className="select-input"
+                        value={profile.id}
+                        onChange={(e) => setProfile(e.target.value)}
+                      >
+                        {profiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  )}
+                </div>
+
+                {profile && (
+                  <label className="field-group">
+                    <span className="field-label">Test site</span>
+                    <input
+                      className="text-input mono"
+                      placeholder="example.com"
+                      value={host}
+                      onChange={(e) => setHost(e.target.value)}
+                    />
+                  </label>
+                )}
+
+                {profile && profile.isProtected === undefined && (
+                  <label className="inline-toggle">
+                    <input
+                      type="checkbox"
+                      checked={!needsCheck}
+                      onChange={(e) => setCheckedProfile(e.target.checked ? selectedKey : "")}
+                    />
+                    <span>Confirm this profile is unprotected</span>
+                  </label>
+                )}
               </div>
             )}
-            <div className="line-row">
-              2 · Connect an AI client <strong>{client?.name ?? "Pending"}</strong>
+          </>
+        ) : complete ? (
+          <div className="modal-section-card">
+            <div className="site-review-head">
+              <strong className="mono">{formatHost(task.origin)}</strong>
+              <span className="badge is-good">Verified</span>
             </div>
-            <strong>{secure ? "Secure read · Optional" : "3 · Try a read-only task"}</strong>
-            {secure && (
-              <p className="card-sub">
-                Use a signed-in session on your device. Sign in via vault or Takeover if prompted.
-              </p>
+            <dl className="kv-list is-compact">
+              <div className="kv-row">
+                <dt className="kv-label">Read &amp; navigate</dt>
+                <dd className="kv-value">Allowed</dd>
+              </div>
+              <div className="kv-row">
+                <dt className="kv-label">Test site writes</dt>
+                <dd className="kv-value">Scoped off</dd>
+              </div>
+              <div className="kv-row">
+                <dt className="kv-label">Session</dt>
+                <dd className="kv-value">
+                  {[snapshot.nodes.find((n) => n.id === task.node)?.name, profile?.name, client?.name]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </dd>
+              </div>
+            </dl>
+            {task.origin === "https://hansonhub.dev" && (
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => {
+                  setSecure(true);
+                  setHost("");
+                  setTask(undefined);
+                }}
+              >
+                Try a signed-in site
+              </button>
             )}
-            <p className="card-sub">Read is allowed. Writes and files stay blocked.</p>
-            {client && (
-              <label className="field-group">
-                <span className="field-label">AI client</span>
-                <Select
-                  className="select-input"
-                  value={clientKey(client)}
-                  onChange={(e) => setClient(e.target.value)}
-                >
-                  {clients.map((c) => (
-                    <option key={clientKey(c)} value={clientKey(c)}>
-                      {c.name}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-            )}
-            {profile && (
-              <>
-                <label className="field-group">
-                  <span className="field-label">Profile</span>
-                  <Select
-                    className="select-input"
-                    value={profile.id}
-                    onChange={(e) => setProfile(e.target.value)}
-                  >
-                    {profiles.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </Select>
-                </label>
-                <label className="field-group">
-                  <span className="field-label">Website</span>
-                  <input
-                    className="text-input"
-                    placeholder="example.com"
-                    value={host}
-                    onChange={(e) => setHost(e.target.value)}
-                  />
-                </label>
-              </>
-            )}
-            {profile && profile.isProtected === undefined && (
-              <label className="inline-toggle">
-                <input
-                  type="checkbox"
-                  checked={!needsCheck}
-                  onChange={(e) => setCheckedProfile(e.target.checked ? selectedKey : "")}
-                />
-                Confirmed this profile is unprotected.
-              </label>
-            )}
-            <button
-              className="btn-primary"
-              disabled={busy || needsCheck || (!!client && !profile && !adapter.createProfile)}
-              onClick={submit}
-            >
-              {!client
-                ? "Connect an AI client"
-                : profile
-                  ? "Prepare test read"
-                  : adapter.createProfile
-                    ? "Create personal profile"
-                    : "Pair a device first"}
-            </button>
-          </>
+          </div>
         ) : (
-          <>
-            {complete ? (
-              <>
-                <strong>{task.origin}</strong>
-                <div className="line-row">
-                  Read &amp; navigate <span>Allowed</span>
-                </div>
-                <div className="line-row">
-                  Writes <span>Blocked</span>
-                </div>
-                <div className="line-row">
-                  Files &amp; staging <span>Blocked</span>
-                </div>
-                <details>
-                  <summary>View details</summary>
-                  {snapshot.nodes.find((n) => n.id === task.node)?.name} · {profile?.name} · {client?.name}
-                </details>
-                {task.origin === "https://hansonhub.dev" && (
-                  <button
-                    className="btn-secondary"
-                    onClick={() => {
-                      setSecure(true);
-                      setHost("");
-                      setTask(undefined);
-                    }}
-                  >
-                    Try a secure read
-                  </button>
-                )}
-              </>
-            ) : (
-              <p className="card-sub">
-                Ask {client?.name} to open {task.origin} and summarize the page.
-              </p>
-            )}
-            <button className="btn-primary" onClick={complete ? close : () => void refresh()}>
-              {complete ? "Finish setup" : "Check task progress"}
-            </button>
-          </>
+          <div className="modal-section-card">
+            <strong>Waiting for {client?.name}</strong>
+            <p className="card-sub">
+              Ask {client?.name} to open <code className="mono">{task.origin}</code> and summarize the page, then check progress below.
+            </p>
+          </div>
         )}
-        {error && <div role="alert">{error}</div>}
-        <button className="btn-secondary" onClick={close}>
+
+        {error && (
+          <div className="inline-alert is-danger" role="alert">
+            <span>{error}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="modal-footer-actions">
+        <button type="button" className="btn-secondary" onClick={close}>
           {secure ? "Skip & finish" : "Open workspace"}
         </button>
+        {!task ? (
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={busy || needsCheck || (!!client && !profile && !adapter.createProfile)}
+            onClick={() => void submit()}
+          >
+            {!client
+              ? "Connect an AI client"
+              : profile
+                ? "Prepare test read"
+                : adapter.createProfile
+                  ? "Create personal profile"
+                  : "Pair a device first"}
+          </button>
+        ) : (
+          <button type="button" className="btn-primary" onClick={complete ? close : () => void refresh()}>
+            {complete ? "Finish setup" : "Check progress"}
+          </button>
+        )}
       </div>
     </PortalModal>
   );

@@ -45,6 +45,7 @@ export class SignInCircuitBreaker {
 export type AuthChallengeKind =
   | "sign_in"
   | "insert_secret"
+  | "payment_fill"
   | "otp"
   | "qr_link"
   | "qr_opaque"
@@ -56,6 +57,7 @@ export type PortalChallengeKind =
   | "account_select"
   | "secret_insert"
   | "secret_select"
+  | "payment_fill"
   | "qr_link"
   | "qr_opaque"
   | "phone_push"
@@ -91,6 +93,13 @@ export interface AuthChallengeRecord {
   accounts?: VaultAccountDescriptor[];
   secretLabel?: string | null;
   vaultName?: string | null;
+  paymentProvider?: string | null;
+  paymentBrand?: string | null;
+  paymentLast4?: string | null;
+  paymentExpMonth?: string | null;
+  paymentExpYear?: string | null;
+  amountHint?: string | null;
+  merchantHint?: string | null;
   qrUrl?: string | null;
   qrHost?: string | null;
   qrVetted?: boolean;
@@ -158,6 +167,13 @@ export class SignInChallengeRegistry {
     accounts?: VaultAccountDescriptor[];
     secretLabel?: string | null;
     vaultName?: string | null;
+    paymentProvider?: string | null;
+    paymentBrand?: string | null;
+    paymentLast4?: string | null;
+    paymentExpMonth?: string | null;
+    paymentExpYear?: string | null;
+    amountHint?: string | null;
+    merchantHint?: string | null;
     qrUrl?: string | null;
     qrHost?: string | null;
     qrVetted?: boolean;
@@ -220,6 +236,13 @@ export class SignInChallengeRegistry {
       ...(params.accounts ? { accounts: params.accounts } : {}),
       ...(params.secretLabel !== undefined ? { secretLabel: params.secretLabel } : {}),
       ...(params.vaultName !== undefined ? { vaultName: params.vaultName } : {}),
+      ...(params.paymentProvider !== undefined ? { paymentProvider: params.paymentProvider } : {}),
+      ...(params.paymentBrand !== undefined ? { paymentBrand: params.paymentBrand } : {}),
+      ...(params.paymentLast4 !== undefined ? { paymentLast4: params.paymentLast4 } : {}),
+      ...(params.paymentExpMonth !== undefined ? { paymentExpMonth: params.paymentExpMonth } : {}),
+      ...(params.paymentExpYear !== undefined ? { paymentExpYear: params.paymentExpYear } : {}),
+      ...(params.amountHint !== undefined ? { amountHint: params.amountHint } : {}),
+      ...(params.merchantHint !== undefined ? { merchantHint: params.merchantHint } : {}),
       ...(params.qrUrl !== undefined ? { qrUrl: params.qrUrl } : {}),
       ...(params.qrHost !== undefined ? { qrHost: params.qrHost } : {}),
       ...(params.qrVetted !== undefined ? { qrVetted: params.qrVetted } : {}),
