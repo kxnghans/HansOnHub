@@ -33,6 +33,11 @@ function packAssets(): PackedAsset[] {
     const rawDisk = fs.readFileSync(filePath, "utf8");
     const raw = Buffer.from(rawDisk.replace(/\r\n/g, "\n"), "utf8");
     const gzipped = zlib.gzipSync(raw, { level: 9 });
+    // Normalize RFC 1952 gzip header OS byte (offset 9) to 0x03 (Unix) so
+    // embedded-assets.ts stays byte-identical across macOS, Linux, and Windows.
+    if (gzipped.byteLength > 9) {
+      gzipped[9] = 3;
+    }
     const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
     packed.push({
       fileName,
