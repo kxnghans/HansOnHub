@@ -981,4 +981,81 @@ describe("log-driven operational refinements", () => {
     expect(rotateDaemonLogIfNeeded(homeDir, 1024, { [DAEMON_LOG_STDIO_ENV]: "1" })).toBe(false);
     expect(fs.readFileSync(outsideTarget, "utf8")).toBe("Z".repeat(2048));
   });
+
+  it("P1-3: blocks evaluate on populated secret/card pages, rejects secret DOM expressions, and surfaces verbatim approval summary", async () => {
+    const { summarizeActionTarget } = await import("../../../src/browser/page/common");
+    expect(
+      summarizeActionTarget({
+        type: "evaluate",
+        selector: "",
+        expression: "() => document.title.trim()",
+      }),
+    ).toBe("evaluate(() => document.title.trim())");
+
+    const homeDir = makeTempDir("hh-eval-secret-");
+    const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+    try {
+      const profile = store.createProfile({
+        id: "work",
+        name: "Work",
+        userDataDir: path.join(homeDir, "profiles", "work"),
+      });
+      const { client } = store.createClient("eval-agent");
+      const policy = new PolicyEvaluator(store);
+
+      const mockFrame = {
+        url: () => "https://app.example.com/login",
+        isDetached: () => false,
+        evaluate: async () => true, // simulates populated password/secret field on page
+      };
+      const mockPage = {
+        url: () => "https://app.example.com/login",
+        isClosed: () => false,
+        frames: () => [mockFrame],
+        mainFrame: () => mockFrame,
+      } as unknown as Page;
+
+      const tab = {
+        profileId: profile.id,
+        clientId: client.id,
+        page: mockPage,
+        interceptor: {
+          ensureAttached: async () => {},
+          clearLastBlocked: () => {},
+          getAllowedPopups: () => [],
+          getLastBlockedDocument: () => null,
+        },
+      };
+
+      // 1. Expression referencing input[type="password"] or FormData is blocked statically.
+      await expect(
+        executeInteraction({
+          tab: tab as never,
+          policy,
+          store,
+          action: {
+            type: "evaluate",
+            selector: "",
+            expression: '() => document.querySelector(\'input[type="password"]\')?.value',
+          },
+        }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN", details: { reasonCode: "EVALUATE_SENSITIVE_ACCESS_BLOCKED" } });
+
+      // 2. Even an innocuous expression is refused while any same-origin frame holds a populated secret/card field.
+      await expect(
+        executeInteraction({
+          tab: tab as never,
+          policy,
+          store,
+          action: {
+            type: "evaluate",
+            selector: "",
+            expression: "() => btoa('innocent')",
+          },
+        }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN", details: { reasonCode: "SECRET_FIELD_TARGET_BLOCKED" } });
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -570,27 +570,64 @@ export class CloudSyncCoordinator {
       // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) and client controls
       // (scope_mode / monotonic revoked_at) before applying policies or pushing local metadata.
       const desired=accountState.controlState;
+      const hubOnlyState = accountState.hubControlsState;
       if (desired && this.store.controls) {
         if (desired.revision !== desired.applied) {
           const {revision,controls}=this.store.controls.read();
-          // Re-delivery after a lost ACK must never replenish spent site grants.
-          const grants=desired.controls.grants.map(g=>{
-            const prior=controls.grants.find(p=>p.clientId===g.clientId && p.profileId===g.profileId && p.until===g.until);
-            return prior ? {...g,remaining:Math.min(g.remaining,prior.remaining)} : g;
-          });
-          // Preserve local-only vault & payment provider toggles when Cloud desired_controls omits them
-          // (AccountView only exposes local toggles in Local mode, so remote saves should never wipe them).
-          const vaults = desired.controls.vaults !== undefined ? desired.controls.vaults : controls.vaults;
-          const payments = desired.controls.payments !== undefined ? desired.controls.payments : controls.payments;
-          this.store.controls.save(revision,{
-            ...desired.controls,
-            ...(vaults !== undefined ? { vaults } : {}),
-            ...(payments !== undefined ? { payments } : {}),
-            grants,
-          });
+          // Defense-in-depth: if this node has never acknowledged a cloud desired_controls snapshot
+          // (`applied === 0`) and the incoming payload has empty non-hub layers while local controls
+          // already contain Device/Profile/Site/Client rules, preserve those local restrictions and
+          // apply only the cloud Global Hub layer.
+          const remoteNonHubEmpty =
+            Object.keys(desired.controls.node ?? {}).length === 0 &&
+            Object.keys(desired.controls.profiles ?? {}).length === 0 &&
+            Object.keys(desired.controls.sites ?? {}).length === 0 &&
+            Object.keys(desired.controls.clients ?? {}).length === 0 &&
+            (desired.controls.advanced?.length ?? 0) === 0 &&
+            (desired.controls.grants?.length ?? 0) === 0;
+          const localHasNonHub =
+            Object.keys(controls.node ?? {}).length > 0 ||
+            Object.keys(controls.profiles ?? {}).length > 0 ||
+            Object.keys(controls.sites ?? {}).length > 0 ||
+            Object.keys(controls.clients ?? {}).length > 0 ||
+            (controls.advanced?.length ?? 0) > 0 ||
+            (controls.grants?.length ?? 0) > 0;
+          if (desired.applied === 0 && remoteNonHubEmpty && localHasNonHub) {
+            this.store.controls.save(revision, {
+              ...controls,
+              hub: desired.controls.hub,
+            });
+          } else {
+            // Re-delivery after a lost ACK must never replenish spent site grants.
+            const grants=desired.controls.grants.map(g=>{
+              const prior=controls.grants.find(p=>p.clientId===g.clientId && p.profileId===g.profileId && p.until===g.until);
+              return prior ? {...g,remaining:Math.min(g.remaining,prior.remaining)} : g;
+            });
+            // Preserve local-only vault & payment provider toggles when Cloud desired_controls omits them
+            // (AccountView only exposes local toggles in Local mode, so remote saves should never wipe them).
+            const vaults = desired.controls.vaults !== undefined ? desired.controls.vaults : controls.vaults;
+            const payments = desired.controls.payments !== undefined ? desired.controls.payments : controls.payments;
+            this.store.controls.save(revision,{
+              ...desired.controls,
+              ...(vaults !== undefined ? { vaults } : {}),
+              ...(payments !== undefined ? { payments } : {}),
+              grants,
+            });
+          }
           await this.client.acknowledgeControls(this.accessToken,desired.revision);
         }
-      } else this.reconcileRemoteProfileControls(remoteProfileControls);
+      } else {
+        if (hubOnlyState && this.store.controls) {
+          const { revision, controls } = this.store.controls.read();
+          if (JSON.stringify(controls.hub) !== JSON.stringify(hubOnlyState.hub)) {
+            this.store.controls.save(revision, {
+              ...controls,
+              hub: hubOnlyState.hub,
+            });
+          }
+        }
+        this.reconcileRemoteProfileControls(remoteProfileControls);
+      }
       this.reconcileRemoteClients(remoteClients);
 
       // Older portals could write multiple IDs for a tuple. Reconcile once, with a

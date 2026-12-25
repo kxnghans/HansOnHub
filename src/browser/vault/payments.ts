@@ -847,10 +847,50 @@ function valueForField(
 }
 
 /**
+ * Strict allowlist of HTTPS payment-processor hosted-fields frame origins permitted during
+ * blind payment fill alongside the checkout page's exact `expectedOrigin`.
+ * Any unlisted third-party iframe (ads, analytics, injected widgets) is strictly refused.
+ */
+const TRUSTED_PAYMENT_FRAME_HOST_PATTERNS: readonly RegExp[] = [
+  /^(?:js|elements|checkout)\.stripe\.com$/i,
+  /^(?:[a-z0-9-]+\.)?braintreegateway\.com$/i,
+  /^(?:[a-z0-9-]+\.)?adyen\.com$/i,
+  /^js\.squareup\.com$/i,
+  /^(?:[a-z0-9-]+\.)?squarecdn\.com$/i,
+  /^(?:[a-z0-9-]+\.)?paypal\.com$/i,
+  /^(?:[a-z0-9-]+\.)?paypalobjects\.com$/i,
+  /^(?:[a-z0-9-]+\.)?checkout\.com$/i,
+  /^(?:[a-z0-9-]+\.)?authorize\.net$/i,
+  /^(?:[a-z0-9-]+\.)?recurly\.com$/i,
+  /^(?:[a-z0-9-]+\.)?chargebee\.com$/i,
+  /^(?:[a-z0-9-]+\.)?paddle\.com$/i,
+  /^(?:[a-z0-9-]+\.)?lemon-squeezy\.com$/i,
+  /^(?:[a-z0-9-]+\.)?shopifycs\.com$/i,
+  /^(?:[a-z0-9-]+\.)?spreedly\.com$/i,
+  /^(?:[a-z0-9-]+\.)?worldpay\.com$/i,
+  /^(?:[a-z0-9-]+\.)?cybersource\.com$/i,
+  /^(?:[a-z0-9-]+\.)?klarna\.com$/i,
+  /^(?:[a-z0-9-]+\.)?affirm\.com$/i,
+];
+
+export function isTrustedPaymentFrameOrigin(frameUrl: string, expectedOrigin: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(frameUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.origin === expectedOrigin) return true;
+  return TRUSTED_PAYMENT_FRAME_HOST_PATTERNS.some((pattern) => pattern.test(parsed.hostname));
+}
+
+/**
  * Blindly inject an approved ephemeral card payload into active checkout inputs across
- * the main frame AND cross-origin payment iframes (e.g. Stripe Elements / Braintree / Adyen).
- * Tags every filled input (and payment iframe host) with `data-hansonhub-secret-field="1"`,
- * NEVER clicks Pay / Place order, and ALWAYS wipes `card` fields before returning.
+ * the main frame AND explicitly allowlisted HTTPS payment-processor iframes (e.g. Stripe Elements /
+ * Braintree / Adyen). Rejects all unlisted cross-origin iframes (ads/widgets), tags every filled
+ * input (and payment iframe host) with `data-hansonhub-secret-field="1"`, NEVER clicks Pay / Place
+ * order, and ALWAYS wipes `card` fields before returning.
  */
 export async function executeBlindPaymentFill(params: {
   page: Page;
@@ -894,6 +934,8 @@ export async function executeBlindPaymentFill(params: {
 
     for (const frame of frames) {
       if (frame.isDetached?.()) continue;
+      const frameUrl = typeof frame.url === "function" ? frame.url() : "";
+      if (!isTrustedPaymentFrameOrigin(frameUrl, expectedOrigin)) continue;
       for (const candidate of PAYMENT_FIELD_CANDIDATES) {
         if (filledFields.has(candidate.field)) continue;
         // Skip split expMonth/expYear when combined cc-exp already filled.

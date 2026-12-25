@@ -86,6 +86,9 @@ export interface PortalStatusSummary {
   stripeStatus?: string | null;
   detectedVaults?: PortalDetectedVault[];
   detectedPayments?: PortalDetectedPayment[];
+  /** Canonical account-level Global Hub controls from migration 0030 (`operator_accounts.hub_controls`). */
+  accountHubControls?: ControlState["controls"]["hub"] | null;
+  accountHubControlsRevision?: number | null;
   notificationSyncWarning?: string | null;
   update?: PortalUpdateSummary | null;
 }
@@ -611,7 +614,10 @@ export interface PortalAdapter {
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
-  saveHubControls?(hub:ControlState["controls"]["hub"]):Promise<{ hubRevision?: number; updatedNodes?: number } | null>;
+  saveHubControls?(
+    hub: ControlState["controls"]["hub"],
+    expectedRevision?: number | null,
+  ): Promise<{ hubRevision?: number; updatedNodes?: number } | null>;
   takeover?(
     id: string,
     action: TakeoverAction,

@@ -1003,9 +1003,25 @@ export function ScopedControls({
                 const entries = Object.entries(next);
                 // In cloud Global scope, persist canonically to operator_accounts + fan out atomically
                 // across ALL online & offline devices in one RPC so offline devices catch up automatically.
+                // Pick the capability-current node's edited hub (matching `primaryHubPerm`, never blindly
+                // `entries[0]` which may be an older daemon with stripped keys) merged over the canonical
+                // account hub from migration 0030, and pass optimistic revision concurrency.
                 if (scope === "hub" && !local && adapter.saveHubControls && entries.length > 0) {
-                  const canonicalHub = entries[0]![1].controls.hub;
-                  const fleetSaved = await adapter.saveHubControls(canonicalHub);
+                  const preferredEntry =
+                    hubEntries.find((e) => e.paymentsSupported && e.online && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.paymentsSupported && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.extended && e.online && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
+                    hubEntries.find((e) => e.online && next[e.nodeKey]);
+                  const chosenState = preferredEntry ? next[preferredEntry.nodeKey]! : entries[0]![1];
+                  const canonicalHub = {
+                    ...(status.accountHubControls ?? {}),
+                    ...chosenState.controls.hub,
+                  };
+                  const fleetSaved = await adapter.saveHubControls(
+                    canonicalHub,
+                    status.accountHubControlsRevision,
+                  );
                   if (fleetSaved !== null) {
                     const updated: Record<string, ControlState> = { ...states };
                     for (const [machine, state] of entries) {

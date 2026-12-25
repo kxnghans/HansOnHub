@@ -531,7 +531,7 @@ export interface IBrowserRuntime {
     secretHandle: string,
     options?: { tabId?: string; ref?: string; selector?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
-  /** Approved blind payment card/wallet fill — ALWAYS requires explicit `payment_fill` operator challenge. */
+  /** Blind payment card/wallet fill — governed by Payments control (`Ask` confirms in Portal; `Allow` fills directly; never clicks Pay). */
   fillPaymentMethod?(
     clientId: string,
     profileId: string,

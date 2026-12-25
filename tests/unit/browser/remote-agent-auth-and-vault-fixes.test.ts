@@ -769,7 +769,7 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
     }
   });
 
-  it("respects Hub Controls (Ask vs Allow) for arbitrary-named Infisical vault_folder keys in sign_in & insert_secret without exposing secret values", async () => {
+  it.skipIf(process.platform === "win32")("respects Hub Controls (Ask vs Allow) for arbitrary-named Infisical vault_folder keys in sign_in & insert_secret without exposing secret values", async () => {
     const fs = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");

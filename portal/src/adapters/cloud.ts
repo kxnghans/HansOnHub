@@ -525,6 +525,8 @@ async function sealTakeoverText(
 export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly nodeVersions = new Map<string, string>();
   private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
+  private accountHubColumnsUnsupported = false;
+  private profileStreamColumnsUnsupported = false;
 
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
@@ -563,13 +565,21 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.historyCache = null;
     return result;
   }
-  async saveHubControls(hub: import("../types").ControlState["controls"]["hub"]) {
+  async saveHubControls(
+    hub: import("../types").ControlState["controls"]["hub"],
+    expectedRevision?: number | null,
+  ) {
     try {
       const res = await this.supa<{ hub_revision?: number; updated_nodes?: number }>(
         "/rest/v1/rpc/save_hub_controls",
         {
           method: "POST",
-          body: JSON.stringify({ p_hub: hub }),
+          body: JSON.stringify({
+            p_hub: hub,
+            ...(typeof expectedRevision === "number" && Number.isFinite(expectedRevision)
+              ? { p_expected_revision: expectedRevision }
+              : {}),
+          }),
         },
       );
       this.historyCache = null;
@@ -1480,8 +1490,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       analyticsRaw,
     ] = await Promise.all([
       this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
+      (this.accountHubColumnsUnsupported
+        ? Promise.reject(new Error("hub_controls_cached_unsupported"))
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_controls,hub_controls_revision,stripe_subscription_status,created_at&limit=1"
+          ).catch((err) => {
+            if (/400|42703|hub_controls/i.test(String(err))) this.accountHubColumnsUnsupported = true;
+            throw err;
+          })
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
@@ -1510,8 +1530,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
         ).catch(() => [])
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+      (this.profileStreamColumnsUnsupported
+        ? Promise.reject(new Error("profile_stream_cached_unsupported"))
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+          ).catch((err) => {
+            if (/400|42703|browser_running|stream_mode/i.test(String(err))) {
+              this.profileStreamColumnsUnsupported = true;
+            }
+            throw err;
+          })
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
@@ -2063,6 +2091,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             : null,
         ...(detectedVaults ? { detectedVaults } : {}),
         ...(detectedPayments ? { detectedPayments } : {}),
+        ...(account.hub_controls && typeof account.hub_controls === "object"
+          ? { accountHubControls: account.hub_controls as import("../types").ControlState["controls"]["hub"] }
+          : {}),
+        ...(typeof account.hub_controls_revision === "number"
+          ? { accountHubControlsRevision: account.hub_controls_revision }
+          : {}),
         notificationSyncWarning,
       },
       hubControls,

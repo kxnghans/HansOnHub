@@ -1576,6 +1576,7 @@ export class SupabaseControlPlaneClient {
     accessToken: string
   ): Promise<{
     controlState?: {controls:Controls; revision:number; applied:number};
+    hubControlsState?: { hub: Controls["hub"]; revision: number };
     nodesPaused: boolean | null;
     pairingTokenExpiresAt: string | null;
     keepAwake: boolean | null;
@@ -1674,8 +1675,14 @@ export class SupabaseControlPlaneClient {
     const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
     const state=z.object({controls:controlsSchema,revision:z.number().int(),applied:z.number().int()}).safeParse(firstRaw?.control_state);
+    const hubOnlyRaw = firstRaw?.hub_controls_state;
+    const hubOnlyParsed =
+      hubOnlyRaw && typeof hubOnlyRaw === "object"
+        ? z.object({ hub: controlsSchema.shape.hub, revision: z.number().int() }).safeParse(hubOnlyRaw)
+        : null;
     return {
       ...(state.success ? {controlState:state.data} : {}),
+      ...(hubOnlyParsed?.success ? { hubControlsState: hubOnlyParsed.data } : {}),
       nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
       agentAutoApprove: firstRaw?.hub_agent_auto_approve === true && expiry.success,
       agentAutoApproveExpiresAt: expiry.success ? expiry.data : null,

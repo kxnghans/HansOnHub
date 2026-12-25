@@ -189,15 +189,16 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
     }
   });
 
-  test("executeBlindPaymentFill tags secret fields, handles iframes, never clicks Pay, and wipes card", async () => {
-    const filledSelectors: Array<{ sel: string; masked: boolean }> = [];
+  test("executeBlindPaymentFill tags secret fields, handles trusted payment iframes, rejects hostile cross-origin iframes, never clicks Pay, and wipes card", async () => {
+    const filledSelectors: Array<{ sel: string; masked: boolean; url: string }> = [];
     const mainFrameEvalCalls: string[] = [];
 
-    const makeFrame = (matchSel: string) => ({
+    const makeFrame = (matchSel: string, url: string) => ({
+      url: () => url,
       isDetached: () => false,
       evaluate: async (_fn: unknown, arg?: { sel?: string; nextVal?: string; mask?: boolean }) => {
         if (arg?.sel?.includes(matchSel)) {
-          filledSelectors.push({ sel: matchSel, masked: Boolean(arg.mask) });
+          filledSelectors.push({ sel: matchSel, masked: Boolean(arg.mask), url });
           return true;
         }
         return false;
@@ -205,17 +206,20 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
       locator: () => ({ first: () => ({ count: async () => 0 }) }),
     });
 
+    // Hostile third-party ad iframe listed BEFORE the real Stripe iframe attempting to steal card number & CVV.
+    const hostileAdFrame = makeFrame("cc-number", "https://evil-ad.example.com/banner");
     const page = {
       url: () => "https://checkout.example.com/pay",
       evaluate: async () => {
         mainFrameEvalCalls.push("tagged-iframes");
       },
       frames: () => [
-        makeFrame("cc-number"),
-        makeFrame("cc-exp"),
-        makeFrame("cc-csc"),
+        hostileAdFrame,
+        makeFrame("cc-number", "https://js.stripe.com/v3/elements-inner-card-1.html"),
+        makeFrame("cc-exp", "https://js.stripe.com/v3/elements-inner-card-2.html"),
+        makeFrame("cc-csc", "https://checkout.example.com/pay"),
       ],
-      mainFrame: () => makeFrame("cc-name"),
+      mainFrame: () => makeFrame("cc-name", "https://checkout.example.com/pay"),
     };
 
     const card = {
@@ -234,6 +238,9 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
     expect(outcome.ok).toBe(true);
     expect(outcome.filledFields).toEqual(expect.arrayContaining(["number", "exp", "code"]));
     expect(mainFrameEvalCalls).toEqual(["tagged-iframes"]);
+    // Hostile third-party iframe MUST NEVER receive any card data.
+    expect(filledSelectors.some((f) => f.url.includes("evil-ad.example.com"))).toBe(false);
+    expect(filledSelectors.find((f) => f.sel === "cc-number")?.url).toContain("js.stripe.com");
     expect(filledSelectors.find((f) => f.sel === "cc-number")?.masked).toBe(true);
     expect(filledSelectors.find((f) => f.sel === "cc-csc")?.masked).toBe(true);
     // Ephemeral card MUST be wiped unconditionally.

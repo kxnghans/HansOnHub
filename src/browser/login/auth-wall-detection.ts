@@ -252,9 +252,14 @@ async function detectAuthWallOnTarget(
       const isVisibleCaptchaWidget = (el: Element | null): boolean => {
         if (!isVisible(el)) return false;
         const rect = el.getBoundingClientRect();
-        // Ignore 0px / 1px invisible background recaptcha/turnstile telemetry badges when a usable form exists;
-        // real visible challenge widgets (checkboxes, modals, interstitials) are always >= 24x24px.
-        return rect.width >= 24 && rect.height >= 24;
+        if (el instanceof HTMLIFrameElement) {
+          // Ignore 0px / 1px invisible background recaptcha/turnstile telemetry iframes when a usable form exists;
+          // real visible challenge iframes (checkboxes, modals, interstitials) are always >= 24x24px.
+          return rect.width >= 24 && rect.height >= 24;
+        }
+        // Explicit visible CAPTCHA containers ([data-sitekey], #captchaimg, .cf-turnstile, .h-captcha, .g-recaptcha)
+        // count whenever rendered with non-zero dimensions.
+        return rect.width > 0 && rect.height > 0;
       };
 
       const hasCaptcha =

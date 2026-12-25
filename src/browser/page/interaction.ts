@@ -76,7 +76,7 @@ const MAX_EVALUATE_OUTPUT_CHARS = 8_192;
 const MAX_EVALUATE_TIMEOUT_MS = 5_000;
 
 const BLOCKED_EVALUATE_PATTERN =
-  /\b(?:document\s*\.\s*cookie|localStorage|sessionStorage|indexedDB|caches\b|navigator\s*\.\s*(?:credentials|clipboard)|data-hansonhub-secret-field)\b/i;
+  /\b(?:document\s*\.\s*cookie|localStorage|sessionStorage|indexedDB|caches\b|navigator\s*\.\s*(?:credentials|clipboard)|data-hansonhub-secret-field|FormData)\b|type\s*=\s*['"]?password['"]?|autocomplete\s*[^\n]{0,24}(?:password|cc-)/i;
 
 function combineKeyWithModifiers(key: string, modifiers?: readonly KeyModifier[]): string {
   if (!modifiers || modifiers.length === 0) return key;
@@ -959,6 +959,42 @@ export async function executeInteraction(params: {
       );
     }
 
+    // Fail closed if the page or any same-origin frame currently holds non-empty password,
+    // secret-tagged, or payment-card inputs so an evaluated script can never read and encode/clear them.
+    const hasLivePopulatedSecretField = async (): Promise<boolean> => {
+      const checkFrames =
+        typeof targetPage.frames === "function" ? targetPage.frames() : [targetPage.mainFrame()];
+      for (const frame of checkFrames) {
+        if (frame.isDetached?.()) continue;
+        const fOrigin = safeCanonicalOrigin(typeof frame.url === "function" ? frame.url() : "");
+        if (fOrigin !== pageOrigin) continue;
+        const populated = await frame
+          .evaluate(() => {
+            const secretEls = document.querySelectorAll(
+              'input[type="password"], [data-hansonhub-secret-field="1"], [autocomplete*="cc-number" i], [autocomplete*="cc-csc" i], [autocomplete*="cc-exp" i], [autocomplete*="current-password" i], [autocomplete*="new-password" i]',
+            );
+            for (const el of Array.from(secretEls)) {
+              if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                if ((el.value ?? "").length > 0) return true;
+              } else if (el instanceof HTMLElement && el.isContentEditable) {
+                if ((el.textContent ?? "").trim().length > 0) return true;
+              }
+            }
+            return false;
+          })
+          .catch(() => true);
+        if (populated) return true;
+      }
+      return false;
+    };
+    if (await hasLivePopulatedSecretField()) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Page evaluation is blocked while a secret, password, or card field contains data.",
+        { origin: pageOrigin, actionType: "evaluate", reasonCode: "SECRET_FIELD_TARGET_BLOCKED" },
+      );
+    }
+
     await beforeDispatch?.(targetPage);
     const { reasonCode } = enforceInteractionPolicy({
       policy,
@@ -981,13 +1017,17 @@ export async function executeInteraction(params: {
       const wrappedSource = `(async () => {
         const __collectSecrets = () => {
           const vals = [];
-          for (const el of Array.from(document.querySelectorAll('input[type="password"], [data-hansonhub-secret-field="1"]'))) {
+          for (const el of Array.from(document.querySelectorAll('input[type="password"], [data-hansonhub-secret-field="1"], [autocomplete*="cc-" i]'))) {
             if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.value && el.value.length >= 3) {
               vals.push(el.value);
+            } else if (el instanceof HTMLElement && el.isContentEditable) {
+              const t = (el.textContent || "").trim();
+              if (t.length >= 3) vals.push(t);
             }
           }
           return vals;
         };
+        const __preSecrets = __collectSecrets();
         const __serialize = (val) => {
           if (val === undefined) return "undefined";
           if (typeof val === "string") return val;
@@ -1009,7 +1049,7 @@ export async function executeInteraction(params: {
           const __candidate = (${rawExpression});
           return typeof __candidate === "function" ? await __candidate() : __candidate;
         })();
-        return { serialized: __serialize(__raw), secrets: __collectSecrets() };
+        return { serialized: __serialize(__raw), secrets: Array.from(new Set([...__preSecrets, ...__collectSecrets()])) };
       })()`;
 
       const ctx = typeof targetPage.context === "function" ? targetPage.context() : null;

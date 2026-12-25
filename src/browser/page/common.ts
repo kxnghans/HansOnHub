@@ -162,7 +162,10 @@ export function summarizeActionTarget(action: InteractAction): string {
     return `fill_form(${count} ${count === 1 ? "field" : "fields"})`;
   }
   if (action.type === "evaluate") {
-    return "evaluate([script])";
+    const expr = (action.expression ?? "").replace(/\s+/g, " ").trim();
+    if (!expr) return "evaluate([script])";
+    const snippet = expr.length > 180 ? `${expr.slice(0, 177)}...` : expr;
+    return `evaluate(${snippet})`;
   }
   if (action.type === "press" && action.key) {
     const mods = action.modifiers?.length ? `${action.modifiers.join("+")}+` : "";
