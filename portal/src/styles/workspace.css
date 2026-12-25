@@ -1454,9 +1454,9 @@
   height: 30px;
   padding: 0 11px;
   border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line-strong));
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface-elevated));
-  color: var(--accent);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-elevated);
+  color: var(--ink);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -1468,8 +1468,8 @@
 }
 
 .btn-watch-live:hover {
-  background: color-mix(in srgb, var(--accent) 18%, var(--surface-elevated));
-  border-color: var(--accent);
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
 }
 
 .btn-watch-live:active {
@@ -2279,11 +2279,10 @@ body:has(.modal-backdrop) {
   border-radius: 14px;
   background: var(--strip-bg);
   border: 1px solid var(--line-strong);
-  border-left: 2px solid var(--accent);
 }
 
 .needs-you-strip.is-warn-edge {
-  border-left: 2px solid var(--warm);
+  border-color: var(--line-strong);
 }
 
 .needs-you-divider {
@@ -2785,8 +2784,8 @@ body:has(.modal-backdrop) {
 /* 5. Mobile Touch Feedback (@media (hover: none)) — prevents sticky hover, gives crisp tactile :active */
 @media (hover: none) {
   .seg-pill-btn:active:not(:disabled), .btn-primary:active:not(:disabled), .btn-secondary:active:not(:disabled), .btn-ghost:active:not(:disabled), .details-disclosure-btn:active:not(:disabled), .hub-toggle-tile:active, .pending-row:active, .site-row-card:active, .needs-you-strip:active, .needs-you-choice-row:active {
-    background-color: color-mix(in srgb, var(--accent) 10%, var(--surface-elevated));
-    border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+    background-color: var(--surface-hover);
+    border-color: var(--line-strong);
     transform: scale(0.985);
     transition: transform var(--dur-instant) var(--ease-out), background-color var(--dur-instant) var(--ease-out), border-color var(--dur-instant) var(--ease-out);
   }
@@ -3224,18 +3223,20 @@ body:has(.modal-backdrop) {
   cursor: not-allowed;
 }
 
-.takeover-mode-btn.is-watch.is-active {
-  background: color-mix(in srgb, var(--good) 14%, var(--surface-elevated));
-  border-color: color-mix(in srgb, var(--good) 42%, var(--line-strong));
-  color: var(--good);
+.takeover-mode-btn.is-watch.is-active,
+.takeover-mode-btn.is-control.is-active {
+  background: var(--surface-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
   box-shadow: var(--specular-inset);
 }
 
-.takeover-mode-btn.is-control.is-active {
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface-elevated));
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--line-strong));
-  color: var(--accent);
-  box-shadow: var(--specular-inset);
+.takeover-mode-btn.is-watch.is-active svg {
+  color: var(--good);
+}
+
+.takeover-mode-btn.is-control.is-active svg {
+  color: var(--ink);
 }
 
 .takeover-glass-badge {
@@ -3371,7 +3372,7 @@ body:has(.modal-backdrop) {
   gap: 5px;
   padding: 12px 14px;
   border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--warm) 45%, var(--line-strong));
+  border: 1px solid var(--line-strong);
   background: color-mix(in srgb, var(--surface-elevated) 94%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -3405,7 +3406,7 @@ body:has(.modal-backdrop) {
   max-width: min(460px, 92vw);
   padding: 6px 13px;
   border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--line-strong));
+  border: 1px solid var(--line-strong);
   background: color-mix(in srgb, var(--surface-elevated) 90%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -3551,9 +3552,9 @@ body:has(.modal-backdrop) {
 }
 
 .takeover-dock-icon-btn.is-active {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 16%, var(--surface-elevated));
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  color: var(--ink);
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
 }
 
 .takeover-dock-icon-btn:disabled {
@@ -3707,7 +3708,7 @@ body:has(.modal-backdrop) {
 
 .takeover-toast.is-error {
   color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+  border-color: var(--line-strong);
 }
 
 /* Focusable zero-footprint 16px touch keyboard proxy (prevents iOS Safari auto-zoom). */
@@ -3745,8 +3746,8 @@ body:has(.modal-backdrop) {
 }
 
 .ptr-pill.is-ready {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  color: var(--ink);
+  border-color: var(--line-strong);
 }
 
 @media (max-width: 768px) {
