@@ -1239,7 +1239,12 @@ export async function inspectPage(params: {
     );
   }
 
-  const redactionScan = await scanPageRedactions(targetPage).catch(() => null);
+  const isFrameAllowedForRead = (url: string) => {
+    if (policy.evaluateNavigation(clientId, profileId, url).allowed) return true;
+    const frameOrigin = safeCanonicalOrigin(url);
+    return Boolean(origin && frameOrigin && isTrustedAuthFrameOrigin(origin, frameOrigin));
+  };
+  const redactionScan = await scanPageRedactions(targetPage, isFrameAllowedForRead).catch(() => null);
   const telemetry =
     options?.popupIndex !== undefined
       ? getOrAttachPageTelemetry(targetPage)

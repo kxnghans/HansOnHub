@@ -170,6 +170,7 @@ export interface IStateStore {
   createClient(name: string, scopeMode?: ClientScopeMode): CreatedClientResult;
   rotateClientToken(clientId: string): CreatedClientResult;
   setClientScope(clientId: string, scopeMode: ClientScopeMode): ClientRecord;
+  renameClient?(clientId: string, name: string): ClientRecord | null;
   ensureExternalClient(clientId: string, name: string): ClientRecord;
   verifyClientToken(bearerToken: string): ClientRecord | null;
   revokeClient(clientId: string): boolean;
@@ -520,7 +521,7 @@ export interface IBrowserRuntime {
     clientId: string,
     profileId: string,
     origin: string,
-    options?: { tabId?: string; accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; username?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
   /** Origin-bound secret insertion into a matched input without returning raw secret values. */
   insertVaultSecret?(
@@ -528,7 +529,7 @@ export interface IBrowserRuntime {
     profileId: string,
     origin: string,
     secretHandle: string,
-    options?: { tabId?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; ref?: string; selector?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
   /** Approved blind payment card/wallet fill — ALWAYS requires explicit `payment_fill` operator challenge. */
   fillPaymentMethod?(

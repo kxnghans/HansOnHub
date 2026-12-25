@@ -15,7 +15,7 @@ import type {
   PortalStatusSummary,
   PortalVaultKeySummary,
 } from "../types";
-import { PortalIcon } from "../components/Icons";
+import { PortalIcon, type IconName } from "../components/Icons";
 
 import { ImportPasswordsModal } from "../components/ImportPasswordsModal";
 import { VAULT_PROVIDER_RECOMMENDATIONS } from "../data/vault-import";
@@ -164,7 +164,7 @@ function paymentStatusBadge(
     return { label: "Disabled", tone: "is-muted" };
   }
   if (entry.id === "stripe_link") {
-    return { label: "Always ask", tone: "is-good" };
+    return { label: "Ready", tone: "is-good" };
   }
   if (detected?.state === "ready") {
     const label =
@@ -558,26 +558,24 @@ export function AccountView({
                 </Badge>
               </div>
 
-              <div className="provider-divider" role="separator" />
-              <div className="provider-row">
+              <div className="provider-row provider-row-password">
                 <div className="provider-label">
                   <span className="icon-bay" aria-hidden="true">
                     <PortalIcon name="lock" size={16} />
                   </span>
                   <span>Password</span>
+                  {account.hasPassword && (
+                    <Badge tone="good" className="border-0">Enabled</Badge>
+                  )}
                 </div>
-                <Badge tone={account.hasPassword ? "good" : "neutral"} className="border-0">
-                  {account.hasPassword ? "Enabled" : "Optional for CLI"}
-                </Badge>
+                {!passwordOpen && (
+                  <Button variant="secondary" size="sm" onClick={() => setPasswordOpen(true)}>
+                    {account.hasPassword ? "Change password" : "Set a password"}
+                  </Button>
+                )}
               </div>
             </div>
-            {!passwordOpen ? (
-              <div className="security-actions">
-                <Button variant="secondary" onClick={() => setPasswordOpen(true)}>
-                  {account.hasPassword ? "Change password" : "Set a password"}
-                </Button>
-              </div>
-            ) : (
+            {passwordOpen && (
               <form className="password-box" onSubmit={handlePasswordSubmit}>
                 {passwordError && <div className="inline-alert is-danger">{passwordError}</div>}
                 <label className="field-group">
@@ -635,10 +633,10 @@ export function AccountView({
           <button
             type="button"
             className="btn-secondary btn-sm vault-import-trigger"
-            onClick={() => openImportPasswords("bitwarden")}
+            onClick={() => openImportPasswords()}
           >
             <PortalIcon name="download" size={14} />
-            <span>Import from Apple Passwords</span>
+            <span>Import logins</span>
           </button>
         </div>
         <div className="vault-legend" aria-label="Supported vault item types">
@@ -669,7 +667,7 @@ export function AccountView({
                 <div key={vault.id} role="listitem">
                   <div className="vault-row">
                     <div className="vault-identity">
-                      <span className="icon-bay" aria-hidden="true"><PortalIcon name="dollarSign" size={16} /></span>
+                      <span className="icon-bay" aria-hidden="true"><PortalIcon name="vaultStripeLink" size={16} /></span>
                       <div className="vault-copy">
                         <div className="vault-title-line">
                           <strong>{vault.name}</strong>
@@ -695,7 +693,10 @@ export function AccountView({
                   </div>
                   <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
                     <div className="vault-custom-form vault-copy">
-                      <small>Built-in browser wallet handoff. Always asks before filling and never clicks Pay.</small>
+                      <ol className="vault-setup-steps">
+                        <li>Uses your browser&apos;s built-in saved wallet handoff on checkout pages.</li>
+                        <li>Governed by your <strong>Payments</strong> control (Block / Ask / Allow) and never clicks Pay.</li>
+                      </ol>
                       {mode === "local" && localNodeId && (
                         <div className="row-actions">
                           <button
@@ -717,13 +718,15 @@ export function AccountView({
 
             const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
             const deviceVerified = Boolean(localNodeId && controlStates[localNodeId]);
-            const { ready, connected, action, badge } = vaultPresentation(
+            const { ready, connected, action: localAction, badge } = vaultPresentation(
               deviceVerified,
               vault.enabled,
               detectedEntry,
               vault.explicitlyEnabled === true,
             );
             const recMeta = VAULT_PROVIDER_RECOMMENDATIONS[vault.id];
+            const cloudReady = !deviceVerified && detectedEntry?.state === "ready";
+            const action = cloudReady ? "Manage" : localAction;
             const cloudBadge =
               !deviceVerified && detectedEntry
                 ? detectedEntry.state === "ready"
@@ -743,18 +746,34 @@ export function AccountView({
                 ? ` · ${detectedPayment.cardCount} ${detectedPayment.cardCount === 1 ? "card" : "cards"}`
                 : "";
             const canImportApple = Boolean(recMeta?.supportsAppleImport || vault.custom);
+            const vaultIconName: IconName =
+              vault.id === "bitwarden"
+                ? "vaultBitwarden"
+                : vault.id === "infisical"
+                  ? "vaultInfisical"
+                  : vault.id === "1password"
+                    ? "vault1Password"
+                    : vault.id === "keepassxc"
+                      ? "vaultKeePassXC"
+                      : vault.custom
+                        ? "terminal"
+                        : "vault";
 
             return (
               <div key={vault.id} role="listitem">
                 <div className="vault-row">
                   <div className="vault-identity">
                     <span className="icon-bay" aria-hidden="true">
-                      <PortalIcon name={vault.custom ? "terminal" : "vault"} size={16} />
+                      <PortalIcon name={vaultIconName} size={16} />
                     </span>
                     <div className="vault-copy">
                       <div className="vault-title-line">
                         <strong>{vault.name}</strong>
-                        {recMeta?.badge && <span className="badge is-accent">{recMeta.badge}</span>}
+                        {recMeta?.featured && (
+                          <span className="vault-star-badge" title="Popular choice for website logins & cards" aria-label="Popular choice">
+                            <PortalIcon name="star" size={10} />
+                          </span>
+                        )}
                         <VaultCapabilityIcons
                           capabilities={vault.capabilities}
                           paymentsDisabled={paymentEntry ? !paymentEntry.enabled : false}
@@ -785,17 +804,47 @@ export function AccountView({
                 </div>
                 <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
                   <div className="vault-custom-form vault-copy">
-                    <small>{mode === "cloud"
-                      ? vault.id === "infisical"
-                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Vaults (or run hansonhub vault status) to configure Infisical and bind sites, or verify a one-time setup code from that device below."
-                        : "Set up and verify this provider in the local Guest Console or via hansonhub vault status on its device."
-                      : !deviceVerified
-                        ? "Device settings are unavailable. Reconnect the local daemon first."
-                        : detectedEntry?.state === "locked"
-                          ? "Unlock the provider on this device, then verify again."
-                          : !ready
-                            ? "Set up the provider and its site bindings on this device, then verify again."
-                            : "Site bindings are managed on this device."}</small>
+                    {mode === "cloud" ? (
+                      vault.id === "infisical" ? (
+                        <ol className="vault-setup-steps">
+                          <li>
+                            On your paired machine, open <strong>Guest Console → Account &amp; Devices → Vaults</strong> or run <code>hansonhub vault status</code>.
+                          </li>
+                          <li>
+                            Connect via <strong>Infisical CLI</strong> or <strong>Direct API</strong> (Universal Auth or token) — secrets stay on-device.
+                          </li>
+                          <li>
+                            Or open <strong>Set up from another device</strong> below to link with a one-time encrypted code.
+                          </li>
+                        </ol>
+                      ) : (
+                        <ol className="vault-setup-steps">
+                          <li>
+                            Install and unlock <strong>{vault.name}</strong> on your paired device.
+                          </li>
+                          <li>
+                            Verify readiness in <strong>Guest Console → Vaults</strong> or run <code>hansonhub vault status</code>.
+                          </li>
+                          {canImportApple && (
+                            <li>
+                              Optionally import existing logins from <strong>Apple Passwords</strong> below.
+                            </li>
+                          )}
+                        </ol>
+                      )
+                    ) : (
+                      <ol className="vault-setup-steps">
+                        <li>
+                          {!deviceVerified
+                            ? "Device settings are unavailable — reconnect the local daemon first."
+                            : detectedEntry?.state === "locked"
+                              ? `Unlock ${vault.name} on this device, then tap Verify now.`
+                              : !ready
+                                ? `Sign into ${vault.name} on this device, then tap Verify now.`
+                                : `${vault.name} is verified locally — credentials never leave this device.`}
+                        </li>
+                      </ol>
+                    )}
                     <div className="row-actions vault-detail-actions">
                       {canImportApple && (
                         <button
@@ -804,7 +853,7 @@ export function AccountView({
                           onClick={() => openImportPasswords(vault.id)}
                         >
                           <PortalIcon name="download" size={14} />
-                          <span>Import from Apple Passwords</span>
+                          <span>Import logins</span>
                         </button>
                       )}
                       {mode === "local" && !ready && (
@@ -845,7 +894,7 @@ export function AccountView({
                       <div className="vault-sub-row">
                         <div className="vault-copy">
                           <strong>Card fills</strong>
-                          <small>Always asks before filling · never clicks Pay</small>
+                          <small>Follows Payments control (Block / Ask / Allow) · never clicks Pay</small>
                         </div>
                         <div className="vault-actions">
                           <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>

@@ -22,10 +22,12 @@ import {
   OTP_INPUT_SELECTOR,
   SPLIT_OTP_INPUT_SELECTOR,
   getPageId,
+  isTrustedAuthFrameOrigin,
   resolveTrustedAuthFrameWithOrigin,
   safePageUrl,
   type AuthEvalTarget,
 } from "./trusted-frames";
+import { resolveRef } from "../element-refs";
 
 /**
  * Insert an origin-bound secret into a matching input without ever exposing the raw secret value.
@@ -35,6 +37,8 @@ export async function executeHeuristicInsertSecret(params: {
   binding: ResolvedVaultBinding;
   expectedOrigin: string;
   takeoverUrl: string;
+  ref?: string;
+  selector?: string;
   vaultReader?: HeuristicVaultReader;
   /** Recheck device-local plugin authorization around asynchronous provider work. */
   authorize?: () => boolean;
@@ -44,6 +48,8 @@ export async function executeHeuristicInsertSecret(params: {
     binding,
     expectedOrigin,
     takeoverUrl,
+    ref: explicitRef,
+    selector: explicitSelector,
     vaultReader = defaultHeuristicVaultReader,
   } = params;
 
@@ -95,42 +101,266 @@ export async function executeHeuristicInsertSecret(params: {
     };
   }
 
-  const targetSelector =
-    binding.selector ?? 'input[type="password"],input[autocomplete="current-password" i]';
-  const inserted = await page.evaluate(
-    ({ origin, sel, val }: { origin: string; sel: string; val: string }) => {
-      if (document.location.origin !== origin) return false;
-      const el = Array.from(document.querySelectorAll(sel)).find(
-        (node): node is HTMLInputElement | HTMLTextAreaElement =>
-          (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) &&
-          !node.disabled &&
-          !node.readOnly &&
-          node.getClientRects().length > 0,
-      );
-      if (!el) return false;
-      const proto =
-        el instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      if (setter) setter.call(el, val);
-      else el.value = val;
-      // Mark field for redaction across read_page and screenshot until cleared.
-      el.setAttribute("data-hansonhub-secret-field", "1");
-      if (el instanceof HTMLInputElement && el.type !== "password") {
-        (el.style as CSSStyleDeclaration & { webkitTextSecurity?: string }).webkitTextSecurity = "disc";
+  const secretValue = secretOutcome.value;
+  const authFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+
+  // Path A: explicit @e... ref targeting a visible text/password input or textarea on the verified origin/auth frame.
+  if (explicitRef) {
+    let resolved: Awaited<ReturnType<typeof resolveRef>>;
+    try {
+      resolved = await resolveRef(page, explicitRef);
+    } catch {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: `Target ref "${explicitRef}" is stale or unavailable on ${expectedOrigin}.`,
+        next_action: "Call read_page for a fresh @e... ref and retry insert_secret.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    const refOrigin = (() => {
+      try {
+        return parseCanonicalOrigin(resolved.targetUrl);
+      } catch {
+        return null;
       }
-      el.addEventListener("input", () => {
-        if (!el.value) {
-          el.removeAttribute("data-hansonhub-secret-field");
+    })();
+    const refOriginAllowed =
+      refOrigin === expectedOrigin ||
+      Boolean(refOrigin && isTrustedAuthFrameOrigin(expectedOrigin, refOrigin));
+    if (!refOrigin || !refOriginAllowed) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Target ref belongs to an unauthorized cross-origin frame.",
+        next_action: "Choose an input on the verified origin or enter the secret via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    const prepared = await resolved.handle
+      .evaluate((el, origin: string) => {
+        if (document.location.origin !== origin) return false;
+        const isAllowedInput =
+          (el instanceof HTMLTextAreaElement ||
+            (el instanceof HTMLInputElement &&
+              !["button", "submit", "reset", "checkbox", "radio", "file", "hidden", "image"].includes(
+                (el.type || "text").toLowerCase(),
+              ))) &&
+          !el.disabled &&
+          !el.readOnly &&
+          el.getClientRects().length > 0;
+        if (!isAllowedInput) return false;
+        try {
+          if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) {
+            return false;
+          }
+        } catch {
+          return false;
         }
-      });
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return true;
-    },
-    { origin: expectedOrigin, sel: targetSelector, val: secretOutcome.value },
-  );
+        el.setAttribute("data-hansonhub-secret-field", "1");
+        if (el instanceof HTMLInputElement && el.type !== "password") {
+          (el.style as CSSStyleDeclaration & { webkitTextSecurity?: string }).webkitTextSecurity = "disc";
+        }
+        if (!el.hasAttribute("data-hansonhub-secret-listener")) {
+          el.setAttribute("data-hansonhub-secret-listener", "1");
+          el.addEventListener("input", () => {
+            if (!el.value) el.removeAttribute("data-hansonhub-secret-field");
+          });
+        }
+        return true;
+      }, refOrigin)
+      .catch(() => false);
+    if (!prepared) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: `Target ref "${explicitRef}" is not a fillable same-origin input.`,
+        next_action: "Call read_page to select a visible input field or enter the secret via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    const filledTrusted =
+      typeof resolved.handle.fill === "function"
+        ? await resolved.handle
+            .fill(secretValue, { timeout: 2500 })
+            .then(async () => (await resolved.handle.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
+            .catch(() => false)
+        : false;
+    const filled = filledTrusted
+      ? true
+      : await resolved.handle
+          .evaluate(
+            (el, { origin, val }: { origin: string; val: string }) => {
+              if (document.location.origin !== origin) return false;
+              if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false;
+              const proto =
+                el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+              if (setter) setter.call(el, val);
+              else el.value = val;
+              const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue?: (v: string) => void } })._valueTracker;
+              if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              return true;
+            },
+            { origin: refOrigin, val: secretValue },
+          )
+          .catch(() => false);
+    if (!filled) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: `Could not insert secret into target ref "${explicitRef}".`,
+        next_action: "Focus the target field or enter the secret via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    return {
+      status: "secret_inserted",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: `Inserted secret "${binding.descriptor.label}" on ${expectedOrigin}.`,
+      next_action: "Proceed with the page action.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // Path B: selector-based secret insertion (top-level page first, then verified trusted auth frame).
+  const targetSelector =
+    explicitSelector ??
+    binding.selector ??
+    'input[type="password"],input[autocomplete="current-password" i],input[autocomplete="new-password" i]';
+
+  const tryInsertOnTarget = async (target: AuthEvalTarget, targetOrigin: string): Promise<boolean> => {
+    const canTrustedFill = typeof target.locator === "function";
+    const tagged = await target
+      .evaluate(
+        ({ origin, sel, val, trustedMode }: { origin: string; sel: string; val?: string; trustedMode: boolean }) => {
+          if (document.location.origin !== origin) return false;
+          for (const prev of Array.from(document.querySelectorAll('[data-hansonhub-secret-target="1"]'))) {
+            prev.removeAttribute("data-hansonhub-secret-target");
+          }
+          const el = Array.from(document.querySelectorAll(sel)).find(
+            (node): node is HTMLInputElement | HTMLTextAreaElement =>
+              (node instanceof HTMLTextAreaElement ||
+                (node instanceof HTMLInputElement &&
+                  !["button", "submit", "reset", "checkbox", "radio", "file", "hidden", "image"].includes(
+                    (node.type || "text").toLowerCase(),
+                  ))) &&
+              !node.disabled &&
+              !node.readOnly &&
+              node.getClientRects().length > 0,
+          );
+          if (!el) return false;
+          try {
+            if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+          el.setAttribute("data-hansonhub-secret-field", "1");
+          if (el instanceof HTMLInputElement && el.type !== "password") {
+            (el.style as CSSStyleDeclaration & { webkitTextSecurity?: string }).webkitTextSecurity = "disc";
+          }
+          if (!el.hasAttribute("data-hansonhub-secret-listener")) {
+            el.setAttribute("data-hansonhub-secret-listener", "1");
+            el.addEventListener("input", () => {
+              if (!el.value) el.removeAttribute("data-hansonhub-secret-field");
+            });
+          }
+          if (trustedMode) {
+            el.setAttribute("data-hansonhub-secret-target", "1");
+            return true;
+          }
+          const proto =
+            el instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          if (setter) setter.call(el, val ?? "");
+          else el.value = val ?? "";
+          const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue?: (v: string) => void } })._valueTracker;
+          if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        },
+        {
+          origin: targetOrigin,
+          sel: targetSelector,
+          ...(canTrustedFill ? {} : { val: secretValue }),
+          trustedMode: canTrustedFill,
+        },
+      )
+      .catch(() => false);
+
+    if (!tagged) return false;
+    if (!canTrustedFill) return true;
+
+    try {
+      const stillSafe = await target
+        .evaluate((origin: string) => {
+          if (document.location.origin !== origin) return false;
+          const el = document.querySelector('[data-hansonhub-secret-target="1"]');
+          if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false;
+          try {
+            if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) return false;
+          } catch {
+            return false;
+          }
+          return true;
+        }, targetOrigin)
+        .catch(() => false);
+      if (!stillSafe) return false;
+
+      const loc = target.locator('[data-hansonhub-secret-target="1"]').first();
+      const trustedOk = await loc
+        .fill(secretValue, { timeout: 2500 })
+        .then(async () => (await loc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
+        .catch(() => false);
+      if (trustedOk) return true;
+
+      return await target
+        .evaluate(
+          ({ origin, val }: { origin: string; val: string }) => {
+            if (document.location.origin !== origin) return false;
+            const el = document.querySelector('[data-hansonhub-secret-target="1"]');
+            if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false;
+            const proto =
+              el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, val);
+            else el.value = val;
+            const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue?: (v: string) => void } })._valueTracker;
+            if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+            return true;
+          },
+          { origin: targetOrigin, val: secretValue },
+        )
+        .catch(() => false);
+    } finally {
+      await target
+        .evaluate(() => {
+          for (const el of Array.from(document.querySelectorAll('[data-hansonhub-secret-target="1"]'))) {
+            el.removeAttribute("data-hansonhub-secret-target");
+          }
+        })
+        .catch(() => undefined);
+    }
+  };
+
+  let inserted = await tryInsertOnTarget(page, expectedOrigin);
+  if (!inserted && authFrame) {
+    inserted = await tryInsertOnTarget(authFrame.frame, authFrame.origin);
+  }
 
   if (!inserted) {
     return {
@@ -138,7 +368,7 @@ export async function executeHeuristicInsertSecret(params: {
       challenge_id: null,
       origin: expectedOrigin,
       summary: "No matching visible secret input found on the bound origin.",
-      next_action: "Focus or open the target form, or enter the secret via Take Over.",
+      next_action: "Focus or open the target form, pass a read_page @e... ref, or enter the secret via Take Over.",
       takeover_url: takeoverUrl,
     };
   }

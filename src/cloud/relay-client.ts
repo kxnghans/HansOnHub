@@ -162,9 +162,11 @@ function filterAllowedHeaders(
   return result;
 }
 
+const RELAY_BODY_LIMIT_MIB = Math.max(1, Math.round(RELAY_MAX_BODY_BYTES / (1024 * 1024)));
+
 function decodeBase64Payload(base64: string): Uint8Array<ArrayBuffer> {
   if (base64.length > RELAY_MAX_BASE64_CHARS) {
-    throw new RelayBodyLimitError("MCP request body exceeds 8 MiB relay limit");
+    throw new RelayBodyLimitError(`MCP request body exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
   }
   if (base64.length === 0) {
     return new Uint8Array(new ArrayBuffer(0));
@@ -175,7 +177,7 @@ function decodeBase64Payload(base64: string): Uint8Array<ArrayBuffer> {
 
   const decoded = Buffer.from(base64, "base64");
   if (decoded.byteLength > RELAY_MAX_BODY_BYTES) {
-    throw new RelayBodyLimitError("MCP request body exceeds 8 MiB relay limit");
+    throw new RelayBodyLimitError(`MCP request body exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
   }
 
   const buffer = new ArrayBuffer(decoded.byteLength);
@@ -189,7 +191,7 @@ async function readBoundedResponseBytes(response: Response): Promise<Uint8Array<
   if (rawLength !== null) {
     const parsedLength = Number(rawLength);
     if (Number.isFinite(parsedLength) && parsedLength > RELAY_MAX_BODY_BYTES) {
-      throw new RelayBodyLimitError("Local MCP response exceeds 8 MiB relay limit");
+      throw new RelayBodyLimitError(`Local MCP response exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
     }
   }
 
@@ -213,7 +215,7 @@ async function readBoundedResponseBytes(response: Response): Promise<Uint8Array<
       totalBytes += value.byteLength;
       if (totalBytes > RELAY_MAX_BODY_BYTES) {
         await reader.cancel().catch(() => undefined);
-        throw new RelayBodyLimitError("Local MCP response exceeds 8 MiB relay limit");
+        throw new RelayBodyLimitError(`Local MCP response exceeds ${RELAY_BODY_LIMIT_MIB} MiB relay limit`);
       }
       chunks.push(value);
     }

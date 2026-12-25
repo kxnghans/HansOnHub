@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -72,10 +73,22 @@ async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>
   return outcome.value;
 }
 
+const universalAuthTokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+function universalAuthCacheKey(homeDir: string, apiUrl: string, clientId: string): string {
+  return createHash("sha256").update(`${homeDir}\0${apiUrl}\0${clientId}`).digest("hex").slice(0, 24);
+}
+
+/** Clear cached Universal Auth tokens (exported for tests and credential rotation). */
+export function clearInfisicalApiTokenCache(): void {
+  universalAuthTokenCache.clear();
+}
+
 export async function resolveInfisicalApiToken(
   homeDir: string | undefined,
   source: Extract<CredentialProvider, { kind: "infisical-api" }>,
   fetchImpl: typeof fetch = globalThis.fetch,
+  options?: { forceRefresh?: boolean },
 ): Promise<{ token?: string; locked: boolean }> {
   if (!homeDir) return { locked: true };
   const keychain = resolveKeychainBackend(homeDir);
@@ -86,6 +99,18 @@ export async function resolveInfisicalApiToken(
   const clientId = keychain.getSecret("infisicalClientId");
   const clientSecret = keychain.getSecret("infisicalClientSecret");
   if (!clientId || !clientSecret) return { locked: true };
+
+  const cacheKey = universalAuthCacheKey(homeDir, source.apiUrl, clientId);
+  const now = Date.now();
+  if (!options?.forceRefresh && fetchImpl === globalThis.fetch) {
+    const cached = universalAuthTokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return { token: cached.token, locked: false };
+    }
+  } else {
+    universalAuthTokenCache.delete(cacheKey);
+  }
+
   try {
     const res = await fetchImpl(new URL("/api/v1/auth/universal-auth/login", source.apiUrl), {
       method: "POST",
@@ -94,12 +119,25 @@ export async function resolveInfisicalApiToken(
       redirect: "error",
       signal: AbortSignal.timeout(8_000),
     });
-    if (res.status === 401 || res.status === 403) return { locked: true };
+    if (res.status === 401 || res.status === 403) {
+      universalAuthTokenCache.delete(cacheKey);
+      return { locked: true };
+    }
     if (!res.ok) return { locked: false };
-    const body = (await res.json()) as { accessToken?: unknown };
-    return typeof body.accessToken === "string" && body.accessToken.length > 0
-      ? { token: body.accessToken, locked: false }
-      : { locked: true };
+    const body = (await res.json()) as { accessToken?: unknown; expiresIn?: unknown };
+    if (typeof body.accessToken === "string" && body.accessToken.length > 0) {
+      if (fetchImpl === globalThis.fetch) {
+        const rawExpSec = typeof body.expiresIn === "number" && Number.isFinite(body.expiresIn) ? body.expiresIn : 300;
+        const ttlMs = Math.max(15_000, Math.min(rawExpSec * 1000 - 30_000, 15 * 60_000));
+        if (universalAuthTokenCache.size >= 32) {
+          const oldest = universalAuthTokenCache.keys().next().value;
+          if (oldest) universalAuthTokenCache.delete(oldest);
+        }
+        universalAuthTokenCache.set(cacheKey, { token: body.accessToken, expiresAt: now + ttlMs });
+      }
+      return { token: body.accessToken, locked: false };
+    }
+    return { locked: true };
   } catch {
     return { locked: false };
   }
@@ -110,31 +148,46 @@ export async function readInfisicalApiSecret(
   key: string,
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<CredentialReadOutcome> {
-  const auth = await resolveInfisicalApiToken(source._homeDir, source, fetchImpl);
-  if (!auth.token) return { locked: auth.locked };
-  try {
-    const url = new URL(`/api/v3/secrets/raw/${encodeURIComponent(key)}`, source.apiUrl);
-    url.searchParams.set("workspaceId", source.projectId);
-    url.searchParams.set("environment", source.environment);
-    url.searchParams.set("secretPath", source.folder);
-    const res = await fetchImpl(url, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${auth.token}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (res.status === 401 || res.status === 403) return { locked: true };
-    if (res.status === 404) return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
-    if (!res.ok) return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
-    const payload = (await res.json()) as { secret?: { secretValue?: unknown } };
-    const value = payload?.secret?.secretValue;
-    return typeof value === "string" && value.length > 0
-      ? { value, locked: false }
-      : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
-  } catch (err) {
-    const isTimeout = err instanceof Error && (err.name === "TimeoutError" || /timed?\s*out/i.test(err.message));
-    return { locked: false, errorCode: isTimeout ? "VAULT_TIMEOUT" : "VAULT_PROVIDER_ERROR" };
+  const attempt = async (forceRefresh: boolean): Promise<{ retryAuth?: true; outcome?: CredentialReadOutcome }> => {
+    const auth = await resolveInfisicalApiToken(source._homeDir, source, fetchImpl, { forceRefresh });
+    if (!auth.token) return { outcome: { locked: auth.locked } };
+    try {
+      const url = new URL(`/api/v3/secrets/raw/${encodeURIComponent(key)}`, source.apiUrl);
+      url.searchParams.set("workspaceId", source.projectId);
+      url.searchParams.set("environment", source.environment);
+      url.searchParams.set("secretPath", source.folder);
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${auth.token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if ((res.status === 401 || res.status === 403) && !forceRefresh && source.authMode === "universal_auth") {
+        return { retryAuth: true };
+      }
+      if (res.status === 401 || res.status === 403) return { outcome: { locked: true } };
+      if (res.status === 404) return { outcome: { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" } };
+      if (!res.ok) return { outcome: { locked: false, errorCode: "VAULT_PROVIDER_ERROR" } };
+      const payload = (await res.json()) as { secret?: { secretValue?: unknown } };
+      const value = payload?.secret?.secretValue;
+      return {
+        outcome:
+          typeof value === "string" && value.length > 0
+            ? { value, locked: false }
+            : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" },
+      };
+    } catch (err) {
+      const isTimeout = err instanceof Error && (err.name === "TimeoutError" || /timed?\s*out/i.test(err.message));
+      return { outcome: { locked: false, errorCode: isTimeout ? "VAULT_TIMEOUT" : "VAULT_PROVIDER_ERROR" } };
+    }
+  };
+
+  const first = await attempt(false);
+  if (first.retryAuth) {
+    const second = await attempt(true);
+    return second.outcome ?? { locked: true };
   }
+  return first.outcome ?? { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
 }
 
 export async function listScopedInfisicalApiKeys(
@@ -143,36 +196,47 @@ export async function listScopedInfisicalApiKeys(
   scope?: z.infer<typeof infisicalScopeSchema>,
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<string[]> {
-  const auth = await resolveInfisicalApiToken(homeDir, source, fetchImpl);
-  if (!auth.token) return [];
-  try {
-    const url = new URL("/api/v3/secrets/raw", source.apiUrl);
-    url.searchParams.set("workspaceId", scope?.projectId ?? source.projectId);
-    url.searchParams.set("environment", scope?.environment ?? source.environment);
-    url.searchParams.set("secretPath", scope?.folder ?? source.folder);
-    const res = await fetchImpl(url, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${auth.token}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(6_000),
-    });
-    if (!res.ok) return [];
-    const parsed = (await res.json()) as { secrets?: unknown[] };
-    const rows = Array.isArray(parsed?.secrets) ? parsed.secrets : [];
-    const keys: string[] = [];
-    const seen = new Set<string>();
-    for (const row of rows) {
-      if (!row || typeof row !== "object") continue;
-      const key = (row as Record<string, unknown>).secretKey ?? (row as Record<string, unknown>).key;
-      if (typeof key === "string" && SAFE_VAULT_KEY_NAME.test(key) && !seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
+  const fetchList = async (forceRefresh: boolean): Promise<{ retryAuth?: true; keys?: string[] }> => {
+    const auth = await resolveInfisicalApiToken(homeDir, source, fetchImpl, { forceRefresh });
+    if (!auth.token) return { keys: [] };
+    try {
+      const url = new URL("/api/v3/secrets/raw", source.apiUrl);
+      url.searchParams.set("workspaceId", scope?.projectId ?? source.projectId);
+      url.searchParams.set("environment", scope?.environment ?? source.environment);
+      url.searchParams.set("secretPath", scope?.folder ?? source.folder);
+      const res = await fetchImpl(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${auth.token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(6_000),
+      });
+      if ((res.status === 401 || res.status === 403) && !forceRefresh && source.authMode === "universal_auth") {
+        return { retryAuth: true };
       }
+      if (!res.ok) return { keys: [] };
+      const parsed = (await res.json()) as { secrets?: unknown[] };
+      const rows = Array.isArray(parsed?.secrets) ? parsed.secrets : [];
+      const keys: string[] = [];
+      const seen = new Set<string>();
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const key = (row as Record<string, unknown>).secretKey ?? (row as Record<string, unknown>).key;
+        if (typeof key === "string" && SAFE_VAULT_KEY_NAME.test(key) && !seen.has(key)) {
+          seen.add(key);
+          keys.push(key);
+        }
+      }
+      return { keys };
+    } catch {
+      return { keys: [] };
     }
-    return keys;
-  } catch {
-    return [];
+  };
+
+  const first = await fetchList(false);
+  if (first.retryAuth) {
+    return (await fetchList(true)).keys ?? [];
   }
+  return first.keys ?? [];
 }
 
 function buildCliReadArgs(source: RuntimeCredentialProvider, key: string): string[] {
@@ -184,6 +248,73 @@ function buildCliReadArgs(source: RuntimeCredentialProvider, key: string): strin
   return args;
 }
 
+/**
+ * Extract a credential value from `op item get <id> --format=json` output in-process.
+ * - For LOGIN items: returns JSON `{"username":"...","password":"..."}` (or plain password) so
+ *   `parseLoginSecretValue` populates both username and password without exposing secrets.
+ * - For PASSWORD / API_CREDENTIAL / SECURE_NOTE items: returns the primary concealed credential,
+ *   password, or notesPlain value.
+ */
+function extractOnePasswordItemJsonCredential(rawStdout: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawStdout);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const item = parsed as Record<string, unknown>;
+  const category = typeof item.category === "string" ? item.category.toUpperCase() : "";
+  const fields = Array.isArray(item.fields) ? item.fields : [];
+
+  let username = "";
+  let password = "";
+  let credential = "";
+  let notesPlain = "";
+
+  for (const rawField of fields) {
+    if (!rawField || typeof rawField !== "object") continue;
+    const field = rawField as Record<string, unknown>;
+    const val = typeof field.value === "string" ? field.value : "";
+    const purpose = typeof field.purpose === "string" ? field.purpose.toUpperCase() : "";
+    const id = typeof field.id === "string" ? field.id.toLowerCase() : "";
+    const type = typeof field.type === "string" ? field.type.toUpperCase() : "";
+    const label = typeof field.label === "string" ? field.label.toLowerCase() : "";
+
+    if (!username && (purpose === "USERNAME" || id === "username")) {
+      username = val.trim();
+    } else if (!password && (purpose === "PASSWORD" || id === "password")) {
+      password = val;
+    } else if (!notesPlain && (purpose === "NOTES" || id === "notesplain")) {
+      notesPlain = val;
+    } else if (
+      !credential &&
+      val.length > 0 &&
+      (type === "CONCEALED" || id === "credential" || label === "credential" || label === "api key" || label === "token")
+    ) {
+      credential = val;
+    }
+    field.value = "";
+  }
+
+  if (category === "LOGIN") {
+    if (!password) return undefined;
+    return username ? JSON.stringify({ username, password }) : password;
+  }
+  const secretVal = password || credential || notesPlain;
+  return secretVal.length > 0 ? secretVal : undefined;
+}
+
+function isOnePasswordItemJsonSource(source: RuntimeCredentialProvider): boolean {
+  return (
+    source.kind === "cli" &&
+    detectPresetForSource(source) === "1password" &&
+    source.args.includes("item") &&
+    source.args.includes("get") &&
+    source.args.some((arg) => arg === "--format=json" || arg === "json")
+  );
+}
+
 export async function readCredential(source: RuntimeCredentialProvider, key: string): Promise<string | undefined> {
   if (process.env.DEBUG || process.env.PWDEBUG) return;
   try {
@@ -193,8 +324,11 @@ export async function readCredential(source: RuntimeCredentialProvider, key: str
     if (source.kind === "mcp") return await callProvider(source, key);
     const args = buildCliReadArgs(source, key);
     const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
+      env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 262_144, shell: false,
     });
+    if (isOnePasswordItemJsonSource(source)) {
+      return extractOnePasswordItemJsonCredential(stdout);
+    }
     return decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
   } catch {
     // Subprocess errors can contain stdout, stderr and tool results.
@@ -317,10 +451,12 @@ export async function readCredentialWithStatus(
       env: buildVaultSubprocessEnv(source),
       timeout: 10000,
       windowsHide: true,
-      maxBuffer: 65536,
+      maxBuffer: 262_144,
       shell: false,
     });
-    const decoded = decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
+    const decoded = isOnePasswordItemJsonSource(source)
+      ? extractOnePasswordItemJsonCredential(stdout)
+      : decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
     return decoded !== undefined
       ? { value: decoded, locked: false }
       : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };

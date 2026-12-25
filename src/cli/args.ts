@@ -157,6 +157,11 @@ export type ParsedCliCommand =
       command: "vault";
       subcommand: "connect";
       provider: "infisical";
+      authMode?: "cli" | "token" | "universal_auth";
+      apiUrl?: string;
+      token?: string;
+      clientId?: string;
+      clientSecret?: string;
       projectId: string;
       environment: string;
       folder: string;
@@ -428,10 +433,10 @@ export const CLI_COMMAND_SPECS = [
     subcommand: "connect",
     section: "Password Vaults",
     usage:
-      "hansonhub vault connect infisical --project-id <uuid> [--env <slug>] [--folder </path>] [--json]",
+      "hansonhub vault connect infisical --project-id <uuid> [--env <slug>] [--folder </path>] [--auth cli|universal_auth|token] [--api-url <https://...>] [--client-id <id>] [--client-secret <secret>] [--token <token>] [--json]",
     helpUsage:
-      "hansonhub vault connect infisical --project-id <uuid> [--env dev] [--folder /browser] [--json]",
-    valueFlags: ["--project-id", "--env", "--folder"],
+      "hansonhub vault connect infisical --project-id <uuid> [--env dev] [--folder /browser] [--auth cli|universal_auth|token] [--api-url https://app.infisical.com]",
+    valueFlags: ["--project-id", "--env", "--folder", "--auth", "--api-url", "--token", "--client-id", "--client-secret"],
     booleanFlags: ["--json"],
     exactPositionals: 1,
   },
@@ -1130,10 +1135,26 @@ function parseVaultCommand(rest: readonly string[]): ParsedCliCommand {
       if (!folder.startsWith("/")) {
         throw new HansonError("VALIDATION_ERROR", "--folder must start with '/'");
       }
+      const rawAuth = getStringFlag(flags, "--auth")?.trim().toLowerCase();
+      if (rawAuth && rawAuth !== "cli" && rawAuth !== "token" && rawAuth !== "universal_auth") {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          '--auth must be "cli", "universal_auth", or "token"',
+        );
+      }
+      const apiUrl = getStringFlag(flags, "--api-url")?.trim();
+      const token = getStringFlag(flags, "--token")?.trim();
+      const clientId = getStringFlag(flags, "--client-id")?.trim();
+      const clientSecret = getStringFlag(flags, "--client-secret")?.trim();
       return {
         command: "vault",
         subcommand: "connect",
         provider: "infisical",
+        ...(rawAuth ? { authMode: rawAuth as "cli" | "token" | "universal_auth" } : {}),
+        ...(apiUrl ? { apiUrl } : {}),
+        ...(token ? { token } : {}),
+        ...(clientId ? { clientId } : {}),
+        ...(clientSecret ? { clientSecret } : {}),
         projectId,
         environment,
         folder,

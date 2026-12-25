@@ -650,6 +650,11 @@ export function Recovery({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [statusNote, setStatusNote] = useState("");
+  useEffect(() => {
+    if (!statusNote) return;
+    const timer = window.setTimeout(() => setStatusNote(""), 3000);
+    return () => window.clearTimeout(timer);
+  }, [statusNote]);
   const [pasteFallbackOpen, setPasteFallbackOpen] = useState(false);
   const [pasteFallbackText, setPasteFallbackText] = useState("");
   const [destination, setDestination] = useState("");
@@ -1868,7 +1873,7 @@ export function Recovery({
             }}
           >
             <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
-              {/* Floating translucent Studio HUD top bar */}
+              {/* Minimal Muse-inspired floating glassmorphic top HUD */}
               <div className="takeover-floating-top">
                 <button
                   ref={closeBtnRef}
@@ -1884,41 +1889,15 @@ export function Recovery({
                   <div className="takeover-glass-pill" title={frame?.url || origin || p.name}>
                     <span className={statusDotClass} aria-hidden="true" />
                     <span className="takeover-pill-host mono">{displayHost}</span>
+                    {takeover && (
+                      <span className="takeover-pill-state">
+                        {isWatchMode ? "Watching" : "In control"}
+                      </span>
+                    )}
                     {device?.name && (
                       <span className="takeover-pill-sub">{device.name}</span>
                     )}
                   </div>
-
-                  {takeover && (
-                    <div
-                      className="takeover-mode-switch"
-                      role="group"
-                      aria-label="Remote session mode"
-                    >
-                      <button
-                        type="button"
-                        aria-pressed={isWatchMode}
-                        disabled={switchingMode || busy || Boolean(pending)}
-                        title={pending ? "Complete verification before returning to watch mode" : "Watch agent live without pausing"}
-                        className={isWatchMode ? "takeover-mode-btn is-watch is-active" : "takeover-mode-btn is-watch"}
-                        onClick={() => void switchStreamMode("watch")}
-                      >
-                        <PortalIcon name="radio" size={13} />
-                        <span>Watching agent</span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={!isWatchMode}
-                        disabled={switchingMode || busy}
-                        title="Pause agents and take interactive control"
-                        className={!isWatchMode ? "takeover-mode-btn is-control is-active" : "takeover-mode-btn is-control"}
-                        onClick={() => void switchStreamMode("control")}
-                      >
-                        <PortalIcon name="hand" size={13} />
-                        <span>You&apos;re in control</span>
-                      </button>
-                    </div>
-                  )}
                 </div>
 
                 <div className="takeover-top-actions">
@@ -1926,7 +1905,7 @@ export function Recovery({
                     <>
                       <button
                         type="button"
-                        className="takeover-glass-badge"
+                        className="takeover-glass-badge takeover-desktop-only"
                         aria-label={`Stream quality: ${currentBwLabel}. Click to change.`}
                         title={`Stream quality: ${currentBwLabel}`}
                         onClick={() => void cycleBandwidthProfile()}
@@ -1935,28 +1914,16 @@ export function Recovery({
                         <span>{currentBwLabel}</span>
                       </button>
                       {!isWatchMode && (
-                        <>
-                          <button
-                            type="button"
-                            className={touchKeyboardOpen ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                            aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
-                            aria-pressed={touchKeyboardOpen}
-                            title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
-                            onClick={toggleTouchKeyboard}
-                          >
-                            <PortalIcon name="keyboard" size={15} />
-                          </button>
-                          <button
-                            type="button"
-                            className={desktopMode ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                            aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
-                            aria-pressed={desktopMode}
-                            title={desktopMode ? "Fit screen" : "Desktop view"}
-                            onClick={() => setDesktopMode((prev) => !prev)}
-                          >
-                            <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          className={desktopMode ? "takeover-glass-circle takeover-desktop-only is-active" : "takeover-glass-circle takeover-desktop-only"}
+                          aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
+                          aria-pressed={desktopMode}
+                          title={desktopMode ? "Fit screen" : "Desktop view"}
+                          onClick={() => setDesktopMode((prev) => !prev)}
+                        >
+                          <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
+                        </button>
                       )}
                     </>
                   )}
@@ -2231,15 +2198,17 @@ export function Recovery({
                     <button
                       type="button"
                       className="takeover-dock-primary"
+                      aria-label="Take over browser control"
+                      title="Take over"
                       disabled={busy || switchingMode || !takeover || !canTakeover}
                       onClick={() => void switchStreamMode("control")}
                     >
-                      <PortalIcon name="hand" size={14} />
-                      <span>Take control</span>
+                      <PortalIcon name="hand" size={15} />
+                      <span>Take over</span>
                     </button>
                   </div>
                 ) : (
-                  <div className="takeover-dock-pill">
+                  <div className="takeover-dock-pill is-control-dock">
                     <button
                       type="button"
                       className="takeover-dock-icon-btn"
@@ -2262,44 +2231,63 @@ export function Recovery({
                     </button>
                     <button
                       type="button"
-                      className="takeover-dock-secondary"
-                      disabled={busy || !takeover || !origin || !canTakeover}
-                      onClick={() => void runAction("autofill")}
+                      className={touchKeyboardOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+                      aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
+                      aria-pressed={touchKeyboardOpen}
+                      title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
+                      disabled={busy || !takeover || !canTakeover}
+                      onClick={toggleTouchKeyboard}
                     >
-                      <PortalIcon name="key" size={14} />
-                      <span>Autofill</span>
+                      <PortalIcon name="keyboard" size={15} />
                     </button>
+                    {origin && (
+                      <button
+                        type="button"
+                        className="takeover-dock-icon-btn"
+                        aria-label="Autofill from local vault"
+                        title="Vault autofill"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => void runAction("autofill")}
+                      >
+                        <PortalIcon name="key" size={15} />
+                      </button>
+                    )}
+                    <span className="takeover-dock-divider" aria-hidden="true" />
                     {studioOnly && !p.recovery?.paused && !pending ? (
                       <button
                         type="button"
                         className="takeover-dock-primary"
+                        aria-label="Hand back control to agent"
+                        title="Hand back to agent"
                         disabled={busy || switchingMode || !takeover || !canTakeover}
                         onClick={() => void switchStreamMode("watch")}
                       >
-                        <PortalIcon name="radio" size={14} />
-                        <span>Hand back to agent</span>
+                        <PortalIcon name="radio" size={15} />
+                        <span>Hand back</span>
                       </button>
                     ) : (
                       <>
                         {!pending && (
                           <button
                             type="button"
-                            className="takeover-dock-secondary"
+                            className="takeover-dock-icon-btn"
+                            aria-label="Hand back control to agent"
+                            title="Hand back to agent"
                             disabled={busy || switchingMode || !takeover || !canTakeover}
                             onClick={() => void switchStreamMode("watch")}
                           >
-                            <PortalIcon name="radio" size={14} />
-                            <span>Hand back to agent</span>
+                            <PortalIcon name="radio" size={15} />
                           </button>
                         )}
                         <button
                           type="button"
                           className="takeover-dock-primary"
+                          aria-label={pending ? "Resume agent" : "Done signing in, resume agent"}
                           disabled={busy || !takeover || !canTakeover}
                           onClick={() => void runAction("resume", undefined, { force: !pending })}
                         >
-                          <PortalIcon name="check" size={14} />
-                          <span>{pending ? "Resume" : "I've signed in"}</span>
+                          <PortalIcon name="check" size={15} />
+                          <span>{pending ? "Resume" : "Done"}</span>
                         </button>
                       </>
                     )}

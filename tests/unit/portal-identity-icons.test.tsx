@@ -7,6 +7,7 @@ import {
   resolveBrowserIdentity,
   resolveOsIdentity,
 } from "../../packages/ui/src/identity-icons";
+import { COMPATIBLE_MCP_CLIENTS, resolveMcpClient } from "../../portal/src/data/catalog";
 
 describe("typed OS and browser identity icon registry", () => {
   test("resolves OS identities strictly from platform metadata and never infers from hostnames", () => {
@@ -34,12 +35,12 @@ describe("typed OS and browser identity icon registry", () => {
     expect(resolveBrowserIdentity(undefined)).toEqual({ id: "unknown", label: "Browser", icon: "globe" });
   });
 
-  test("renders accessible monochrome SVG marks with fixed 24x24 viewBox and currentColor", () => {
+  test("renders accessible SVG marks with fixed 24x24 viewBox", () => {
     const macSvg = renderToStaticMarkup(createElement(OsIdentityIcon, { platform: "darwin", size: 16 }));
     expect(macSvg).toContain('viewBox="0 0 24 24"');
     expect(macSvg).toContain('aria-label="macOS"');
     expect(macSvg).toContain('role="img"');
-    expect(macSvg).toContain('stroke="currentColor"');
+    expect(macSvg).toContain('fill="currentColor"');
 
     const winSvg = renderToStaticMarkup(createElement(OsIdentityIcon, { platform: "win32", size: 16, decorative: true }));
     expect(winSvg).toContain('viewBox="0 0 24 24"');
@@ -49,6 +50,21 @@ describe("typed OS and browser identity icon registry", () => {
     const chromeSvg = renderToStaticMarkup(createElement(BrowserIdentityIcon, { browserKind: "chrome", size: 14 }));
     expect(chromeSvg).toContain('viewBox="0 0 24 24"');
     expect(chromeSvg).toContain('aria-label="Chrome"');
-    expect(chromeSvg).toContain('stroke="currentColor"');
+    expect(chromeSvg).toContain('#EA4335');
+  });
+
+  test("resolves all compatible MCP clients and real wire clientInfo identifiers to dedicated glyphs", () => {
+    for (const label of COMPATIBLE_MCP_CLIENTS) {
+      const resolved = resolveMcpClient(label);
+      expect(resolved.id).not.toBe("mcp");
+    }
+    expect(resolveMcpClient("executor-mac-studio").id).toBe("executor");
+    expect(resolveMcpClient("antigravity-acp").id).toBe("antigravity");
+    expect(resolveMcpClient("codex-mcp-client").id).toBe("codex");
+    expect(resolveMcpClient("cursor-vscode").id).toBe("cursor");
+    expect(resolveMcpClient("github-copilot").id).toBe("copilot");
+    expect(resolveMcpClient("zed-editor").id).toBe("zed");
+    expect(resolveMcpClient("opencode").id).toBe("opencode");
+    expect(resolveMcpClient("aws-kiro").id).toBe("kiro");
   });
 });

@@ -796,13 +796,13 @@ const PAYMENT_FIELD_CANDIDATES: ReadonlyArray<{
     field: "expMonth",
     maskText: false,
     selector:
-      'input[autocomplete="cc-exp-month" i], input[name*="expmonth" i], input[name*="exp_month" i], input[name*="exp-month" i]',
+      'input[autocomplete="cc-exp-month" i], select[autocomplete="cc-exp-month" i], input[name*="expmonth" i], select[name*="expmonth" i], input[name*="exp_month" i], select[name*="exp_month" i], input[name*="exp-month" i], select[name*="exp-month" i], select[id*="exp-month" i], select[id*="expmonth" i]',
   },
   {
     field: "expYear",
     maskText: false,
     selector:
-      'input[autocomplete="cc-exp-year" i], input[name*="expyear" i], input[name*="exp_year" i], input[name*="exp-year" i]',
+      'input[autocomplete="cc-exp-year" i], select[autocomplete="cc-exp-year" i], input[name*="expyear" i], select[name*="expyear" i], input[name*="exp_year" i], select[name*="exp_year" i], input[name*="exp-year" i], select[name*="exp-year" i], select[id*="exp-year" i], select[id*="expyear" i]',
   },
   {
     field: "code",
@@ -904,31 +904,111 @@ export async function executeBlindPaymentFill(params: {
         if (!val) continue;
 
         try {
-          const filled = await frame.evaluate(
-            ({ sel, nextVal, mask }: { sel: string; nextVal: string; mask: boolean }) => {
+          const evalResult = await frame.evaluate(
+            ({
+              sel,
+              nextVal,
+              mask,
+              fieldKind,
+            }: {
+              sel: string;
+              nextVal: string;
+              mask: boolean;
+              fieldKind: string;
+            }) => {
               const el = Array.from(document.querySelectorAll(sel)).find(
-                (node): node is HTMLInputElement =>
-                  node instanceof HTMLInputElement &&
+                (node): node is HTMLInputElement | HTMLSelectElement =>
+                  (node instanceof HTMLInputElement || node instanceof HTMLSelectElement) &&
                   !node.disabled &&
-                  !node.readOnly &&
+                  !(node instanceof HTMLInputElement && node.readOnly) &&
                   node.getClientRects().length > 0,
               );
-              if (!el) return false;
+              if (!el) return { matched: false, kind: "none" as const };
               el.setAttribute("data-hansonhub-secret-field", "1");
+
+              if (el instanceof HTMLSelectElement) {
+                const digits = nextVal.replace(/\D+/g, "");
+                const padded2 = digits.padStart(2, "0");
+                const unpadded = String(Number(digits));
+                const shortYear = digits.length === 4 ? digits.slice(-2) : digits;
+                const monthNames = [
+                  "january", "february", "march", "april", "may", "june",
+                  "july", "august", "september", "october", "november", "december",
+                ];
+                const monthIdx = fieldKind === "expMonth" ? Number(digits) - 1 : -1;
+                const monthFull = monthIdx >= 0 && monthIdx < 12 ? monthNames[monthIdx]! : "";
+                const monthShort = monthFull ? monthFull.slice(0, 3) : "";
+
+                const matchOption = Array.from(el.options).find((opt) => {
+                  const v = opt.value.trim().toLowerCase();
+                  const t = (opt.textContent ?? "").trim().toLowerCase();
+                  if (!v && !t) return false;
+                  if (fieldKind === "expYear") {
+                    return v === digits || v === shortYear || t === digits || t === shortYear;
+                  }
+                  if (fieldKind === "expMonth") {
+                    return (
+                      v === padded2 ||
+                      v === unpadded ||
+                      t === padded2 ||
+                      t === unpadded ||
+                      (monthFull && (v === monthFull || v === monthShort || t.startsWith(monthShort))) ||
+                      t.startsWith(`${padded2} `) ||
+                      t.startsWith(`${padded2}-`)
+                    );
+                  }
+                  return v === nextVal.toLowerCase() || t === nextVal.toLowerCase();
+                });
+                if (!matchOption) return { matched: false, kind: "none" as const };
+                el.value = matchOption.value;
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+                el.dispatchEvent(new Event("blur", { bubbles: true }));
+                return { matched: true, kind: "select" as const };
+              }
+
               if (mask && el.type !== "password") {
                 (el.style as CSSStyleDeclaration & { webkitTextSecurity?: string }).webkitTextSecurity = "disc";
               }
+              const formattedVal =
+                fieldKind === "expYear" && el.maxLength === 2 && nextVal.length === 4
+                  ? nextVal.slice(-2)
+                  : nextVal;
+              el.setAttribute("data-hansonhub-pay-target", fieldKind);
               const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-              if (setter) setter.call(el, nextVal);
-              else el.value = nextVal;
+              if (setter) setter.call(el, formattedVal);
+              else el.value = formattedVal;
+              const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue?: (v: string) => void } })._valueTracker;
+              if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
               el.dispatchEvent(new Event("input", { bubbles: true }));
               el.dispatchEvent(new Event("change", { bubbles: true }));
               el.dispatchEvent(new Event("blur", { bubbles: true }));
-              return true;
+              return { matched: true, kind: "input" as const, formattedVal };
             },
-            { sel: candidate.selector, nextVal: val, mask: candidate.maskText },
+            { sel: candidate.selector, nextVal: val, mask: candidate.maskText, fieldKind: candidate.field },
           );
-          if (filled) {
+          const matched = typeof evalResult === "boolean" ? evalResult : Boolean(evalResult?.matched);
+          if (matched) {
+            // Upgrade <input> fills to genuine trusted Playwright events when locator is available.
+            if (
+              typeof evalResult === "object" &&
+              evalResult !== null &&
+              evalResult.kind === "input" &&
+              typeof frame.locator === "function"
+            ) {
+              const targetLoc = frame.locator(`[data-hansonhub-pay-target="${candidate.field}"]`).first();
+              if ((await targetLoc.count().catch(() => 0)) > 0) {
+                const fillVal = evalResult.formattedVal ?? val;
+                await targetLoc.fill(fillVal, { timeout: 2_000 }).catch(() => {});
+              }
+              await frame
+                .evaluate((fieldKind: string) => {
+                  for (const node of Array.from(document.querySelectorAll(`[data-hansonhub-pay-target="${fieldKind}"]`))) {
+                    node.removeAttribute("data-hansonhub-pay-target");
+                  }
+                }, candidate.field)
+                .catch(() => {});
+            }
             filledFields.add(candidate.field);
           }
         } catch {

@@ -370,6 +370,9 @@ export class DaemonServer implements IDaemonServer {
     this.bunServer = Bun.serve({
       hostname: this.host,
       port: this.configuredPort,
+      // Prevent Bun's 10s default idleTimeout from prematurely aborting SSE `/api/events`
+      // or long-running local MCP calls (e.g. 15s navigate / 30s wait).
+      idleTimeout: 120,
       fetch: (request) => this.handleFetch(request),
     });
 

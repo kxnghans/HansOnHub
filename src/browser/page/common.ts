@@ -27,7 +27,7 @@ export const UNTRUSTED_CONTENT_NOTICE =
 export type TargetHandle = ElementHandle<HTMLElement | SVGElement>;
 
 export const LOGIN_PATH_PATTERN =
-  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
+  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|two-factor|2fa|mfa|otp|verify-email|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
 
 export const KNOWN_SSO_HOSTNAMES = new Set([
   "accounts.google.com",
@@ -201,7 +201,7 @@ export function summarizeActionTarget(action: InteractAction): string {
 }
 
 export const PASSWORD_CHANGE_SELECTOR_PATTERN =
-  /(?:change[-_]?password|new[-_]?password|current[-_]?password|reset[-_]?password|disable[-_]?2fa|two[-_]?factor)/i;
+  /(?:change[-_]?password|new[-_]?password|current[-_]?password|reset[-_]?password|(?:disable|remove|turn[-_]?off|reset)[-_]?(?:2fa|two[-_]?factor))/i;
 export const ACCOUNT_DELETE_SELECTOR_PATTERN =
   /(?:delete[-_]?account|account[-_]?delete|close[-_]?account|deactivate[-_]?account)/i;
 export const PAYMENT_SUBMIT_PATTERN =

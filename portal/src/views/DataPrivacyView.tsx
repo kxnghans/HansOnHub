@@ -196,7 +196,7 @@ export function DataPrivacyView({
               <span>IPs, cookies, URLs, secrets, screenshots, HTML, or prompts</span>
             </div>
             <div className="pill-meta-row">
-              <Badge tone="neutral" className="border-0 bg-accent-wash">Honors</Badge>
+              <Badge tone="neutral">Honors</Badge>
               <span>DNT, Sec-GPC, and host TELEMETRY=0</span>
             </div>
           </div>
@@ -220,7 +220,7 @@ export function DataPrivacyView({
         </Card>
       </section>
 
-      <Card className="border-danger gap-3.5 min-w-0">
+      <Card className="gap-3.5 min-w-0">
         <div className="danger-head">
           <div>
             <h2 className="card-title">Danger Zone</h2>

@@ -22,7 +22,7 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
       maxActiveNodes: 1,
       maxProfilesPerNode: 2,
       monthlyCallsUsed: 0,
-      monthlyCallCap: 1000,
+      monthlyCallCap: 3000,
     },
     hubControls: {
       autoLaunch: false,

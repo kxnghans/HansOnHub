@@ -7,6 +7,7 @@ import {
   type IStateStore,
 } from "../../contracts";
 import {
+  computeBindingFingerprint,
   listResolvedVaultBindingsAsync,
   resolveVaultBindingByHandle,
   resolveVaultBindingByHandleAsync,
@@ -46,7 +47,7 @@ export interface RuntimeVaultSignInHost {
     status: "otp_required" | "push_approval_required" | "qr_required";
     createdAt?: string;
   } | null>;
-  tryAutoHeadedFallback(clientId: string, profileId: string, context: { origin: string; blocked: boolean }): Promise<OwnedClientTab | null>;
+  tryAutoHeadedFallback(clientId: string, profileId: string, context: { origin: string; blocked: boolean; tabId?: string }): Promise<OwnedClientTab | null>;
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
   onPendingRequestCreated?(): void;
@@ -131,11 +132,20 @@ export async function runtimeSignInWithVault(
     clientId: string,
     profileId: string,
     originInput: string,
-    options?: { tabId?: string; accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; username?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const origin = parseCanonicalOrigin(originInput);
     const explicitTabId = options?.tabId?.trim() || undefined;
+    const rawUsername = typeof options?.username === "string" ? options.username.trim() : "";
+    const hasControlChar = Array.from(rawUsername).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f;
+    });
+    const sanitizedUsername =
+      rawUsername.length > 0 && rawUsername.length <= 160 && !hasControlChar
+        ? rawUsername
+        : undefined;
     const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
     return host.enqueueClientOp(safeId, clientId, async () => {
@@ -214,8 +224,31 @@ export async function runtimeSignInWithVault(
         return wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {};
       };
       const vaultControls = host.store?.controls?.read().controls.vaults;
+      const suppliedChallengeId = options?.challengeId?.trim();
+      const challengeRecord = suppliedChallengeId ? host.authChallenges.get(suppliedChallengeId) : null;
+      if (suppliedChallengeId && !challengeRecord) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "Sign-in challenge could not be used (CHALLENGE_NOT_FOUND).",
+          next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+      const approvedHandles = challengeRecord?.selectedHandles?.length
+        ? challengeRecord.selectedHandles
+        : challengeRecord?.selectedHandle?.trim()
+          ? [challengeRecord.selectedHandle.trim()]
+          : challengeRecord?.accountHandle?.trim()
+            ? [challengeRecord.accountHandle.trim()]
+            : [];
+      const approvedHandle = approvedHandles[0];
+      const agentHandle = options?.accountHandle?.trim() || undefined;
+      const hasExplicitHandle = Boolean(approvedHandle || agentHandle || approvedHandles.length >= 2);
+
       const bindings = await listResolvedVaultBindingsAsync(host.homeDir, safeId, origin, "login", vaultControls);
-      if (bindings.length === 0) {
+      if (bindings.length === 0 && !hasExplicitHandle) {
         if (activeAtRequest && activeAtRequest.page.url() === currentUrl) {
           const surfaced = await host.surfacePageAuthChallenge(clientId, safeId, activeAtRequest.page, origin);
           if (surfaced) {
@@ -242,32 +275,10 @@ export async function runtimeSignInWithVault(
           ...await observeChoices(),
           ...attachCurrent(),
           summary: `No origin-bound vault login account configured for ${origin}.`,
-          next_action: "Sign in manually via Take Over or bind a local vault account.",
+          next_action: "Call list_vault_accounts to pick a vault_folder key (1-tap Portal confirmation), bind a local vault account, or sign in via Take Over.",
           takeover_url: takeoverUrl,
         };
       }
-
-      const suppliedChallengeId = options?.challengeId?.trim();
-      const challengeRecord = suppliedChallengeId ? host.authChallenges.get(suppliedChallengeId) : null;
-      if (suppliedChallengeId && !challengeRecord) {
-        return {
-          status: "blocked",
-          challenge_id: null,
-          origin,
-          summary: "Sign-in challenge could not be used (CHALLENGE_NOT_FOUND).",
-          next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
-          takeover_url: takeoverUrl,
-        };
-      }
-      const approvedHandles = challengeRecord?.selectedHandles?.length
-        ? challengeRecord.selectedHandles
-        : challengeRecord?.selectedHandle?.trim()
-          ? [challengeRecord.selectedHandle.trim()]
-          : challengeRecord?.accountHandle?.trim()
-            ? [challengeRecord.accountHandle.trim()]
-            : [];
-      const approvedHandle = approvedHandles[0];
-      const agentHandle = options?.accountHandle?.trim() || undefined;
 
       // Helper: combine secret policies across app + IdP destinations, always taking the stricter mode.
       const stricterMode = (a: "block" | "ask" | "allow", b: "block" | "ask" | "allow") =>
@@ -514,9 +525,49 @@ export async function runtimeSignInWithVault(
           bindings.filter((item) => item.origin === origin && !item.requiresConfirmation),
           findRememberedVaultAccount(host.homeDir, bindingScope),
         );
-      const matchedBinding = requestedHandle
+      const approvedUsername =
+        suppliedChallengeId && challengeRecord?.accounts?.length === 1
+          ? challengeRecord.accounts[0]?.username?.trim() || undefined
+          : undefined;
+      if (suppliedChallengeId && sanitizedUsername && approvedUsername && sanitizedUsername !== approvedUsername) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "Requested username does not match the operator-approved sign-in challenge.",
+          next_action: "Retry with the approved challenge_id or request fresh consent.",
+          takeover_url: takeoverUrl,
+        };
+      }
+      const effectiveUsername = sanitizedUsername ?? approvedUsername;
+
+      const rawMatchedBinding = requestedHandle
         ? await resolveVaultBindingByHandleAsync(host.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
         : remembered ?? (bindings.length === 1 ? bindings[0]! : null);
+      // For explicitly chosen unbound vault-folder keys (e.g. arbitrary Infisical variable names),
+      // allow pairing an optional non-secret username hint and bind it into the challenge fingerprint
+      // so the operator approves exact key + username + destination in 1 tap (and cannot be swapped).
+      const matchedBinding =
+        rawMatchedBinding &&
+        rawMatchedBinding.descriptor.scope === "vault_folder" &&
+        rawMatchedBinding.username === null &&
+        effectiveUsername
+          ? {
+              ...rawMatchedBinding,
+              username: effectiveUsername,
+              requiresConfirmation: true,
+              descriptor: {
+                ...rawMatchedBinding.descriptor,
+                username: effectiveUsername,
+                requires_confirmation: true as const,
+              },
+              fingerprint: computeBindingFingerprint([
+                rawMatchedBinding.fingerprint ?? "",
+                "vault_folder_username",
+                effectiveUsername,
+              ]),
+            }
+          : rawMatchedBinding;
 
       if (!matchedBinding) {
         if (bindings.length >= 2 && !requestedHandle) {
@@ -571,7 +622,9 @@ export async function runtimeSignInWithVault(
         };
       }
 
-      const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true;
+      // Hub Controls are authoritative: `ask` requires 1-tap Portal confirmation, `allow` executes
+      // directly (still enforcing exact HTTPS origin, trusted auth frames, redaction, and zero secret exposure).
+      const mustAsk = destCheck.mode === "ask";
       let tab: OwnedClientTab | null = null;
       if (suppliedChallengeId) {
         // Always validate and wait for any active operator input BEFORE consuming the one-shot
@@ -640,7 +693,9 @@ export async function runtimeSignInWithVault(
 
       const fingerprint = matchedBinding.fingerprint;
       const saveVerifiedPreference = challengeRecord?.rememberAccount === true && fingerprint &&
-        matchedBinding.origin === origin
+        matchedBinding.origin === origin &&
+        matchedBinding.requiresConfirmation !== true &&
+        matchedBinding.descriptor.scope !== "vault_folder"
         ? () => {
           const store = host.store;
           if (
@@ -689,13 +744,15 @@ export async function runtimeSignInWithVault(
       let result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runHeuristic) : runHeuristic());
 
       // Under `Auto` visibility, automatically step up from headless to a visible window once
-      // when an IdP rejects headless sign-in (e.g. Google /v3/signin/rejected) and no other client/operator shares the profile.
-      // Skip automatic restart when targeting a parallel tabId or holding multiple open tabs.
+      // when an IdP rejects headless sign-in (e.g. Google /v3/signin/rejected or Apple Shield 503)
+      // and no other client/operator shares the profile. Allow step-up even with explicit `tabId`
+      // as long as this client holds at most one tab on the profile.
       const ownedCount = typeof host.tabs.ownedTabs === "function" ? host.tabs.ownedTabs(safeId, clientId).length : 1;
-      if (result.headless_rejected && !explicitTabId && ownedCount <= 1) {
+      if (result.headless_rejected && ownedCount <= 1) {
         const headedTab = await host.tryAutoHeadedFallback(clientId, safeId, {
           origin: matchedBinding.origin,
           blocked: true,
+          ...(explicitTabId ? { tabId: explicitTabId } : {}),
         });
         if (headedTab) {
           tab = headedTab;

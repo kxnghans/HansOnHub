@@ -229,6 +229,16 @@ function applyRuntimeControls(
   if (allowDaemonFlags && layer.autoUpdate !== undefined) {
     acc.autoUpdate = layer.autoUpdate;
   }
+
+  if (layer.maxStagingFileBytes !== undefined) {
+    acc.maxStagingFileBytes = layer.maxStagingFileBytes;
+  }
+  if (layer.stagingDiskReserveBytes !== undefined) {
+    acc.stagingDiskReserveBytes = layer.stagingDiskReserveBytes;
+  }
+  if (layer.stagingRetentionMs !== undefined) {
+    acc.stagingRetentionMs = layer.stagingRetentionMs;
+  }
 }
 
 /**

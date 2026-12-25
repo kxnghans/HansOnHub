@@ -471,7 +471,7 @@ export async function runtimeTryAutoHeadedFallback(
   
     clientId: string,
     profileId: string,
-    context: { origin: string; blocked: boolean }
+    context: { origin: string; blocked: boolean; tabId?: string }
   ): Promise<OwnedClientTab | null> {
     if (!context.blocked || process.env.HANSONHUB_HEADLESS === "1") {
       return null;
@@ -515,8 +515,9 @@ export async function runtimeTryAutoHeadedFallback(
       !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
     )) return null;
     const ownQueueKey = `${profileId}:${clientId}`;
+    const ownTabQueueKey = context.tabId ? `${profileId}:${clientId}:${context.tabId}` : null;
     for (const key of host.opQueues.keys()) {
-      if (key.startsWith(`${profileId}:`) && key !== ownQueueKey) {
+      if (key.startsWith(`${profileId}:`) && key !== ownQueueKey && key !== ownTabQueueKey) {
         return null;
       }
     }

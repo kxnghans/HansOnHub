@@ -1,4 +1,5 @@
 import "./workspace-notifications.css";
+import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
 import { ReadReceipt } from "../components/ReadReceipt";
@@ -7,6 +8,7 @@ import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker"
 import type { Navigate } from "../types";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  buildCommandAgentPrompt,
   LAUNCH_COMMAND,
   QUICK_START_COMMAND,
   SAMPLE_PREVIEW_SITES,
@@ -272,7 +274,7 @@ export function WorkspaceView({
   onToggleBrowserAlerts,
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
-  const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
+  const [cmdVariant, setCmdVariant] = useState<"pair" | "npx" | "prompt">("pair");
   const [strictMode, setStrictMode] = useState<boolean>(false);
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [watchingProfileKey, setWatchingProfileKey] = useState<string | null>(null);
@@ -660,8 +662,10 @@ export function WorkspaceView({
     }
     previousNotificationIdsRef.current = new Set(notificationIds);
   }, [notificationIds, target.takeover, visibleRecoveries.length]);
+  const [blockedOpen, setBlockedOpen] = useState(false);
   useLayoutEffect(() => {
     if (highlightId && /^(approval|proposal|setting|challenge):/.test(highlightId)) setNotificationsOpen(true);
+    if (highlightId?.startsWith("blocked:")) setBlockedOpen(true);
   }, [highlightId]);
 
   const filteredAudit = useMemo(
@@ -675,7 +679,11 @@ export function WorkspaceView({
   const step3Done = policies.some((p) => !p.revokedAt) || profileDomains.length > 0;
   const step4Done = clients.some((c) => !c.revokedAt);
   const completedSteps = [step1Done, step2Done, step3Done, step4Done].filter(Boolean).length;
-  const activeLaunchCmd = cmdVariant === "pair" ? LAUNCH_COMMAND : QUICK_START_COMMAND;
+  const activeLaunchCmd = cmdVariant === "npx" ? QUICK_START_COMMAND : LAUNCH_COMMAND;
+  const activeLaunchPrompt = buildCommandAgentPrompt(
+    "Help me pair the intended device with HansOnHub.",
+    activeLaunchCmd,
+  );
 
   const handleCreateProfile = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1078,7 +1086,11 @@ export function WorkspaceView({
   );
 
   const blockedSuggestions = (ownershipBuckets.otherBlocked.length > 0 || ownershipBuckets.blockedByProfile.size > 0) && (
-    <details className="disclosure-card">
+    <details
+      className="disclosure-card"
+      open={blockedOpen}
+      onToggle={(event) => setBlockedOpen(event.currentTarget.open)}
+    >
       <summary className="disclosure-summary"><strong>Blocked sites</strong></summary>
       <div className="pending-list" role="list">
             {[...ownershipBuckets.otherBlocked, ...Array.from(ownershipBuckets.blockedByProfile.values()).flat()].filter((item) => !isProtectedRequest(item)).map((item) => {
@@ -1173,28 +1185,65 @@ export function WorkspaceView({
                   options={[
                     { value: "pair", label: "CLI", tone: "accent" },
                     { value: "npx", label: "npx", tone: "accent" },
+                    { value: "prompt", label: "Agent prompt", tone: "accent" },
                   ]}
                 />
               )}
             </div>
 
             {mode === "cloud" ? (
-              <div className="launch-cmd-box">
-                <div className="launch-cmd-line">
-                  <span className="launch-prompt-glyph mono" aria-hidden="true">
-                    $
-                  </span>
-                  <code className="mono">{activeLaunchCmd}</code>
+              cmdVariant === "prompt" ? (
+                <div className="launch-cmd-box portal-swap-in">
+                  <AgentPromptPreview
+                    lead="Help me pair the intended device with HansOnHub:"
+                    steps={[
+                      {
+                        title: "Verify target",
+                        body: "Confirm the intended device and prerequisites first.",
+                      },
+                      {
+                        title: "Run command",
+                        body: <code className="prompt-inline-code">{activeLaunchCmd}</code>,
+                      },
+                      {
+                        title: "Guardrails",
+                        body: "Explain and ask approval before changing network or device permissions, and never ask for raw credentials or tokens.",
+                      },
+                    ]}
+                  />
+                  <div className="launch-cmd-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => onCopyCommand(activeLaunchPrompt, "HansOnHub launch agent prompt")}
+                    >
+                      <PortalIcon name="copy" size={14} />
+                      <span>Copy prompt</span>
+                    </button>
+                    <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
+                      <PortalIcon name="terminal" size={14} />
+                      <span>Connect AI client</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="launch-cmd-actions">
-                  <CommandSetupActions command={activeLaunchCmd} label="HansOnHub launch"
-                    action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
-                  <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
-                    <PortalIcon name="terminal" size={14} />
-                    <span>Connect AI client</span>
-                  </button>
+              ) : (
+                <div className="launch-cmd-box">
+                  <div className="launch-cmd-line">
+                    <span className="launch-prompt-glyph mono" aria-hidden="true">
+                      $
+                    </span>
+                    <code className="mono">{activeLaunchCmd}</code>
+                  </div>
+                  <div className="launch-cmd-actions">
+                    <CommandSetupActions command={activeLaunchCmd} label="HansOnHub launch"
+                      action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
+                    <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
+                      <PortalIcon name="terminal" size={14} />
+                      <span>Connect AI client</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )
             ) : (
               onCreateLocalProfile && (
                 <form className="inline-form compact-form" onSubmit={handleCreateProfile}>
@@ -1353,7 +1402,10 @@ export function WorkspaceView({
 
       <section id="policies" tabIndex={-1} className="panel-card" aria-label="Policies">
         <div className="line-row">
-          <h2 className="card-title">{strictMode ? "Policies (Allowed)" : "Policies (Blocked)"}</h2>
+          <h2 className="card-title">
+            Site Policies{" "}
+            <span className="badge is-muted">{strictMode ? "Strict · Allowlist" : "Default-open"}</span>
+          </h2>
           <button
             className="btn-secondary btn-sm"
             onClick={() =>

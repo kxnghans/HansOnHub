@@ -1,7 +1,7 @@
 import { PortalIcon, type IconName } from "./icons";
 
 export type OsIdentityId = "macos" | "windows" | "linux" | "unknown";
-export type BrowserIdentityId = "chrome" | "chromium" | "edge" | "brave" | "arc" | "unknown";
+export type BrowserIdentityId = "chrome" | "chromium" | "edge" | "brave" | "arc" | "vivaldi" | "opera" | "unknown";
 
 export interface OsIdentity {
   id: OsIdentityId;
@@ -28,6 +28,8 @@ const BROWSER_IDENTITIES: Readonly<Record<BrowserIdentityId, BrowserIdentity>> =
   edge: { id: "edge", label: "Edge", icon: "browserEdge" },
   brave: { id: "brave", label: "Brave", icon: "browserBrave" },
   arc: { id: "arc", label: "Arc", icon: "browserArc" },
+  vivaldi: { id: "vivaldi", label: "Vivaldi", icon: "browserVivaldi" },
+  opera: { id: "opera", label: "Opera", icon: "browserOpera" },
   unknown: { id: "unknown", label: "Browser", icon: "globe" },
 };
 
@@ -95,6 +97,12 @@ export function resolveBrowserIdentity(browserKind?: string | null): BrowserIden
   }
   if (normalized === "arc" || normalized === "arc browser") {
     return BROWSER_IDENTITIES.arc;
+  }
+  if (normalized === "vivaldi" || normalized === "vivaldi browser") {
+    return BROWSER_IDENTITIES.vivaldi;
+  }
+  if (normalized === "opera" || normalized === "opera gx" || normalized === "opera browser") {
+    return BROWSER_IDENTITIES.opera;
   }
   return BROWSER_IDENTITIES.unknown;
 }

@@ -1,7 +1,8 @@
+import { AgentPromptPreview } from "./AgentPromptPreview";
 import { CommandSetupActions } from "./CommandSetupActions";
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { BYO_TUNNELS } from "../data/catalog";
+import { buildCommandAgentPrompt, BYO_TUNNELS } from "../data/catalog";
 import type { PortalMode } from "../types";
 import { PortalIcon, type IconName } from "./Icons";
 import { McpConnectBox } from "./McpConnectBox";
@@ -171,7 +172,7 @@ export function ConnectClientModal({
                 onChange={(e) => setClientName(e.target.value)}
               />
               <button type="submit" className="btn-primary btn-sm" disabled={creating}>
-                {creating ? "Creating..." : "Create token"}
+                {creating ? "Creating…" : "Create token"}
               </button>
             </div>
             {issuedToken && (
@@ -195,7 +196,10 @@ export function ConnectClientModal({
 
 export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: string) => void }) {
   const [selectedId, setSelectedId] = useState<string>(BYO_TUNNELS[0].id);
+  const [viewMode, setViewMode] = useState<"cli" | "prompt">("cli");
   const active = BYO_TUNNELS.find((item) => item.id === selectedId) ?? BYO_TUNNELS[0];
+  const tunnelAction = `Help me set up direct HansOnHub access through ${active.name}.`;
+  const tunnelPrompt = buildCommandAgentPrompt(tunnelAction, active.cmd);
 
   return (
     <section className="panel-card" aria-labelledby="custom-tunnel-heading">
@@ -209,27 +213,79 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
           <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
         </summary>
         <div className="disclosure-body">
-        <SegmentedControl
-          className="byo-tunnel-seg"
-          ariaLabel="Custom tunnel providers"
-          role="tablist"
-          display="text-only"
-          size="sm"
-          value={selectedId}
-          onChange={setSelectedId}
-          options={BYO_TUNNELS.map((tunnel) => ({
-            value: tunnel.id,
-            label: tunnel.shortLabel,
-            title: tunnel.name,
-            ariaLabel: tunnel.name,
-            tone: "accent",
-          }))}
-        />
-          <div key={selectedId} className="cmd-well portal-swap-in">
-            <code>{active.cmd}</code>
-            <CommandSetupActions command={active.cmd} label={active.name}
-              action={"Help me set up direct HansOnHub access through " + active.name + "."} onCopy={onCopy} />
+          <div className="byo-tunnel-controls">
+            <SegmentedControl
+              className="byo-tunnel-seg"
+              ariaLabel="Custom tunnel providers"
+              role="tablist"
+              display="text-only"
+              size="sm"
+              value={selectedId}
+              onChange={setSelectedId}
+              options={BYO_TUNNELS.map((tunnel) => ({
+                value: tunnel.id,
+                label: tunnel.shortLabel,
+                title: tunnel.name,
+                ariaLabel: tunnel.name,
+                tone: "accent",
+              }))}
+            />
+            <SegmentedControl
+              className="byo-mode-seg"
+              ariaLabel="Custom tunnel format"
+              role="tablist"
+              display="icon-text"
+              size="sm"
+              equalWidth
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: "cli", label: "CLI", icon: "terminal", tone: "accent" },
+                { value: "prompt", label: "Agent prompt", icon: "zap", tone: "accent" },
+              ]}
+            />
           </div>
+          {viewMode === "cli" ? (
+            <div key={`${selectedId}-cli`} className="cmd-well portal-swap-in">
+              <code>{active.cmd}</code>
+              <CommandSetupActions
+                command={active.cmd}
+                label={active.name}
+                action={tunnelAction}
+                onCopy={onCopy}
+              />
+            </div>
+          ) : (
+            <div key={`${selectedId}-prompt`} className="code-well mcp-prompt-well portal-swap-in">
+              <AgentPromptPreview
+                lead={`Help me set up direct HansOnHub access through ${active.name}:`}
+                steps={[
+                  {
+                    title: "Verify target",
+                    body: "Confirm the intended device and tunnel prerequisites first.",
+                  },
+                  {
+                    title: "Run command",
+                    body: <code className="prompt-inline-code">{active.cmd}</code>,
+                  },
+                  {
+                    title: "Guardrails",
+                    body: "Explain and ask approval before changing network or device permissions, and never ask for raw credentials or tokens.",
+                  },
+                ]}
+              />
+              <div className="code-well-actions">
+                <button
+                  type="button"
+                  className="btn-primary btn-sm copy-corner"
+                  onClick={() => onCopy(tunnelPrompt, `${active.name} agent prompt`)}
+                >
+                  <PortalIcon name="copy" size={14} />
+                  <span>Copy prompt</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </details>
     </section>

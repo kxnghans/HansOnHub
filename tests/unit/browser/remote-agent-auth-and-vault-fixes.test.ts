@@ -509,7 +509,7 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
           };
         }
         // Step 1 evaluate: return clicked_next.
-        if (fnSrc.includes("clicked_next")) {
+        if (fnSrc.includes("clicked_next") || fnSrc.includes("step1_user_ready")) {
           return "clicked_next";
         }
         // Run actual waitForPasswordOrPasskeyFallback / step2 logic against synthetic DOM.
@@ -611,6 +611,74 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
     expect(Date.now() - startMs).toBeLessThan(6500);
   });
 
+  it("does not misclassify authenticated Stripe-like dashboards with passive reCAPTCHA frames as sign_in_wall", async () => {
+    const { isSignInRoute, observePageAuth } = await import("../../../src/browser/page/auth-observation");
+    expect(isSignInRoute("https://dashboard.stripe.com/login_success?redirect=%2Facct_123")).toBe(false);
+    expect(isSignInRoute("https://dashboard.stripe.com/login")).toBe(true);
+
+    const mockDashboardPage = {
+      isClosed: () => false,
+      url: () => "https://dashboard.stripe.com/acct_1UhNV84n4KQzWWFg/dashboard",
+      frames: () => [
+        { url: () => "https://dashboard.stripe.com/acct_1UhNV84n4KQzWWFg/dashboard" },
+        { url: () => "https://www.recaptcha.net/recaptcha/api2/anchor?k=abc" },
+      ],
+      evaluate: async () => ({
+        hasErrorPanel: false,
+        hasExplicitAuthSignal: false,
+        hasVisibleAntiBotWidget: false,
+        hasAntiBotInterstitialText: false,
+        hasVisiblePassword: false,
+        hasVisibleIdentifierInput: false,
+        hasVisibleLoginForm: false,
+        hasLoginPassword: false,
+        hasDedicatedSignInForm: false,
+        hasTwoStepSignInForm: false,
+        hasVisibleChallenge: false,
+        hasFederatedLogin: false,
+        hasHeaderLoginCta: false,
+        trimmedText: "Home – HansOnCreations – Stripe Balances $0.00 Gross volume API keys",
+        bodyTextLength: 1400,
+        hasInteractiveContent: true,
+      }),
+    } as unknown as Page;
+
+    const observed = await observePageAuth(mockDashboardPage, 200);
+    expect(observed.status).toBe("authenticated");
+    expect(observed.advisory).toBeUndefined();
+  });
+
+  it("prioritizes visible login forms over HTTP 403 on Cloudflare-style SPA login walls", async () => {
+    const { observePageAuth } = await import("../../../src/browser/page/auth-observation");
+    const mockCloudflareLogin = {
+      isClosed: () => false,
+      url: () => "https://dash.cloudflare.com/login",
+      frames: () => [{ url: () => "https://dash.cloudflare.com/login" }],
+      evaluate: async () => ({
+        hasErrorPanel: false,
+        hasExplicitAuthSignal: false,
+        hasVisibleAntiBotWidget: false,
+        hasAntiBotInterstitialText: false,
+        hasVisiblePassword: true,
+        hasVisibleIdentifierInput: true,
+        hasVisibleLoginForm: false,
+        hasLoginPassword: false,
+        hasDedicatedSignInForm: true,
+        hasTwoStepSignInForm: false,
+        hasVisibleChallenge: false,
+        hasFederatedLogin: true,
+        hasHeaderLoginCta: false,
+        trimmedText: "Sign in to Cloudflare Email Password Sign in",
+        bodyTextLength: 260,
+        hasInteractiveContent: true,
+      }),
+    } as unknown as Page;
+
+    const observed = await observePageAuth(mockCloudflareLogin, 403);
+    expect(observed.status).toBe("needs_reauth");
+    expect(observed.advisory?.signal_reason).toBe("visible_login_form");
+  });
+
   it("ignores stale synced vault bindings when pairingIdentityHash mismatches or config is unpaired", async () => {
     const fs = await import("node:fs");
     const os = await import("node:os");
@@ -699,5 +767,393 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
       }
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it("respects Hub Controls (Ask vs Allow) for arbitrary-named Infisical vault_folder keys in sign_in & insert_secret without exposing secret values", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { listVaultAccountsAsync, resolveVaultBindingByHandleAsync } = await import(
+      "../../../src/browser/credential-provider"
+    );
+    const { runtimeSignInWithVault } = await import("../../../src/browser/runtime/vault-sign-in");
+    const { runtimeInsertVaultSecret, runtimeListAuthChallenges } = await import(
+      "../../../src/browser/runtime/vault-challenges"
+    );
+    const { SessionKeepAlive } = await import("../../../src/browser/session-keepalive");
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-folder-arbitrary-"));
+    try {
+      // Fake Infisical CLI script returning an arbitrarily-named key (not domain- or name-bound).
+      const fakeInfisical = path.join(home, "infisical");
+      fs.writeFileSync(
+        fakeInfisical,
+        `#!/bin/sh
+if [ "$1" = "secrets" ] && [ "$2" = "get" ]; then
+  if [ "$3" = "MY_RANDOM_CUSTOM_VAR" ]; then
+    printf 'super-secret-value-123'
+    exit 0
+  fi
+  exit 1
+fi
+printf '[{"secretKey":"MY_RANDOM_CUSTOM_VAR","secretValue":"super-secret-value-123"}]'
+`,
+        { mode: 0o755 },
+      );
+
+      fs.writeFileSync(
+        path.join(home, "credential-providers.json"),
+        JSON.stringify({
+          providers: {
+            infisical: {
+              kind: "cli",
+              executable: fakeInfisical,
+              args: ["secrets", "get", "$key", "--plain", "--expand=false", "--silent"],
+              checks: [],
+              valuePath: [],
+            },
+          },
+          providerOrder: ["infisical"],
+          infisicalScope: {
+            projectId: "11111111-1111-4111-8111-111111111111",
+            environment: "dev",
+            folder: "/browser",
+          },
+          logins: [],
+          secrets: [],
+        }),
+      );
+
+      const origin = "https://arbitrary-site.example.com";
+      const listed = await listVaultAccountsAsync(home, "mac", origin);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]?.scope).toBe("vault_folder");
+      const folderHandle = listed[0]!.account_handle;
+
+      const resolvedForLogin = await resolveVaultBindingByHandleAsync(home, "mac", origin, folderHandle, "login");
+      expect(resolvedForLogin?.secretKey).toBe("MY_RANDOM_CUSTOM_VAR");
+
+      const authChallenges = new SignInChallengeRegistry();
+      const signInBreaker = new SignInCircuitBreaker();
+      const keepAlive = new SessionKeepAlive({
+        isProfileIdle: () => true,
+        getAttachedContext: () => null,
+      });
+
+      let filledSecretCount = 0;
+      const mockPage = {
+        isClosed: () => false,
+        url: () => `${origin}/settings`,
+        frames: () => [{ url: () => `${origin}/settings`, isDetached: () => false }],
+        evaluate: async (_fn: unknown, arg?: unknown) => {
+          const payload = arg as { sel?: string; val?: string } | undefined;
+          if (payload?.val === "super-secret-value-123") {
+            filledSecretCount += 1;
+            return true;
+          }
+          return true;
+        },
+      } as unknown as Page;
+
+      const fakeTab = { tabId: "tab_1", page: mockPage } as unknown as Parameters<
+        Parameters<typeof runtimeSignInWithVault>[0]["rememberTakeoverTarget"]
+      >[0];
+
+      const makePolicy = (mode: "ask" | "allow") =>
+        ({
+          evaluateNavigation: () => ({ allowed: true, reasonCode: "ALLOWED" }),
+          evaluateAgentSecretsSignIn: () => ({
+            mode,
+            allowed: mode === "allow",
+            requiresApproval: mode === "ask",
+            reasonCode: mode === "allow" ? "ALLOWED" : "AGENT_SECRETS_CONSENT_REQUIRED",
+            origin,
+          }),
+          normalizeOrigin: (u: string) => new URL(u).origin,
+        }) as unknown as Parameters<typeof runtimeSignInWithVault>[0]["policy"];
+
+      const makeHost = (mode: "ask" | "allow") => ({
+        homeDir: home,
+        policy: makePolicy(mode),
+        authChallenges,
+        signInBreaker,
+        keepAlive,
+        tabs: {
+          getExistingTab: () => fakeTab,
+          ownedTabs: () => [fakeTab],
+        } as unknown as Parameters<typeof runtimeSignInWithVault>[0]["tabs"],
+        buildTakeoverUrl: () => "https://hansonhub.dev/portal/?focus=takeover:mac",
+        clearPassiveAndResetBreakers: () => {},
+        enqueueClientOp: async <T,>(_p: string, _c: string, op: () => Promise<T>) => op(),
+        rememberTakeoverTarget: () => undefined,
+        requireExistingClientTab: async () => fakeTab,
+        surfacePageAuthChallenge: async () => null,
+        tryAutoHeadedFallback: async () => null,
+        watchPageChallenges: () => {},
+      });
+
+      const askSignInHost = makeHost("ask");
+      const allowSignInHost = makeHost("allow");
+
+      // 1. Calling sign_in WITHOUT accountHandle still never auto-picks an unbound folder key (even under Allow).
+      const noHandleRes = await runtimeSignInWithVault(allowSignInHost, "cli_1", "mac", origin);
+      expect(noHandleRes.status).toBe("blocked");
+
+      // 2. Under Ask, sign_in WITH the explicit arbitrary folder handle + username requires 1-tap Portal confirmation
+      //    and rejects tampering with username after approval.
+      const consentRes = await runtimeSignInWithVault(askSignInHost, "cli_1", "mac", origin, {
+        accountHandle: folderHandle,
+        username: "user@example.com",
+      });
+      expect(consentRes.status).toBe("consent_required");
+      expect(consentRes.challenge_id).toBeTruthy();
+      expect(consentRes.accounts?.[0]?.username).toBe("user@example.com");
+
+      const portalChallenges = runtimeListAuthChallenges({
+        ...askSignInHost,
+        challengeE2ee: {} as never,
+        challengeE2eePublicJwk: null,
+        resolveBoundChallengePage: () => mockPage,
+      });
+      const acctChallenge = portalChallenges.find((c) => c.id === consentRes.challenge_id);
+      expect(acctChallenge?.kind).toBe("account_select");
+      expect(acctChallenge?.rememberOrigin).toBeUndefined();
+
+      authChallenges.approve(consentRes.challenge_id!, { selectedHandle: folderHandle });
+      const tamperedUsername = await runtimeSignInWithVault(askSignInHost, "cli_1", "mac", origin, {
+        accountHandle: folderHandle,
+        username: "attacker@evil.example",
+        challengeId: consentRes.challenge_id!,
+      });
+      expect(tamperedUsername.status).toBe("blocked");
+      expect(tamperedUsername.summary).toContain("does not match");
+
+      // 3. Under Ask, insert_secret with custom selector requires Portal confirmation & blocks selector swap.
+      const makeSecretHost = (mode: "ask" | "allow") => ({
+        ...makeHost(mode),
+        challengeE2ee: {} as never,
+        challengeE2eePublicJwk: null,
+        resolveBoundChallengePage: () => mockPage,
+      });
+      const askSecretHost = makeSecretHost("ask");
+      const secretConsent = await runtimeInsertVaultSecret(askSecretHost, "cli_1", "mac", origin, folderHandle, {
+        selector: "#api-key-input",
+      });
+      expect(secretConsent.status).toBe("consent_required");
+      authChallenges.approve(secretConsent.challenge_id!, { selectedHandle: folderHandle });
+      const tamperedSelector = await runtimeInsertVaultSecret(askSecretHost, "cli_1", "mac", origin, folderHandle, {
+        selector: "#public-comment",
+        challengeId: secretConsent.challenge_id!,
+      });
+      expect(tamperedSelector.status).toBe("blocked");
+      expect(tamperedSelector.summary).toContain("CHALLENGE_BINDING_CHANGED");
+
+      // 4. Under Allow, insert_secret executes DIRECTLY with zero Portal confirmation popup & zero secret leakage.
+      const allowSecretHost = makeSecretHost("allow");
+      const directInserted = await runtimeInsertVaultSecret(allowSecretHost, "cli_1", "mac", origin, folderHandle, {
+        selector: "#api-key-input",
+      });
+      expect(directInserted.status).toBe("secret_inserted");
+      expect(filledSecretCount).toBe(1);
+      expect(JSON.stringify(directInserted)).not.toContain("super-secret-value-123");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers non-domain-bound Bitwarden logins & Secure Notes plus 1Password logins/secrets/health without leaking values", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const {
+      listBitwardenUnboundBindings,
+      listOnePasswordBindings,
+      verifyVaultHealth,
+      inspectVaultHealth,
+    } = await import("../../../src/browser/credential-provider");
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-global-vaults-"));
+    try {
+      const fakeBw = path.join(home, "bw");
+      const fakeOp = path.join(home, "op");
+      fs.writeFileSync(fakeBw, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(fakeOp, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(
+        path.join(home, "credential-providers.json"),
+        JSON.stringify({
+          providers: {
+            bitwarden: { kind: "cli", executable: fakeBw, args: ["get", "password", "$key"], checks: [], valuePath: [] },
+            "1password": { kind: "cli", executable: fakeOp, args: ["read", "$key", "--no-newline"], checks: [], valuePath: [] },
+          },
+          providerOrder: ["bitwarden", "1password"],
+          logins: [],
+        }),
+      );
+
+      // Bitwarden non-domain-bound Type 1 Login (no URI) + Type 2 Secure Note
+      const bwUnbound = await listBitwardenUnboundBindings(
+        home,
+        "https://app.example.com",
+        undefined,
+        async () =>
+          JSON.stringify([
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              type: 1,
+              name: "Legacy Portal",
+              login: { username: "ops@example.com", password: "RAW_BW_PASSWORD", totp: "JBSWY3DPEHPK3PXP" },
+            },
+            {
+              id: "22222222-2222-4222-8222-222222222222",
+              type: 2,
+              name: "Stripe Webhook Key",
+              notes: "whsec_RAW_NOTE_SECRET",
+            },
+          ]),
+      );
+      expect(bwUnbound).toHaveLength(2);
+      expect(bwUnbound[0]?.descriptor).toMatchObject({ kind: "login", scope: "vault_folder", username: "ops@example.com" });
+      expect(bwUnbound[0]?.totpKey).toBe("11111111-1111-4111-8111-111111111111");
+      expect(bwUnbound[1]?.descriptor).toMatchObject({ kind: "secret", scope: "vault_folder" });
+      expect(bwUnbound[1]?.sources[0]?.kind === "cli" && bwUnbound[1]?.sources[0]?.args).toEqual([
+        "get",
+        "notes",
+        "$key",
+        "--nointeraction",
+      ]);
+      expect(JSON.stringify(bwUnbound.map((b) => b.descriptor))).not.toContain("RAW_BW_PASSWORD");
+      expect(JSON.stringify(bwUnbound.map((b) => b.descriptor))).not.toContain("whsec_RAW_NOTE_SECRET");
+
+      // 1Password URL-bound Login + non-domain-bound API Credential & Secure Note
+      const opResult = await listOnePasswordBindings(
+        home,
+        "https://app.example.com",
+        undefined,
+        async () =>
+          JSON.stringify([
+            {
+              id: "op_login_1",
+              title: "Example App",
+              category: "LOGIN",
+              additional_information: "alice@example.com",
+              urls: [{ href: "https://app.example.com/login" }],
+            },
+            {
+              id: "op_api_2",
+              title: "OpenAI Prod Key",
+              category: "API_CREDENTIAL",
+              additional_information: "",
+            },
+          ]),
+      );
+      expect(opResult.boundLogins).toHaveLength(1);
+      expect(opResult.boundLogins[0]?.descriptor).toMatchObject({
+        vault: "1password",
+        kind: "login",
+        username: "alice@example.com",
+        origin: "https://app.example.com",
+      });
+      expect(opResult.unboundItems).toHaveLength(1);
+      expect(opResult.unboundItems[0]?.descriptor).toMatchObject({
+        vault: "1password",
+        kind: "secret",
+        scope: "vault_folder",
+      });
+
+      // 1Password health probe (`op whoami --format=json`) reports verified & ready without leaking account info
+      const verifiedHealth = await verifyVaultHealth(home, inspectVaultHealth(home), async (src, args) => {
+        if (src.executable === fakeOp && args[0] === "whoami") {
+          return JSON.stringify({ url: "https://my.1password.com", email: "alice@example.com", account_uuid: "ACCT123" });
+        }
+        return JSON.stringify({ status: "unlocked" });
+      });
+      const opHealth = verifiedHealth.find((v) => v.id === "1password");
+      expect(opHealth?.state).toBe("ready");
+      expect(opHealth?.verification).toBe("verified");
+      expect(JSON.stringify(opHealth)).not.toContain("ACCT123");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("parses CLI Infisical Direct API universal_auth flags and supports EU region in remote setup schema", async () => {
+    const { parseCliArgs } = await import("../../../src/cli/args");
+    const { VaultSetupConnectSchema } = await import("../../../packages/contracts/src/vault-setup");
+
+    const parsed = parseCliArgs([
+      "vault",
+      "connect",
+      "infisical",
+      "--project-id",
+      "11111111-1111-4111-8111-111111111111",
+      "--env",
+      "prod",
+      "--folder",
+      "/browser",
+      "--auth",
+      "universal_auth",
+      "--api-url",
+      "https://eu.infisical.com",
+    ]);
+    expect(parsed).toEqual({
+      command: "vault",
+      subcommand: "connect",
+      provider: "infisical",
+      authMode: "universal_auth",
+      apiUrl: "https://eu.infisical.com",
+      projectId: "11111111-1111-4111-8111-111111111111",
+      environment: "prod",
+      folder: "/browser",
+      json: false,
+    });
+
+    const euRemote = VaultSetupConnectSchema.parse({
+      apiUrl: "https://eu.infisical.com",
+      projectId: "11111111-1111-4111-8111-111111111111",
+      environment: "prod",
+      folder: "/browser",
+      authMode: "universal_auth",
+      clientId: "client-id-12345678",
+      clientSecret: "client-secret-12345678",
+    });
+    expect(euRemote.apiUrl).toBe("https://eu.infisical.com");
+  });
+
+  it("classifies /two-factor OTP walls as auth_challenge_detected and allows filling login 2FA codes while still blocking disable-2fa", async () => {
+    const { isSignInRoute, observePageAuth } = await import("../../../src/browser/page/auth-observation");
+    const { detectSensitiveActionCategory } = await import("../../../src/browser/page/common");
+
+    expect(isSignInRoute("https://dash.cloudflare.com/two-factor")).toBe(true);
+    expect(detectSensitiveActionCategory("fill", 'input[name="two-factor-code"]')).toBeUndefined();
+    expect(detectSensitiveActionCategory("click", 'button[id="disable-two-factor"]')).toBe("password_change");
+    expect(detectSensitiveActionCategory("click", 'button[id="disable-2fa"]')).toBe("password_change");
+
+    const mock2faPage = {
+      isClosed: () => false,
+      url: () => "https://dash.cloudflare.com/two-factor",
+      frames: () => [{ url: () => "https://dash.cloudflare.com/two-factor" }],
+      evaluate: async () => ({
+        hasErrorPanel: false,
+        hasExplicitAuthSignal: false,
+        hasVisibleAntiBotWidget: false,
+        hasAntiBotInterstitialText: false,
+        hasVisiblePassword: false,
+        hasVisibleIdentifierInput: false,
+        hasVisibleLoginForm: false,
+        hasLoginPassword: false,
+        hasDedicatedSignInForm: false,
+        hasTwoStepSignInForm: false,
+        hasVisibleChallenge: true,
+        hasFederatedLogin: false,
+        hasHeaderLoginCta: false,
+        trimmedText: "Verify with your email Enter the 7-digit code we just sent to your email.",
+        bodyTextLength: 200,
+        hasInteractiveContent: true,
+      }),
+    } as unknown as Page;
+
+    const observed = await observePageAuth(mock2faPage, 403);
+    expect(observed.status).toBe("needs_reauth");
+    expect(observed.advisory?.signal_reason).toBe("auth_challenge_detected");
   });
 });

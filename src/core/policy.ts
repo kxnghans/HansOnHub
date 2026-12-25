@@ -684,19 +684,22 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
     // A scoped Write=Off (for example a read-only client) outranks an explicit site policy for mutating actions.
     // Downloads (capture_download / print_to_pdf) are governed by Files, not Write, matching opt-out & packages/policy.
+    const scopedControls = this.store.controls
+      ? resolveControls(this.store.controls.read().controls, {
+          profileId: params.profileId,
+          origin,
+          clientId: params.clientId,
+        })
+      : null;
+
     if (
-      this.store.controls &&
+      scopedControls &&
       category !== "read" &&
       category !== "wait" &&
       category !== "scroll" &&
       (category !== "download" || params.actionType === "cleanup_staged_file")
     ) {
-      const scoped = resolveControls(this.store.controls.read().controls, {
-        profileId: params.profileId,
-        origin,
-        clientId: params.clientId,
-      });
-      if (!scoped.write) {
+      if (!scopedControls.write) {
         return {
           allowed: false,
           requiresApproval: false,
@@ -711,6 +714,19 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
     if (actionCascade?.tier && !policy.actionRules?.[category]) {
       tier = actionCascade.tier;
+    }
+
+    // Principle #2 & #3: explicit site `interactMode: "allow"` is an intentional lower-scope override,
+    // whereas `approve`/non-allow policies inherit `submitAndDelete: false` unless `actionRules.submit === "auto"`.
+    if (
+      scopedControls &&
+      category === "submit" &&
+      !scopedControls.submitAndDelete &&
+      tier === "auto" &&
+      policy.interactMode !== "allow" &&
+      policy.actionRules?.submit !== "auto"
+    ) {
+      tier = "ask";
     }
 
     // Cascade defaults may restrict an agent grant but cannot turn a write into unattended access.
@@ -903,8 +919,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
   }
 
   /**
-   * Evaluate the inherited 2-state `agentPayments` policy (`block | ask`).
-   * NEVER returns `allow`: payments always require explicit 1-tap operator approval.
+   * Evaluate the inherited 3-state `agentPayments` policy (`block | ask | allow`).
+   * Defaults to `ask`. Even under `allow`, blind fill never exposes PAN/CVV and never clicks Pay.
    */
   public evaluateAgentPayments(
     clientId: string,
@@ -987,7 +1003,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     const resolved = controls
       ? resolveControls(controls, { profileId: profile.id, origin, clientId })
       : null;
-    const mode = resolved?.agentPayments === "block" ? "block" : "ask";
+    const mode = resolved?.agentPayments ?? "ask";
 
     if (mode === "block") {
       return {
@@ -995,6 +1011,16 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         allowed: false,
         requiresApproval: false,
         reasonCode: "AGENT_PAYMENTS_BLOCKED",
+        origin,
+      };
+    }
+
+    if (mode === "allow") {
+      return {
+        mode: "allow",
+        allowed: true,
+        requiresApproval: false,
+        reasonCode: "ALLOWED",
         origin,
       };
     }

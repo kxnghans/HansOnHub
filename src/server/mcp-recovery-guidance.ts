@@ -23,6 +23,7 @@ const HEADLESS_HOSTILE_IDP_ORIGINS = new Set([
   "https://accounts.google.com",
   "https://appleid.apple.com",
   "https://idmsa.apple.com",
+  "https://appstoreconnect.apple.com",
 ]);
 
 export function authReadSteps(
@@ -39,21 +40,21 @@ export function authReadSteps(
 
   const firstStep = canLookUp
     ? needsHeadedIdp
-      ? "This IdP often blocks headless sign-in: switch to visible mode with restart_profile(mode: 'headed') if sole holder, then check list_vault_accounts and call sign_in."
+      ? "This IdP often blocks headless sign-in: switch to visible mode via restart_profile(mode: 'headed') if sole holder, then call list_vault_accounts + sign_in."
       : hint.hasBoundLogin
-        ? "Check this origin with list_vault_accounts, then use sign_in (passing tabId when working across multiple tabs) for the approved login; advance non-secret steps (known email + Next, 'Try another way', or picking 'Tap Yes' / Authenticator on a 2FA chooser) without stalling."
+        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). Advance non-secret steps (known email + Next, SSO buttons like Continue with Google/GitHub/Apple, 'Use another account' on account choosers when your account isn't listed, or 'Try another way' / 'Use password' on passkeys & 2FA) without stalling."
         : isHeadlessHostileIdp
-          ? "Check list_vault_accounts on this IdP origin and call sign_in with an approved login (or enter the operator's known non-secret email + click Next, click 'Try another way' on passkeys, or pick 'Tap Yes' / Authenticator on a 2FA chooser to trigger a Portal card)."
+          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account' if missing on chooser, known email + Next, 'Try another way' / 'Use password' on passkeys, or pick 'Tap Yes' / Authenticator / Email code on 2FA)."
           : hint.providers.includes("bitwarden")
-            ? "Check list_vault_accounts on this origin first (Bitwarden discovers matching site/same-site logins on demand), then call sign_in (with tabId if using multiple tabs) — or click a federated SSO button like Continue with Google."
-            : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google, enter a known non-secret email + Next, and call list_vault_accounts + sign_in on the IdP)."
+            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain-bound items) -> sign_in(account_handle, tabId), or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO)."
+            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO), then run list_vault_accounts + sign_in on the IdP origin."
     : null;
 
   return [
     ...(firstStep ? [firstStep] : []),
     canSubmitOtp
-      ? "Advance 2FA method pickers (e.g. 'Tap Yes on your phone or tablet' or Authenticator) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
-      : "Advance 2FA method pickers (e.g. 'Tap Yes on your phone or tablet' or Authenticator) first; once an active in-page challenge appears, let the operator respond through the Portal.",
+      ? "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
+      : "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active in-page challenge appears, let the operator respond through the Portal.",
     ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to complete sign-in."] : []),
   ];
 }
@@ -65,6 +66,7 @@ const VISIBLE_AUTH_OPTIONS: readonly VisibleAuthOption[] = [
 export function authOutcomeGuidance(
   outcome: AgentAuthBlockerPayload,
   canSubmitOtp: boolean,
+  context?: { headless?: boolean | null },
 ): { available_auth_options?: VisibleAuthOption[]; recommended_next_steps?: string[] } {
   // Filter even runtime internals. The new MCP fields may never include DOM text, account labels, or values.
   const options = VISIBLE_AUTH_OPTIONS.filter(value => outcome.available_auth_options?.includes(value));
@@ -134,10 +136,26 @@ export function authOutcomeGuidance(
     };
   }
   if (outcome.status === "blocked" && outcome.headless_rejected) {
+    if (context?.headless === false) {
+      return {
+        ...(options.length ? { available_auth_options: options } : {}),
+        recommended_next_steps: [
+          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop — hand off via takeover_url so the operator can finish sign-in directly.",
+        ],
+      };
+    }
     return {
       ...(options.length ? { available_auth_options: options } : {}),
       recommended_next_steps: [
         "This site rejected headless mode. If you are the sole holder and Hub Controls allow it, switch the profile to visible mode with restart_profile(mode: 'headed') and retry sign_in.",
+        takeover,
+      ],
+    };
+  }
+  if (outcome.status === "blocked" && outcome.sso_options?.length) {
+    return {
+      recommended_next_steps: [
+        "Password sign-in did not clear this wall, and federated SSO options are visible (e.g. Continue with Google, GitHub, Apple, or SSO). If this account uses SSO, click the matching SSO button with interact and run list_vault_accounts + sign_in on the IdP.",
         takeover,
       ],
     };
@@ -317,7 +335,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
 }
 
 /** Keep raw QR links and number-matching challenges on the operator's Portal surface. */
-export function agentAuthResponse(outcome: AgentAuthBlockerPayload, canSubmitOtp: boolean) {
+export function agentAuthResponse(
+  outcome: AgentAuthBlockerPayload,
+  canSubmitOtp: boolean,
+  context?: { headless?: boolean | null },
+) {
   const response = { ...outcome };
   delete response.available_auth_options;
   if (outcome.status === "qr_required") response.qr_payload_url = null;
@@ -343,5 +365,5 @@ export function agentAuthResponse(outcome: AgentAuthBlockerPayload, canSubmitOtp
       return { ...entry };
     });
   }
-  return { ...response, ...authOutcomeGuidance(outcome, canSubmitOtp) };
+  return { ...response, ...authOutcomeGuidance(outcome, canSubmitOtp, context) };
 }

@@ -285,16 +285,16 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
 });
 
 describe("agentPayments governance, inheritance, compat, and approval gating", () => {
-  test("schema forbids allow, defaults to ask, and inherits block across scopes with deny-wins", () => {
-    expect(() =>
-      controlsSchema.parse({
-        hub: { agentPayments: "allow" },
-        node: {},
-        profiles: {},
-        advanced: [],
-        grants: [],
-      }),
-    ).toThrow();
+  test("schema supports block | ask | allow, defaults to ask, and inherits block across scopes with deny-wins", () => {
+    const parsedAllow = controlsSchema.parse({
+      hub: { agentPayments: "allow" },
+      node: {},
+      profiles: {},
+      advanced: [],
+      grants: [],
+    });
+    expect(parsedAllow.hub.agentPayments).toBe("allow");
+    expect(resolveControls(parsedAllow).agentPayments).toBe("allow");
 
     const controls: Controls = {
       hub: { agentPayments: "ask" },
@@ -353,7 +353,7 @@ describe("agentPayments governance, inheritance, compat, and approval gating", (
     expect(preserved.payments?.[0]?.id).toBe("stripe_link");
   });
 
-  test("PolicyEvaluator.evaluateAgentPayments never returns allow and enforces HTTPS/protected/block", () => {
+  test("PolicyEvaluator.evaluateAgentPayments respects block | ask | allow and enforces HTTPS/protected/block", () => {
     const mockStore = {
       getClient: (id: string) => (id === "c1" ? { id: "c1", revokedAt: null } : null),
       getProfile: (id: string) => ({ id, isProtected: id === "prot" }),
@@ -364,7 +364,10 @@ describe("agentPayments governance, inheritance, compat, and approval gating", (
           controls: {
             hub: { agentPayments: "ask" as const },
             node: {},
-            profiles: { blocked: { agentPayments: "block" as const } },
+            profiles: {
+              blocked: { agentPayments: "block" as const },
+              fast: { agentPayments: "allow" as const },
+            },
             advanced: [],
             grants: [],
           },
@@ -373,21 +376,22 @@ describe("agentPayments governance, inheritance, compat, and approval gating", (
     };
     const evaluator = new PolicyEvaluator(mockStore as never);
     expect(evaluator.evaluateAgentPayments("c1", "work", "https://shop.example.com").mode).toBe("ask");
-    expect(evaluator.evaluateAgentPayments("c1", "work", "http://shop.example.com").mode).toBe("block");
+    expect(evaluator.evaluateAgentPayments("c1", "fast", "https://shop.example.com")).toMatchObject({
+      mode: "allow",
+      allowed: true,
+      requiresApproval: false,
+    });
+    expect(evaluator.evaluateAgentPayments("c1", "fast", "http://shop.example.com").mode).toBe("block");
     expect(evaluator.evaluateAgentPayments("c1", "prot", "https://shop.example.com").mode).toBe("block");
     expect(evaluator.evaluateAgentPayments("c1", "blocked", "https://shop.example.com").mode).toBe("block");
   });
 
-  test("runtimeFillPaymentMethod always creates a payment_fill challenge with non-secret metadata only", async () => {
+  test("runtimeFillPaymentMethod enforces Ask portal challenge and respects Allow directly without prompting", async () => {
     const { home } = makeTempHomeWithBw();
     try {
       const registry = new SignInChallengeRegistry();
-      const host = {
+      const baseHost = {
         homeDir: home,
-        policy: {
-          evaluateNavigation: () => ({ allowed: true, requiresApproval: false, reasonCode: "OK", policyId: "p1", origin: "https://shop.example.com" }),
-          evaluateAgentPayments: () => ({ mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "PAYMENT_APPROVAL_REQUIRED", origin: "https://shop.example.com" }),
-        },
         store: {
           getClient: () => ({ id: "c1", name: "Claude Desktop", revokedAt: null }),
           getProfile: () => ({ id: "work", name: "Work", isProtected: false }),
@@ -400,15 +404,24 @@ describe("agentPayments governance, inheritance, compat, and approval gating", (
         keepAlive: {},
         buildTakeoverUrl: (id: string) => `https://hansonhub.dev/portal?takeover=${id}`,
         enqueueClientOp: <T,>(_p: string, _c: string, fn: () => Promise<T>) => fn(),
-        requireExistingClientTab: async () => {
-          throw new Error("should not touch browser tab before approval");
-        },
+        requireExistingClientTab: async () => ({
+          tabId: "tab_pay",
+          page: { isClosed: () => false, url: () => "https://shop.example.com/checkout" },
+        }),
         resolveBoundChallengePage: () => null,
         watchPageChallenges: () => {},
       };
 
+      const askHost = {
+        ...baseHost,
+        policy: {
+          evaluateNavigation: () => ({ allowed: true, requiresApproval: false, reasonCode: "OK", policyId: "p1", origin: "https://shop.example.com" }),
+          evaluateAgentPayments: () => ({ mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "PAYMENT_APPROVAL_REQUIRED", origin: "https://shop.example.com" }),
+        },
+      };
+
       const res = await runtimeFillPaymentMethod(
-        host as never,
+        askHost as never,
         "c1",
         "work",
         "https://shop.example.com",
@@ -418,7 +431,7 @@ describe("agentPayments governance, inheritance, compat, and approval gating", (
       expect(res.status).toBe("consent_required");
       expect(res.challenge_id).toBeTruthy();
 
-      const listed = runtimeListAuthChallenges(host as never);
+      const listed = runtimeListAuthChallenges(askHost as never);
       expect(listed).toHaveLength(1);
       expect(listed[0]).toMatchObject({
         kind: "payment_fill",
@@ -427,6 +440,24 @@ describe("agentPayments governance, inheritance, compat, and approval gating", (
         amountHint: "$42.00",
         merchantHint: "Acme Hosting",
       });
+
+      // Under Allow, runtimeFillPaymentMethod skips the Portal confirmation prompt and proceeds directly.
+      const allowHost = {
+        ...baseHost,
+        policy: {
+          evaluateNavigation: () => ({ allowed: true, requiresApproval: false, reasonCode: "OK", policyId: "p1", origin: "https://shop.example.com" }),
+          evaluateAgentPayments: () => ({ mode: "allow" as const, allowed: true, requiresApproval: false, reasonCode: "ALLOWED", origin: "https://shop.example.com" }),
+        },
+      };
+      const allowRes = await runtimeFillPaymentMethod(
+        allowHost as never,
+        "c1",
+        "work",
+        "https://shop.example.com",
+        "pm_stripe_link",
+      );
+      expect(allowRes.status).toBe("handoff_required");
+      expect(allowRes.challenge_id).toBeNull();
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

@@ -1,17 +1,29 @@
 export type AppleImportMode = "cxp_native" | "csv_export";
+export type ImportSourceId = "apple_direct" | "mac_csv" | "browser_other";
 
 export interface VaultImportStep {
-  number: 1 | 2 | 3 | 4 | 5 | 6;
+  number: 1 | 2 | 3 | 4;
   title: string;
   description: string;
   illustration:
-    | "open_passwords"
-    | "tap_more"
-    | "export_menu"
-    | "select_logins"
-    | "choose_vault"
-    | "verify_local";
+    | "open_more"
+    | "export_data"
+    | "select_and_choose"
+    | "verify_done"
+    | "open_mac_passwords"
+    | "mac_export_csv"
+    | "browser_settings"
+    | "browser_export_csv"
+    | "import_csv"
+    | "delete_csv_done";
   tip?: string;
+}
+
+export interface ImportSourceEntry {
+  id: ImportSourceId;
+  label: string;
+  badge: string;
+  stepsTemplate: ReadonlyArray<VaultImportStep>;
 }
 
 export interface VaultImportCatalogEntry {
@@ -21,8 +33,9 @@ export interface VaultImportCatalogEntry {
   appleImportMode: AppleImportMode;
   modeBadge: string;
   platformHint: string;
+  importPath: string;
   stepsTemplate: ReadonlyArray<{
-    number: 1 | 2 | 3 | 4 | 5 | 6;
+    number: 1 | 2 | 3 | 4;
     title: string;
     description: string;
     illustration: VaultImportStep["illustration"];
@@ -33,101 +46,153 @@ export interface VaultImportCatalogEntry {
 export interface VaultRecommendationMeta {
   id: string;
   bestFor: string;
-  badge?: string;
+  featured?: boolean;
   supportsAppleImport: boolean;
   bindCommand: string;
 }
 
+export const CXP_EXPORT_LABEL = "Export Data to Another App";
+export const CSV_EXPORT_LABEL = "Export All Passwords…";
+
 const CXP_NATIVE_STEPS: VaultImportCatalogEntry["stepsTemplate"] = [
   {
     number: 1,
-    title: "Open the Passwords app",
-    description: "Launch Apple Passwords on your iPhone, iPad, or Mac running iOS 18.2+ or macOS Sequoia.",
-    illustration: "open_passwords",
-    tip: "Works directly on your device using Apple's Credential Exchange Protocol.",
+    title: "Open Passwords, tap ⋯",
+    description: "Open Apple Passwords on iPhone, iPad, or Mac and tap the ⋯ button at the top right.",
+    illustration: "open_more",
   },
   {
     number: 2,
-    title: "Tap More (⋯) at the top",
-    description: "From the main Passwords list, tap the More button (⋯) in the upper corner.",
-    illustration: "tap_more",
+    title: CXP_EXPORT_LABEL,
+    description: `Tap ${CXP_EXPORT_LABEL}, then Continue. Items stay in Apple Passwords too.`,
+    illustration: "export_data",
+    tip: "Encrypted app-to-app handoff — no CSV file is written to disk.",
   },
   {
     number: 3,
-    title: "Tap Export Data to Another App",
-    description: "Choose Export Data to Another App from the menu to start a direct local transfer.",
-    illustration: "export_menu",
-    tip: "Avoids writing an unencrypted CSV file to disk.",
+    title: "Select logins, choose {vaultName}",
+    description: "Pick the logins to send, tap Continue, then select {vaultName} under Compatible Apps.",
+    illustration: "select_and_choose",
   },
   {
     number: 4,
-    title: "Choose the logins to transfer",
-    description: "Review which saved website logins and passkeys you want to share, then tap Continue.",
-    illustration: "select_logins",
-  },
-  {
-    number: 5,
-    title: "Choose {vaultName}, then tap Continue",
-    description: "Select {vaultName} from the list of compatible password managers, authenticate, and confirm.",
-    illustration: "choose_vault",
-  },
-  {
-    number: 6,
-    title: "{vaultName} imports your passwords locally",
-    description: "{vaultName} stores your logins inside its own encrypted vault — HansOnHub never stores them.",
-    illustration: "verify_local",
+    title: "{vaultName} has your logins",
+    description: "Imported locally into {vaultName}. HansOnHub never sees your passwords.",
+    illustration: "verify_done",
   },
 ];
 
 const CSV_EXPORT_STEPS: VaultImportCatalogEntry["stepsTemplate"] = [
   {
     number: 1,
-    title: "Open the Passwords app",
-    description: "Launch Apple Passwords on your Mac (or System Settings → Passwords on older macOS versions).",
-    illustration: "open_passwords",
-    tip: "On iPhone, you can also transfer via Mac using iCloud Keychain.",
+    title: "Open Passwords on Mac",
+    description: "Launch Apple Passwords on macOS (or System Settings → Passwords on older versions).",
+    illustration: "open_mac_passwords",
   },
   {
     number: 2,
-    title: "Open the menu bar (⋯ / File)",
-    description: "Click File in the macOS menu bar or tap More (⋯) from the top of the Passwords window.",
-    illustration: "tap_more",
+    title: `File → ${CSV_EXPORT_LABEL}`,
+    description: "Confirm with Touch ID and save the temporary export file to a local folder.",
+    illustration: "mac_export_csv",
+    tip: "This CSV is unencrypted — delete it right after importing.",
   },
   {
     number: 3,
-    title: "Choose File → Export All Passwords",
-    description: "Confirm with Touch ID or your device password to save a temporary CSV export file.",
-    illustration: "export_menu",
-    tip: "Delete the temporary CSV file immediately after importing into {vaultName}.",
+    title: "Import CSV into {vaultName}",
+    description: "In {vaultName}, open {importPath} and select the exported CSV file.",
+    illustration: "import_csv",
   },
   {
     number: 4,
-    title: "Select the logins to keep",
-    description: "Choose where to save the export and verify the file stays strictly in your local folder.",
-    illustration: "select_logins",
-  },
-  {
-    number: 5,
-    title: "Import the CSV into {vaultName}",
-    description: "Open {vaultName} on this device, choose Import → Apple Passwords / CSV, and select the file.",
-    illustration: "choose_vault",
-  },
-  {
-    number: 6,
-    title: "{vaultName} imports your logins — then delete the CSV",
-    description: "{vaultName} encrypts your logins locally and HansOnHub never stores them. Remove the CSV file once finished.",
-    illustration: "verify_local",
+    title: "Delete CSV & verify {vaultName}",
+    description: "Remove the temporary CSV file from your Mac. HansOnHub never stores your logins.",
+    illustration: "delete_csv_done",
   },
 ];
+
+const BROWSER_OTHER_STEPS: ReadonlyArray<VaultImportStep> = [
+  {
+    number: 1,
+    title: "Open Password Manager",
+    description: "Open Chrome, Brave, Edge, Firefox, or your current password manager settings.",
+    illustration: "browser_settings",
+  },
+  {
+    number: 2,
+    title: "Export passwords as CSV",
+    description: "Select Export Passwords, confirm with your device password, and save the file.",
+    illustration: "browser_export_csv",
+    tip: "This CSV is unencrypted — delete it right after importing.",
+  },
+  {
+    number: 3,
+    title: "Import CSV into {vaultName}",
+    description: "In {vaultName}, open {importPath} and select the exported CSV file.",
+    illustration: "import_csv",
+  },
+  {
+    number: 4,
+    title: "Delete CSV & verify",
+    description: "Permanently delete the temporary CSV file. HansOnHub never stores your logins.",
+    illustration: "delete_csv_done",
+  },
+];
+
+export const IMPORT_SOURCES: ReadonlyArray<ImportSourceEntry> = [
+  {
+    id: "apple_direct",
+    label: "Apple Passwords",
+    badge: "Direct transfer",
+    stepsTemplate: CXP_NATIVE_STEPS,
+  },
+  {
+    id: "mac_csv",
+    label: "Mac CSV",
+    badge: "macOS export",
+    stepsTemplate: CSV_EXPORT_STEPS,
+  },
+  {
+    id: "browser_other",
+    label: "Browser / Other",
+    badge: "Standard CSV",
+    stepsTemplate: BROWSER_OTHER_STEPS,
+  },
+];
+
+/**
+ * Materializes 4 import steps for a chosen source (`Apple Passwords`, `Mac CSV`, or `Browser / Other`).
+ * When a specific destination vault is known (e.g. opened from Bitwarden/1Password/KeePassXC),
+ * its name and import path are interpolated; otherwise neutral "your vault" copy is used.
+ */
+export function buildSourceImportSteps(
+  sourceId: ImportSourceId,
+  targetVault?: VaultImportCatalogEntry | null,
+): VaultImportStep[] {
+  const source = IMPORT_SOURCES.find((item) => item.id === sourceId) ?? IMPORT_SOURCES[0]!;
+  const vaultName = targetVault?.name ?? "your vault";
+  const importPath = targetVault?.importPath ?? "Import → CSV";
+  return source.stepsTemplate.map((step) => ({
+    number: step.number,
+    title: step.title.replaceAll("{vaultName}", vaultName).replaceAll("{importPath}", importPath),
+    description: step.description
+      .replaceAll("{vaultName}", vaultName)
+      .replaceAll("{importPath}", importPath),
+    illustration: step.illustration,
+    tip: step.tip
+      ? step.tip.replaceAll("{vaultName}", vaultName).replaceAll("{importPath}", importPath)
+      : undefined,
+  }));
+}
 
 export const VAULT_IMPORT_CATALOG: Readonly<Record<string, VaultImportCatalogEntry>> = {
   bitwarden: {
     id: "bitwarden",
     name: "Bitwarden",
-    bestFor: "Recommended for website logins & cards",
+    bestFor: "Best for website logins & cards",
     appleImportMode: "cxp_native",
-    modeBadge: "Direct transfer (CXP)",
-    platformHint: "iOS 18.2+ · macOS",
+    modeBadge: "Direct",
+    platformHint: "iOS · macOS",
+    importPath: "Import → Apple Passwords",
     stepsTemplate: CXP_NATIVE_STEPS,
   },
   "1password": {
@@ -135,8 +200,9 @@ export const VAULT_IMPORT_CATALOG: Readonly<Record<string, VaultImportCatalogEnt
     name: "1Password",
     bestFor: "Biometric logins, secrets & cards",
     appleImportMode: "csv_export",
-    modeBadge: "CSV import",
-    platformHint: "macOS · Desktop app",
+    modeBadge: "CSV",
+    platformHint: "macOS · Desktop",
+    importPath: "Import → Apple Passwords / CSV",
     stepsTemplate: CSV_EXPORT_STEPS,
   },
   keepassxc: {
@@ -144,8 +210,9 @@ export const VAULT_IMPORT_CATALOG: Readonly<Record<string, VaultImportCatalogEnt
     name: "KeePassXC",
     bestFor: "Offline local .kdbx database",
     appleImportMode: "csv_export",
-    modeBadge: "CSV import",
-    platformHint: "macOS · Windows · Linux",
+    modeBadge: "CSV",
+    platformHint: "macOS · Desktop",
+    importPath: "Database → Import → CSV",
     stepsTemplate: CSV_EXPORT_STEPS,
   },
 };
@@ -159,8 +226,8 @@ export const VAULT_IMPORT_TARGETS: ReadonlyArray<VaultImportCatalogEntry> = [
 export const VAULT_PROVIDER_RECOMMENDATIONS: Readonly<Record<string, VaultRecommendationMeta>> = {
   bitwarden: {
     id: "bitwarden",
-    bestFor: "Recommended for website logins & cards",
-    badge: "Recommended",
+    bestFor: "Best for website logins & cards",
+    featured: true,
     supportsAppleImport: true,
     bindCommand: "hansonhub vault bind --vault bitwarden --origin https://example.com --key \"Item Name\" --kind login",
   },
@@ -211,25 +278,39 @@ export function resolveVaultImportEntry(
     name: displayName,
     bestFor: "Custom local password manager",
     appleImportMode: "csv_export",
-    modeBadge: "CSV import",
-    platformHint: "macOS · Desktop app",
+    modeBadge: "CSV",
+    platformHint: "macOS · Desktop",
+    importPath: "Import → CSV",
     stepsTemplate: CSV_EXPORT_STEPS,
   };
 }
 
-function interpolateVaultName(text: string, vaultName: string): string {
-  return text.replaceAll("{vaultName}", vaultName);
+function interpolateTemplate(text: string, entry: VaultImportCatalogEntry): string {
+  return text
+    .replaceAll("{vaultName}", entry.name)
+    .replaceAll("{importPath}", entry.importPath);
 }
 
 /**
- * Materializes all 6 import guide steps parameterized for the selected vault.
+ * Materializes all 4 import guide steps parameterized for the selected vault,
+ * optionally overriding the transfer method so any vault can switch between
+ * Direct (FIDO Credential Exchange) and Mac CSV without going obsolete.
  */
-export function buildImportSteps(entry: VaultImportCatalogEntry): VaultImportStep[] {
-  return entry.stepsTemplate.map((step) => ({
+export function buildImportSteps(
+  entry: VaultImportCatalogEntry,
+  modeOverride?: AppleImportMode,
+): VaultImportStep[] {
+  const template =
+    modeOverride === "cxp_native"
+      ? CXP_NATIVE_STEPS
+      : modeOverride === "csv_export"
+        ? CSV_EXPORT_STEPS
+        : entry.stepsTemplate;
+  return template.map((step) => ({
     number: step.number,
-    title: interpolateVaultName(step.title, entry.name),
-    description: interpolateVaultName(step.description, entry.name),
+    title: interpolateTemplate(step.title, entry),
+    description: interpolateTemplate(step.description, entry),
     illustration: step.illustration,
-    tip: step.tip ? interpolateVaultName(step.tip, entry.name) : undefined,
+    tip: step.tip ? interpolateTemplate(step.tip, entry) : undefined,
   }));
 }

@@ -1063,7 +1063,10 @@ export class TakeoverSessionManager {
       nextPage.on?.("popup", session.onPopup);
       this.attachScreencastListener(session);
 
-      await nextPage.bringToFront?.().catch(() => {});
+      // Only raise the OS window when in exclusive Control mode; passive Watch must stay invisible.
+      if (session.mode === "control") {
+        await nextPage.bringToFront?.().catch(() => {});
+      }
       if (session.mode === "control" && session.overrideWidth && session.overrideHeight) {
         await nextCdp
           .send("Emulation.setDeviceMetricsOverride", {
@@ -1208,6 +1211,15 @@ export class TakeoverSessionManager {
   public hasAnyActive(): boolean {
     for (const profileId of this.sessions.keys()) {
       if (this.isActive(profileId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public hasAnyActiveControl(): boolean {
+    for (const [profileId, session] of this.sessions.entries()) {
+      if (this.isActive(profileId) && session.mode === "control") {
         return true;
       }
     }

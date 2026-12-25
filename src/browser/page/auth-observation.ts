@@ -39,6 +39,9 @@ export function authAdvisory(reason: ReadPageAuthAdvisory["signal_reason"], stat
 
 export function isSignInRoute(url: string): boolean {
   const parsed = new URL(url);
+  if (/(?:^|\/)(?:login|log-in|signin|sign-in)[_-]?success(?:\/|$)/i.test(parsed.pathname)) {
+    return false;
+  }
   const hashPath = parsed.hash.replace(/^#!?/, "").split("?")[0] ?? "";
   return (
     LOGIN_PATH_PATTERN.test(parsed.pathname) ||
@@ -217,9 +220,20 @@ export async function observePageAuth(
           /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
             trimmedText,
           );
-        const hasVisibleOtp = Array.from(document.querySelectorAll(otpSel)).some(
+        const hasExplicitOtpInput = Array.from(document.querySelectorAll(otpSel)).some(
           (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el)
         );
+        const hasContextualOtpWall =
+          !hasVisiblePassword &&
+          !hasExplicitAuthSignal &&
+          (/\b(?:enter|type)\s+(?:the\s+)?(?:\d+-digit\s+)?(?:verification|security|one-time|2fa|two-factor|login)\s+code\b/i.test(
+            trimmedText,
+          ) ||
+            /\/(?:two-factor|2fa|mfa|otp)\b/i.test(location.pathname)) &&
+          Array.from(
+            document.querySelectorAll('input[type="text"],input[type="tel"],input[type="number"],input:not([type])'),
+          ).some((el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el));
+        const hasVisibleOtp = hasExplicitOtpInput || hasContextualOtpWall;
         const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
         const hasVisiblePush =
           Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
@@ -232,7 +246,12 @@ export async function observePageAuth(
           document.querySelectorAll(
             'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha',
           ),
-        ).some(isVisibleEl);
+        ).some((el) => {
+          if (!isVisibleEl(el)) return false;
+          const rect =
+            typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+          return !rect || (rect.width >= 24 && rect.height >= 24);
+        });
         const hasAntiBotInterstitialText =
           !hasExplicitAuthSignal &&
           (/\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|about hcaptcha|this browser or app may not be secure)\b/i.test(
@@ -300,6 +319,9 @@ export async function observePageAuth(
 
         return {
           hasErrorPanel,
+          hasExplicitAuthSignal,
+          hasVisibleAntiBotWidget,
+          hasAntiBotInterstitialText,
           hasVisiblePassword,
           hasVisibleIdentifierInput,
           hasVisibleLoginForm: loginForms.some(isVisibleEl),
@@ -313,7 +335,7 @@ export async function observePageAuth(
             (hasVisibleQr && !hasUsableLoginInput) ||
             hasVisiblePush ||
             hasAntiBotInterstitialText ||
-            (hasVisibleAntiBotWidget && !hasUsableLoginInput),
+            (hasVisibleAntiBotWidget && !hasUsableLoginInput && !hasExplicitAuthSignal),
           hasFederatedLogin,
           hasHeaderLoginCta,
           trimmedText: trimmedText.slice(0, 120),
@@ -335,22 +357,42 @@ export async function observePageAuth(
       const signInRoute = isSignInRoute(page.url());
       // Detect anti-bot / OTP / QR / push challenges even when the response returned HTTP 403
       // (e.g. Cloudflare Turnstile interstitial / "Just a moment..." / "Browser not supported" / hCaptcha).
-      // Ignore passive background Turnstile frames when a real login form is already rendered and usable.
+      // Ignore passive background Turnstile/reCAPTCHA frames when a real login form is already rendered
+      // OR when the page is an already-authenticated app dashboard with rich content (e.g. Stripe Dashboard).
       const hasUsableLoginForm =
         signals.hasVisiblePassword || signals.hasVisibleIdentifierInput || signals.hasFederatedLogin;
+      const looksLikeChallengeInterstitial =
+        !signals.hasExplicitAuthSignal &&
+        (signals.hasVisibleAntiBotWidget ||
+          signals.hasAntiBotInterstitialText ||
+          signInRoute ||
+          (lastHttpStatus !== null && lastHttpStatus >= 400) ||
+          signals.bodyTextLength < 500);
       const hasBlockingTurnstile =
-        (hasTurnstileFrame || hasPassiveRecaptchaFrame) && !hasUsableLoginForm;
-      if (signals.hasVisibleChallenge || hasExplicitCaptchaFrame || hasBlockingTurnstile) {
+        (hasTurnstileFrame || hasPassiveRecaptchaFrame) &&
+        !hasUsableLoginForm &&
+        looksLikeChallengeInterstitial;
+      // Only treat cross-origin hCaptcha/Arkose frames as blocking when the page looks like
+      // a challenge/interstitial or sign-in route — not when an authenticated SPA dashboard
+      // (e.g. Stripe Dashboard) mounts a hidden background fraud-telemetry iframe.
+      const hasBlockingExplicitCaptcha = hasExplicitCaptchaFrame && looksLikeChallengeInterstitial;
+      if (signals.hasVisibleChallenge || hasBlockingExplicitCaptcha || hasBlockingTurnstile) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
       }
-      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
+      // Check visible login forms BEFORE HTTP 403 so SPA login pages whose background authz XHRs
+      // return 403 (e.g. dash.cloudflare.com/login) still surface sign-in cues and vaultHint.
       if (
         (signals.hasVisiblePassword &&
-          (signals.hasLoginPassword || signals.hasDedicatedSignInForm || signInRoute || lastHttpStatus === 401)) ||
+          (signals.hasLoginPassword ||
+            signals.hasDedicatedSignInForm ||
+            signInRoute ||
+            lastHttpStatus === 401 ||
+            lastHttpStatus === 403)) ||
         signals.hasTwoStepSignInForm
       ) {
         return authAdvisory("visible_login_form", "needs_reauth");
       }
+      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
       if (lastHttpStatus === 401) return authAdvisory("http_auth_status", "needs_reauth");
       if (signals.hasErrorPanel) return { status: "unknown" };
       if (signInRoute) return authAdvisory("sign_in_route", "needs_reauth");

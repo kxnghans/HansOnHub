@@ -172,6 +172,10 @@ export class SqliteStateStore implements IStateStore {
     return this.clientsRepo.setClientScope(clientId, scopeMode);
   }
 
+  public renameClient(clientId: string, name: string): ClientRecord | null {
+    return this.clientsRepo.renameClient(clientId, name);
+  }
+
   public ensureExternalClient(clientId: string, name: string): ClientRecord {
     return this.clientsRepo.ensureExternalClient(clientId, name);
   }

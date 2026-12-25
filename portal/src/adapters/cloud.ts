@@ -272,6 +272,35 @@ function emitPortalEvent(
   }).catch(() => undefined);
 }
 
+/* Shared audit outcome classifier so fallback analytics and interactive slicers always agree. */
+export function classifyAuditEventOutcome(
+  row: Pick<PortalAuditEvent, "decision" | "action">,
+): "reads" | "actions" | "blocked" | null {
+  const decision = (row.decision || "").toLowerCase();
+  if (decision === "pending_approval" || decision === "pending") return null;
+  if (decision === "deny" || decision === "denied" || decision === "blocked" || decision === "block") {
+    return "blocked";
+  }
+  const action = (row.action || "").replace(/^mcp\./, "").toLowerCase();
+  const isReadAction =
+    decision === "allow_auto" ||
+    action === "navigate" ||
+    action === "read_page" ||
+    action === "screenshot" ||
+    action === "list_profiles" ||
+    action === "session_status" ||
+    action.includes("read") ||
+    action.includes("list") ||
+    action.includes("get_") ||
+    action.includes("status") ||
+    action.includes("snapshot") ||
+    action.includes("screenshot");
+  if (decision === "allow" || decision === "allow_auto" || decision === "approved") {
+    return isReadAction ? "reads" : "actions";
+  }
+  return "blocked";
+}
+
 /* Build fallback metadata-only analytics directly from audit rows if migration 0014 RPC is not yet live. */
 export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): PortalUsageAnalytics {
   const now = new Date();
@@ -287,7 +316,6 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
   let blocked = 0;
   const clientMap = new Map<string, number>();
   const originMap = new Map<string, number>();
-  const readActions = new Set(["navigate", "read_page", "screenshot", "list_profiles", "session_status"]);
 
   for (const row of audit) {
     const tsMs = Date.parse(row.ts);
@@ -295,14 +323,10 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
     if (tsMs >= currStart) {
       const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - currStart) / dayMs)));
       currCounts[idx] = (currCounts[idx] ?? 0) + 1;
-      // Local audit names include the MCP namespace. Pending requests have no gate outcome yet.
-      if (row.decision === "allow" && readActions.has(row.action.replace(/^mcp\./, ""))) {
-        autoReads += 1;
-      } else if (row.decision === "allow") {
-        approvedWrites += 1;
-      } else if (row.decision !== "pending_approval" && row.decision !== "pending") {
-        blocked += 1;
-      }
+      const outcome = classifyAuditEventOutcome(row);
+      if (outcome === "reads") autoReads += 1;
+      else if (outcome === "actions") approvedWrites += 1;
+      else if (outcome === "blocked") blocked += 1;
       if (row.clientId) {
         clientMap.set(row.clientId, (clientMap.get(row.clientId) ?? 0) + 1);
       }
@@ -315,11 +339,11 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
     }
   }
 
-  const fmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const toIsoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
   const daily = Array.from({ length: days }, (_, idx) => ({
     dayIndex: idx + 1,
-    date: fmt.format(new Date(currStart + idx * dayMs)),
-    prevDate: fmt.format(new Date(prevStart + idx * dayMs)),
+    date: toIsoDay(currStart + idx * dayMs),
+    prevDate: toIsoDay(prevStart + idx * dayMs),
     currentCalls: currCounts[idx] ?? 0,
     prevCalls: prevCounts[idx] ?? 0,
   }));
@@ -533,9 +557,34 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     }
     const safeControls = sanitizeControlsForDaemon(state.controls, daemonVersion);
-    return this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
+    const result = await this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
       p_node:node,p_revision:state.revision,p_controls:safeControls
     })});
+    this.historyCache = null;
+    return result;
+  }
+  async saveHubControls(hub: import("../types").ControlState["controls"]["hub"]) {
+    try {
+      const res = await this.supa<{ hub_revision?: number; updated_nodes?: number }>(
+        "/rest/v1/rpc/save_hub_controls",
+        {
+          method: "POST",
+          body: JSON.stringify({ p_hub: hub }),
+        },
+      );
+      this.historyCache = null;
+      return {
+        ...(typeof res?.hub_revision === "number" ? { hubRevision: res.hub_revision } : {}),
+        ...(typeof res?.updated_nodes === "number" ? { updatedNodes: res.updated_nodes } : {}),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Graceful fallback when remote Postgres predates migration 0030.
+      if (/404|PGRST202|save_hub_controls|not found/i.test(msg)) {
+        return null;
+      }
+      throw err;
+    }
   }
   async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
     const token = this.session?.access_token;
@@ -809,6 +858,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       top_origins?: Array<{ origin?: string; calls?: number }>;
     } | null;
     subRaw: PortalSubscriptionInfo | null;
+  } | null = null;
+  // Cache non-pending history reads across fast background polls (30s TTL; bypassed on force refresh).
+  private historyCache: {
+    gen: number;
+    fetchedAt: number;
+    reviewedApprovalsRaw: Array<Record<string, unknown>>;
+    reviewedProposalsRaw: Array<Record<string, unknown>>;
+    reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
+    blockedOriginsRaw: Array<Record<string, unknown>>;
+    auditRaw: Array<Record<string, unknown>>;
   } | null = null;
 
   public constructor() {
@@ -1360,6 +1419,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       this.slowCache !== null &&
       this.slowCache.gen === gen &&
       nowMs - this.slowCache.fetchedAt < 60_000;
+    const reuseHistory =
+      options?.force !== true &&
+      this.historyCache !== null &&
+      this.historyCache.gen === gen &&
+      nowMs - this.historyCache.fetchedAt < 30_000;
 
     const providers = reuseSlow
       ? this.slowCache!.providers
@@ -1497,13 +1561,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           return [];
         })
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-        ).catch(() => [])
-      ),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.reviewedApprovalsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+            ).catch(() => [])
+          ),
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() =>
@@ -1514,36 +1580,44 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           return [];
         })
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-        ).catch(() => [])
-      ),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.reviewedProposalsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+            ).catch(() => [])
+          ),
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() => {
         recordNotificationFailure("setting requests");
         return [];
       }),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-        ).catch(() =>
-          this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-          ).catch(() => [])
-        )
-      ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
-      ).catch(() => []),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.reviewedSettingProposalsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          ).catch(() => []),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.blockedOriginsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+            ).catch(() =>
+              this.supa<Array<Record<string, unknown>>>(
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+              ).catch(() => [])
+            )
+          ),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.auditRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+          ).catch(() => []),
       reuseSlow
         ? Promise.resolve(this.slowCache!.waitlistRaw)
         : this.supa<Array<{ plan_tier?: string; created_at?: string }>>(
@@ -1595,6 +1669,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         waitlistRaw,
         analyticsRaw,
         subRaw,
+      };
+    }
+
+    if (!reuseHistory && this.sessionGeneration === gen) {
+      this.historyCache = {
+        gen,
+        fetchedAt: Date.now(),
+        reviewedApprovalsRaw,
+        reviewedProposalsRaw,
+        reviewedSettingProposalsRaw,
+        blockedOriginsRaw: blocked,
+        auditRaw: audit,
       };
     }
 
@@ -1784,7 +1870,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           ? "Live alerts temporarily unavailable — retrying."
           : "Sync delayed — retrying.";
 
-    // Hydrate non-secret vault & payment readiness badges from nodes.vault_health (`0028`).
+    // Hydrate non-secret vault & payment readiness badges across ALL paired nodes (`0028`),
+    // preferring online nodes and taking the highest readiness state per provider so a secondary
+    // device with no vaults configured never masks a ready Bitwarden/Infisical node.
     const healthLabelMap: Record<string, string> = {
       infisical: "Infisical",
       "1password": "1Password",
@@ -1792,59 +1880,153 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       keepassxc: "KeePassXC",
       stripe_link: "Stripe Link",
     };
-    const healthNode =
-      nodes.find((n, idx) => portalNodes[idx]?.status === "online" && n.vault_health && typeof n.vault_health === "object") ??
-      nodes.find((n) => n.vault_health && typeof n.vault_health === "object");
-    const rawVaultHealth =
-      healthNode?.vault_health && typeof healthNode.vault_health === "object"
-        ? (healthNode.vault_health as Record<string, unknown>)
-        : null;
-    const detectedVaults = Array.isArray(rawVaultHealth?.detected_vaults)
-      ? rawVaultHealth.detected_vaults
-          .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && typeof entry.id === "string"))
-          .map((entry) => {
-            const id = String(entry.id);
-            const state = (
-              entry.state === "not_installed" ||
-              entry.state === "needs_setup" ||
-              entry.state === "locked" ||
-              entry.state === "ready"
-                ? entry.state
-                : "needs_setup"
-            ) as "not_installed" | "needs_setup" | "locked" | "ready";
-            return {
+    const vaultStateRank: Record<"not_installed" | "needs_setup" | "locked" | "ready", number> = {
+      not_installed: 0,
+      needs_setup: 1,
+      locked: 2,
+      ready: 3,
+    };
+    const normalizeHealthState = (raw: unknown): "not_installed" | "needs_setup" | "locked" | "ready" =>
+      raw === "not_installed" || raw === "needs_setup" || raw === "locked" || raw === "ready"
+        ? raw
+        : "needs_setup";
+
+    const nodesWithHealth = nodes
+      .map((n, idx) => ({ node: n, online: portalNodes[idx]?.status === "online" }))
+      .filter(({ node }) => node.vault_health && typeof node.vault_health === "object")
+      .sort((a, b) => Number(b.online) - Number(a.online));
+
+    const mergedVaults = new Map<
+      string,
+      {
+        id: string;
+        label: string;
+        installed: boolean;
+        state: "not_installed" | "needs_setup" | "locked" | "ready";
+        configured: boolean;
+        mappedCount?: number;
+        online: boolean;
+      }
+    >();
+    const mergedPayments = new Map<
+      string,
+      {
+        id: string;
+        label: string;
+        installed: boolean;
+        state: "not_installed" | "needs_setup" | "locked" | "ready";
+        configured: boolean;
+        cardCount?: number;
+        online: boolean;
+      }
+    >();
+
+    for (const { node, online } of nodesWithHealth) {
+      const rawVaultHealth = node.vault_health as Record<string, unknown>;
+      if (Array.isArray(rawVaultHealth.detected_vaults)) {
+        for (const entry of rawVaultHealth.detected_vaults) {
+          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
+          const rec = entry as Record<string, unknown>;
+          const id = String(rec.id);
+          const state = normalizeHealthState(rec.state);
+          const configured = rec.configured === true;
+          const mappedCount = typeof rec.mappedCount === "number" ? rec.mappedCount : undefined;
+          const prev = mergedVaults.get(id);
+          if (!prev) {
+            mergedVaults.set(id, {
               id,
               label: healthLabelMap[id] ?? id,
               installed: state !== "not_installed",
               state,
-              configured: entry.configured === true,
-              ...(typeof entry.mappedCount === "number" ? { mappedCount: entry.mappedCount } : {}),
-            };
-          })
-      : undefined;
-    const detectedPayments = Array.isArray(rawVaultHealth?.detected_payments)
-      ? rawVaultHealth.detected_payments
-          .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && typeof entry.id === "string"))
-          .map((entry) => {
-            const id = String(entry.id);
-            const state = (
-              entry.state === "not_installed" ||
-              entry.state === "needs_setup" ||
-              entry.state === "locked" ||
-              entry.state === "ready"
-                ? entry.state
-                : "needs_setup"
-            ) as "not_installed" | "needs_setup" | "locked" | "ready";
-            return {
+              configured,
+              ...(mappedCount !== undefined ? { mappedCount } : {}),
+              online,
+            });
+          } else {
+            const betterState =
+              vaultStateRank[state] > vaultStateRank[prev.state] ||
+              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
+            const nextState = betterState ? state : prev.state;
+            const nextMapped =
+              mappedCount !== undefined && prev.mappedCount !== undefined
+                ? Math.max(prev.mappedCount, mappedCount)
+                : (mappedCount ?? prev.mappedCount);
+            mergedVaults.set(id, {
+              id,
+              label: prev.label,
+              installed: nextState !== "not_installed",
+              state: nextState,
+              configured: prev.configured || configured,
+              ...(nextMapped !== undefined ? { mappedCount: nextMapped } : {}),
+              online: prev.online || online,
+            });
+          }
+        }
+      }
+      if (Array.isArray(rawVaultHealth.detected_payments)) {
+        for (const entry of rawVaultHealth.detected_payments) {
+          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
+          const rec = entry as Record<string, unknown>;
+          const id = String(rec.id);
+          const state = normalizeHealthState(rec.state);
+          const configured = rec.configured === true;
+          const cardCount = typeof rec.cardCount === "number" ? rec.cardCount : undefined;
+          const prev = mergedPayments.get(id);
+          if (!prev) {
+            mergedPayments.set(id, {
               id,
               label: healthLabelMap[id] ?? id,
               installed: state !== "not_installed",
               state,
-              configured: entry.configured === true,
-              ...(typeof entry.cardCount === "number" ? { cardCount: entry.cardCount } : {}),
-            };
-          })
-      : undefined;
+              configured,
+              ...(cardCount !== undefined ? { cardCount } : {}),
+              online,
+            });
+          } else {
+            const betterState =
+              vaultStateRank[state] > vaultStateRank[prev.state] ||
+              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
+            const nextState = betterState ? state : prev.state;
+            const nextCards =
+              cardCount !== undefined && prev.cardCount !== undefined
+                ? Math.max(prev.cardCount, cardCount)
+                : (cardCount ?? prev.cardCount);
+            mergedPayments.set(id, {
+              id,
+              label: prev.label,
+              installed: nextState !== "not_installed",
+              state: nextState,
+              configured: prev.configured || configured,
+              ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
+              online: prev.online || online,
+            });
+          }
+        }
+      }
+    }
+
+    const detectedVaults =
+      mergedVaults.size > 0
+        ? Array.from(mergedVaults.values()).map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            installed: entry.installed,
+            state: entry.state,
+            configured: entry.configured,
+            ...(entry.mappedCount !== undefined ? { mappedCount: entry.mappedCount } : {}),
+          }))
+        : undefined;
+    const detectedPayments =
+      mergedPayments.size > 0
+        ? Array.from(mergedPayments.values()).map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            installed: entry.installed,
+            state: entry.state,
+            configured: entry.configured,
+            ...(entry.cardCount !== undefined ? { cardCount: entry.cardCount } : {}),
+          }))
+        : undefined;
 
     return {
       status: {
@@ -1867,7 +2049,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           account.max_profiles_per_node ?? (planTier === "free" ? 2 : 20),
         ),
         monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
-        monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
+        monthlyCallCap:
+          planTier === "free"
+            ? Number(account.monthly_relay_call_cap ?? 3000)
+            : undefined,
         relayPeriodStart:
           typeof account.relay_usage_period_start === "string"
             ? account.relay_usage_period_start
@@ -2280,6 +2465,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     ) {
       throw new Error("This approval is no longer pending.");
     }
+    this.historyCache = null;
     this.emitEvent("portal_approval_decided", { decision });
   }
 
@@ -2296,6 +2482,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_granted_tier: grantedTier ?? null,
       }),
     });
+    this.historyCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 
@@ -2310,6 +2497,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_decision: decision,
       }),
     });
+    this.historyCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 

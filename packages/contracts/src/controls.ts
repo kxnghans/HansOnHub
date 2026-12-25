@@ -9,7 +9,7 @@ export type KeepAwakeMode = (typeof KEEP_AWAKE_MODES)[number];
 export const TRI_STATE_CONTROL_MODES = ["block", "ask", "allow"] as const;
 export type TriStateControlMode = (typeof TRI_STATE_CONTROL_MODES)[number];
 
-export const AGENT_PAYMENTS_MODES = ["block", "ask"] as const;
+export const AGENT_PAYMENTS_MODES = ["block", "ask", "allow"] as const;
 export type AgentPaymentsMode = (typeof AGENT_PAYMENTS_MODES)[number];
 
 export const SECURITY_CONFIG_MODES = ["block", "ask"] as const;
@@ -39,7 +39,7 @@ export const autoLaunchBrowserSchema = z.preprocess((value) => {
 /** Accept canonical `block | ask | allow` for Agent Secrets & Sign-in. */
 export const agentSecretsSignInSchema = z.enum(TRI_STATE_CONTROL_MODES);
 
-/** Accept canonical `block | ask` for Agent Payments (never `allow` without explicit approval). */
+/** Accept canonical `block | ask | allow` for Agent Payments (`ask` default; never clicks Pay). */
 export const agentPaymentsSchema = z.enum(AGENT_PAYMENTS_MODES);
 
 /** Accept canonical `block | ask` for Security Config; normalize legacy `"allow"` to `"ask"` cleanly. */

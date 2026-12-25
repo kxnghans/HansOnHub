@@ -95,25 +95,31 @@ export function parsePublicTunnelUrl(raw: string): {
  * Returns null safely when Tailscale is not installed or not signed in.
  */
 export function detectTailscaleHostname(): string | null {
-  try {
-    const res = spawnSync("tailscale", ["status", "--json"], {
-      encoding: "utf8",
-      timeout: 2_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (res.status !== 0 || !res.stdout) {
-      return null;
+  const candidates =
+    process.platform === "darwin"
+      ? ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+      : ["tailscale"];
+  for (const bin of candidates) {
+    try {
+      const res = spawnSync(bin, ["status", "--json"], {
+        encoding: "utf8",
+        timeout: 2_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (res.status !== 0 || !res.stdout) {
+        continue;
+      }
+      const parsed = JSON.parse(res.stdout) as { Self?: { DNSName?: unknown } };
+      const dnsName = typeof parsed?.Self?.DNSName === "string" ? parsed.Self.DNSName.trim() : "";
+      const normalized = dnsName.replace(/\.+$/, "").toLowerCase();
+      if (normalized.length > 0 && HOSTNAME_PATTERN.test(normalized)) {
+        return normalized;
+      }
+    } catch {
+      // Try next candidate executable.
     }
-    const parsed = JSON.parse(res.stdout) as { Self?: { DNSName?: unknown } };
-    const dnsName = typeof parsed?.Self?.DNSName === "string" ? parsed.Self.DNSName.trim() : "";
-    const normalized = dnsName.replace(/\.+$/, "").toLowerCase();
-    if (normalized.length > 0 && HOSTNAME_PATTERN.test(normalized)) {
-      return normalized;
-    }
-    return null;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 /**

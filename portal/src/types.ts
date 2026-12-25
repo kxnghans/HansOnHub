@@ -611,6 +611,7 @@ export interface PortalAdapter {
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
+  saveHubControls?(hub:ControlState["controls"]["hub"]):Promise<{ hubRevision?: number; updatedNodes?: number } | null>;
   takeover?(
     id: string,
     action: TakeoverAction,

@@ -1588,6 +1588,7 @@ export async function runCliCommand(
     case "vault": {
       const {
         bindVaultEntryForCli,
+        configureInfisicalApiProvider,
         configureInfisicalCliScope,
         inspectVaultHealth,
         verifyVaultHealth,
@@ -1609,16 +1610,34 @@ export async function runCliCommand(
           return 0;
         }
         case "connect": {
-          const result = configureInfisicalCliScope(homeDir, {
-            projectId: parsed.projectId,
-            environment: parsed.environment,
-            folder: parsed.folder,
-          });
+          const authMode = parsed.authMode;
+          const isApi = authMode === "token" || authMode === "universal_auth";
+          const result =
+            authMode === "token" || authMode === "universal_auth"
+              ? configureInfisicalApiProvider(homeDir, {
+                  ...(parsed.apiUrl ? { apiUrl: parsed.apiUrl } : {}),
+                  projectId: parsed.projectId,
+                  environment: parsed.environment,
+                  folder: parsed.folder,
+                  authMode,
+                  ...(authMode === "token"
+                    ? { token: parsed.token ?? process.env.INFISICAL_TOKEN }
+                    : {
+                        clientId: parsed.clientId ?? process.env.INFISICAL_CLIENT_ID,
+                        clientSecret: parsed.clientSecret ?? process.env.INFISICAL_CLIENT_SECRET,
+                      }),
+                })
+              : configureInfisicalCliScope(homeDir, {
+                  projectId: parsed.projectId,
+                  environment: parsed.environment,
+                  folder: parsed.folder,
+                });
           const verified = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
           const inf = verified.find((v) => v.id === "infisical");
           const payload = {
             ...result,
             provider: "infisical",
+            mode: isApi ? `direct-api:${authMode}` : "cli",
             state: inf?.state ?? "needs_setup",
             verification: inf?.verification ?? "unverified",
             ...(inf?.setupHint ? { setupHint: inf.setupHint } : {}),
@@ -1626,7 +1645,7 @@ export async function runCliCommand(
           writeOut(
             parsed.json
               ? formatJson(payload)
-              : `Connected local Infisical CLI (${result.folder}) — status: ${payload.state} [${payload.verification}]${payload.setupHint ? ` (${payload.setupHint})` : ""}`,
+              : `Connected local Infisical (${isApi ? `Direct API ${authMode}` : "CLI"}, ${result.folder}) — status: ${payload.state} [${payload.verification}]${payload.setupHint ? ` (${payload.setupHint})` : ""}`,
           );
           return 0;
         }

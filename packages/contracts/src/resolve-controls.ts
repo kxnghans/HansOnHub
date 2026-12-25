@@ -128,7 +128,7 @@ export const defaults: ResolvedControls = {
   autoLaunchBrowser: "allow",
   runInBackground: "auto",
   keepAwake: "running",
-  autoUpdate: false,
+  autoUpdate: true,
 
   // Permission defaults (matches `ask` preset)
   permissionsPreset: "ask",
@@ -185,9 +185,9 @@ export function normalizeAgentSecretsSignIn(value: unknown): TriStateControlMode
   return undefined;
 }
 
-/** Normalize 2-state `agentPayments` (`block | ask`; never `allow`). */
+/** Normalize 3-state `agentPayments` (`block | ask | allow`; defaults to `ask`). */
 export function normalizeAgentPayments(value: unknown): AgentPaymentsMode | undefined {
-  if (value === "block" || value === "ask") return value;
+  if (value === "block" || value === "ask" || value === "allow") return value;
   return undefined;
 }
 

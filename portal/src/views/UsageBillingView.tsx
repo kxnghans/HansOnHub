@@ -4,6 +4,7 @@ import { PlanLockup } from "../components/PlanLockup";
 import { useState } from "react";
 import { RELAY_MAX, RELAY_PLAN_SPECS, WAITLIST_TIERS } from "../data/catalog";
 import type {
+  PortalAuditEvent,
   PortalClient,
   PortalMode,
   PortalNode,
@@ -23,6 +24,7 @@ interface UsageBillingViewProps {
   subscription: PortalSubscriptionInfo;
   waitlist: PortalWaitlistEntry[];
   analytics: PortalUsageAnalytics;
+  audit?: PortalAuditEvent[];
   nodes: PortalNode[];
   clients: PortalClient[];
   busy: boolean;
@@ -57,6 +59,7 @@ export function UsageBillingView({
   subscription,
   waitlist,
   analytics,
+  audit = [],
   nodes,
   clients,
   busy,
@@ -212,7 +215,7 @@ export function UsageBillingView({
               <p className="hub-section-kicker plan-hero-kicker">Current plan</p>
               <div className="plan-title-row">
                 {lockup}
-                <Badge tone="neutral" className="border-0 bg-accent-wash">{billing.statusLabel}</Badge>
+                <Badge tone="neutral">{billing.statusLabel}</Badge>
               </div>
               <p className="card-sub">
                 {billing.accessDetail}
@@ -232,8 +235,10 @@ export function UsageBillingView({
 
       <UsageAnalyticsBoard
         analytics={analytics}
+        audit={audit}
         status={status}
         mode={mode}
+        nodes={nodes}
         clients={clients}
         onCopyCommand={onCopyCommand}
         onOpenWorkspace={onOpenWorkspace}
@@ -255,7 +260,7 @@ export function UsageBillingView({
                 <span className="icon-bay"><PortalIcon name={i === 0 ? "zap" : i === 1 ? "globe" : "users"} /></span>
                 <span className="plan-heading-label">
                   <strong>{tier?.name ?? "HansOn Relay"}</strong>
-                  <Badge tone="neutral" className="border-0 bg-accent-wash">
+                  <Badge tone="neutral">
                     {tier ? (joined ? "On waitlist" : "Waitlist") : billing.relayBadge}
                   </Badge>
                 </span>
@@ -268,12 +273,19 @@ export function UsageBillingView({
               {expanded === id && (
                 <div className="plan-expand-body">
                   <dl className="plan-specs" aria-label={(tier?.name ?? "HansOn Relay") + " plan details"}>
-                    {specs.map(({ label, value }) => (
-                      <div className="line-row" key={label}>
-                        <dt>{label}</dt>
-                        <dd>{value}</dd>
-                      </div>
-                    ))}
+                    {specs.map(({ label, value }) => {
+                      const lines = value.includes(" · ") ? value.split(" · ") : [value];
+                      return (
+                        <div className="line-row" key={label}>
+                          <dt>{label}</dt>
+                          <dd className={lines.length > 1 ? "plan-spec-lines" : undefined}>
+                            {lines.length > 1
+                              ? lines.map((line) => <span key={line}>{line}</span>)
+                              : value}
+                          </dd>
+                        </div>
+                      );
+                    })}
                   </dl>
                   {mode === "local" ? (
                     <a className="link-action" href="https://hansonhub.dev/portal/#billing">

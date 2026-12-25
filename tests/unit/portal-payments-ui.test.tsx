@@ -134,7 +134,7 @@ describe("AccountView unified Vaults section", () => {
     expect(html).toContain("2 cards");
     expect(html).toContain("1Password");
     expect(html).toContain("Stripe Link");
-    expect(html).toContain("Always ask");
+    expect(html).toContain("Follows Payments control");
     expect(html).toContain("Custom vault");
     expect(html).toContain("Ready (2 cards)");
   });

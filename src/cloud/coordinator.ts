@@ -578,7 +578,16 @@ export class CloudSyncCoordinator {
             const prior=controls.grants.find(p=>p.clientId===g.clientId && p.profileId===g.profileId && p.until===g.until);
             return prior ? {...g,remaining:Math.min(g.remaining,prior.remaining)} : g;
           });
-          this.store.controls.save(revision,{...desired.controls,grants});
+          // Preserve local-only vault & payment provider toggles when Cloud desired_controls omits them
+          // (AccountView only exposes local toggles in Local mode, so remote saves should never wipe them).
+          const vaults = desired.controls.vaults !== undefined ? desired.controls.vaults : controls.vaults;
+          const payments = desired.controls.payments !== undefined ? desired.controls.payments : controls.payments;
+          this.store.controls.save(revision,{
+            ...desired.controls,
+            ...(vaults !== undefined ? { vaults } : {}),
+            ...(payments !== undefined ? { payments } : {}),
+            grants,
+          });
           await this.client.acknowledgeControls(this.accessToken,desired.revision);
         }
       } else this.reconcileRemoteProfileControls(remoteProfileControls);

@@ -764,7 +764,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   public hasActiveTakeover(): boolean {
-    return this.takeoverSessions.hasAnyActive();
+    // Only exclusive Control sessions block idle RSS watchdog / auto-updater; passive Watch streams do not.
+    return this.takeoverSessions.hasAnyActiveControl();
   }
 
   public hasActiveBackgroundWork(): boolean {
@@ -1736,7 +1737,21 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<ApprovalReviewScreenshotResult> {
     const safeId = assertSafeProfileId(profileId);
     const canonicalOrigin = parseCanonicalOrigin(expectedOrigin);
-    const tab = this.tabs.getExistingTab(safeId, clientId);
+    // Support background parallel tabs (`activate: false`) by matching the owned tab whose
+    // current origin matches `canonicalOrigin`, falling back to the client's active tab.
+    const ownedTabs = this.tabs.ownedTabs(safeId, clientId);
+    const activeTab = this.tabs.getExistingTab(safeId, clientId);
+    const matchesOrigin = (candidate: OwnedClientTab | null | undefined): boolean => {
+      if (!candidate || candidate.page.isClosed()) return false;
+      try {
+        return parseCanonicalOrigin(candidate.page.url()) === canonicalOrigin;
+      } catch {
+        return false;
+      }
+    };
+    const tab = matchesOrigin(activeTab)
+      ? activeTab
+      : ownedTabs.find(matchesOrigin) ?? activeTab;
     if (!tab || tab.page.isClosed()) {
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
@@ -1766,7 +1781,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     clientId: string,
     profileId: string,
     originInput: string,
-    options?: { tabId?: string; accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; username?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const existingTab = this.getVisualOverlayTab(safeId, clientId, options?.tabId);
@@ -1785,7 +1800,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     originInput: string,
     secretHandle: string,
-    options?: { tabId?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; ref?: string; selector?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const existingTab = this.getVisualOverlayTab(safeId, clientId, options?.tabId);
@@ -1906,16 +1921,22 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     assertRequestNotAborted(`interact.${action.type}`);
     const safeId = assertSafeProfileId(profileId);
     const tabId = action.tabId;
-    return this.enqueueClientOp(safeId, clientId, () =>
-      this.enqueueProfileWrite(safeId, async () => {
+    // Pure read-only interact actions (wait/scroll/hover/copy) only serialize per tab queue so
+    // a 20s wait on Tab A never stalls mutating clicks or tab operations on Tab B.
+    const isReadOnlyInteract =
+      action.type === "wait" ||
+      action.type === "scroll" ||
+      action.type === "hover" ||
+      action.type === "copy";
+    const runInteract = async () => {
+      assertRequestNotAborted(`interact.${action.type}`);
+      const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
+      const initialTargetPage = resolveTargetPage(tab, action.popupIndex);
+      const preUrl = initialTargetPage.url();
+      const verifyTargetStable = async (currentPage: Page): Promise<void> => {
         assertRequestNotAborted(`interact.${action.type}`);
-        const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
-        const initialTargetPage = resolveTargetPage(tab, action.popupIndex);
-        const preUrl = initialTargetPage.url();
-        const verifyTargetStable = async (currentPage: Page): Promise<void> => {
-          assertRequestNotAborted(`interact.${action.type}`);
-          if (action.type === "wait") return;
-          await this.yieldForHumanActivity(tab, {
+        if (action.type === "wait") return;
+        await this.yieldForHumanActivity(tab, {
             targetPage: currentPage,
             requireSameTarget: true,
             preUrl,
@@ -1981,8 +2002,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           }
         }
         return { ...res, tabId: tab.tabId };
-      }),
-      { tabId }
+    };
+    return this.enqueueClientOp(
+      safeId,
+      clientId,
+      () => (isReadOnlyInteract ? runInteract() : this.enqueueProfileWrite(safeId, runInteract)),
+      { tabId },
     );
   }
 
@@ -2515,16 +2540,28 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         // An explicit new tab does not restart the profile or recover credentials automatically.
         const result = await navigatePage({ tab, policy: this.policy, url });
         this.assertTabLifecycleAllowed(clientId, safeId, true);
-        if (tab.page.url() !== result.url || !this.describeOwnedTab(tab)) {
-          throw new HansonError("ORIGIN_NOT_ALLOWED", "Tab changed before it could be selected.");
+        const liveUrl = tab.page.url();
+        if (tab.page.isClosed() || !this.describeOwnedTab(tab)) {
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Tab closed before it could be selected.");
         }
+        let finalUrl = result.url;
+        let finalOrigin = result.origin;
+        if (liveUrl !== result.url) {
+          const liveDecision = this.policy.evaluateNavigation(clientId, safeId, liveUrl);
+          if (!liveDecision.allowed) {
+            throw new HansonError("ORIGIN_NOT_ALLOWED", "Tab redirected to an unauthorized origin before it could be selected.");
+          }
+          finalUrl = liveUrl;
+          finalOrigin = parseCanonicalOrigin(liveUrl) ?? result.origin;
+        }
+        const settledResult = { ...result, url: finalUrl, origin: finalOrigin };
         const livePreviousActive = this.tabs.getExistingTab(safeId, clientId);
         if (shouldActivate || !livePreviousActive) {
           this.tabs.selectTab(tab);
-          return { ...result, tabId: tab.tabId, active: true, activeTabId: tab.tabId };
+          return { ...settledResult, tabId: tab.tabId, active: true, activeTabId: tab.tabId };
         }
         return {
-          ...result,
+          ...settledResult,
           tabId: tab.tabId,
           active: false,
           activeTabId: livePreviousActive.tabId,
@@ -2766,7 +2803,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private async tryAutoHeadedFallback(
     clientId: string,
     profileId: string,
-    context: { origin: string; blocked: boolean }
+    context: { origin: string; blocked: boolean; tabId?: string }
   ): Promise<OwnedClientTab | null> {
     return runtimeTryAutoHeadedFallback(this.headlessFallbackHost(), clientId, profileId, context);
   }

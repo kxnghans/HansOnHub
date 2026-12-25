@@ -1020,6 +1020,7 @@ function PortalAppContent({
                 subscription={snapshot.subscription}
                 waitlist={snapshot.waitlist}
                 analytics={snapshot.usageAnalytics}
+                audit={snapshot.audit}
                 nodes={snapshot.nodes}
                 clients={snapshot.clients}
                 busy={actions.busy}

@@ -23,6 +23,7 @@ export {
   type CredentialReadOutcome,
 } from "./vault/readers";
 export {
+  computeBindingFingerprint,
   diagnoseMappedAccount,
   extractUnboundVaultKeyName,
   inferVaultFolderLoginSuggestion,
@@ -38,6 +39,8 @@ export {
 } from "./vault/bindings";
 export {
   listBitwardenLoginBindings,
+  listBitwardenUnboundBindings,
+  listOnePasswordBindings,
   listResolvedVaultBindingsAsync,
   listVaultAccountsAsync,
   listVaultKeyNamesForPortal,

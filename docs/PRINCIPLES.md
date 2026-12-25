@@ -11,6 +11,7 @@ Assume the operator is away from the host machine—on a phone, a laptop on the 
 An agent acts because the user asked it to, and modern AI models already enforce baseline safety. Governance should protect high-stakes boundaries without burying everyday work in approval popups or arbitrary dead-end blocks.
 
 - **Default to Ask, not hard blocks:** If a normal browser can do it and the user has not explicitly placed a Block, HansOnHub should guide or ask rather than dead-ending.
+- **Hub Controls are authoritative:** `Block`, `Ask`, and `Allow` mean exactly what they say across the inheritance hierarchy. `Ask` is the safe default for vaults (`Secrets & sign-in`) and blind card fills (`Payments`); when the operator sets a control to `Allow`, HansOnHub executes directly without hidden extra confirmation walls—while keeping zero-leak local custody, origin verification, field redaction, and separate `Submit & delete` payment-submission governance intact.
 - **Opt-out by default:** Sites are accessible unless explicitly denied or caught by built-in guardrails.
 - **Sensible defaults:** `Read` and `Write` start **On**; `Files` and `Submit & delete` start **Off**. Once `Files` is allowed, local transfers up to **5 GiB** run automatically, while larger files request Portal approval (with no artificial ceiling beyond local free disk reserve).
 - **Two tiers of friction:** Reserve **Portal approval notifications** for high-stakes or resource-heavy boundaries (`Submit & delete`, transfers above the auto-allow file threshold, `Protected` profiles, `Strict Mode`). Use **conversational agent guidance** (confirming with the user in chat without Portal popup red tape) for low-stakes housekeeping like closing idle unowned tabs on unprotected profiles.
@@ -27,7 +28,7 @@ Lower scopes inherit parent defaults automatically and can override any individu
 HansOnHub is **node-first**. Your browser profiles, cookies, and local vault integrations stay on your own always-on hardware (or your dedicated cloud node) rather than being copied across devices.
 
 - Hosted relays route MCP tool calls, never raw credentials.
-- Local password managers (1Password, Bitwarden, Infisical, KeePassXC) run strictly on the host machine—passwords are never passed through an LLM prompt or stored in the cloud.
+- Local password managers and secret vaults (1Password, Bitwarden, Infisical CLI or Direct API, KeePassXC, and custom bridges) execute strictly on the host machine—both domain-bound logins and user-identified non-domain-bound keys/notes/cards are injected locally without raw values ever entering an LLM prompt or cloud database.
 
 ## 5. Recover automatically; interrupt only when a human is needed
 When a session expires, the node should resolve it quietly before bothering the operator:

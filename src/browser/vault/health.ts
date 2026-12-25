@@ -235,7 +235,14 @@ export async function verifyVaultHealth(
     if (source.kind !== "cli") return { ...summary, verification };
     const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
     const isInfisicalCli = detectPresetForSource(source) === "infisical" && summary.id === "infisical";
-    const args = isBitwarden ? ["status"] : isInfisicalCli ? ["profile", "list", "--silent"] : source.healthArgs;
+    const isOnePassword = detectPresetForSource(source) === "1password" && summary.id === "1password";
+    const args = isBitwarden
+      ? ["status"]
+      : isInfisicalCli
+        ? ["profile", "list", "--silent"]
+        : isOnePassword
+          ? ["whoami", "--format=json"]
+          : source.healthArgs;
     if (!args?.length || remaining === 0) return { ...summary, verification };
     remaining -= 1;
     try {
@@ -243,6 +250,14 @@ export async function verifyVaultHealth(
       else if (isInfisicalCli) {
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
+      } else if (isOnePassword) {
+        // `op whoami --format=json` succeeds only when authenticated/unlocked; discard all account details.
+        const parsedOp: unknown = JSON.parse(await run(source, args));
+        if (parsedOp && typeof parsedOp === "object" && !Array.isArray(parsedOp)) {
+          verification = "verified";
+        } else {
+          verification = "disconnected";
+        }
       } else {
         const probeSource: Extract<RuntimeCredentialProvider, { kind: "cli" }> = isBitwarden
           ? { ...source, _homeDir: home }
@@ -258,8 +273,8 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
-    } catch { verification = "disconnected"; }
-    if (isBitwarden && verification === "verified") {
+    } catch { verification = isOnePassword ? "locked" : "disconnected"; }
+    if ((isBitwarden || isOnePassword) && verification === "verified") {
       const { setupHint: _ignoredHint, ...rest } = summary;
       return { ...rest, state: "ready" as const, verification };
     }
@@ -270,11 +285,13 @@ export async function verifyVaultHealth(
         state: verification === "locked" ? "locked" : "needs_setup",
         setupHint: isBitwarden
           ? "Reconnect or unlock Bitwarden on this device."
-          : isInfisicalCli
-            ? verification === "locked"
-              ? "Run infisical login on this device to refresh your session."
-              : "Run infisical login on this device."
-            : "Check the registered vault provider on this device.",
+          : isOnePassword
+            ? "Sign in to 1Password CLI (op signin) or enable desktop app integration on this device."
+            : isInfisicalCli
+              ? verification === "locked"
+                ? "Run infisical login on this device to refresh your session."
+                : "Run infisical login on this device."
+              : "Check the registered vault provider on this device.",
       } : {}),
     };
   }));

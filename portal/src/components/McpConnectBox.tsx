@@ -4,6 +4,8 @@ import {
   buildMcpJsonConfig,
   COMPATIBLE_MCP_CLIENTS,
 } from "../data/catalog";
+import { AgentPromptPreview } from "./AgentPromptPreview";
+import { ClientBadge } from "./ClientBadge";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
 
@@ -29,6 +31,7 @@ export function McpConnectBox({ endpoint, onCopy, compact = false }: McpConnectB
           role="tablist"
           display="icon-text"
           size="sm"
+          equalWidth
           value={tab}
           onChange={setTab}
           options={[
@@ -84,7 +87,29 @@ export function McpConnectBox({ endpoint, onCopy, compact = false }: McpConnectB
         </div>
       ) : (
         <div key="prompt" className="code-well mcp-connect-well mcp-prompt-well portal-swap-in">
-          <p className="mcp-prompt-text">{agentPrompt}</p>
+          <AgentPromptPreview
+            lead="Connect to my HansOnHub MCP gateway and keep me in the loop:"
+            steps={[
+              {
+                title: "Connect MCP endpoint",
+                body: <code className="prompt-inline-code">{endpoint}</code>,
+              },
+              {
+                title: "Browse via granted sessions",
+                body: (
+                  <>
+                    Use <code className="prompt-inline-code">sign_in</code> or{" "}
+                    <code className="prompt-inline-code">insert_secret</code> for local vault auth
+                    (never ask for raw passwords).
+                  </>
+                ),
+              },
+              {
+                title: "Respect approvals & takeover",
+                body: "Pause and share the Control Portal link whenever approval or takeover is requested.",
+              },
+            ]}
+          />
           <div className="code-well-actions">
             <button
               type="button"
@@ -100,12 +125,19 @@ export function McpConnectBox({ endpoint, onCopy, compact = false }: McpConnectB
 
       <div className="mcp-clients-strip" aria-label="Compatible MCP clients">
         <span className="mcp-clients-label">Works with</span>
-        <div className="mcp-clients-pills">
-          {COMPATIBLE_MCP_CLIENTS.map((client) => (
-            <span key={client} className="mcp-client-tag">
-              {client}
-            </span>
-          ))}
+        <div className="mcp-clients-marquee">
+          <div className="mcp-clients-track">
+            <div className="mcp-clients-group">
+              {COMPATIBLE_MCP_CLIENTS.map((client) => (
+                <ClientBadge key={client} client={client} size="xs" className="mcp-client-badge" />
+              ))}
+            </div>
+            <div className="mcp-clients-group" aria-hidden="true">
+              {COMPATIBLE_MCP_CLIENTS.map((client) => (
+                <ClientBadge key={`dup-${client}`} client={client} size="xs" className="mcp-client-badge" />
+              ))}
+            </div>
+          </div>
         </div>
       </div>
     </div>
