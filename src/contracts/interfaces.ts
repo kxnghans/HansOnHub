@@ -33,6 +33,7 @@ import type {
   InteractMode,
   InteractResult,
   LaunchProfileOptions,
+  NavigateOptions,
   NavigateResult,
   NetworkResourceType,
   NodeSettings,
@@ -362,7 +363,7 @@ export interface IBrowserRuntime {
   cleanupStaleLocks(): Promise<{ cleanedProfileIds: string[]; staleLockPaths: string[] }>;
 
   // Client-scoped, policy-enforced operations on per-client isolated tabs
-  navigate(clientId: string, profileId: string, url: string): Promise<NavigateResult>;
+  navigate(clientId: string, profileId: string, url: string, options?: NavigateOptions): Promise<NavigateResult>;
   readPage(clientId: string, profileId: string, options?: ReadPageOptions): Promise<ReadPageResult>;
   screenshot(
     clientId: string,

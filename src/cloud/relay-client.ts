@@ -1,4 +1,4 @@
-import { relayCompletion } from "../core/recovery";
+import { mcpRequestSignal, relayCompletion } from "../core/recovery";
 import {
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_MAX_BASE64_CHARS,
@@ -809,11 +809,13 @@ export class NodeRelayClient {
           timeoutTimer.unref?.();
         });
         const responseData = await Promise.race([
-          relayCompletion.run(delivered, async () => {
-            const localResponse = await this.dispatchLocalMcp(syntheticRequest, connGen);
-            const responseBytes = await readBoundedResponseBytes(localResponse);
-            return { localResponse, responseBytes };
-          }),
+          mcpRequestSignal.run(controller.signal, () =>
+            relayCompletion.run(delivered, async () => {
+              const localResponse = await this.dispatchLocalMcp(syntheticRequest, connGen);
+              const responseBytes = await readBoundedResponseBytes(localResponse);
+              return { localResponse, responseBytes };
+            })
+          ),
           timeoutPromise,
         ]);
         const responseHeaders = filterAllowedHeaders(

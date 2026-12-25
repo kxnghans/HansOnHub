@@ -244,7 +244,12 @@ export interface LaunchProfileOptions {
   initialUrl?: string;
 }
 
+export interface NavigateOptions {
+  tabId?: string;
+}
+
 export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
+  tabId?: string;
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
@@ -280,6 +285,7 @@ export interface DialogReceipt {
 }
 
 export interface ReadPageOptions {
+  tabId?: string;
   maxTextChars?: number;
   maxSnapshotChars?: number;
   includeSnapshot?: boolean;
@@ -302,6 +308,7 @@ export interface ActiveChallengeHint {
 }
 
 export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
+  tabId?: string;
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
@@ -322,6 +329,7 @@ export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
 }
 
 export interface ScreenshotOptions {
+  tabId?: string;
   format?: "png" | "jpeg";
   quality?: number;
   maxBytes?: number;
@@ -329,6 +337,7 @@ export interface ScreenshotOptions {
 }
 
 export interface ScreenshotResult {
+  tabId?: string;
   url: string;
   origin: string;
   mimeType: "image/png" | "image/jpeg";
@@ -376,6 +385,7 @@ export interface UploadReceipt {
 }
 
 export interface InteractAction {
+  tabId?: string;
   destination?:string;
   destinationBinding?:string;
   async?: boolean;
@@ -405,6 +415,7 @@ export interface InteractAction {
 }
 
 export interface InteractResult {
+  tabId?: string;
   executed: boolean;
   status: "executed" | "approval_required" | "denied";
   approvalId?: string;

@@ -20,6 +20,8 @@ import { cancelDownloads } from "./download-jobs";
 import { resolveEffectiveFilePolicy } from "./file-policy";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
+import { assertRequestNotAborted } from "../core/recovery";
+import { summarizeNodeHealth } from "../server/node-health";
 import {
   assertSafeProfileId,
   HansonError,
@@ -33,6 +35,7 @@ import {
   type IPolicyEvaluator,
   type IStateStore,
   type LaunchProfileOptions,
+  type NavigateOptions,
   type NavigateResult,
   type ReadPageOptions,
   type ReadPageResult,
@@ -1277,10 +1280,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async navigate(
     clientId: string,
     profileId: string,
-    url: string
+    url: string,
+    options?: NavigateOptions
   ): Promise<NavigateResult> {
+    assertRequestNotAborted("navigate");
     const safeId = assertSafeProfileId(profileId);
+    const tabId = options?.tabId;
     return this.enqueueClientOp(safeId, clientId, async () => {
+      assertRequestNotAborted("navigate");
       // Check navigation policy before spawning or touching a browser tab.
       const preflight = this.policy.evaluateNavigation(clientId, safeId, url);
       if (!preflight.allowed) {
@@ -1290,18 +1297,26 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         });
       }
 
-      let tab = await this.requireClientTab(clientId, safeId, {
-        allowAutoLaunch: true,
-        origin: preflight.origin ?? undefined,
-      });
+      let tab = tabId
+        ? await this.requireExistingClientTab(clientId, safeId, tabId)
+        : await this.requireClientTab(clientId, safeId, {
+            allowAutoLaunch: true,
+            origin: preflight.origin ?? undefined,
+          });
+      tab.lastActivityMs = Date.now();
       await this.yieldForHumanActivity(tab);
+      assertRequestNotAborted("navigate");
       let result = await navigatePage({ tab, policy: this.policy, url });
-      const headedTab = await this.tryAutoHeadedFallback(clientId, safeId, {
-        origin: result.origin,
-        blocked: await this.isHeadlessBlock(tab, this.isHeadlessNavBlock(result)),
-      });
+      const allowHeadedFallback = !tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1;
+      const headedTab = allowHeadedFallback
+        ? await this.tryAutoHeadedFallback(clientId, safeId, {
+            origin: result.origin,
+            blocked: await this.isHeadlessBlock(tab, this.isHeadlessNavBlock(result)),
+          })
+        : null;
       if (headedTab) {
         tab = headedTab;
+        assertRequestNotAborted("navigate");
         result = await navigatePage({ tab, policy: this.policy, url });
       }
       if (result.authStatus === "authenticated") {
@@ -1315,7 +1330,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             this.keepAlive.markSignedIn(safeId, retried.origin);
             this.clearPassiveAndResetBreakers(safeId, retried.origin, tab.page);
           }
-          return this.attachTakeoverTarget(retried, tab);
+          return { ...this.attachTakeoverTarget(retried, tab), tabId: tab.tabId };
         }
       }
       if (result.authStatus !== "authenticated") {
@@ -1324,8 +1339,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           result = { ...result, challengeDetected: true, activeChallenge: surfaced };
         }
       }
-      return this.attachTakeoverTarget(result, tab);
-    });
+      return { ...this.attachTakeoverTarget(result, tab), tabId: tab.tabId };
+    }, { tabId });
   }
 
   public async readPage(
@@ -1333,14 +1348,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     options?: ReadPageOptions
   ): Promise<ReadPageResult> {
+    assertRequestNotAborted("read_page");
     const safeId = assertSafeProfileId(profileId);
+    const tabId = options?.tabId;
     return this.enqueueClientOp(safeId, clientId, async () => {
-      let tab = await this.requireExistingClientTab(clientId, safeId);
+      assertRequestNotAborted("read_page");
+      let tab = await this.requireExistingClientTab(clientId, safeId, tabId);
       let targetPage: Page = tab.page;
       const onTargetPage = (page: Page) => { targetPage = page; };
       let result = await readPage({ tab, policy: this.policy, options, onTargetPage });
-      // Skip headless-to-visible fallback on popup reads or OTP login inputs so we never destroy active popups/logins.
-      if (options?.popupIndex === undefined) {
+      // Skip headless-to-visible fallback on popup reads, targeted parallel tabs, or OTP login inputs so we never destroy active popups/tabs/logins.
+      if (options?.popupIndex === undefined && !tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1) {
         const isBotChallenge = await this.isHeadlessBlock(tab, result.classification === "empty_dom");
         const headedTab = await this.tryAutoHeadedFallback(clientId, safeId, {
           origin: result.origin,
@@ -1348,6 +1366,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         });
         if (headedTab) {
           tab = headedTab;
+          assertRequestNotAborted("read_page");
           await navigatePage({ tab, policy: this.policy, url: result.url });
           result = await readPage({ tab, policy: this.policy, options, onTargetPage });
         }
@@ -1370,7 +1389,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             this.keepAlive.markSignedIn(safeId, refreshed.origin);
             this.clearPassiveAndResetBreakers(safeId, refreshed.origin, targetPage);
           }
-          return this.attachTakeoverTarget(refreshed, tab, targetPage);
+          return { ...this.attachTakeoverTarget(refreshed, tab, targetPage), tabId: tab.tabId };
         }
       }
       if (result.authStatus !== "authenticated") {
@@ -1383,8 +1402,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (humanState?.humanActive) {
         result = { ...result, humanActive: true, humanIdleInMs: humanState.idleInMs };
       }
-      return this.attachTakeoverTarget(result, tab, targetPage);
-    });
+      return { ...this.attachTakeoverTarget(result, tab, targetPage), tabId: tab.tabId };
+    }, { tabId });
   }
 
   public async screenshot(
@@ -1392,11 +1411,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     options?: ScreenshotOptions
   ): Promise<ScreenshotResult> {
+    assertRequestNotAborted("screenshot");
     const safeId = assertSafeProfileId(profileId);
+    const tabId = options?.tabId;
     return this.enqueueClientOp(safeId, clientId, async () => {
-      const tab = await this.requireExistingClientTab(clientId, safeId);
-      return takeScreenshot({ tab, policy: this.policy, options });
-    });
+      assertRequestNotAborted("screenshot");
+      const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
+      const res = await takeScreenshot({ tab, policy: this.policy, options });
+      return { ...res, tabId: tab.tabId };
+    }, { tabId });
   }
 
   /** Built-in viewport resize (always allowed, no permission toggle). */
@@ -1405,11 +1428,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult> {
+    assertRequestNotAborted("set_viewport");
     const safeId = assertSafeProfileId(profileId);
+    const tabId = options.tabId;
     return this.enqueueClientOp(safeId, clientId, async () => {
-      const tab = await this.requireExistingClientTab(clientId, safeId);
-      return setPageViewport({ tab, options });
-    });
+      assertRequestNotAborted("set_viewport");
+      const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
+      const res = await setPageViewport({ tab, options });
+      return { ...res, tabId: tab.tabId };
+    }, { tabId });
   }
 
   /**
@@ -1557,13 +1584,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     action: InteractAction,
     dashboardBaseUrl?: string
   ): Promise<InteractResult> {
+    assertRequestNotAborted(`interact.${action.type}`);
     const safeId = assertSafeProfileId(profileId);
+    const tabId = action.tabId;
     return this.enqueueClientOp(safeId, clientId, () =>
       this.enqueueProfileWrite(safeId, async () => {
-        const tab = await this.requireExistingClientTab(clientId, safeId);
+        assertRequestNotAborted(`interact.${action.type}`);
+        const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
         const initialTargetPage = resolveTargetPage(tab, action.popupIndex);
         const preUrl = initialTargetPage.url();
         const verifyTargetStable = async (currentPage: Page): Promise<void> => {
+          assertRequestNotAborted(`interact.${action.type}`);
           if (action.type === "wait") return;
           await this.yieldForHumanActivity(tab, {
             targetPage: currentPage,
@@ -1571,6 +1602,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             preUrl,
             popupIndex: action.popupIndex,
           });
+          assertRequestNotAborted(`interact.${action.type}`);
           const resolvedNow = (() => {
             try {
               return resolveTargetPage(tab, action.popupIndex);
@@ -1599,6 +1631,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (targetOrigin) {
           await this.pacer.pace(safeId, targetOrigin);
         }
+        assertRequestNotAborted(`interact.${action.type}`);
         let targetPage: Page = initialTargetPage;
         const res = await executeInteraction({
           tab,
@@ -1618,14 +1651,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             const handoff = this.rememberTakeoverTarget(tab, targetPage);
             return {
               ...res,
+              tabId: tab.tabId,
               challengeDetected: true,
               activeChallenge: surfaced,
               ...(handoff ? { takeoverHandoffId: handoff } : {}),
             };
           }
         }
-        return res;
-      })
+        return { ...res, tabId: tab.tabId };
+      }),
+      { tabId }
     );
   }
 
@@ -2427,15 +2462,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     clientId: string,
     operation: () => Promise<T>,
-    options?: { allowPausedHeadedRecovery?: boolean; timeoutMs?: number },
+    options?: { allowPausedHeadedRecovery?: boolean; timeoutMs?: number; tabId?: string },
   ): Promise<T> {
-    const key = `${profileId}:${clientId}`;
+    const key = options?.tabId ? `${profileId}:${clientId}:${options.tabId}` : `${profileId}:${clientId}`;
     const prior = this.opQueues.get(key) ?? Promise.resolve();
     const next = prior.catch(() => {}).then(async () => {
+      assertRequestNotAborted();
       // Wait for any in-progress Auto headless-to-visible restart to settle before touching tabs.
       while (this.profileRestarts.has(profileId)) {
         await this.profileRestarts.get(profileId);
       }
+      assertRequestNotAborted();
       if (!options?.allowPausedHeadedRecovery) {
         this.takeoverSessions.assertNotUnderTakeover(profileId, "agent operation");
       }
@@ -2567,13 +2604,50 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
+  private getLatestMaintenanceEvent(): "idle_memory_recycle" | "idle_update_restart" | null {
+    if (!this.store || typeof this.store.listAudit !== "function") {
+      return null;
+    }
+    return summarizeNodeHealth(undefined, this.store.listAudit(25)).latestMaintenance;
+  }
+
   private async requireExistingClientTab(
     clientId: string,
-    profileId: string
+    profileId: string,
+    tabId?: string
   ): Promise<OwnedClientTab> {
     await this.requireAttachedHandle(profileId);
-    const existing = this.tabs.getExistingTab(profileId, clientId);
+    if (tabId) {
+      // Strict ownership check WITHOUT mutating the shared active tab pointer (tabsByKey).
+      const owned = this.tabs.requireOwnedTab(profileId, clientId, tabId);
+      await owned.interceptor.ensureAttached();
+      owned.lastActivityMs = Date.now();
+      return owned;
+    }
+    let existing = this.tabs.getExistingTab(profileId, clientId);
     if (!existing) {
+      const surviving = this.tabs.ownedTabs(profileId, clientId);
+      if (surviving.length > 0) {
+        const best = surviving.reduce((latest, candidate) =>
+          candidate.lastActivityMs >= latest.lastActivityMs ? candidate : latest
+        );
+        this.tabs.selectTab(best);
+        existing = best;
+      }
+    }
+    if (!existing) {
+      if (this.getLatestMaintenanceEvent() === "idle_memory_recycle") {
+        throw new HansonError(
+          "ORIGIN_NOT_ALLOWED",
+          "Previous tab was cleared during idle memory maintenance; cookies are preserved — call navigate(url) to reopen without signing in again.",
+          {
+            profileId,
+            reasonCode: "TAB_RECYCLED_IDLE",
+            maintenanceReason: "idle_memory_recycle",
+            reauthRequired: false,
+          }
+        );
+      }
       throw new HansonError(
         "ORIGIN_NOT_ALLOWED",
         "No active approved page for this client. Call navigate to an allowed origin first.",
@@ -2582,6 +2656,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     this.tabs.assertTabOwnership(existing.page, profileId, clientId);
     await existing.interceptor.ensureAttached();
+    existing.lastActivityMs = Date.now();
     return existing;
   }
 }

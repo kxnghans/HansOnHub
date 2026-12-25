@@ -13,7 +13,7 @@ import {
   type IStateStore,
   type WriteApprovalRecord,
 } from "../contracts/index.ts";
-import { relayCompletion } from "../core/recovery.ts";
+import { mcpRequestSignal, relayCompletion } from "../core/recovery.ts";
 import { extractBearerToken, jsonResponse } from "./http.ts";
 import { createMcpServerForClient, type McpDiagnosticsContext, type McpToolsOptions } from "./mcp-tools.ts";
 
@@ -323,7 +323,9 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
             headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
           });
         }
-        const response = await existing.transport.handleRequest(request);
+        const response = await mcpRequestSignal.run(request.signal, () =>
+          existing.transport.handleRequest(request)
+        );
         if (method === "DELETE") {
           cleanupSession(sessionId);
         }
@@ -414,7 +416,9 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     };
 
     await server.connect(transport);
-    const response = await transport.handleRequest(request);
+    const response = await mcpRequestSignal.run(request.signal, () =>
+      transport.handleRequest(request)
+    );
 
     if (capacityRejected) {
       await transport.close().catch(() => undefined);

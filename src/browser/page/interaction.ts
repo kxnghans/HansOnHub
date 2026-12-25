@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import type { Page } from "playwright-core";
+import { assertRequestNotAborted } from "../../core/recovery";
 import { resolveDestination } from "../delivery";
 import {
   PUSH_CHALLENGE_SELECTOR,
@@ -292,6 +293,7 @@ export async function executeInteraction(params: {
   }
 
   await interceptor.ensureAttached();
+  assertRequestNotAborted(action.type);
   const timeoutMs = clampInt(action.timeoutMs, 100, 30_000, INTERACT_TIMEOUT_MS);
 
   // Page-level `wait` primitive (selector, text, or load/networkidle settle).
@@ -488,6 +490,7 @@ export async function executeInteraction(params: {
     const promptText = action.dialogAction !== undefined ? action.value : undefined;
 
     if (tab.pendingDialog) {
+      assertRequestNotAborted("dialog");
       const dialog = tab.pendingDialog;
       tab.pendingDialog = null;
       const dialogType = dialog.type();
@@ -517,6 +520,7 @@ export async function executeInteraction(params: {
       };
     }
 
+    assertRequestNotAborted("dialog");
     tab.armedDialog = { action: dialogAction, promptText };
     return {
       executed: true,
@@ -831,6 +835,7 @@ export async function executeInteraction(params: {
       if (dispatch) store?.recovery?.finish(profileId, dispatch);
     };
     try {
+      assertRequestNotAborted("press");
       await runAgentInput(() => targetPage.keyboard.press(key));
       complete();
     } catch (err) {
@@ -919,6 +924,7 @@ export async function executeInteraction(params: {
       if (dispatch) store?.recovery?.finish(profileId, dispatch);
     };
     try {
+      assertRequestNotAborted("paste");
       await runAgentInput(() => insertTextViaCdp(targetPage, pasteText));
       complete();
     } catch (err) {
@@ -1013,6 +1019,7 @@ export async function executeInteraction(params: {
           { reasonCode: "PASTE_TOO_LARGE", maxChars: MAX_PASTE_CHARS },
         );
       }
+      assertRequestNotAborted("paste");
       await runAgentInput(async () => {
         await targetPage.mouse.click(px, py);
         await insertTextViaCdp(targetPage, pasteText);
@@ -1039,6 +1046,7 @@ export async function executeInteraction(params: {
       if (dispatch) store?.recovery?.finish(profileId, dispatch);
     };
     try {
+      assertRequestNotAborted(action.type);
       await runAgentInput(async () => {
         switch (action.type) {
           case "hover":
@@ -1386,6 +1394,7 @@ async function authorizeAndDispatch(params: {
   }
 
   try {
+    assertRequestNotAborted(effectiveAction.type);
     switch (effectiveAction.type) {
       case "click":
         await runAgentInput(() =>

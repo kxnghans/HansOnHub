@@ -6,7 +6,7 @@ import type { ScalarDetailValue } from "./types";
  * Runtime-agnostic error codes and Zod schemas shared across daemon, relay, and Portal.
  */
 export type HansonErrorCode =
-  | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED" | "HUMAN_ACTIVE"
+  | "REQUEST_ABORTED" | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED" | "HUMAN_ACTIVE"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
   | "ORIGIN_NOT_ALLOWED"
@@ -26,7 +26,7 @@ export type HansonErrorCode =
   | "INTERNAL_ERROR";
 
 const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
-  UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409, HUMAN_ACTIVE: 409,
+  REQUEST_ABORTED: 499, UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409, HUMAN_ACTIVE: 409,
   UNAUTHORIZED: 401,
   FORBIDDEN: 403,
   ORIGIN_NOT_ALLOWED: 403,
@@ -657,10 +657,12 @@ export const SessionStatusInputSchema = z.object({
 export const NavigateInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   url: HttpUrlInputSchema,
+  tabId: SafeIdentifierSchema.optional(),
 });
 
 export const ReadPageInputSchema = z.object({
   profileId: SafeIdentifierSchema,
+  tabId: SafeIdentifierSchema.optional(),
   maxTextChars: z.number().int().min(256).max(65536).optional(),
   maxSnapshotChars: z.number().int().min(256).max(65536).optional(),
   includeSnapshot: z.boolean().optional(),
@@ -669,6 +671,7 @@ export const ReadPageInputSchema = z.object({
 
 export const ScreenshotInputSchema = z.object({
   profileId: SafeIdentifierSchema,
+  tabId: SafeIdentifierSchema.optional(),
   format: z.enum(["png", "jpeg"]).optional(),
   quality: z.number().int().min(10).max(100).optional(),
   maxBytes: z.number().int().min(4096).max(4 * 1024 * 1024).optional(),
@@ -684,6 +687,7 @@ export const InteractToolInputShape = {
   destination: SafeIdentifierSchema.optional(),
   async: z.boolean().optional(),
   profileId: SafeIdentifierSchema,
+  tabId: SafeIdentifierSchema.optional(),
   type: z.enum([
     "click",
     "double_click",

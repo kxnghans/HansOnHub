@@ -3,6 +3,7 @@ import { HansonError } from "../contracts";
 
 export const MAX_SNAPSHOT_REFS = 100;
 export const MAX_REFS_PER_LABEL = 5;
+export const MAX_LIVE_REGION_REFS_PER_LABEL = 2;
 
 export const INTERACTIVE_REF_SELECTOR =
   'a[href]:visible,button:visible,input:visible,textarea:visible,select:visible,[role="button"]:visible,[role="link"]:visible,[role="textbox"]:visible,[role="checkbox"]:visible,[role="radio"]:visible,[role="switch"]:visible,[role="tab"]:visible,[role="menuitem"]:visible,[role="option"]:visible,[role="row"]:visible,[role="listitem"]:visible,[role="gridcell"]:visible,[contenteditable="true"]:visible,[contenteditable=""]:visible';
@@ -17,15 +18,18 @@ export interface PrioritizableRefCandidate {
   inMain: boolean;
   inViewport: boolean;
   isButtonLike: boolean;
+  inLiveRegion?: boolean;
 }
 
 /**
- * Pure two-pass (with off-viewport tail) ref selector shared across all virtualized web apps.
- * - Pass 1: In-viewport elements inside `main`/`[role="main"]`, content rows/links/inputs before buttons.
- * - Pass 2: Remaining in-viewport chrome/header/sidebar elements and other allowed frames.
- * - Pass 3: Off-viewport elements only if budget remains below `maxRefs`.
- * Enforces a per-frame repetition cap (`maxPerLabel`) for identical non-empty labels so repeated
- * row action buttons (e.g. `Delete`, `Mark as read`) never starve primary rows or links.
+ * Pure two-pass (with off-viewport / live-region tail) ref selector shared across all virtualized web apps.
+ * - Pass 1: In-viewport non-live-region elements inside `main`/`[role="main"]`, content rows/links/inputs before buttons.
+ * - Pass 2: Remaining in-viewport non-live-region chrome/header/sidebar elements and other allowed frames.
+ * - Pass 3: Off-viewport elements, followed by transient ARIA live-region / toast / passive alert controls
+ *   only if budget remains below `maxRefs`.
+ * Enforces a per-frame repetition cap (`maxPerLabel`, tightened to `MAX_LIVE_REGION_REFS_PER_LABEL`
+ * for live-region items) so repeated row action buttons, ephemeral toast buttons, and repeated alert
+ * banners never starve primary rows or links.
  */
 export function selectPrioritizedRefCandidates<T extends PrioritizableRefCandidate>(
   candidates: readonly T[],
@@ -36,9 +40,12 @@ export function selectPrioritizedRefCandidates<T extends PrioritizableRefCandida
   const pass1Buttons: T[] = [];
   const pass2Chrome: T[] = [];
   const pass3Offscreen: T[] = [];
+  const pass3LiveRegion: T[] = [];
 
   for (const item of candidates) {
-    if (item.inMain && item.inViewport) {
+    if (item.inLiveRegion) {
+      pass3LiveRegion.push(item);
+    } else if (item.inMain && item.inViewport) {
       if (item.isButtonLike) pass1Buttons.push(item);
       else pass1Content.push(item);
     } else if (item.inViewport) {
@@ -48,7 +55,13 @@ export function selectPrioritizedRefCandidates<T extends PrioritizableRefCandida
     }
   }
 
-  const ordered = [...pass1Content, ...pass1Buttons, ...pass2Chrome, ...pass3Offscreen];
+  const ordered = [
+    ...pass1Content,
+    ...pass1Buttons,
+    ...pass2Chrome,
+    ...pass3Offscreen,
+    ...pass3LiveRegion,
+  ];
   const perFrameLabelCount = new Map<string, number>();
   const selected: T[] = [];
 
@@ -58,7 +71,10 @@ export function selectPrioritizedRefCandidates<T extends PrioritizableRefCandida
     if (normalizedName.length > 0) {
       const capKey = `${item.frameIndex}\0${item.role.toLowerCase()}\0${normalizedName}`;
       const seen = perFrameLabelCount.get(capKey) ?? 0;
-      if (seen >= maxPerLabel) continue;
+      const effectiveCap = item.inLiveRegion
+        ? Math.min(maxPerLabel, MAX_LIVE_REGION_REFS_PER_LABEL)
+        : maxPerLabel;
+      if (seen >= effectiveCap) continue;
       perFrameLabelCount.set(capKey, seen + 1);
     }
     selected.push(item);
@@ -106,6 +122,7 @@ export async function snapshotRefs(
       inMain: boolean;
       inViewport: boolean;
       isButtonLike: boolean;
+      inLiveRegion: boolean;
     } | null> = [];
 
     const semanticHandles = await frame.$$(INTERACTIVE_REF_SELECTOR).catch(() => []);
@@ -132,6 +149,15 @@ export async function snapshotRefs(
             const tag = el.tagName.toLowerCase();
             const explicitRole = (el.getAttribute("role") || "").trim().toLowerCase();
             const inMain = Boolean(el.closest('main, [role="main"]'));
+            const inLiveRegion =
+              Boolean(
+                el.closest(
+                  '[role="status"], [role="alert"], [role="log"], [aria-live="polite"], [aria-live="assertive"]',
+                ),
+              ) &&
+              !el.closest(
+                'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+              );
             const vw = window.innerWidth || document.documentElement.clientWidth || 0;
             const vh = window.innerHeight || document.documentElement.clientHeight || 0;
             const inViewport =
@@ -180,6 +206,7 @@ export async function snapshotRefs(
                 inMain,
                 inViewport,
                 isButtonLike: false,
+                inLiveRegion,
               };
             }
 
@@ -203,7 +230,7 @@ export async function snapshotRefs(
               normalizeName(el.textContent) ||
               normalizeName(el.getAttribute("title"));
             const isButtonLike = role === "button" || tag === "button";
-            return { role, name: rawName, inMain, inViewport, isButtonLike };
+            return { role, name: rawName, inMain, inViewport, isButtonLike, inLiveRegion };
           },
           isExtraRow,
         )

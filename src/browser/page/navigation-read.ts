@@ -52,6 +52,108 @@ import {
   resetPageToBlank,
 } from "./auth-observation";
 
+const EMPTY_ARIA_HEADING_PATTERN =
+  /^\s*-\s+heading(?:\s+""|\s+"\s*")?(?:\s+\[[^\]]+\])*\s*:?\s*$/i;
+const ARIA_DIALOG_LINE_PATTERN = /^\s*-\s+(?:dialog|alertdialog)(?:\s|"|:|$)/i;
+const ARIA_BANNER_DEDUP_PATTERN = /^\s*-\s+(?:alert|status|button)(?:\s|"|:|$)/i;
+
+function lineIndent(line: string): number {
+  const match = /^\s*/.exec(line);
+  return match ? match[0].length : 0;
+}
+
+/**
+ * Pure ARIA snapshot noise reducer shared across all web apps.
+ * - Collapses empty generic wrapper `heading` lines that have no label and no surviving child content.
+ * - Deduplicates consecutive identical leaf `alert`, `status`, and `button` lines outside
+ *   `dialog`/`alertdialog` subtrees so repeated transient toasts and passive alert banners never
+ *   crowd out primary content while preserving dialogs, real headings, and auth cues.
+ */
+export function cleanAccessibilitySnapshotNoise(snapshot: string): string {
+  if (!snapshot) return "";
+  const lines = snapshot.split(/\r?\n/);
+
+  // Pass 1 (reverse): drop empty heading lines that carry neither a label nor kept child lines.
+  const keptReverse: string[] = [];
+  let lastKeptNonBlankIndent = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (line.trim().length === 0) {
+      keptReverse.push(line);
+      continue;
+    }
+    const indent = lineIndent(line);
+    if (EMPTY_ARIA_HEADING_PATTERN.test(line)) {
+      const hasKeptChildren =
+        line.trimEnd().endsWith(":") && lastKeptNonBlankIndent > indent;
+      if (!hasKeptChildren) {
+        continue;
+      }
+    }
+    keptReverse.push(line);
+    lastKeptNonBlankIndent = indent;
+  }
+  const withoutEmptyHeadings = keptReverse.reverse();
+
+  // Precompute next non-blank line indent for each line in O(n).
+  const nextNonBlankIndent = new Array<number>(withoutEmptyHeadings.length).fill(-1);
+  let runningNextIndent = -1;
+  for (let i = withoutEmptyHeadings.length - 1; i >= 0; i -= 1) {
+    nextNonBlankIndent[i] = runningNextIndent;
+    const line = withoutEmptyHeadings[i]!;
+    if (line.trim().length > 0) {
+      runningNextIndent = lineIndent(line);
+    }
+  }
+
+  // Pass 2 (forward): deduplicate consecutive identical leaf alert/status/button lines outside dialogs.
+  const result: string[] = [];
+  const dialogIndentStack: number[] = [];
+  let lastKeptBannerKey: string | null = null;
+
+  for (let i = 0; i < withoutEmptyHeadings.length; i += 1) {
+    const line = withoutEmptyHeadings[i]!;
+    if (line.trim().length === 0) {
+      lastKeptBannerKey = null;
+      result.push(line);
+      continue;
+    }
+
+    const indent = lineIndent(line);
+    while (
+      dialogIndentStack.length > 0 &&
+      dialogIndentStack[dialogIndentStack.length - 1]! >= indent
+    ) {
+      dialogIndentStack.pop();
+    }
+
+    const hasChildren = nextNonBlankIndent[i]! > indent;
+    const inDialog = dialogIndentStack.length > 0;
+
+    if (ARIA_DIALOG_LINE_PATTERN.test(line)) {
+      if (hasChildren) dialogIndentStack.push(indent);
+      lastKeptBannerKey = null;
+      result.push(line);
+      continue;
+    }
+
+    if (!inDialog && !hasChildren && ARIA_BANNER_DEDUP_PATTERN.test(line)) {
+      const key = `${indent}\0${line.trim().replace(/\s+/g, " ")}`;
+      if (key === lastKeptBannerKey) {
+        continue;
+      }
+      lastKeptBannerKey = key;
+      result.push(line);
+      continue;
+    }
+
+    lastKeptBannerKey = null;
+    result.push(line);
+  }
+
+  return result.join("\n").trim();
+}
+
 export async function navigatePage(params: {
   tab: OwnedClientTab;
   policy: IPolicyEvaluator;
@@ -663,7 +765,8 @@ export async function readPage(params: {
   let accessibilitySnapshot: string | null = null;
   let snapshotTruncated = false;
   if (rawSnapshot !== null) {
-    const snapSlice = truncateText(finalRedact(rawSnapshot), maxSnapshotChars);
+    const cleanedSnapshot = cleanAccessibilitySnapshotNoise(finalRedact(rawSnapshot));
+    const snapSlice = truncateText(cleanedSnapshot, maxSnapshotChars);
     accessibilitySnapshot = snapSlice.value;
     snapshotTruncated = snapSlice.truncated;
   }

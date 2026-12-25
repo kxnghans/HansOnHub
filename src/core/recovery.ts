@@ -5,6 +5,30 @@ import { HansonError } from "../contracts";
 // A dropped relay socket must not clear the journal when Chromium finishes locally.
 export const relayCompletion = new AsyncLocalStorage<Array<() => void>>();
 
+// Per-request abort signal propagated from HTTP POST and relay dispatch into browser runtime calls.
+export const mcpRequestSignal = new AsyncLocalStorage<AbortSignal>();
+
+/** Return the active MCP HTTP/relay request AbortSignal, if executing inside one. */
+export function getActiveRequestSignal(): AbortSignal | undefined {
+  return mcpRequestSignal.getStore();
+}
+
+/**
+ * Throw `REQUEST_ABORTED` if the upstream MCP HTTP/relay client has already aborted
+ * or timed out this request so queued or pending browser mutations stop immediately.
+ */
+export function assertRequestNotAborted(context?: string): void {
+  if (getActiveRequestSignal()?.aborted === true) {
+    throw new HansonError(
+      "REQUEST_ABORTED",
+      context
+        ? `Request was aborted by the client before executing ${context}.`
+        : "Request was aborted by the client before execution.",
+      { retryable: false, ...(context ? { context } : {}) },
+    );
+  }
+}
+
 export interface UnknownOutcomeAdvisory {
   operationId: string;
   origin: string | null;

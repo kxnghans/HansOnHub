@@ -35,6 +35,7 @@ export const VIEWPORT_PRESET_SPECS: Readonly<
 };
 
 export interface SetViewportOptions {
+  tabId?: string;
   width?: number;
   height?: number;
   preset?: ViewportPreset;
@@ -57,6 +58,7 @@ export interface ResolvedViewportSpec {
 
 export interface SetViewportResult extends ResolvedViewportSpec {
   profile: string;
+  tabId?: string;
 }
 
 export const SetViewportInputSchema = z.object({
@@ -74,6 +76,7 @@ export const SetViewportInputSchema = z.object({
     .max(64)
     .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "Must start with alphanumeric and contain only letters, digits, _ or -")
     .optional(),
+  tabId: SafeIdentifierSchema.optional(),
   width: z.number().int().min(VIEWPORT_MIN_WIDTH).max(VIEWPORT_MAX_WIDTH).optional(),
   height: z.number().int().min(VIEWPORT_MIN_HEIGHT).max(VIEWPORT_MAX_HEIGHT).optional(),
   preset: z.enum(VIEWPORT_PRESETS).optional(),

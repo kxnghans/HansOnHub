@@ -739,7 +739,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           );
         }
 
-        const result = await browser.navigate(clientId, args.profileId, args.url);
+        const result = await browser.navigate(
+          clientId,
+          args.profileId,
+          args.url,
+          args.tabId ? { tabId: args.tabId } : undefined,
+        );
 
         // Defense-in-depth check in case navigation landed on a redirected disallowed origin.
         const postDecision = policy.evaluateNavigation(clientId, args.profileId, result.url);
@@ -801,6 +806,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         const maxSnapshotChars = args.maxSnapshotChars ?? DEFAULT_MAX_SNAPSHOT_CHARS;
 
         const result = await browser.readPage(clientId, args.profileId, {
+          ...(args.tabId ? { tabId: args.tabId } : {}),
           maxTextChars,
           maxSnapshotChars,
           includeSnapshot: args.includeSnapshot,
@@ -924,6 +930,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         assertProfileVisible(args.profileId, true);
 
         const result = await browser.screenshot(clientId, args.profileId, {
+          ...(args.tabId ? { tabId: args.tabId } : {}),
           format: args.format,
           quality: args.quality,
           maxBytes: args.maxBytes,
@@ -958,6 +965,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             {
               type: "text",
               text: JSON.stringify({
+                ...(result.tabId ? { tabId: result.tabId } : {}),
                 url: result.url,
                 origin: result.origin,
                 mimeType: result.mimeType,
@@ -1045,6 +1053,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
 
         const action: InteractAction = {
+          ...(args.tabId ? { tabId: args.tabId } : {}),
           type: normalizedType,
           selector,
           x: args.x,
@@ -1786,6 +1795,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           throw new HansonError("INTERNAL_ERROR", "Viewport resize is unavailable on this runtime");
         }
         const result = await browser.setViewport(clientId, profileId, {
+          ...(parsed.tabId ? { tabId: parsed.tabId } : {}),
           width: spec.reset ? undefined : spec.width,
           height: spec.reset ? undefined : spec.height,
           preset: spec.preset ?? undefined,

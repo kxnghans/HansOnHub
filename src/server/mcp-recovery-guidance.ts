@@ -222,6 +222,12 @@ export function fileTransferSteps(params: {
 }
 
 export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
+  if (reasonCode === "TAB_RECYCLED_IDLE") {
+    return [
+      "Your browser cookies and signed-in session are intact; only the previous tab was cleared during idle memory maintenance.",
+      "Call navigate(url) to reopen the site directly — no re-authentication or sign-in is required.",
+    ];
+  }
   if (reasonCode === "DELIVERY_UNCONFIRMED") {
     return [
       "Destination delivery outcome is unconfirmed. Do not retry automatically; inspect the destination first to avoid duplicate files.",
@@ -297,6 +303,10 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];
     case "TAB_OWNERSHIP_VIOLATION":
       return ["Use manage_tabs to inspect and switch only your own tabs.", "Use restart_profile only when permitted and you are the sole holder."];
+    case "REQUEST_ABORTED":
+      return [
+        "The request was cancelled or timed out before execution. Call read_page to verify current state before retrying any mutating action.",
+      ];
     case "UNKNOWN_OUTCOME":
       return ["Reconcile prior writes with read_page and read_daemon_logs; do not repeat an uncertain write."];
     default:

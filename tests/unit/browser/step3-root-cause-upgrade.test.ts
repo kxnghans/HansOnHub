@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import type { Page } from "playwright-core";
 import {
+  MAX_LIVE_REGION_REFS_PER_LABEL,
   MAX_REFS_PER_LABEL,
   MAX_SNAPSHOT_REFS,
   selectPrioritizedRefCandidates,
   snapshotRefs,
 } from "../../../src/browser/element-refs";
+import { cleanAccessibilitySnapshotNoise } from "../../../src/browser/page/navigation-read";
 import {
   executeInteraction,
 } from "../../../src/browser/page/interaction";
@@ -148,6 +150,253 @@ describe("Step 3: element-refs prioritization & repetition cap", () => {
       id: i,
     }));
     expect(selectPrioritizedRefCandidates(blanks)).toHaveLength(8);
+  });
+
+  test("deprioritizes inLiveRegion toast/alert candidates below main content, chrome, and offscreen with cap 2 per label while keeping dialogs high-priority", async () => {
+    expect(MAX_LIVE_REGION_REFS_PER_LABEL).toBe(2);
+
+    const candidates = [
+      // Transient toast/alert candidates (even inside main + viewport)
+      ...Array.from({ length: 5 }, (_, i) => ({
+        frameIndex: 0,
+        role: "button",
+        name: "Undo",
+        inMain: true,
+        inViewport: true,
+        isButtonLike: true,
+        inLiveRegion: true,
+        id: `toast-${i}`,
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        frameIndex: 0,
+        role: "button",
+        name: "Renew plan",
+        inMain: false,
+        inViewport: true,
+        isButtonLike: true,
+        inLiveRegion: true,
+        id: `alert-${i}`,
+      })),
+      // Real dialog control stays high-priority (inLiveRegion: false)
+      {
+        frameIndex: 0,
+        role: "button",
+        name: "Confirm action",
+        inMain: true,
+        inViewport: true,
+        isButtonLike: true,
+        inLiveRegion: false,
+        id: "dialog-confirm",
+      },
+      // Chrome nav control
+      {
+        frameIndex: 0,
+        role: "a",
+        name: "Settings",
+        inMain: false,
+        inViewport: true,
+        isButtonLike: false,
+        inLiveRegion: false,
+        id: "chrome-nav",
+      },
+      // Offscreen content
+      {
+        frameIndex: 0,
+        role: "a",
+        name: "Footer help",
+        inMain: true,
+        inViewport: false,
+        isButtonLike: false,
+        inLiveRegion: false,
+        id: "offscreen",
+      },
+      // Primary main content
+      {
+        frameIndex: 0,
+        role: "row",
+        name: "Invoice #108",
+        inMain: true,
+        inViewport: true,
+        isButtonLike: false,
+        inLiveRegion: false,
+        id: "main-row",
+      },
+    ];
+
+    const ordered = selectPrioritizedRefCandidates(candidates);
+    expect(ordered.map((c) => c.id)).toEqual([
+      "main-row",
+      "dialog-confirm",
+      "chrome-nav",
+      "offscreen",
+      "toast-0",
+      "toast-1",
+      "alert-0",
+      "alert-1",
+    ]);
+
+    // When main content fills the budget, live-region candidates never crowd it out.
+    const crowded = [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        frameIndex: 0,
+        role: "button",
+        name: `Toast ${i}`,
+        inMain: true,
+        inViewport: true,
+        isButtonLike: true,
+        inLiveRegion: true,
+      })),
+      ...Array.from({ length: 100 }, (_, i) => ({
+        frameIndex: 0,
+        role: "row",
+        name: `Row ${i}`,
+        inMain: true,
+        inViewport: true,
+        isButtonLike: false,
+        inLiveRegion: false,
+      })),
+    ];
+    const capped = selectPrioritizedRefCandidates(crowded);
+    expect(capped).toHaveLength(100);
+    expect(capped.every((c) => !c.inLiveRegion)).toBe(true);
+
+    // Verify snapshotRefs DOM detection flags live regions while exempting real dialogs/alertdialogs.
+    type FakeLiveEl = {
+      tagName: string;
+      textContent: string;
+      children: unknown[];
+      attrs: Record<string, string>;
+      inLive: boolean;
+      inDialog: boolean;
+      ownerDocument: { getElementById: () => null };
+      getBoundingClientRect: () => { width: number; height: number; top: number; left: number; bottom: number; right: number };
+      getAttribute: (name: string) => string | null;
+      closest: (selector: string) => unknown;
+      matches: () => boolean;
+    };
+    const makeLiveEl = (opts: { label: string; inLive: boolean; inDialog: boolean }): FakeLiveEl => ({
+      tagName: "BUTTON",
+      textContent: opts.label,
+      children: [],
+      attrs: {},
+      inLive: opts.inLive,
+      inDialog: opts.inDialog,
+      ownerDocument: { getElementById: () => null },
+      getBoundingClientRect: () => ({ width: 80, height: 24, top: 10, left: 10, bottom: 34, right: 90 }),
+      getAttribute: () => null,
+      closest: (selector: string) => {
+        if (selector === 'main, [role="main"]') return {};
+        if (selector.includes('[role="status"]') && opts.inLive) return {};
+        if (selector.includes('[role="dialog"]') && opts.inDialog) return {};
+        return null;
+      },
+      matches: () => false,
+    });
+
+    const elements: FakeLiveEl[] = [
+      makeLiveEl({ label: "Undo delete", inLive: true, inDialog: false }),
+      makeLiveEl({ label: "Confirm dialog", inLive: true, inDialog: true }),
+      makeLiveEl({ label: "Open thread", inLive: false, inDialog: false }),
+    ];
+
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    const origDocument = (globalThis as Record<string, unknown>).document;
+    const origGetComputedStyle = (globalThis as Record<string, unknown>).getComputedStyle;
+    (globalThis as Record<string, unknown>).window = { innerWidth: 1280, innerHeight: 800 };
+    (globalThis as Record<string, unknown>).document = {
+      documentElement: { clientWidth: 1280, clientHeight: 800 },
+      getElementById: () => null,
+    };
+    (globalThis as Record<string, unknown>).getComputedStyle = () => ({
+      visibility: "visible",
+      display: "block",
+      opacity: "1",
+      cursor: "pointer",
+    });
+    try {
+      const handles = elements.map((el) => ({
+        evaluate: async <R,>(fn: (arg: FakeLiveEl, extra: boolean) => R, extra: boolean) => fn(el, extra),
+        dispose: async () => {},
+      }));
+      const fakeFrame = {
+        url: () => "https://app.example/list",
+        isDetached: () => false,
+        $$: async (selector: string) => (selector.includes("a[href]") ? handles : []),
+      };
+      const fakePage = { frames: () => [fakeFrame] } as unknown as Page;
+
+      const refs = await snapshotRefs(fakePage, () => true);
+      expect(refs.map((r) => r.name)).toEqual(["Confirm dialog", "Open thread", "Undo delete"]);
+    } finally {
+      if (origWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = origWindow;
+      if (origDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = origDocument;
+      if (origGetComputedStyle === undefined) delete (globalThis as Record<string, unknown>).getComputedStyle;
+      else (globalThis as Record<string, unknown>).getComputedStyle = origGetComputedStyle;
+    }
+  });
+
+  test("cleanAccessibilitySnapshotNoise deduplicates repeated alert/status/button lines and empty headings while preserving dialogs, content, and auth cues", () => {
+    const noisy = [
+      "- banner:",
+      "  - alert: Session expires in 5 minutes",
+      "  - alert: Session expires in 5 minutes",
+      "  - alert: Session expires in 5 minutes",
+      '  - button "Renew"',
+      '  - button "Renew"',
+      "- main:",
+      "  - heading [level=2]",
+      '  - heading "" [level=3]',
+      "  - heading [level=2]:",
+      "    - heading [level=3]",
+      '  - heading "Inbox" [level=1]',
+      "  - heading [level=2]:",
+      '    - link "Quarterly report"',
+      "  - status: Item archived",
+      "  - status: Item archived",
+      '  - button "Undo"',
+      '  - button "Undo"',
+      '  - button "Undo"',
+      '  - dialog "Confirm action":',
+      "    - alert: Permanent change",
+      "    - alert: Permanent change",
+      '    - button "Confirm"',
+      '    - button "Confirm"',
+      "  - status: Sync complete",
+      "  - status: Sync complete",
+    ].join("\n");
+
+    const cleaned = cleanAccessibilitySnapshotNoise(noisy);
+    expect(cleaned).toBe(
+      [
+        "- banner:",
+        "  - alert: Session expires in 5 minutes",
+        '  - button "Renew"',
+        "- main:",
+        '  - heading "Inbox" [level=1]',
+        "  - heading [level=2]:",
+        '    - link "Quarterly report"',
+        "  - status: Item archived",
+        '  - button "Undo"',
+        '  - dialog "Confirm action":',
+        "    - alert: Permanent change",
+        "    - alert: Permanent change",
+        '    - button "Confirm"',
+        '    - button "Confirm"',
+        "  - status: Sync complete",
+      ].join("\n"),
+    );
+
+    // Auth wall cues and error messages with no main content remain intact.
+    const authWall = [
+      '- heading "Sign in" [level=1]',
+      "- alert: Incorrect password. Try again.",
+      '- textbox "Email"',
+      '- button "Sign in"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(authWall)).toBe(authWall);
+    expect(cleanAccessibilitySnapshotNoise("")).toBe("");
   });
 
   test("resolves accessible names via aria-label, multi-ID aria-labelledby, associated label, and title", async () => {
