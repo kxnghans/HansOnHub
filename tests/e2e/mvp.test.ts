@@ -1,4 +1,5 @@
 import { removeDirWithRetry } from "../fixtures/cleanup";
+import { forceKillPid } from "../helpers/test-cleanup";
 import { localLogin, verifiedAccount, type LocalVault } from "../../src/browser/local-login";
 import { discoverBrowser } from "../../src/browser/discovery";
 import { afterAll, describe, expect, it } from "bun:test";
@@ -75,26 +76,7 @@ async function ensureProcessExited(pid: number | null, timeoutMs = 5_000): Promi
     await Bun.sleep(50);
   }
   if (isProcessAlive(pid)) {
-    try {
-      process.kill(pid);
-    } catch {
-      // Process may have exited between the liveness probe and signal delivery.
-    }
-    const termDeadline = Date.now() + Math.max(1_000, Math.floor(timeoutMs / 2));
-    while (Date.now() < termDeadline && isProcessAlive(pid)) {
-      await Bun.sleep(50);
-    }
-    if (isProcessAlive(pid)) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // Process exited between liveness probe and SIGKILL.
-      }
-      const hardDeadline = Date.now() + Math.max(1_000, Math.floor(timeoutMs / 2));
-      while (Date.now() < hardDeadline && isProcessAlive(pid)) {
-        await Bun.sleep(50);
-      }
-    }
+    await forceKillPid(pid, Math.max(1_000, Math.floor(timeoutMs / 2)));
   }
 }
 

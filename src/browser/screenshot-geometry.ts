@@ -75,3 +75,30 @@ export function visibleViewportSize(viewport: ObservedViewport): { width: number
     height: Math.abs(viewport.height - height) <= 24 ? viewport.height : height,
   };
 }
+
+export function matchesScreenshotGeometry(
+  dimensions: { width: number; height: number },
+  cssGeometry: { width: number; height: number },
+  viewport: Pick<ObservedViewport, "devicePixelRatio" | "visualScale">,
+  fullPage: boolean,
+): boolean {
+  const { devicePixelRatio, visualScale } = viewport;
+  const scaleFactor = fullPage ? 1 : visualScale;
+  const dprTolerance = Math.ceil(devicePixelRatio * scaleFactor) + 2;
+  const matchesDevicePixels =
+    Math.abs(dimensions.width - cssGeometry.width * devicePixelRatio) <= dprTolerance &&
+    Math.abs(dimensions.height - cssGeometry.height * devicePixelRatio) <= dprTolerance;
+  if (matchesDevicePixels) return true;
+
+  // CDP Emulation.setDeviceMetricsOverride with deviceScaleFactor > 1 can cause
+  // Page.captureScreenshot (via Playwright page.screenshot) to emit 1x CSS pixels
+  // (e.g. 390x844 on a DPR 2 mobile preset) instead of device-scaled pixels.
+  if (devicePixelRatio > 1) {
+    const cssTolerance = Math.ceil(scaleFactor) + 2;
+    return (
+      Math.abs(dimensions.width - cssGeometry.width) <= cssTolerance &&
+      Math.abs(dimensions.height - cssGeometry.height) <= cssTolerance
+    );
+  }
+  return false;
+}

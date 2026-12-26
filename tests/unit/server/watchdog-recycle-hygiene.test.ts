@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Frame, Page } from "playwright-core";
 import { snapshotRefs } from "../../../src/browser/element-refs";
+import { matchesScreenshotGeometry } from "../../../src/browser/screenshot-geometry";
 import { lockDaemonHome } from "../../../src/server/daemon-ownership";
 import { boundedShutdown, IdleRssWatchdog } from "../../../src/server/watchdog";
 import { forceKillPid, removeTempDirWithRetry } from "../../helpers/test-cleanup";
@@ -64,9 +65,6 @@ test("boundedShutdown returns within timeout when a CDP detach promise hangs", a
 });
 
 test("watchdog recycle leaves zero surviving old PIDs and zero stale CDP sockets", async () => {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-recycle-test-"));
-  createdDirs.add(homeDir);
-
   const activeSockets = new Set<net.Socket>();
   const mockCdpServer = net.createServer((socket) => {
     activeSockets.add(socket);
@@ -154,8 +152,6 @@ test("watchdog recycle leaves zero surviving old PIDs and zero stale CDP sockets
     }
     for (const sock of activeSockets) sock.destroy();
     await new Promise<void>((resolve) => mockCdpServer.close(() => resolve()));
-    await removeTempDirWithRetry(homeDir);
-    createdDirs.delete(homeDir);
   }
 }, 15_000);
 
@@ -225,4 +221,23 @@ test("50 consecutive snapshotRefs cycles dispose every superseded handle with ze
   await Bun.sleep(20);
   expect(createdCount).toBeGreaterThanOrEqual(50);
   expect(createdCount - disposedCount).toBeLessThanOrEqual(2);
+});
+
+test("matchesScreenshotGeometry accepts DPR-scaled and 1x CSS mobile captures while rejecting real mismatches", () => {
+  const mobileCss = { width: 390, height: 844 };
+  const mobileViewport = { devicePixelRatio: 2, visualScale: 1 };
+
+  // Device-scaled capture (780x1688) and 1x CSS-pixel CDP capture (390x844) both pass on DPR 2.
+  expect(matchesScreenshotGeometry({ width: 780, height: 1688 }, mobileCss, mobileViewport, false)).toBe(true);
+  expect(matchesScreenshotGeometry({ width: 390, height: 844 }, mobileCss, mobileViewport, false)).toBe(true);
+
+  // Genuine geometry mismatches must still fail.
+  expect(matchesScreenshotGeometry({ width: 1440, height: 900 }, mobileCss, mobileViewport, false)).toBe(false);
+  expect(matchesScreenshotGeometry({ width: 320, height: 621 }, mobileCss, mobileViewport, false)).toBe(false);
+
+  // DPR 1 desktop capture only matches 1x geometry.
+  const desktopCss = { width: 1440, height: 900 };
+  const desktopViewport = { devicePixelRatio: 1, visualScale: 1 };
+  expect(matchesScreenshotGeometry({ width: 1440, height: 900 }, desktopCss, desktopViewport, false)).toBe(true);
+  expect(matchesScreenshotGeometry({ width: 390, height: 844 }, desktopCss, desktopViewport, false)).toBe(false);
 });

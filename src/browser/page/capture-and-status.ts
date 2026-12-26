@@ -29,7 +29,7 @@ import {
   PUSH_NUMBER_ELEMENT_SELECTOR,
   QR_CHALLENGE_SELECTOR,
 } from "../local-login";
-import { observeViewport, readScreenshotDimensions, visibleViewportSize } from "../screenshot-geometry";
+import { matchesScreenshotGeometry, observeViewport, readScreenshotDimensions, visibleViewportSize } from "../screenshot-geometry";
 import { DEFAULT_MAX_STAGING_FILE_BYTES, saveStagedScreenshot } from "../staging";
 import { withOverlayHiddenForScreenshot } from "./agent-visual-overlay";
 import {
@@ -351,10 +351,8 @@ export async function takeScreenshot(params: {
     : visible);
   const geometryCheck: ScreenshotResult["geometryCheck"] = cssGeometry && effectiveViewport ? "verified" : "unverified";
   if (cssGeometry && effectiveViewport) {
-    const { devicePixelRatio, visualScale } = effectiveViewport;
-    const tolerance = Math.ceil(devicePixelRatio * (fullPage ? 1 : visualScale)) + 2;
-    if (Math.abs(dimensions.width - cssGeometry.width * devicePixelRatio) > tolerance ||
-        Math.abs(dimensions.height - cssGeometry.height * devicePixelRatio) > tolerance) {
+    const { devicePixelRatio } = effectiveViewport;
+    if (!matchesScreenshotGeometry(dimensions, cssGeometry, effectiveViewport, fullPage)) {
       throw new HansonError("BROWSER_UNAVAILABLE", "Encoded screenshot geometry differs from the observed capture area", {
         reasonCode: "SCREENSHOT_GEOMETRY_MISMATCH", captureMode, ...dimensions,
         expectedWidth: Math.round(cssGeometry.width * devicePixelRatio),
