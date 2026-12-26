@@ -93,6 +93,7 @@ summary:focus-visible {
 /* Shell & Sticky Header */
 
 .portal-shell {
+  --header-h: 64px;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
@@ -103,7 +104,8 @@ summary:focus-visible {
   position: sticky;
   top: 0;
   z-index: 40;
-  height: var(--header-h, 64px);
+  height: var(--header-h);
+  flex-shrink: 0;
   background: var(--header-bg);
   backdrop-filter: blur(var(--glass-blur, 14px));
   -webkit-backdrop-filter: blur(var(--glass-blur, 14px));
@@ -394,6 +396,37 @@ summary:focus-visible {
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
+}
+
+.page-stack > .page-head--sticky {
+  position: sticky;
+  top: var(--header-h);
+  z-index: 3;
+  gap: var(--s-2) var(--s-4);
+  background: var(--bg);
+  padding-block: var(--s-1);
+  animation: none;
+}
+
+.page-head-copy {
+  min-width: 0;
+}
+
+.page-head-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.page-refresh-btn {
+  flex: none;
+  width: var(--touch-min);
+  height: var(--touch-min);
+}
+
+.page-refresh-btn[aria-disabled="true"] {
+  opacity: 0.65;
+  cursor: wait;
 }
 
 .page-title {

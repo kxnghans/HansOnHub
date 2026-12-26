@@ -1,3 +1,4 @@
+import { NotificationAge } from "./NotificationAge";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Select } from "@hansonhub/ui";
@@ -20,7 +21,6 @@ import { SiteFavicon } from "./SiteFavicon";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import {
   formatHost,
-  formatNotificationTimestamp,
   getRecoveryNotificationState,
   getRecoveryTimestamp,
   normalizeSiteOriginInput,
@@ -35,6 +35,7 @@ type Props = Pick<PortalSnapshot, "profiles" | "clients" | "nodes" | "policies">
   studioOnly?: boolean;
   adapter: PortalAdapter;
   refresh: () => void;
+  nowMs?: number;
   onDismiss?: () => void;
   onStudioClose?: () => void;
 };
@@ -633,6 +634,7 @@ export function Recovery({
   policies,
   adapter,
   refresh,
+  nowMs,
   onDismiss,
   onStudioClose,
 }: Props) {
@@ -1788,8 +1790,7 @@ export function Recovery({
   const titleLabel = pending ? "Verify outcome" : optional ? "Browser session" : "Sign in";
   const contextLabel = !client && device?.name ? device.name : "";
   const recoveryTimestamp = getRecoveryTimestamp(p);
-  const formattedTime = recoveryTimestamp ? formatNotificationTimestamp(recoveryTimestamp) : "";
-  const notifState = getRecoveryNotificationState(p, nodes);
+  const notifState = getRecoveryNotificationState(p, nodes, nowMs);
   const isLiveTakeover = notifState === "live";
   const isExpired = notifState === "expired";
   const isOffline = notifState === "offline";
@@ -1823,15 +1824,19 @@ export function Recovery({
     }
   };
 
-  const handleCardTouchEnd = () => {
+  const resetCardSwipe = () => {
     cardSwipeRef.current = null;
     setSwiping(false);
-    if (swipeOffset <= -72 && onDismiss) {
-      setSwipeOffset(0);
-      onDismiss();
-      return;
-    }
     setSwipeOffset(0);
+  };
+
+  const handleCardTouchEnd = (event: React.TouchEvent<HTMLElement>) => {
+    const swipe = cardSwipeRef.current;
+    const touch = event.changedTouches[0];
+    resetCardSwipe();
+    if (showDismiss && swipe?.locked === "h" && touch && touch.clientX - swipe.startX <= -72) {
+      onDismiss?.();
+    }
   };
 
   const cardClass = [
@@ -2321,7 +2326,7 @@ export function Recovery({
         onTouchStart={handleCardTouchStart}
         onTouchMove={handleCardTouchMove}
         onTouchEnd={handleCardTouchEnd}
-        onTouchCancel={handleCardTouchEnd}
+        onTouchCancel={resetCardSwipe}
       >
         <div className="notif-card-top">
           <div className="needs-you-title-row">
@@ -2341,11 +2346,7 @@ export function Recovery({
             {isOffline && <span className="notif-state-pill is-offline">Device offline</span>}
           </div>
           <div className="notif-card-top-meta">
-            {formattedTime && (
-              <span className="notif-age" title={recoveryTimestamp ?? undefined}>
-                {formattedTime}
-              </span>
-            )}
+            <NotificationAge timestamp={recoveryTimestamp} nowMs={nowMs} />
             {showDismiss && onDismiss && (
               <button
                 type="button"

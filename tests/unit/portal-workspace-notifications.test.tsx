@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
+import { NotificationAge } from "../../portal/src/components/NotificationAge";
 import { OverrideBadge } from "../../portal/src/components/OverrideBadge";
 import { PolicyRequestActions, proposalApprovalMode } from "../../portal/src/components/PolicyRequestActions";
 import { Recovery } from "../../portal/src/components/Recovery";
@@ -112,6 +113,52 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("Take over");
     expect(html).toContain("notif-dismiss");
     expect(html).toContain("/api/favicon?host=mail.yahoo.com");
+  });
+
+  test("uses the notification clock for precise ages and keeps paused live cards out of Clear", () => {
+    const timestamp = "2026-12-24T12:00:00.000Z";
+    const age = renderToStaticMarkup(createElement(NotificationAge, {
+      timestamp,
+      nowMs: Date.parse(timestamp) + 60_000,
+    }));
+    const localTime = new Date(timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(age).toContain("<time");
+    expect(age).toContain(timestamp);
+    expect(age).toContain(`1m ago · ${localTime}`);
+    expect(renderToStaticMarkup(createElement(NotificationAge, { timestamp: "invalid" }))).toBe("");
+
+    const render = (ageMinutes: number, status: "online" | "offline") => renderToStaticMarkup(
+      createElement(Recovery, {
+        adapter: { mode: "cloud" } as PortalAdapter,
+        profiles: [{
+          id: "work",
+          nodeId: "node",
+          name: "Work",
+          healthStatus: "waiting_for_login",
+          recovery: { paused: true, origin: "https://example.com", pausedAt: timestamp },
+        }],
+        nodes: [{ id: "node", status, name: "Device" }],
+        clients: [],
+        policies: [],
+        focus: "work",
+        nowMs: Date.parse(timestamp) + ageMinutes * 60_000,
+        refresh: () => {},
+        onDismiss: () => {},
+      }),
+    );
+
+    const live = render(29, "online");
+    expect(live).toContain("is-live-takeover");
+    expect(live).toContain("29m ago");
+    expect(live).not.toContain("notif-dismiss");
+
+    const expired = render(30, "online");
+    expect(expired).toContain("Expired");
+    expect(expired).toContain("notif-dismiss");
+
+    const offline = render(1, "offline");
+    expect(offline).toContain("Device offline");
+    expect(offline).toContain("notif-dismiss");
   });
 
   test("HH-51: WorkspaceView renders timestamped vault-plugin proposals, fallback policy proposals, and fallback approvals without crashing", () => {

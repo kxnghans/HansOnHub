@@ -831,6 +831,8 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
         };
         const fakeLocator = {
           count: async () => 1,
+          filter: () => fakeLocator,
+          elementHandle: async () => fakeHandle,
           first: () => ({
             waitFor: async () => {},
             elementHandle: async () => fakeHandle,
@@ -1211,10 +1213,15 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
           url: () => opts.pageUrl,
           mainFrame: () => fakeMainFrame,
           isClosed: () => false,
-          locator: () => ({
-            count: async () => 1,
-            first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
-          }),
+          locator: () => {
+            const loc = {
+              count: async () => 1,
+              filter: () => loc,
+              elementHandle: async () => fakeHandle,
+              first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
+            };
+            return loc;
+          },
         };
         const fakeInterceptor = {
           ensureAttached: async () => {},
@@ -1791,10 +1798,15 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
           url: () => opts.pageUrl,
           mainFrame: () => fakeMainFrame,
           isClosed: () => false,
-          locator: () => ({
-            count: async () => 1,
-            first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
-          }),
+          locator: () => {
+            const loc = {
+              count: async () => 1,
+              filter: () => loc,
+              elementHandle: async () => fakeHandle,
+              first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
+            };
+            return loc;
+          },
         };
         const fakeInterceptor = {
           ensureAttached: async () => {},
@@ -2381,10 +2393,15 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
           url: () => "https://photos.example.com/album",
           mainFrame: () => fakeMainFrame,
           isClosed: () => false,
-          locator: () => ({
-            count: async () => 1,
-            first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
-          }),
+          locator: () => {
+            const loc = {
+              count: async () => 1,
+              filter: () => loc,
+              elementHandle: async () => fakeHandle,
+              first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
+            };
+            return loc;
+          },
         };
         const fakeInterceptor = {
           ensureAttached: async () => {},
@@ -2869,6 +2886,9 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
       clientId: "cli-1",
       canReadOrigin: () => true,
     });
+    if (!("base64" in asyncChunk) || asyncChunk.base64 === undefined) {
+      throw new Error("Expected base64 chunk payload");
+    }
     expect(Buffer.from(asyncChunk.base64, "base64").equals(payload)).toBe(true);
 
     // 3. HH-62: Inactive-profile sweep removes expired managed capture and orphaned .tmp, keeps manual file.

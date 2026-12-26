@@ -1,16 +1,20 @@
 import type { ElementHandle, Page, Frame } from "playwright-core";
-import { HansonError } from "../contracts";
+import { HansonError, type ElementRefSummary } from "../contracts";
 import { AGENT_OVERLAY_ATTR } from "./page/agent-visual-overlay";
 
 export const MAX_SNAPSHOT_REFS = 100;
 export const MAX_REFS_PER_LABEL = 5;
 export const MAX_LIVE_REGION_REFS_PER_LABEL = 2;
 
-export const INTERACTIVE_REF_SELECTOR =
-  'a[href]:visible,button:visible,input:visible,textarea:visible,select:visible,[role="button"]:visible,[role="link"]:visible,[role="textbox"]:visible,[role="checkbox"]:visible,[role="radio"]:visible,[role="switch"]:visible,[role="tab"]:visible,[role="menuitem"]:visible,[role="option"]:visible,[role="row"]:visible,[role="listitem"]:visible,[role="gridcell"]:visible,[contenteditable="true"]:visible,[contenteditable=""]:visible';
-
 const DOM_INTERACTIVE_SELECTOR =
-  'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="row"],[role="listitem"],[role="gridcell"],[contenteditable="true"],[contenteditable=""]';
+  'a[href],button,input,textarea,select,details > summary:first-of-type,[aria-expanded][tabindex="0"],[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="row"],[role="listitem"],[role="gridcell"],[contenteditable="true"],[contenteditable=""]';
+
+export const INTERACTIVE_REF_SELECTOR = DOM_INTERACTIVE_SELECTOR.split(",")
+  .map((selector) => `${selector}:visible`).join(",");
+
+const REF_ROW_SELECTOR = 'tr,li,[role="row"],[role="listitem"]';
+export const REF_CONTEXT_SELECTOR =
+  `${REF_ROW_SELECTOR},fieldset,dialog,[role="dialog"],[role="group"][aria-label]`;
 
 const DOM_MAIN_ROW_SELECTOR =
   'main [tabindex="0"],[role="main"] [tabindex="0"],main [aria-label],[role="main"] [aria-label],main [data-test-id],[role="main"] [data-test-id]';
@@ -94,14 +98,22 @@ export function selectPrioritizedRefCandidates<T extends PrioritizableRefCandida
   return selected;
 }
 
-type Entry = { handle: ElementHandle<HTMLElement | SVGElement>; frame: Frame; url: string };
-const snapshots = new WeakMap<Page, Map<string, Entry>>();
+type Entry = {
+  handle: ElementHandle<HTMLElement | SVGElement>;
+  frame: Frame;
+  url: string;
+  rowIdentity?: string;
+};
+const REF_TTL_MS = 90_000;
+const snapshots = new WeakMap<Page, { entries: Map<string, Entry>; expiresAt: number }>();
 let sequence = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
 
 type FrameCandidate = PrioritizableRefCandidate & {
   handle: ElementHandle<HTMLElement | SVGElement>;
   frame: Frame;
   url: string;
+  context?: string;
+  rowIdentity?: string;
 };
 
 // Keep actual element identity outside page JS. Re-querying a selector after a render can hit a different button.
@@ -115,12 +127,13 @@ export async function snapshotRefs(
   const scopeSelector = options?.scopeSelector?.trim() || undefined;
   const queryLower = options?.query?.trim().toLowerCase() || undefined;
   const previous = snapshots.get(page);
-  if (previous) for (const { handle } of previous.values()) void handle.dispose().catch(() => {});
+  if (previous) for (const { handle } of previous.entries.values()) void handle.dispose().catch(() => {});
   const entries = new Map<string, Entry>();
-  snapshots.set(page, entries);
+  const snapshot = { entries, expiresAt: Number.POSITIVE_INFINITY };
+  snapshots.set(page, snapshot);
 
   const allCandidates: FrameCandidate[] = [];
-  const frames = page.frames().slice(0, 12);
+  const frames = page.frames().slice(0, scopeSelector ? 1 : 12);
   const MAX_FRAME_SCAN = 320;
   const overlayClosestSel = `[${AGENT_OVERLAY_ATTR}="1"]`;
 
@@ -137,6 +150,8 @@ export async function snapshotRefs(
           ({
             semanticSel,
             rowSel,
+            contextSel,
+            identitySel,
             maxScan,
             overlaySel,
             scopeSel,
@@ -144,6 +159,8 @@ export async function snapshotRefs(
           }: {
             semanticSel: string;
             rowSel: string;
+            contextSel: string;
+            identitySel: string;
             maxScan: number;
             overlaySel: string;
             scopeSel?: string;
@@ -154,6 +171,8 @@ export async function snapshotRefs(
               return { elements: [] as Element[], metas: [] as Array<{
                 role: string;
                 name: string;
+                context?: string;
+                rowIdentity?: string;
                 inMain: boolean;
                 inViewport: boolean;
                 isButtonLike: boolean;
@@ -184,6 +203,8 @@ export async function snapshotRefs(
             const metas: Array<{
               role: string;
               name: string;
+              context?: string;
+              rowIdentity?: string;
               inMain: boolean;
               inViewport: boolean;
               isButtonLike: boolean;
@@ -208,7 +229,11 @@ export async function snapshotRefs(
 
             const collectDeep = (startRoot: ParentNode, selector: string, cap: number): Element[] => {
               const collected: Element[] = [];
+              if (startRoot instanceof Element && startRoot.matches(selector)) collected.push(startRoot);
               const stack: Array<{ node: ParentNode; depth: number }> = [{ node: startRoot, depth: 0 }];
+              if (startRoot instanceof Element && startRoot.shadowRoot) {
+                stack.unshift({ node: startRoot.shadowRoot, depth: 1 });
+              }
               const visitedRoots = new Set<ParentNode>();
               while (stack.length > 0 && collected.length < cap) {
                 const { node, depth } = stack.pop()!;
@@ -289,7 +314,7 @@ export async function snapshotRefs(
                 return;
               }
 
-              const role = explicitRole || tag;
+              const role = explicitRole || (tag === "summary" ? "button" : tag);
               const isFormOrCheckControl =
                 tag === "input" ||
                 tag === "select" ||
@@ -308,17 +333,34 @@ export async function snapshotRefs(
                 associatedLabelText ||
                 normalizeName(el.textContent) ||
                 normalizeName(el.getAttribute("title"));
+              const ancestor = el.parentElement ?? (el.getRootNode() instanceof ShadowRoot
+                ? (el.getRootNode() as ShadowRoot).host
+                : null);
+              const contextEl = ancestor && closestAcrossShadow(ancestor, contextSel);
+              const row = closestAcrossShadow(el, identitySel) as HTMLElement | null;
+              const rowIdentity = row ? row.innerText?.slice(0, 2048) : undefined;
+              const context = contextEl
+                ? normalizeName(contextEl.getAttribute("aria-label")) ||
+                  resolveLabelledBy(contextEl) ||
+                  normalizeName(contextEl.matches("fieldset,dialog,[role='dialog']")
+                    ? contextEl.querySelector("legend,h1,h2,h3")?.textContent
+                    : (contextEl as HTMLElement).innerText)
+                : "";
               const isButtonLike = role === "button" || tag === "button";
               seen.add(el);
               elements.push(el);
               metas.push({
                 role,
                 name: rawName,
+                context: context.slice(0, 2048),
+                rowIdentity,
                 inMain,
                 inViewport,
                 isButtonLike,
                 inLiveRegion,
-                matchesQuery: qLower ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) : false,
+                matchesQuery: qLower
+                  ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) || context.toLowerCase().includes(qLower)
+                  : false,
               });
             };
 
@@ -337,6 +379,8 @@ export async function snapshotRefs(
           {
             semanticSel: DOM_INTERACTIVE_SELECTOR,
             rowSel: DOM_MAIN_ROW_SELECTOR,
+            contextSel: REF_CONTEXT_SELECTOR,
+            identitySel: REF_ROW_SELECTOR,
             maxScan: MAX_FRAME_SCAN,
             overlaySel: overlayClosestSel,
             scopeSel: scopeSelector,
@@ -402,7 +446,7 @@ export async function snapshotRefs(
     const evalOne = (handle: ElementHandle<HTMLElement | SVGElement>, isExtraRow: boolean) =>
       handle
         .evaluate(
-          (el, { extraRow, overlaySel, qLower }) => {
+          (el, { extraRow, semanticSel, contextSel, identitySel, overlaySel, qLower }) => {
             if (el.closest?.(overlaySel)) return null;
             const rect = el.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0) return null;
@@ -446,13 +490,7 @@ export async function snapshotRefs(
             };
 
             if (extraRow) {
-              if (
-                el.matches(
-                  'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="row"],[role="listitem"],[role="gridcell"],[contenteditable="true"],[contenteditable=""]',
-                )
-              ) {
-                return null;
-              }
+              if (el.matches(semanticSel)) return null;
               if (!inMain) return null;
               if (style.cursor !== "pointer") return null;
               if (rect.height > Math.max(240, vh * 0.55) || el.children.length > 24) return null;
@@ -474,7 +512,7 @@ export async function snapshotRefs(
               };
             }
 
-            const role = explicitRole || tag;
+            const role = explicitRole || (tag === "summary" ? "button" : tag);
             const isFormOrCheckControl =
               tag === "input" ||
               tag === "select" ||
@@ -493,18 +531,38 @@ export async function snapshotRefs(
               associatedLabelText ||
               normalizeName(el.textContent) ||
               normalizeName(el.getAttribute("title"));
+            const contextEl = el.parentElement?.closest(contextSel);
+            const row = el.closest(identitySel) as HTMLElement | null;
+            const context = contextEl
+              ? normalizeName(contextEl.getAttribute("aria-label")) ||
+                resolveLabelledBy(contextEl) ||
+                normalizeName(contextEl.matches("fieldset,dialog,[role='dialog']")
+                  ? contextEl.querySelector("legend,h1,h2,h3")?.textContent
+                  : (contextEl as HTMLElement).innerText)
+              : "";
             const isButtonLike = role === "button" || tag === "button";
             return {
               role,
               name: rawName,
+              context: context.slice(0, 2048),
+              rowIdentity: row?.innerText?.slice(0, 2048),
               inMain,
               inViewport,
               isButtonLike,
               inLiveRegion,
-              matchesQuery: qLower ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) : false,
+              matchesQuery: qLower
+                ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) || context.toLowerCase().includes(qLower)
+                : false,
             };
           },
-          { extraRow: isExtraRow, overlaySel: overlayClosestSel, qLower: queryLower },
+          {
+            extraRow: isExtraRow,
+            semanticSel: DOM_INTERACTIVE_SELECTOR,
+            contextSel: REF_CONTEXT_SELECTOR,
+            identitySel: REF_ROW_SELECTOR,
+            overlaySel: overlayClosestSel,
+            qLower: queryLower,
+          },
         )
         .catch(() => null);
 
@@ -531,6 +589,10 @@ export async function snapshotRefs(
     }
   }
 
+  if (snapshots.get(page) !== snapshot) {
+    for (const { handle } of allCandidates) void handle.dispose().catch(() => {});
+    return [];
+  }
   const chosen = selectPrioritizedRefCandidates(allCandidates, MAX_SNAPSHOT_REFS, MAX_REFS_PER_LABEL);
   const chosenSet = new Set(chosen);
   for (const item of allCandidates) {
@@ -539,36 +601,58 @@ export async function snapshotRefs(
     }
   }
 
-  const refs: Array<{ ref: string; role: string; name: string }> = [];
+  const refs: ElementRefSummary[] = [];
   for (const item of chosen) {
     if (item.frame.url() !== item.url) {
       void item.handle.dispose().catch(() => {});
       continue;
     }
     const ref = "@e" + ++sequence;
-    entries.set(ref, { handle: item.handle, frame: item.frame, url: item.url });
+    entries.set(ref, { handle: item.handle, frame: item.frame, url: item.url, rowIdentity: item.rowIdentity });
     const cleanName = (sanitize ? sanitize(item.name) : item.name).slice(0, maxNameChars);
-    refs.push({ ref, role: item.role, name: cleanName });
+    const context = item.context ? (sanitize ? sanitize(item.context) : item.context) : "";
+    refs.push({ ref, role: item.role, name: cleanName, ...(context ? { context: context.slice(0, maxNameChars) } : {}) });
   }
 
+  snapshot.expiresAt = Date.now() + REF_TTL_MS;
   const timer = setTimeout(() => {
-    if (snapshots.get(page) !== entries) return;
-    snapshots.delete(page);
+    if (snapshots.get(page) !== snapshot) return;
     for (const { handle } of entries.values()) void handle.dispose().catch(() => {});
-  }, 90_000);
+    entries.clear();
+  }, REF_TTL_MS);
   timer.unref();
   return refs;
 }
 
 export async function resolveRef(page: Page, ref: string) {
-  const entry = snapshots.get(page)?.get(ref);
-  if (
-    !entry ||
-    entry.frame.isDetached() ||
-    entry.frame.url() !== entry.url ||
-    !(await entry.handle.evaluate((el) => el.isConnected && el.ownerDocument === document).catch(() => false))
-  ) {
-    throw new HansonError("STALE_REF", "Read the page again before interacting.");
-  }
+  const snapshot = snapshots.get(page);
+  const stale = (reasonCode: string) => new HansonError(
+    "STALE_REF",
+    "Call read_page for a fresh ref. Use a scoped selector or query to locate the intended control.",
+    { reasonCode },
+  );
+  if (snapshot && snapshot.expiresAt <= Date.now()) throw stale("REF_EXPIRED");
+  if (!snapshot) throw stale("REF_NOT_IN_SNAPSHOT");
+  const entry = snapshot.entries.get(ref);
+  if (!entry) throw stale("REF_NOT_IN_SNAPSHOT");
+  if (entry.frame.url() !== entry.url) throw stale("REF_NAVIGATED");
+  if (entry.frame.isDetached()) throw stale("REF_DETACHED");
+  const state = await entry.handle.evaluate((el, { rowIdentity, rowSelector }) => {
+    if (!el.isConnected || el.ownerDocument !== document) return "detached";
+    if (rowIdentity === undefined) return "current";
+    let cursor: Element | null = el;
+    while (cursor) {
+      const row = cursor.closest(rowSelector) as HTMLElement | null;
+      if (row) return row.innerText?.slice(0, 2048) === rowIdentity ? "current" : "changed";
+      const root = cursor.getRootNode();
+      cursor = root instanceof ShadowRoot ? root.host : null;
+    }
+    return "changed";
+  }, { rowIdentity: entry.rowIdentity, rowSelector: REF_ROW_SELECTOR }).catch(() => null);
+  if (entry.frame.url() !== entry.url) throw stale("REF_NAVIGATED");
+  if (!state || state === "detached") throw stale("REF_DETACHED");
+  if (state === "changed") throw stale("REF_CONTEXT_CHANGED");
+  if (snapshots.get(page) !== snapshot) throw stale("REF_NOT_IN_SNAPSHOT");
+  if (snapshot.expiresAt <= Date.now()) throw stale("REF_EXPIRED");
   return { handle: entry.handle, targetUrl: entry.url };
 }

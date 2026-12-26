@@ -76,6 +76,7 @@
 
 .notif-age {
   font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-muted);
   white-space: nowrap;
 }
@@ -317,6 +318,7 @@
   position: relative;
   border-radius: 12px;
   overflow: hidden;
+  touch-action: pan-y pinch-zoom;
 }
 
 .notif-swipe-bg {
@@ -449,9 +451,60 @@
   }
 }
 
+@media (max-width: 640px) {
+  .workspace-notifications > .disclosure-summary {
+    gap: var(--s-2);
+    flex-wrap: wrap;
+  }
+
+  .workspace-notifications .disclosure-title-inline {
+    gap: var(--s-1);
+    flex-wrap: wrap;
+  }
+
+  .workspace-notifications .notif-header-right {
+    gap: var(--s-1);
+    margin-inline-start: auto;
+  }
+
+  .workspace-notifications .notif-alert-toggle,
+  .workspace-notifications .notif-clear-all,
+  .workspace-notifications .notif-card-actions > button {
+    min-height: var(--touch-min);
+  }
+
+  .workspace-notifications .notif-card-body {
+    flex-wrap: wrap;
+  }
+
+  .workspace-notifications .notif-card-body .person {
+    min-width: 0;
+  }
+
+  .workspace-notifications .notif-card-actions {
+    margin-inline-start: auto;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 420px) {
+  .workspace-notifications .notif-alert-toggle {
+    min-width: var(--touch-min);
+    padding-inline: 0;
+    justify-content: center;
+  }
+
+  .workspace-notifications .notif-alert-toggle > span {
+    display: none;
+  }
+
+  .workspace-notifications .needs-you-head.is-single-line {
+    flex-wrap: wrap;
+  }
+
   .needs-you-head.is-single-line .needs-you-title-row {
-    gap: 5px;
+    gap: var(--s-1);
     font-size: 13px;
   }
 }

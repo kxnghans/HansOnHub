@@ -488,6 +488,7 @@ export function getOrAttachPageTelemetry(page: Page): PageTelemetryBuffer {
   const dispose = () => {
     if (closed) return;
     closed = true;
+    page.off?.("close", dispose);
     detachListeners();
     if (pageTelemetryRegistry.get(page)?.buffer === buffer) {
       pageTelemetryRegistry.delete(page);

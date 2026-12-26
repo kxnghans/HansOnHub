@@ -238,7 +238,7 @@ export const DetectedVaultHealthSummarySchema = z
 
 export const DetectedPaymentHealthSummarySchema = z
   .object({
-    id: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),
+    id: z.enum(["bitwarden", "1password", "stripe_link", "custom"]),
     state: VaultHealthStateSchema,
     configured: z.boolean(),
     cardCount: z.number().int().min(0).max(10_000).optional(),

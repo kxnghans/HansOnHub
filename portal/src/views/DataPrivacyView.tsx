@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { PageHeading } from "../components/PageHeading";
 import { Badge, Button, Card } from "@hansonhub/ui";
 import type { PortalMode, PortalSnapshot } from "../types";
 import { PortalIcon } from "../components/Icons";
@@ -122,9 +123,7 @@ export function DataPrivacyView({
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <h1 className="page-title">Data &amp; Privacy</h1>
-      </div>
+      <PageHeading title="Data &amp; Privacy" />
 
       <Card heroGrid className="boundary-hero gap-4">
         <div className="boundary-main">

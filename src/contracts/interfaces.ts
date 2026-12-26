@@ -202,6 +202,7 @@ export interface IStateStore {
 
   // Minimal audit metadata & privacy controls
   appendAudit(params: AppendAuditParams): AuditLogRecord;
+  runtimeCounts?(): { watchdogRestartsLastHour: number; cdpTimeoutsLast15m: number; lastRestart: string | null };
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
   setAgentControls?(enabled: boolean, expiresAt: string | null): NodeSettings;
@@ -439,7 +440,8 @@ export interface IBrowserRuntime {
   sessionStatus(
     clientId: string,
     profileId: string,
-    targetOrigin?: string
+    targetOrigin?: string,
+    target?: Pick<ReadPageOptions, "tabId" | "popupIndex">
   ): Promise<SessionStatusResult>;
   interact(
     clientId: string,
@@ -562,6 +564,7 @@ export interface IBrowserRuntime {
     payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
   ): Promise<{ ok: boolean; status: string; challengeId: string }>;
   cancelAuthChallenge?(challengeId: string): boolean;
+  clearTakeoverHandoff?(handoffId: string, scope: { clientId: string; profileId: string }): boolean;
   /** Hard-terminate all active auth challenges for a revoked or disabled client. */
   revokeClientAuthChallenges?(clientId: string): number;
 }

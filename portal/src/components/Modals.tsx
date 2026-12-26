@@ -62,7 +62,7 @@ export function PortalModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      returnFocusRef.current?.focus?.();
+      returnFocusRef.current?.focus({ preventScroll: true });
     };
   }, [open]);
 

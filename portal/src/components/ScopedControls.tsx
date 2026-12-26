@@ -926,12 +926,12 @@ export function ScopedControls({
             </div>
             <div className="hub-runtime-row">
               <div className="hub-runtime-copy">
-                <strong>Update checks</strong>
-                <span className="muted">Notify when a new release is out (never auto-installs)</span>
+                <strong>Update notifications</strong>
+                <span className="muted">Get notified when a release is available. Run <code>hansonhub update</code> on the device to install it.</span>
               </div>
               <SegmentedControl
                 className="compact-seg"
-                ariaLabel="Update checks"
+                ariaLabel="Update notifications"
                 role="radiogroup"
                 display="text-only"
                 size="sm"

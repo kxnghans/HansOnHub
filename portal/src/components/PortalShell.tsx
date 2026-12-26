@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import type { ToastState } from "../hooks/usePortalActions";
 import { BurgerMenu } from "./BurgerMenu";
+import { PageRefreshContext } from "./PageHeading";
 import { PortalFooter } from "./PortalFooter";
 import { PortalHeader } from "./PortalHeader";
 
@@ -101,7 +102,11 @@ export function PortalShell({
         busy={busy}
       />
 
-      <main className="portal-main">{children}</main>
+      <main className="portal-main">
+        <PageRefreshContext.Provider value={{ refreshing, onRefresh }}>
+          {children}
+        </PageRefreshContext.Provider>
+      </main>
 
       <PortalFooter version={snapshot.status.version} />
 

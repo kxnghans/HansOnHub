@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { portalKeys } from "../query-client";
 import type { PortalAdapter, PortalSnapshot } from "../types";
@@ -88,7 +88,7 @@ export function usePortalSnapshot(
   const [nowTick, setNowTick] = useState(() => Date.now());
   const forceNextRef = useRef(true);
   const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
-  const queryKey = portalKeys.snapshot(adapter.mode);
+  const queryKey = useMemo(() => portalKeys.snapshot(adapter.mode), [adapter.mode]);
 
   const query = useQuery<PortalSnapshot>({
     queryKey,

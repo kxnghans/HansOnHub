@@ -389,13 +389,14 @@ export async function executeHeuristicInsertSecret(params: {
 export async function executeHeuristicSubmitOtp(params: {
   page: Page;
   expectedOrigin: string;
+  credentialOrigin?: string;
   code: string;
   takeoverUrl: string;
   challenges?: SignInChallengeRegistry;
   clientId?: string;
   profileId?: string;
 }): Promise<AgentAuthBlockerPayload> {
-  const { page, expectedOrigin, code, takeoverUrl, challenges, clientId, profileId } = params;
+  const { page, expectedOrigin, credentialOrigin, code, takeoverUrl, challenges, clientId, profileId } = params;
   const cleaned = code.trim();
   if (!/^[A-Za-z0-9]{4,12}$/.test(cleaned)) {
     return {
@@ -521,11 +522,13 @@ export async function executeHeuristicSubmitOtp(params: {
       { origin, otp: cleaned, otpSel: OTP_INPUT_SELECTOR, apple2faSel: SPLIT_OTP_INPUT_SELECTOR },
     );
 
-  // Try top-level page first when it has an OTP field; otherwise target the verified auth child frame.
+  // Try top-level page first when the credential belongs to the host origin; otherwise target only the matching verified auth child frame.
+  const canFillHost = credentialOrigin === undefined || credentialOrigin === expectedOrigin;
+  const canFillChild = submitTarget !== page && (credentialOrigin === undefined || targetOrigin === credentialOrigin);
   let usedTarget: AuthEvalTarget = page;
   let usedOrigin = expectedOrigin;
-  let filled = await fillOtpOnTarget(page, expectedOrigin);
-  if (!filled && submitTarget !== page) {
+  let filled = canFillHost ? await fillOtpOnTarget(page, expectedOrigin) : false;
+  if (!filled && canFillChild) {
     filled = await fillOtpOnTarget(submitTarget, targetOrigin);
     if (filled) {
       usedTarget = submitTarget;
@@ -738,6 +741,7 @@ export async function executeHeuristicSubmitOtp(params: {
  */
 export async function detectAndSurfaceActiveChallenge(params: {
   page: Page;
+  expectedUrl?: string;
   expectedOrigin: string;
   clientId: string;
   profileId: string;
@@ -752,7 +756,8 @@ export async function detectAndSurfaceActiveChallenge(params: {
   const { page, expectedOrigin, clientId, profileId, challenges, requestedOrigin } = params;
   if (!expectedOrigin.startsWith("https://")) return null;
   const wall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
-  if (!wall || !wall.originMatches) return null;
+  if (!wall || !wall.originMatches || wall.isChallengeSelectionPage ||
+      (params.expectedUrl !== undefined && (page.isClosed() || page.url() !== params.expectedUrl))) return null;
   const pageId = getPageId(page);
   const pageUrl = safePageUrl(page, expectedOrigin);
 

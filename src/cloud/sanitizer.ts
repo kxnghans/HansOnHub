@@ -306,7 +306,7 @@ export function sanitizePaymentHealthSummaries(
       state,
       configured: Boolean(entry.configured),
     };
-    if (typeof entry.cardCount === "number" && Number.isFinite(entry.cardCount)) {
+    if (state === "ready" && typeof entry.cardCount === "number" && Number.isFinite(entry.cardCount)) {
       candidate.cardCount = Math.max(0, Math.min(10_000, Math.floor(entry.cardCount)));
     }
     const parsed = DetectedPaymentHealthSummarySchema.safeParse(candidate);

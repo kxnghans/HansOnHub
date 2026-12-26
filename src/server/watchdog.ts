@@ -38,6 +38,8 @@ export interface IdleRssWatchdogOptions {
   getLastActivityAt?: () => number;
   now?: () => number;
   runIdleGc?: () => void;
+  onCheck?: () => void;
+  recycleAfter?: number;
   onIdleMaintenance?: () => void;
   isIdle: () => boolean;
   onTrigger: (
@@ -58,6 +60,8 @@ export class IdleRssWatchdog {
   private readonly getLastActivityAt?: () => number;
   private readonly now: () => number;
   private readonly runIdleGc: () => void;
+  private readonly onCheck?: () => void;
+  private readonly recycleAfter: number;
   private readonly onIdleMaintenance?: () => void;
   private readonly isIdle: () => boolean;
   private readonly onTrigger: (
@@ -103,6 +107,8 @@ export class IdleRssWatchdog {
         Bun.gc(true);
       }
     });
+    this.onCheck = options.onCheck;
+    this.recycleAfter = options.recycleAfter ?? 0;
     this.onIdleMaintenance = options.onIdleMaintenance;
     this.isIdle = options.isIdle;
     this.onTrigger = options.onTrigger;
@@ -126,6 +132,7 @@ export class IdleRssWatchdog {
   }
 
   public async checkOnce(): Promise<boolean> {
+    this.onCheck?.();
     if (this.triggered || !this.isIdle()) {
       return false;
     }
@@ -160,7 +167,7 @@ export class IdleRssWatchdog {
     }
 
     const hitNormalThreshold =
-      rssBytes >= this.thresholdBytes && idleForMs >= this.minIdleDurationMs;
+      now >= this.recycleAfter && rssBytes >= this.thresholdBytes && idleForMs >= this.minIdleDurationMs;
     const hitHardThreshold =
       rssBytes >= this.hardThresholdBytes && idleForMs >= this.hardMinIdleDurationMs;
     if (!hitNormalThreshold && !hitHardThreshold) {
@@ -192,5 +199,15 @@ export class IdleRssWatchdog {
       }
     );
     return true;
+  }
+}
+
+/** A lost CDP peer must not prevent a browser-preserving daemon handoff. */
+export async function boundedShutdown(work: Promise<unknown>, timeoutMs = 5_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
+  } finally {
+    clearTimeout(timer);
   }
 }

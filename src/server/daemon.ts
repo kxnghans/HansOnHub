@@ -66,7 +66,8 @@ import {
   takeoverOptionsSchema,
   validateTakeoverOrigin,
 } from "./takeover-guard.ts";
-import { IdleRssWatchdog } from "./watchdog.ts";
+import { RuntimeHealth, runtimeWarning } from "./runtime-health";
+import { boundedShutdown, IdleRssWatchdog } from "./watchdog.ts";
 import type { UpdateCheckResult } from "../cli/update.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
@@ -146,11 +147,11 @@ function writeDaemonState(homeDir: string, state: DaemonState): void {
   fs.renameSync(tempPath, statePath);
 }
 
-function removeDaemonState(homeDir: string): void {
+function removeDaemonState(homeDir: string, instanceId: string): void {
   const statePath = getDaemonStatePath(homeDir);
   if (fs.existsSync(statePath)) {
     try {
-      fs.unlinkSync(statePath);
+      if (JSON.parse(fs.readFileSync(statePath, "utf8")).instanceId === instanceId) fs.unlinkSync(statePath);
     } catch {
       // Ignore race if state file was already removed.
     }
@@ -224,6 +225,7 @@ export class DaemonServer implements IDaemonServer {
     "/api/controls",
   ]);
   private inFlightRequests = 0;
+  private readonly health: RuntimeHealth;
   private lastActivityAt = Date.now();
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
@@ -246,6 +248,7 @@ export class DaemonServer implements IDaemonServer {
     this.configuredPort = options.port ?? HANSON_DEFAULT_PORT;
     this.boundPort = this.configuredPort;
     this.homeDir = path.resolve(options.homeDir);
+    this.health = new RuntimeHealth(this.homeDir);
     this.store = options.store;
     this.policy = options.policy;
     this.browser = options.browser;
@@ -407,6 +410,7 @@ export class DaemonServer implements IDaemonServer {
         const relayStatus = this.getRelayStatus();
         const cloudStatus = this.getCloudSyncStatus();
         return {
+          runtimeHealth: () => this.health.sample(this.store),
           nodeId: cloudStatus?.nodeId ?? relayStatus.nodeId,
           startedAt: this.startedAt,
           relayStatus,
@@ -1038,6 +1042,7 @@ export class DaemonServer implements IDaemonServer {
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getPaymentHealth: () => this.vaultHealth?.paymentSnapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
+      getRuntimeWarning: () => runtimeWarning(this.health.sample(this.store)),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
       eventBus: this.eventBus,
@@ -1072,7 +1077,15 @@ export class DaemonServer implements IDaemonServer {
     });
 
     if (this.enableRssWatchdog) {
+      this.health.sweep();
+      const recent = this.store.runtimeCounts?.();
+      // Survives both supervisor and standalone restarts. Hard pressure still wins.
+      const recycleAfter = recent?.lastRestart
+        ? Date.parse(recent.lastRestart) + Math.min(30, 5 * 2 ** (recent.watchdogRestartsLastHour - 1)) * 60_000
+        : 0;
       this.rssWatchdog = new IdleRssWatchdog({
+        recycleAfter,
+        onCheck: () => this.health.sweep(),
         thresholdBytes: this.rssWatchdogThresholdBytes,
         hardThresholdBytes: this.rssWatchdogHardThresholdBytes,
         minIdleDurationMs: this.rssWatchdogMinIdleDurationMs,
@@ -1179,7 +1192,7 @@ export class DaemonServer implements IDaemonServer {
         }
 
         if (this.mcpHandler) {
-          await this.mcpHandler.closeAll();
+          await boundedShutdown(this.mcpHandler.closeAll());
           this.mcpHandler = null;
         }
 
@@ -1197,10 +1210,10 @@ export class DaemonServer implements IDaemonServer {
         } else {
           // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
           // On idle memory recycle (watchdog), also preserve open agent tabs & SQLite ownership rows.
-          await this.browser.detachAll(preserveTabs ? { preserveTabs: true } : undefined);
+          await boundedShutdown(this.browser.detachAll(preserveTabs ? { preserveTabs: true } : undefined));
         }
       } finally {
-        removeDaemonState(this.homeDir);
+        removeDaemonState(this.homeDir, this.instanceId);
         this.unwatchControls?.();
         this.browser.onActivity=undefined;
         this.keepAwake.release();

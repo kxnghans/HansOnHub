@@ -21,7 +21,8 @@ import { cancelDownloads, hasActiveDownloadJobs } from "./download-jobs";
 import { resolveEffectiveFilePolicy } from "./file-policy";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
-import { assertRequestNotAborted } from "../core/recovery";
+import { assertRequestNotAborted, getActiveRequestSignal } from "../core/recovery";
+import { recoverDestination } from "./page/navigation-recovery";
 import { summarizeNodeHealth } from "../server/node-health";
 import {
   assertSafeProfileId,
@@ -194,7 +195,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private onPendingRequestCreated?: () => void;
   private readonly takeoverPages = new Map<string, Page>();
   private readonly borrowedTakeoverPages = new WeakSet<Page>();
-  private readonly takeoverTargets = new TakeoverTargets<{ tab: OwnedClientTab; page: Page; url: string }>();
+  private readonly takeoverTargets = new TakeoverTargets<{ tab: OwnedClientTab; page: Page; url: string; dismissed?: boolean }>();
   private readonly profileRestarts = new Map<string, Promise<void>>();
   onActivity?: (active:boolean)=>void;
   public setPendingRequestHandler(handler: (() => void) | undefined): void {
@@ -303,9 +304,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     page.on("close", () => {
       this.pendingBreakerResets.delete(page);
       this.authChallenges.invalidateByPage(pageId, null);
+      this.removeTakeoverTargets(page);
     });
     page.on("framenavigated", (frame) => {
       if (frame !== page.mainFrame()) return;
+      this.removeTakeoverTargets(page, frame.url());
       this.authChallenges.invalidateByPage(pageId, frame.url(), (retired) => {
         if (
           retired.kind === "phone_push" ||
@@ -349,6 +352,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void {
+    this.removeTakeoverTargets(page);
     const requestedOrigins = this.authChallenges.clearPassiveByOrigin(profileId, origin, getPageId(page));
     const settledOrigin = !page.isClosed() ? this.policy.normalizeOrigin(page.url()) : null;
     const pending = this.pendingBreakerResets.get(page);
@@ -381,21 +385,64 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
-  private rememberTakeoverTarget(tab: OwnedClientTab, page: Page = tab.page): string | undefined {
-    const url = page.url();
-    if (page.isClosed() || !url.startsWith("https://") ||
-        !this.policy.evaluateNavigation(tab.clientId, tab.profileId, url).allowed) return undefined;
-    return this.takeoverTargets.remember(
-      { tab, page, url },
-      Date.now(),
-      (existing, next) => existing.tab === next.tab && existing.page === next.page && existing.url === next.url,
-    );
+  private isTakeoverTargetAvailable(tab: OwnedClientTab, page: Page, url: string): boolean {
+    const { profileId, clientId, tabId } = tab;
+    const profile = this.store?.getProfile(profileId);
+    if (!profile || profile.unmanaged || profile.isProtected || this.store?.getPaused() ||
+        page.isClosed() || page.url() !== url || !url.startsWith("https://") ||
+        (page !== tab.page && !tab.interceptor.getAllowedPopups().includes(page)) ||
+        page.context() !== this.launcher.getAttachedHandle(profileId)?.context) return false;
+    try {
+      return this.tabs.requireOwnedTab(profileId, clientId, tabId) === tab &&
+        this.policy.evaluateNavigation(clientId, profileId, url).allowed &&
+        (!this.policy.evaluateScreenshot || this.policy.evaluateScreenshot(clientId, profileId, url).allowed);
+    } catch {
+      return false;
+    }
+  }
+
+  private rememberTakeoverTarget(tab: OwnedClientTab, page: Page = tab.page, url = page.url()): string | undefined {
+    if (!this.isTakeoverTargetAvailable(tab, page, url)) return undefined;
+    const matches = (target: { tab: OwnedClientTab; page: Page; url: string }) =>
+      target.tab === tab && target.page === page && target.url === url;
+    const existing = this.takeoverTargets.entries().find(([, ref]) => matches(ref.target));
+    if (existing?.[1].target.dismissed) return undefined;
+    const id = this.takeoverTargets.remember(existing?.[1].target ?? { tab, page, url }, Date.now(), matches);
+    if (!existing) {
+      this.watchPageChallenges(page);
+      this.onPendingRequestCreated?.();
+    }
+    return id;
+  }
+
+  private removeTakeoverTargets(page: Page, keepUrl?: string): void {
+    if (this.takeoverTargets.deleteMatching(target => target.page === page && target.url !== keepUrl)) {
+      this.onPendingRequestCreated?.();
+    }
+  }
+
+  private dismissTakeoverTargets(page: Page | undefined): void {
+    if (!page) return;
+    for (const [id, { target }] of this.takeoverTargets.entries()) {
+      if (target.page === page) this.clearTakeoverHandoff(id);
+    }
+  }
+
+  private authTakeoverHint(tab: OwnedClientTab, page: Page, url: string, signal?: ReadPageResult["signal_reason"]) {
+    if (signal === "auth_method_selector") {
+      if (!page.isClosed() && page.url() === url) {
+        this.removeTakeoverTargets(page);
+        if (this.authChallenges.invalidateByPage(getPageId(page), null)) this.onPendingRequestCreated?.();
+      }
+      return {};
+    }
+    const takeoverHandoffId = this.rememberTakeoverTarget(tab, page, url);
+    return takeoverHandoffId ? { takeoverHandoffId } : {};
   }
 
   private attachTakeoverTarget<T extends NavigateResult | ReadPageResult>(result: T, tab: OwnedClientTab, page: Page = tab.page): T {
-    if (result.authStatus !== "needs_reauth") return result;
-    const id = this.rememberTakeoverTarget(tab, page);
-    return id ? { ...result, takeoverHandoffId: id } : result;
+    if (result.authStatus !== "needs_reauth" && !result.activeChallenge) return result;
+    return { ...result, ...this.authTakeoverHint(tab, page, result.url, result.signal_reason) };
   }
 
   /** Operator session only: turn the exact, still-owned tab into a human takeover without navigating it. */
@@ -404,13 +451,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     handoffId: string,
     confirm: boolean,
     requestedOrigin?: string,
-    viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean },
+    options?: { lockId?: string; sessionId?: string; bandwidthProfile?: TakeoverBandwidthProfile;
+      viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean } },
   ) {
     const recovery = this.store?.recovery;
     const profile = this.store?.getProfile(id);
     const target = this.takeoverTargets.get(handoffId);
     const fail = () => new HansonError("BROWSER_UNAVAILABLE", "The exact sign-in tab is no longer available. Refresh the sign-in task.");
-    if (!target || target.tab.profileId !== id || !confirm || !recovery || !profile || profile.isProtected || this.store?.getPaused()) {
+    if (!target || target.dismissed || target.tab.profileId !== id || !confirm || !recovery || !profile || profile.isProtected || this.store?.getPaused()) {
       throw fail();
     }
     const { tab, page, url } = target;
@@ -424,33 +472,33 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if ((active && active !== page) || ongoing.pending ||
           (ongoing.paused && ongoing.origin && ongoing.origin !== currentOrigin) ||
           !currentOrigin || (requestedOrigin && requestedOrigin !== currentOrigin) ||
-          this.store?.getPaused() || this.store?.getProfile(id)?.isProtected ||
-          page.isClosed() || page.url() !== url ||
-          this.tabs.requireOwnedTab(id, tab.clientId, tab.tabId) !== tab ||
-          (page !== tab.page && !tab.interceptor.getAllowedPopups().includes(page)) ||
-          page.context() !== this.launcher.getAttachedHandle(id)?.context ||
-          !this.policy.evaluateNavigation(tab.clientId, id, url).allowed ||
-          (this.policy.evaluateScreenshot && !this.policy.evaluateScreenshot(tab.clientId, id, url).allowed)) throw fail();
+          this.takeoverTargets.get(handoffId) !== target || target.dismissed ||
+          !this.isTakeoverTargetAvailable(tab, page, url)) throw fail();
+      this.takeoverSessions.assertCanAcquire(id, { lockId: options?.lockId, sessionId: options?.sessionId });
     };
     check();
     recovery.pause(id, currentOrigin ?? undefined);
     this.onPendingRequestCreated?.();
+    let starting = false;
     try {
       cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
       await Promise.allSettled(work.map(([, task]) => task));
       check();
-      this.borrowedTakeoverPages.add(page);
-      this.takeoverPages.set(id, page);
       await page.bringToFront();
       check();
+      this.borrowedTakeoverPages.add(page);
+      this.takeoverPages.set(id, page);
+      starting = true;
       return await this.takeoverSessions.start(id, page, {
         mode: "control",
         hasVaultEntry: Boolean(currentOrigin && this.hasTakeoverVaultEntry(id, currentOrigin)),
-        ...(viewport ? { viewport } : {}),
+        ...options,
       });
     } catch {
-      if (this.takeoverPages.get(id) === page) this.takeoverPages.delete(id);
-      await this.takeoverSessions.stop(id).catch(() => {});
+      if (starting) {
+        if (this.takeoverPages.get(id) === page) this.takeoverPages.delete(id);
+        await this.takeoverSessions.stop(id).catch(() => {});
+      }
       if (!previous.paused && !recovery.state(id).pending) recovery.resume(id, null);
       throw fail();
     }
@@ -496,8 +544,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.assertTakeoverAllowed(id);
     const mode: TakeoverMode = options?.mode ?? "control";
     if (options?.handoffId) {
-      if (!options.remote) throw new HansonError("FORBIDDEN", "Use the remote operator handoff for this sign-in tab.");
-      return this.takeOverObservedTab(id, options.handoffId, confirm, origin, options.viewport);
+      if (!options.remote || mode !== "control") throw new HansonError("FORBIDDEN", "Use remote Control for this exact sign-in tab.");
+      const { lockId, sessionId, bandwidthProfile, viewport } = options;
+      return this.takeOverObservedTab(id, options.handoffId, confirm, origin, { lockId, sessionId, bandwidthProfile, viewport });
     }
 
     // Enforce active Control lock ownership BEFORE touching browser tabs or recovery pause state.
@@ -647,6 +696,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
     }
     const switched = this.takeoverSessions.setMode(id, mode, options);
+    if (mode === "watch") this.dismissTakeoverTargets(this.getDedicatedTakeoverPage(id));
     if (options?.bandwidthProfile) {
       await this.takeoverSessions.setBandwidthProfile(id, options.bandwidthProfile, {
         ...options,
@@ -780,8 +830,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     id: string,
     options?: { operatorId?: string; resumeToken?: string; force?: boolean; pending?: string | null },
   ): Promise<TakeoverResumeResult> {
-    const result = await this.takeoverSessions.resumeAfterTakeover(id, options);
     const page = this.getDedicatedTakeoverPage(id);
+    const result = await this.takeoverSessions.resumeAfterTakeover(id, options);
+    this.dismissTakeoverTargets(page);
     this.takeoverPages.delete(id);
     if (page && !this.borrowedTakeoverPages.has(page)) {
       if (page.context().pages().some(other => other !== page && !other.isClosed())) {
@@ -839,6 +890,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       resolveBoundChallengePage: (tab, pageId) => this.resolveBoundChallengePage(tab, pageId),
       resolveBoundChallengeTabAndPage: (clientId, profileId, pageId) => this.resolveBoundChallengeTabAndPage(clientId, profileId, pageId),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
+      onVerificationCompleted: (page) => this.removeTakeoverTargets(page),
       yieldForHumanActivity: (tab, targetPage) => this.yieldForHumanActivity(tab, targetPage ? { targetPage } : undefined),
       onPendingRequestCreated: () => this.onPendingRequestCreated?.(),
     };
@@ -1084,13 +1136,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     // Strict reconciliation whenever an interrupted write is pending.
     if (state.pending !== null) {
+      const page = this.getDedicatedTakeoverPage(id);
       if (state.origin && origin !== state.origin) {
         throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
       }
       const originAllowed = Boolean(origin && this.isOriginAllowedForProfile(id, origin));
       // If reconciling an interrupted write whose origin grant was since revoked, allow explicit pending confirmation without requiring a live tab on the revoked site.
       if (!(origin && !originAllowed)) {
-        const page = this.getDedicatedTakeoverPage(id);
         if (
           !page ||
           (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
@@ -1104,13 +1156,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         }
       }
       await this.stopTakeoverStream(id);
+      this.dismissTakeoverTargets(page);
       recovery.resume(id, pending);
       return;
     }
 
     // Pure sign-in pause (state.pending === null): explicit operator force-resume clears the pause cleanly.
     if (options?.force === true) {
+      const page = this.getDedicatedTakeoverPage(id);
       await this.stopTakeoverStream(id);
+      this.dismissTakeoverTargets(page);
       recovery.resume(id, null);
       return;
     }
@@ -1135,6 +1190,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
     }
     await this.stopTakeoverStream(id);
+    this.dismissTakeoverTargets(page);
     recovery.resume(id, null);
   }
 
@@ -1545,7 +1601,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.enqueueClientOp(safeId, clientId, async () => {
       assertRequestNotAborted("navigate");
       let preflightOrigin: string | undefined;
-      if (navAction === "goto") {
+      if (options?.destinationRef && (navAction !== "goto" || !tabId || url)) {
+        throw new HansonError("VALIDATION_ERROR", "Use a destinationRef with its exact tabId and no URL.");
+      }
+      if (navAction === "goto" && !options?.destinationRef) {
         // Check navigation policy before spawning or touching a browser tab.
         const preflight = this.policy.evaluateNavigation(clientId, safeId, url);
         if (!preflight.allowed) {
@@ -1572,9 +1631,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         type: "navigate",
         label: buildSafeAgentActionLabel({
           type: "navigate",
-          targetLabel: navAction === "goto" ? preflightOrigin ?? url : navAction,
+          targetLabel: options?.destinationRef ? "Recover tab" : navAction === "goto" ? preflightOrigin ?? url : navAction,
         }),
       });
+      if (options?.destinationRef) {
+        if (this.store?.recovery?.state(safeId).pending) {
+          throw new HansonError("UNKNOWN_OUTCOME", "Reconcile the previous write before navigating.");
+        }
+        url = recoverDestination(tab, this.policy, options.destinationRef);
+      }
       let result = await navigatePage({ tab, policy: this.policy, url, action: navAction });
       const allowHeadedFallback = navAction === "goto" && !tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1;
       const headedTab = allowHeadedFallback
@@ -1591,7 +1656,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
         this.clearPassiveAndResetBreakers(safeId, result.origin, tab.page);
-      } else if (result.signal_reason === "visible_login_form" && navAction === "goto") {
+      } else if (result.signal_reason === "visible_login_form" && navAction === "goto" && !options?.destinationRef) {
         const recovered = await this.tryZeroTapLocalLogin(clientId, safeId, tab, result.origin, url);
         if (recovered) {
           const retried = await navigatePage({ tab, policy: this.policy, url });
@@ -1602,7 +1667,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           return { ...this.attachTakeoverTarget(retried, tab), tabId: tab.tabId };
         }
       }
-      if (result.authStatus !== "authenticated") {
+      if (result.authStatus !== "authenticated" && result.signal_reason !== "auth_method_selector" && tab.page.url() === result.url) {
         const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, tab.page, result.origin);
         if (surfaced) {
           result = { ...result, challengeDetected: true, activeChallenge: surfaced };
@@ -1661,7 +1726,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           return { ...this.attachTakeoverTarget(refreshed, tab, targetPage), tabId: tab.tabId };
         }
       }
-      if (result.authStatus !== "authenticated") {
+      if (result.authStatus !== "authenticated" && result.signal_reason !== "auth_method_selector" && targetPage.url() === result.url) {
         const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, targetPage, result.origin);
         if (surfaced) {
           result = { ...result, challengeDetected: true, activeChallenge: surfaced };
@@ -1686,7 +1751,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.enqueueClientOp(safeId, clientId, async () => {
       assertRequestNotAborted("screenshot");
       const tab = await this.requireExistingClientTab(clientId, safeId, tabId);
-      const res = await takeScreenshot({ tab, policy: this.policy, options });
+      const res = await takeScreenshot({
+        tab,
+        policy: this.policy,
+        options,
+        staging: { homeDir: this.homeDir, store: this.store, signal: getActiveRequestSignal() },
+      });
       return { ...res, tabId: tab.tabId };
     }, { tabId });
   }
@@ -1843,7 +1913,24 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   public listAuthChallenges(): ReadonlyArray<Record<string, unknown>> {
-    return runtimeListAuthChallenges(this.vaultChallengesHost());
+    const handoffs = this.takeoverTargets.entries().flatMap(([id, { target, createdAt, expiresAt }]) => {
+      const { tab, page, url, dismissed } = target;
+      if (dismissed || !this.isTakeoverTargetAvailable(tab, page, url)) return [];
+      const origin = this.policy.normalizeOrigin(url);
+      if (!origin) return [];
+      return [{
+        id,
+        kind: "takeover_handoff",
+        status: "pending",
+        profileId: tab.profileId,
+        clientId: tab.clientId,
+        clientName: this.store?.getClient(tab.clientId)?.name,
+        origin,
+        createdAt: new Date(createdAt).toISOString(),
+        expiresAt: new Date(expiresAt).toISOString(),
+      }];
+    });
+    return [...runtimeListAuthChallenges(this.vaultChallengesHost()), ...handoffs];
   }
 
   public async respondAuthChallenge(
@@ -1855,17 +1942,31 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
 
   public cancelAuthChallenge(challengeId: string): boolean {
-    return this.authChallenges.cancel(challengeId);
+    return this.authChallenges.cancel(challengeId) || this.clearTakeoverHandoff(challengeId);
+  }
+
+  public clearTakeoverHandoff(handoffId: string, scope?: { clientId: string; profileId: string }): boolean {
+    const target = this.takeoverTargets.get(handoffId);
+    if (!target || (scope && (scope.clientId !== target.tab.clientId || scope.profileId !== target.tab.profileId))) {
+      return false;
+    }
+    if (!target.dismissed) {
+      target.dismissed = true;
+      this.onPendingRequestCreated?.();
+    }
+    return true;
   }
 
   public revokeClientAuthChallenges(clientId: string): number {
+    if (this.takeoverTargets.deleteMatching(target => target.tab.clientId === clientId)) this.onPendingRequestCreated?.();
     return this.authChallenges.revokeByClient(clientId);
   }
 
   public async sessionStatus(
     clientId: string,
     profileId: string,
-    targetOrigin?: string
+    targetOrigin?: string,
+    target?: Pick<ReadPageOptions, "tabId" | "popupIndex">,
   ): Promise<SessionStatusResult> {
     const safeId = assertSafeProfileId(profileId);
     const storedProfile = this.store?.getProfile(safeId);
@@ -1882,7 +1983,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
 
     const refreshed = await this.getProfileRuntimeStatus(safeId);
-    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    const existingTab = target?.tabId && refreshed.running
+      ? this.tabs.requireOwnedTab(safeId, clientId, target.tabId)
+      : this.tabs.getExistingTab(safeId, clientId);
+    const page = existingTab ? resolveTargetPage(existingTab, target?.popupIndex) : undefined;
     const stoppedOperatorMessage =
       !refreshed.running &&
       this.isExternalAttachOnlyProfile(storedProfile) &&
@@ -1898,16 +2002,24 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       running: refreshed.running,
       attached: refreshed.attached,
       tab: existingTab,
+      targetPage: page,
       policy: this.policy,
       clientId,
       targetOrigin,
       ...(stoppedOperatorMessage ? { stoppedOperatorMessage } : {}),
     });
-    if (existingTab && statusResult.status === "needs_reauth") {
-      const handoffId = this.rememberTakeoverTarget(existingTab);
-      if (handoffId) {
-        return { ...statusResult, takeoverHandoffId: handoffId };
-      }
+    if (!existingTab || !page || !statusResult.activeUrl || !statusResult.activeOrigin) return statusResult;
+    if (statusResult.status === "authenticated" && !page.isClosed() && page.url() === statusResult.activeUrl) {
+      this.clearPassiveAndResetBreakers(safeId, statusResult.activeOrigin, page);
+    } else if (statusResult.status === "needs_reauth") {
+      const activeChallenge = statusResult.challengeDetected && page.url() === statusResult.activeUrl
+        ? await this.surfacePageAuthChallenge(clientId, safeId, page, statusResult.activeOrigin)
+        : null;
+      return {
+        ...statusResult,
+        ...this.authTakeoverHint(existingTab, page, statusResult.activeUrl, statusResult.signal_reason),
+        ...(activeChallenge ? { activeChallenge, operatorMessage: "Verification is pending in the Control Portal." } : {}),
+      };
     }
     return statusResult;
   }
@@ -2034,6 +2146,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     const surfaced = await detectAndSurfaceActiveChallenge({
       page,
+      expectedUrl: page.url(),
       expectedOrigin: origin,
       clientId,
       profileId,
@@ -2516,7 +2629,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     clientId: string,
     profileId: string,
     url: string,
-    options?: { activate?: boolean },
+    options?: { activate?: boolean; taskId?: string },
   ) {
     const safeId = this.canonicalTabProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
@@ -2533,6 +2646,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const tab = await this.tabs.openTab(safeId, clientId, handle.context, {
         headless: handle.state.headless,
         externalBrowser: this.isExternalAttachOnlyProfile(storedProfile),
+        taskId: options?.taskId,
         activate: options?.activate,
       });
       try {

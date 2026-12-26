@@ -31,6 +31,8 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
 const KNOWN_ERROR_CODES = new Set<HansonErrorCode>([
+  "OFFLINE_EMULATED",
+  "BROWSER_NAV_ERROR",
   "UNAUTHORIZED",
   "FORBIDDEN",
   "ORIGIN_NOT_ALLOWED",

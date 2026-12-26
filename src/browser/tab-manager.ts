@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { newTabId } from "./task-tabs";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import {
@@ -47,6 +47,7 @@ export interface OwnedClientTab {
   lastActivityMs: number;
   lastHttpStatus: number | null;
   softAuthRedirectUrl?: string;
+  offline?: boolean;
   errors?: {consoleErrors:number; networkErrors:number};
   telemetry?: PageTelemetryBuffer;
   /** Persistent per-tab CDP session for emulation overrides (offline, timezone, locale, DPR). */
@@ -298,7 +299,7 @@ export class ClientTabManager {
     profileId: string,
     clientId: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string },
   ): Promise<OwnedClientTab> {
     if (this.ownedTabs(profileId, clientId).length >= MAX_TABS_PER_CLIENT_PROFILE) {
       throw new HansonError("VALIDATION_ERROR", "Close one of your tabs before opening another.");
@@ -593,7 +594,7 @@ export class ClientTabManager {
     clientId: string,
     key: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string },
   ): Promise<OwnedClientTab> {
     const coordinator = this.getOrCreateCoordinator(profileId, context, options?.externalBrowser === true);
     await coordinator.ensureInstalled();
@@ -616,7 +617,7 @@ export class ClientTabManager {
       throw new HansonError("BROWSER_UNAVAILABLE", "Could not resolve CDP target ID for new agent tab.");
     }
     return this.bindOwnedPage({
-      tabId: crypto.randomUUID().slice(0, 12),
+      tabId: newTabId(clientId, profileId, options?.taskId),
       targetId,
       profileId,
       clientId,

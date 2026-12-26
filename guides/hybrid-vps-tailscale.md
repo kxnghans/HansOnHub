@@ -37,7 +37,7 @@ npx @hansonhub/cli@beta init --auto
 
 To sign in to sites interactively the first time, forward the VPS display over SSH (`ssh -X`) or use a temporary VNC tunnel over Tailscale, sign in once in the HansOnHub Chromium profile, and close the VNC session. Cookies stay on disk inside `HANSONHUB_HOME/profiles/`.
 
-## 3. Expose MCP privately or via HansOn Relay
+## 3. Connect privately or via HansOn Relay
 
 Choose one of two remote transport modes:
 
@@ -47,12 +47,12 @@ Choose one of two remote transport modes:
   ```
   HansOnHub registers your `*.ts.net` hostname in `allowedHosts` automatically while keeping the daemon bound to `127.0.0.1`.
 
-- **Managed HansOn Relay (universal OAuth 2.1):**
+- **Managed HansOn Relay (OAuth 2.1):**
   ```bash
   hansonhub login
   xvfb-run -a hansonhub up
   ```
-  Then point any OAuth-capable MCP client at `https://relay.hansonhub.dev/mcp`.
+  Then follow the [remote client guide](remote-client-setup.md) for consent and a harmless read. Prefer the scoped remote session for routine operations and reserve desktop access for initial sign-in or break-glass recovery.
 
 ## 4. Keep it running with systemd
 

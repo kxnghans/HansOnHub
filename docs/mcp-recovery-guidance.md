@@ -1,4 +1,13 @@
 # MCP recovery guidance
+
+## Start with the connected scope
+
+Discover the current catalog (`tools/list` when exposed), then list visible profiles and read an allowed page. A healthy, authorized read can proceed without fresh setup, sign-in, or approval.
+
+For a low-risk exploratory target on an already loaded page, start with `interact.timeoutMs` of 250–1000 ms. On timeout, refresh with `read_page` and inspect the current state before deciding whether to act again. Use a longer bounded wait for a known slow transition. `settleMs` is a separate post-action delay. Never replay an uncertain write.
+
+## Recover by response
+
 `initialize.instructions` gives the agent a short escalation playbook. The first `list_profiles`
 response includes node capability booleans. These describe runtime support, not site access,
 provider availability for a specific login, or authorization to take over a tab.

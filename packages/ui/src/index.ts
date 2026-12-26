@@ -3,6 +3,8 @@ export { PortalIcon, type IconName } from "./icons";
 export {
   BrowserIdentityIcon,
   OsIdentityIcon,
+  VaultIdentityIcon,
+  type IdentityIconSize,
   resolveBrowserIdentity,
   resolveOsIdentity,
   type BrowserIdentity,

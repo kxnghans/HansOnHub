@@ -30,6 +30,9 @@ export const PUSH_NUMBER_ELEMENT_SELECTOR = "samp,[data-challengetype] span,stro
 
 /** Centralized pathname pattern matching IdP device-prompt push challenge pages. */
 export const PUSH_CHALLENGE_PATH_SOURCE = "\\/challenge\\/dp\\b";
+export const AUTH_METHOD_PATH_SOURCE = "\\/challenge\\/(?:selection|challenge-selector)(?:\\/|$)";
+export const AUTH_METHOD_TEXT_SOURCE =
+  "\\b(?:choose (?:how (?:you want )?to (?:sign in|verify)|a way to (?:sign in|verify))|select (?:a|your) verification method)\\b";
 
 /** General subdomain pattern for dedicated sign-in/auth portals across providers (Principle #8). */
 export const AUTH_SUBDOMAIN_PATTERN = /^(?:login|signin|sign-in|auth|sso|accounts|idmsa)\./i;
@@ -127,6 +130,20 @@ export interface ResolvedTrustedAuthFrame {
   origin: string;
 }
 
+export function isLiveTrustedAuthFrame(page: Page, parentOrigin: string, frame: Frame, childOrigin: string): boolean {
+  if (!isTrustedAuthFrameOrigin(parentOrigin, childOrigin) ||
+    canonicalHttpsDefaultPortOrigin(page.url()) !== parentOrigin ||
+    frame.isDetached() || canonicalHttpsDefaultPortOrigin(frame.url()) !== childOrigin) return false;
+
+  const mainFrame = page.mainFrame();
+  if (frame === mainFrame) return false;
+  for (let ancestor = frame.parentFrame(); ancestor; ancestor = ancestor.parentFrame()) {
+    if (ancestor.isDetached() || canonicalHttpsDefaultPortOrigin(ancestor.url()) !== parentOrigin) return false;
+    if (ancestor === mainFrame) return true;
+  }
+  return false;
+}
+
 /**
  * Resolve a live, attached child frame matching an explicitly allowlisted first-party auth
  * relationship for `parentOrigin`. When `requiredChildOrigin` is provided, only a child frame
@@ -137,7 +154,7 @@ export function resolveTrustedAuthFrameWithOrigin(
   parentOrigin: string,
   requiredChildOrigin?: string,
 ): ResolvedTrustedAuthFrame | null {
-  if (!hasTrustedAuthFrameRule(parentOrigin)) return null;
+  if (!hasTrustedAuthFrameRule(parentOrigin) || canonicalHttpsDefaultPortOrigin(page.url()) !== parentOrigin) return null;
   const canonicalRequired = requiredChildOrigin
     ? canonicalHttpsDefaultPortOrigin(requiredChildOrigin)
     : null;
@@ -152,7 +169,7 @@ export function resolveTrustedAuthFrameWithOrigin(
     const frameOrigin = canonicalHttpsDefaultPortOrigin(frameUrl);
     if (!frameOrigin) continue;
     if (canonicalRequired && frameOrigin !== canonicalRequired) continue;
-    if (isTrustedAuthFrameOrigin(parentOrigin, frameOrigin)) {
+    if (isLiveTrustedAuthFrame(page, parentOrigin, frame, frameOrigin)) {
       return { frame, origin: frameOrigin };
     }
   }
@@ -175,7 +192,7 @@ export async function waitForTrustedAuthFrame(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 150));
-    if (typeof page.isClosed === "function" && page.isClosed()) return null;
+    if (page.isClosed() || canonicalHttpsDefaultPortOrigin(page.url()) !== parentOrigin) return null;
     const found = resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
     if (found) return found;
   }

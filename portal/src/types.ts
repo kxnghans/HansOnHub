@@ -89,6 +89,7 @@ export interface PortalStatusSummary {
   /** Canonical account-level Global Hub controls from migration 0030 (`operator_accounts.hub_controls`). */
   accountHubControls?: ControlState["controls"]["hub"] | null;
   accountHubControlsRevision?: number | null;
+  runtimeWarning?: string;
   notificationSyncWarning?: string | null;
   update?: PortalUpdateSummary | null;
 }
@@ -247,6 +248,11 @@ export interface PortalLiveChallengeBase {
 }
 
 export type PortalLiveChallenge =
+  | (PortalLiveChallengeBase & {
+      kind: "takeover_handoff";
+      profileId: string;
+      origin: string;
+    })
   | (PortalLiveChallengeBase & {
       kind: "otp";
       domain: string;

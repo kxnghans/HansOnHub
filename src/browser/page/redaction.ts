@@ -1,4 +1,6 @@
 import type { Page } from "playwright-core";
+import type { ScreenshotPathCategory } from "../../contracts";
+import { redactSensitiveValue } from "../../core/redaction";
 import {
   PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
@@ -8,6 +10,122 @@ import {
   isTrustedAuthFrameOrigin,
 } from "../local-login";
 import { retryOnContextDestroyed, safeCanonicalOrigin } from "./common";
+
+const EVIDENCE_MARKER = "data-hansonhub-evidence-redact";
+export const EVIDENCE_MASK_SELECTOR = `[${EVIDENCE_MARKER}],iframe,frame,object,embed`;
+const EVIDENCE_STATE = "hansonhub.screenshotEvidence";
+const EVIDENCE_PATTERNS = {
+  sensitivePath: String.raw`(?:^|/)(?:invites?|invitations?|access[-_]?links?|magic[-_]?links?|reset[-_]?(?:password)?|verify[-_]?email|personal[-_]?access(?:[-_]?tokens?)?)/[^/?#]+`,
+  sensitiveParam: String.raw`(?:[?&#]|^)(?:[a-z0-9_-]*(?:token|secret|password|credential|signature|invite)[a-z0-9_-]*|code|key|auth|otp|sig|ticket)=`,
+  token: String.raw`(?:^|[^a-z0-9_~-])(?:hsn_[a-z0-9_-]{8,}|[a-f0-9]{24,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|eyJ[a-z0-9_.-]{16,}|(?=[a-z0-9_~-]{24,}(?:$|[^a-z0-9_~-]))(?=[a-z0-9_~-]*[0-9])[a-z0-9_~-]{24,})(?=$|[^a-z0-9_~-])`,
+};
+
+export function screenshotLocation(url: string, origin: string): { url: string; pathCategory: ScreenshotPathCategory } {
+  try {
+    const parsed = new URL(url);
+    const decoded = decodeURIComponent(parsed.pathname);
+    // Encoded route values may include characters that look like query or fragment
+    // separators after decoding. Only the original, safe pathname is ever returned.
+    const sensitive = parsed.username || parsed.password || /[?#\s\\]/.test(decoded) ||
+      new RegExp(EVIDENCE_PATTERNS.sensitivePath, "i").test(decoded) ||
+      new RegExp(EVIDENCE_PATTERNS.token, "i").test(decoded) ||
+      new RegExp(EVIDENCE_PATTERNS.sensitiveParam, "i").test(decodeURIComponent(parsed.search + parsed.hash)) ||
+      redactSensitiveValue(decoded) !== decoded || decoded.length > 160;
+    if (sensitive) return { url: origin, pathCategory: "sensitive" };
+    return { url: origin + parsed.pathname, pathCategory: decoded === "/" ? "root" : "page" };
+  } catch {
+    return { url: origin, pathCategory: "sensitive" };
+  }
+}
+
+export async function installScreenshotEvidenceMasks(page: Page): Promise<void> {
+  await page.evaluate(({ marker, stateKey, patterns }) => {
+    const key = Symbol.for(stateKey);
+    const scope = globalThis as Record<symbol, { finish: () => boolean } | undefined>;
+    scope[key]?.finish();
+    const sensitivePath = new RegExp(patterns.sensitivePath, "i");
+    const sensitiveParam = new RegExp(patterns.sensitiveParam, "i");
+    const token = new RegExp(patterns.token, "i");
+    const sensitiveField = /password|passwd|passcode|secret|token|otp|api[-_\s]?key|credential|one-time-code|cc-(?:number|csc|exp)|security[-_\s]?code/i;
+    const sensitiveUrl = (raw: string): boolean => {
+      try {
+        const url = new URL(raw, document.baseURI);
+        if (!["http:", "https:"].includes(url.protocol)) return false;
+        const path = decodeURIComponent(url.pathname);
+        const params = decodeURIComponent(url.search + url.hash);
+        return Boolean(url.username || url.password) || sensitivePath.test(path) ||
+          sensitiveParam.test(params) || token.test(path) || token.test(params);
+      } catch {
+        return true;
+      }
+    };
+    const marked = new Set<Element>();
+    let failed = false;
+    const check = (element: Element) => {
+      const href = element.matches("a[href],area[href]") ? element.getAttribute("href") : null;
+      const field = element.matches("input,textarea,[contenteditable]") &&
+        ["type", "name", "id", "autocomplete", "aria-label", "placeholder"]
+          .some((attr) => sensitiveField.test(element.getAttribute(attr) ?? ""));
+      const containsSensitiveText = !element.matches("script,style,noscript,template") &&
+        Array.from(element.childNodes).some((node) => {
+          if (node.nodeType !== Node.TEXT_NODE) return false;
+          const text = node.textContent ?? "";
+          return token.test(text) ||
+            (text.match(/https?:\/\/[^\s"'<>]+/gi) ?? []).some(sensitiveUrl);
+        });
+      if (field || href && sensitiveUrl(href) || containsSensitiveText || element.hasAttribute("data-sensitive")) {
+        element.setAttribute(marker, "1");
+        marked.add(element);
+      }
+    };
+    const observe = (root: Document | ShadowRoot) => {
+      observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true,
+        attributeFilter: ["href", "type", "name", "id", "autocomplete", "aria-label", "placeholder",
+          "contenteditable", "data-sensitive"] });
+      for (const element of Array.from(root.querySelectorAll("*"))) scan(element);
+    };
+    const scan = (element: Element) => {
+      check(element);
+      if (element.shadowRoot) observe(element.shadowRoot);
+    };
+    const observer = new MutationObserver((records) => {
+      try {
+        for (const record of records) {
+          if (record.target instanceof Element) check(record.target);
+          else if (record.target.parentElement) check(record.target.parentElement);
+          for (const node of Array.from(record.addedNodes)) {
+            if (!(node instanceof Element)) continue;
+            scan(node);
+            for (const child of Array.from(node.querySelectorAll("*"))) scan(child);
+          }
+        }
+      } catch {
+        failed = true;
+      }
+    });
+    scope[key] = {
+      finish: () => {
+        observer.disconnect();
+        for (const element of marked) element.removeAttribute(marker);
+        delete scope[key];
+        return !failed;
+      },
+    };
+    try {
+      observe(document);
+    } catch (error) {
+      scope[key]?.finish();
+      throw error;
+    }
+  }, { marker: EVIDENCE_MARKER, stateKey: EVIDENCE_STATE, patterns: EVIDENCE_PATTERNS });
+}
+
+export async function finishScreenshotEvidenceMasks(page: Page): Promise<boolean> {
+  return page.evaluate((stateKey) => {
+    const scope = globalThis as Record<symbol, { finish: () => boolean } | undefined>;
+    return scope[Symbol.for(stateKey)]?.finish() === true;
+  }, EVIDENCE_STATE).catch(() => false);
+}
 
 export interface PageRedactionScan {
   secrets: string[];

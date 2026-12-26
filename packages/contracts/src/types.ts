@@ -1,4 +1,5 @@
 import type { InteractMode } from "./presets";
+import type { ObservedViewport } from "./agent-secrets";
 import type { RelayStatusSummary } from "./relay";
 
 /**
@@ -261,17 +262,20 @@ export interface LaunchProfileOptions {
 }
 
 export interface NavigateOptions {
+  destinationRef?: string;
   tabId?: string;
   action?: NavigateAction;
 }
 
 export interface OpenTabOptions {
+  taskId?: string;
   activate?: boolean;
 }
 
 export type ManageTabsAction = "list" | "open" | "switch" | "close";
 
 export interface TabManagementInput {
+  taskId?: string;
   profileId: string;
   action: ManageTabsAction;
   url?: string;
@@ -304,6 +308,13 @@ export interface PopupTabSummary {
   url: string;
   origin: string;
   title: string;
+}
+
+export interface ElementRefSummary {
+  ref: string;
+  role: string;
+  name: string;
+  context?: string;
 }
 
 export interface DownloadReceipt {
@@ -422,7 +433,7 @@ export interface InspectPageResult {
 export interface ReadPageAuthAdvisory {
   auth_signal: "sign_in_link" | "possible_sign_in_wall";
   signal_reason: "header_sign_in_link" | "visible_login_form" | "http_auth_status" |
-    "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page" | "auth_challenge_detected";
+    "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page" | "auth_challenge_detected" | "auth_method_selector";
 }
 
 /** Non-secret summary of a live challenge surfaced during navigate / read_page / interact. */
@@ -443,7 +454,7 @@ export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
   activeDialog?: ActiveDialogSummary | null;
   recentConsoleErrors?: number;
   queryMatches?: ReadPageQueryMatch[];
-  refs?: Array<{ref:string; role:string; name:string}>;
+  refs?: ElementRefSummary[];
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
   url: string;
@@ -466,20 +477,44 @@ export interface ScreenshotOptions {
   fullPage?: boolean;
   ref?: string;
   selector?: string;
+  saveToStaging?: boolean;
+  evidenceMode?: boolean;
+  destination?: string;
 }
 
-export interface ScreenshotResult {
+export type ScreenshotMode = "viewport" | "fullPage" | "element";
+export type ScreenshotPathCategory = "root" | "page" | "sensitive";
+
+export interface ScreenshotEvidenceMetadata {
+  mimeType: "image/png" | "image/jpeg";
+  width: number;
+  height: number;
+  captureMode: ScreenshotMode;
+  pathCategory: ScreenshotPathCategory;
+}
+
+export interface StagedScreenshotReceipt extends ScreenshotEvidenceMetadata {
+  stagingPath: string;
+  origin: string;
+  byteLength: number;
+  sha256: string;
+  capturedAt: string;
+  expiresAt: string;
+  delivery?: DownloadReceipt["delivery"];
+}
+
+export type ScreenshotResult = ScreenshotEvidenceMetadata & {
   tabId?: string;
   url: string;
   origin: string;
-  mimeType: "image/png" | "image/jpeg";
-  base64: string;
   byteLength: number;
-  width: number;
-  height: number;
-}
+  capturedAt: string;
+  effectiveViewport: ObservedViewport | null;
+  geometryCheck: "verified" | "unverified";
+  evidenceMode: boolean;
+} & ({ base64: string; evidence?: never } | { evidence: StagedScreenshotReceipt; base64?: never });
 
-export interface SessionStatusResult {
+export interface SessionStatusResult extends Partial<ReadPageAuthAdvisory> {
   profileId: string;
   browserRunning: boolean;
   attached: boolean;
@@ -489,18 +524,33 @@ export interface SessionStatusResult {
   operatorMessage: string;
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   humanActive?: boolean;
   humanIdleInMs?: number;
 }
 
 export interface ScrollReceipt {
+  scope?: "viewport" | "container";
   scrollX: number;
   scrollY: number;
+  scrollWidth?: number;
   scrollHeight: number;
+  viewportWidth?: number;
   viewportHeight: number;
   atTop: boolean;
   atBottom: boolean;
 }
+
+export interface PopupActionTarget {
+  tabId: string;
+  popupIndex: number;
+  origin: string;
+}
+
+export type ActionNavigationReceipt =
+  | { kind: "popup_opened"; target: PopupActionTarget; sameTabChanged?: true }
+  | { kind: "same_tab"; origin: string }
+  | { kind: "blocked"; reasonCode: string };
 
 export interface UploadReceipt {
   files: Array<{
@@ -551,6 +601,8 @@ export interface InteractAction {
   stagingPaths?: string[];
   maxBytes?: number;
   popupIndex?: number;
+  containerRef?: string;
+  containerSelector?: string;
   direction?: "down" | "up" | "top" | "bottom";
   deltaY?: number;
   deltaX?: number;
@@ -567,7 +619,8 @@ export interface InteractSnapshotSummary {
   title: string;
   authStatus: SessionHealthStatus;
   classification?: ReadPageResult["classification"];
-  refs?: Array<{ ref: string; role: string; name: string }>;
+  refs?: ElementRefSummary[];
+  openPopups?: PopupActionTarget[];
   text: string;
   truncated: boolean;
   activeDialog?: { type: string; message: string };
@@ -603,6 +656,7 @@ export interface InteractResult {
     freedBytes: number;
   };
   openPopups?: PopupTabSummary[];
+  navigationReceipt?: ActionNavigationReceipt;
   /** Compact post-action page snapshot when `returnSnapshot: true` was requested. */
   snapshot?: InteractSnapshotSummary;
 }
@@ -740,6 +794,7 @@ export interface DaemonStatusResponse {
   startedAt: string;
   uptimeSeconds: number;
   rssBytes: number;
+  runtimeWarning?: string;
   browserDiscovery: DiscoveredBrowser | null;
   profilesCount: number;
   activeBrowsersCount: number;

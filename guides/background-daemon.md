@@ -21,7 +21,7 @@ recovery leaves detached Chromium sessions available for reattachment.
 
 - `hansonhub service status` reports whether a local definition exists; use
   `hansonhub status` to confirm the daemon is actually up and to identify its
-  relay. On an already paired device, keep its current relay and home.
+  relay. Run `hansonhub doctor --fix` from that OS user session for stale locks, browser discovery, or client configuration. On an already paired device, keep its current relay and home.
 - `hansonhub stop` stops the running daemon without removing its login
   registration. `hansonhub stop --with-browsers` also requests that managed
   Chromium profiles close gracefully.

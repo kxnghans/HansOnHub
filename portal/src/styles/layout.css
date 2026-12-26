@@ -386,8 +386,8 @@
 }
 
 @media (max-width: 640px) {
-  .portal-header {
-    height: 56px;
+  .portal-shell {
+    --header-h: 56px;
   }
 
   .portal-header-inner {

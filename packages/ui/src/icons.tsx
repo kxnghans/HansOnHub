@@ -54,21 +54,6 @@ export type IconName =
   | "signal"
   | "rotateCcw"
   | "star"
-  | "vaultBitwarden"
-  | "vaultInfisical"
-  | "vault1Password"
-  | "vaultKeePassXC"
-  | "vaultStripeLink"
-  | "osMacos"
-  | "osWindows"
-  | "osLinux"
-  | "browserChrome"
-  | "browserChromium"
-  | "browserEdge"
-  | "browserBrave"
-  | "browserArc"
-  | "browserVivaldi"
-  | "browserOpera"
   | "clientClaude"
   | "clientCursor"
   | "clientCodex"
@@ -93,17 +78,43 @@ export type IconName =
   | "clientAmp"
   | "clientJetBrains";
 
-export function PortalIcon({
+export type IdentityMarkName =
+  | "vaultBitwarden"
+  | "vaultInfisical"
+  | "vault1Password"
+  | "vaultKeePassXC"
+  | "vaultStripeLink"
+  | "osMacos"
+  | "osWindows"
+  | "osLinux"
+  | "browserChrome"
+  | "browserChromium"
+  | "browserEdge"
+  | "browserBrave"
+  | "browserArc"
+  | "browserVivaldi"
+  | "browserOpera";
+
+type IconProps = {
+  size?: number;
+  className?: string;
+  ariaLabel?: string;
+};
+
+export function PortalIcon(props: IconProps & { name: IconName }) {
+  return <Glyph {...props} />;
+}
+
+export function IdentityGlyph(props: IconProps & { name: IdentityMarkName }) {
+  return <Glyph {...props} />;
+}
+
+function Glyph({
   name,
   size = 15,
   className,
   ariaLabel,
-}: {
-  name: IconName;
-  size?: number;
-  className?: string;
-  ariaLabel?: string;
-}) {
+}: IconProps & { name: IconName | IdentityMarkName }) {
   const uid = useId().replace(/:/g, "");
   const a11y = ariaLabel
     ? { role: "img" as const, "aria-label": ariaLabel }

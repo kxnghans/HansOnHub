@@ -212,6 +212,12 @@ export interface DerivedPortalNotifications {
 
 function describeChallenge(challenge: PortalLiveChallenge): { title: string; message: string; urgent: boolean } {
   switch (challenge.kind) {
+    case "takeover_handoff":
+      return {
+        title: "Sign-in takeover needed",
+        message: `Continue sign-in on ${formatHost(challenge.origin)}`,
+        urgent: true,
+      };
     case "payment_fill":
       return {
         title: "Payment approval needed",
@@ -306,6 +312,8 @@ export function derivePortalNotifications(
     (input.challenges ?? []).filter(
       (ch) =>
         !hasId(input.resolvedChallengeIds, ch.id) &&
+        (ch.kind !== "takeover_handoff" || Boolean(ch.nodeId &&
+          profileIndex.byExactKey.get(makeProfileKey(ch.nodeId, ch.profileId))?.isProtected === false)) &&
         (!ch.status || ch.status === "pending") &&
         (!ch.expiresAt || isNotExpiredAt(ch.expiresAt, nowMs))
     )
@@ -398,15 +406,16 @@ export function derivePortalNotifications(
       newPlugins.length;
     if (count === 0) return null;
 
-    if (newChallenges.length > 0) {
-      const top = newChallenges[0]!;
-      const copy = describeChallenge(top);
+    const urgentChallenge = newChallenges.find((challenge) => challenge.kind !== "auto_launch");
+    const topChallenge = urgentChallenge ?? (newRecoveries.length === 0 ? newChallenges[0] : undefined);
+    if (topChallenge) {
+      const copy = describeChallenge(topChallenge);
       return {
         count,
         title: count === 1 ? copy.title : `${count} new HansOnHub alerts`,
         message: count === 1 ? copy.message : `${copy.message} (+${count - 1} more)`,
-        urgent: newChallenges.some((c) => c.kind !== "auto_launch") || newRecoveries.length > 0,
-        focusId: `challenge:${top.id}`,
+        urgent: copy.urgent,
+        focusId: `challenge:${topChallenge.id}`,
       };
     }
 

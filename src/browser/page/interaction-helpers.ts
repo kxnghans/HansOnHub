@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import type { Page } from "playwright-core";
-import { resolveRef } from "../element-refs";
+import type { Locator, Page } from "playwright-core";
+import { redactSensitiveValue } from "../../core/redaction";
+import { REF_CONTEXT_SELECTOR, resolveRef } from "../element-refs";
 import { AGENT_OVERLAY_ATTR } from "./agent-visual-overlay";
+import { applyPageRedactions, scanPageRedactions } from "./redaction";
 import {
   HansonError,
   isHansonError,
@@ -147,101 +149,153 @@ export function classifyPlaywrightInteractionError(
   });
 }
 
-/**
- * Resolve the interaction target once and report the URL of the document that owns it.
- * Detects ambiguous multi-match selectors, missing/timed-out selectors, and hidden elements
- * BEFORE policy approval consumption so bad selectors return structured 422 diagnostics.
- */
+async function selectorCandidateHints(
+  page: Page,
+  locator: Locator,
+  count: number,
+  canRead: (url: string) => boolean,
+): Promise<string | undefined> {
+  const pageUrl = page.url();
+  if (count === 0 || !canRead(pageUrl)) return undefined;
+
+  const hints = await Promise.all(Array.from({ length: Math.min(count, 5) }, async (_, index) => {
+    const handle = await locator.nth(index).elementHandle({ timeout: 100 }).catch(() => null);
+    if (!handle) return null;
+    try {
+      const frame = await handle.ownerFrame().catch(() => null);
+      const url = frame?.url();
+      if (!frame || !url || !canRead(url)) return null;
+      const hint = await handle.evaluate((el, { contextSelector, overlaySelector }) => {
+        if (el.closest(overlaySelector)) return null;
+        const label = el.getAttribute("aria-labelledby")?.split(/\s+/, 6)
+          .map((id) => el.ownerDocument.getElementById(id)?.textContent ?? "").join(" ");
+        const context = el.parentElement?.closest(contextSelector);
+        return {
+          role: (el.getAttribute("role") || (el.tagName === "SUMMARY" ? "button" : el.localName)).slice(0, 128),
+          name: (label || el.getAttribute("aria-label") || el.textContent || el.getAttribute("title") || "").slice(0, 2048),
+          context: (context?.getAttribute("aria-label") || (context as HTMLElement | null)?.innerText || "").slice(0, 2048),
+        };
+      }, {
+        contextSelector: REF_CONTEXT_SELECTOR,
+        overlaySelector: `[${AGENT_OVERLAY_ATTR}="1"]`,
+      }).catch(() => null);
+      return frame.url() === url && canRead(url) ? hint : null;
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
+  }));
+  if (!hints.some(Boolean) || page.url() !== pageUrl || !canRead(pageUrl)) return undefined;
+
+  const scan = await scanPageRedactions(page, canRead).catch(() => null);
+  if (!scan || page.url() !== pageUrl || !canRead(pageUrl)) return undefined;
+  const clean = (value: string, limit: number) =>
+    redactSensitiveValue(applyPageRedactions(value, scan)).replace(/\s+/g, " ").trim().slice(0, limit);
+  return JSON.stringify(hints.flatMap((hint) => hint ? [{
+    role: clean(hint.role, 32),
+    name: clean(hint.name, 80),
+    ...(hint.context ? { context: clean(hint.context, 96) } : {}),
+  }] : []));
+}
+
+/** Resolve a single element identity before policy approval or dispatch. */
 export async function resolveInteractionTarget(
   page: Page,
   selector: string,
   actionType: InteractActionType,
-  timeoutMs: number
+  timeoutMs: number,
+  canReadDiagnostics: (url: string) => boolean = () => false,
 ): Promise<{ handle: TargetHandle; targetUrl: string }> {
+  const upload = actionType === "upload_file";
+  const hidden = (matchCount: number) => new HansonError(
+    "ELEMENT_NOT_INTERACTABLE",
+    "Target element is hidden",
+    { actionType, reasonCode: "ELEMENT_HIDDEN", matchCount, visibleCount: 0 },
+  );
+  const verifyVisibility = async (handle: TargetHandle, matchCount: number) => {
+    if (await handle.isVisible().catch(() => false)) return;
+    if (upload && await handle.evaluate(
+      (el) => el instanceof HTMLInputElement && el.type === "file",
+    ).catch(() => false) === true) return;
+    throw hidden(matchCount);
+  };
+
   if (/^@e[0-9]+$/.test(selector)) {
     const resolved = await resolveRef(page, selector);
-    if (actionType !== "upload_file") {
-      const visible = await resolved.handle.isVisible().catch(() => false);
-      if (!visible) {
-        throw new HansonError(
-          "ELEMENT_NOT_INTERACTABLE",
-          "Target element is hidden or not visible in the current viewport",
-          { actionType, reasonCode: "ELEMENT_HIDDEN" }
-        );
-      }
-    }
+    await verifyVisibility(resolved.handle, 1);
     return resolved;
   }
+
   const locator = page.locator(selector);
-  let matchCount = await locator.count().catch(() => 0);
-
-  if (matchCount > 1) {
-    throw new HansonError(
+  const visible = locator.filter({ visible: true });
+  // Uploads retain strict selector matching, including hidden native file inputs.
+  const eligible = upload ? locator : visible;
+  const deadline = performance.now() + timeoutMs;
+  const counts = async () => {
+    const [matchCount, visibleCount] = await Promise.all([
+      locator.count().catch(() => 0),
+      visible.count().catch(() => 0),
+    ]);
+    return { matchCount, visibleCount };
+  };
+  const timedOut = (matches: Awaited<ReturnType<typeof counts>>) => new HansonError(
+    "ELEMENT_NOT_INTERACTABLE",
+    "Target element could not be located before timeout",
+    { actionType, reasonCode: "SELECTOR_TIMEOUT", ...matches },
+  );
+  const ambiguous = async (matches: Awaited<ReturnType<typeof counts>>) => {
+    const candidates = await selectorCandidateHints(page, visible, matches.visibleCount, canReadDiagnostics);
+    return new HansonError(
       "SELECTOR_AMBIGUOUS",
-      `Selector matched ${matchCount} elements; provide a more specific selector`,
-      { matchCount, actionType, reasonCode: "SELECTOR_AMBIGUOUS" }
+      "Selector matched multiple eligible elements. Narrow the selector or use a fresh @e… ref.",
+      { actionType, reasonCode: "SELECTOR_AMBIGUOUS", ...matches, ...(candidates ? { candidates } : {}) },
     );
-  }
+  };
 
-  if (matchCount === 0) {
+  let matches = await counts();
+  if (matches.matchCount === 0) {
     try {
-      await locator.first().waitFor({ state: "attached", timeout: timeoutMs });
+      await eligible.first().waitFor({
+        state: upload ? "attached" : "visible",
+        timeout: Math.max(1, Math.ceil(deadline - performance.now())),
+      });
     } catch {
-      throw new HansonError(
-        "ELEMENT_NOT_INTERACTABLE",
-        "Target element could not be located before timeout",
-        { actionType, reasonCode: "SELECTOR_TIMEOUT" }
-      );
+      matches = await counts();
+      if (!upload && matches.matchCount > 0 && matches.visibleCount === 0) throw hidden(matches.matchCount);
+      throw timedOut(matches);
     }
-    matchCount = await locator.count().catch(() => 0);
-    if (matchCount > 1) {
-      throw new HansonError(
-        "SELECTOR_AMBIGUOUS",
-        `Selector matched ${matchCount} elements; provide a more specific selector`,
-        { matchCount, actionType, reasonCode: "SELECTOR_AMBIGUOUS" }
-      );
-    }
+    matches = await counts();
   }
 
-  let handle: TargetHandle | null = null;
+  const eligibleCount = upload ? matches.matchCount : matches.visibleCount;
+  if (eligibleCount > 1) throw await ambiguous(matches);
+  if (eligibleCount === 0) {
+    if (matches.matchCount > 0) throw hidden(matches.matchCount);
+    throw timedOut(matches);
+  }
+
+  // Keep this strict even after counting: the DOM may change between Playwright calls.
+  let handle: TargetHandle;
   try {
-    handle = await locator.first().elementHandle({ timeout: timeoutMs });
-  } catch {
-    handle = null;
+    handle = await eligible.elementHandle({ timeout: Math.max(1, Math.ceil(deadline - performance.now())) });
+  } catch (err) {
+    if (err instanceof Error && /strict mode violation/.test(err.message)) throw await ambiguous(await counts());
+    throw timedOut(await counts());
   }
-  if (!handle) {
-    throw new HansonError(
-      "ELEMENT_NOT_INTERACTABLE",
-      "Target element could not be located on the page",
-      { actionType, reasonCode: "SELECTOR_TIMEOUT" }
-    );
-  }
-
-  // Hidden `<input type="file">` controls are commonly wired to custom upload buttons,
-  // so only enforce visibility upfront for visual pointer/keyboard actions.
-  if (actionType !== "upload_file") {
-    const visible = await handle.isVisible().catch(() => false);
-    if (!visible) {
-      await handle.dispose().catch(() => {});
+  try {
+    await verifyVisibility(handle, matches.matchCount);
+    const ownerFrame = await handle.ownerFrame().catch(() => null);
+    if (!ownerFrame) {
       throw new HansonError(
         "ELEMENT_NOT_INTERACTABLE",
-        "Target element is hidden or not visible in the current viewport",
-        { actionType, reasonCode: "ELEMENT_HIDDEN" }
+        "Target element is detached from the page",
+        { actionType, reasonCode: "ELEMENT_DETACHED" },
       );
     }
-  }
-
-  const ownerFrame = await handle.ownerFrame().catch(() => null);
-  if (!ownerFrame) {
+    return { handle, targetUrl: ownerFrame === page.mainFrame() ? page.url() : ownerFrame.url() };
+  } catch (err) {
     await handle.dispose().catch(() => {});
-    throw new HansonError(
-      "ELEMENT_NOT_INTERACTABLE",
-      "Target element is detached from the page",
-      { actionType, reasonCode: "ELEMENT_DETACHED" }
-    );
+    throw err;
   }
-  const targetUrl = ownerFrame === page.mainFrame() ? page.url() : ownerFrame.url();
-  return { handle, targetUrl };
 }
 
 /**
@@ -369,6 +423,14 @@ export function enforceInteractionPolicy(params: {
       ? normalizeUploadStagingPaths(action).join("|")
       : action.type === "cleanup_staged_file"
         ? (action.stagingPath?.trim() || action.stagingPaths?.[0]?.trim() || "")
+        : action.containerRef || action.containerSelector
+          ? JSON.stringify({
+              containerRef: action.containerRef,
+              containerSelector: action.containerSelector,
+              direction: action.direction,
+              deltaX: action.deltaX,
+              deltaY: action.deltaY,
+            })
         : action.value;
   const baseTargetHash = hashInteractionTarget(
     policy,

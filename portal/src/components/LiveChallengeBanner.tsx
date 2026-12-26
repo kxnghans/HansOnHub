@@ -6,6 +6,7 @@ import type {
   PortalVaultItemChoice,
 } from "../types";
 import { ClientBadge } from "./ClientBadge";
+import { NotificationAge } from "./NotificationAge";
 import { PortalIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
 import { PortalModal } from "./Modals";
@@ -17,8 +18,10 @@ interface LiveChallengeBannerProps {
   adapter: PortalAdapter;
   formatClientName: (clientId: string) => string;
   highlightId?: string | null;
+  nowMs?: number;
   onRefresh: () => void;
   onChallengeResolved?: (id: string) => void;
+  onOpenTakeover?: (challenge: Extract<PortalLiveChallenge, { kind: "takeover_handoff" }>) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }
 
@@ -60,16 +63,20 @@ function ChallengeCard({
   adapter,
   clientLabel,
   highlighted,
+  nowMs,
   onRefresh,
   onResolved,
+  onOpenTakeover,
   onNotify,
 }: {
   challenge: PortalLiveChallenge;
   adapter: PortalAdapter;
   clientLabel: string;
   highlighted?: boolean;
+  nowMs?: number;
   onRefresh: () => void;
   onResolved: (id: string) => void;
+  onOpenTakeover?: LiveChallengeBannerProps["onOpenTakeover"];
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }) {
   const focusId = `challenge:${challenge.id}`;
@@ -116,6 +123,32 @@ function ChallengeCard({
     }
   };
 
+  if (challenge.kind === "takeover_handoff") {
+    return (
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in takeover">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true"><PortalIcon name="lock" size={14} /></span>
+            <strong>Sign-in takeover</strong>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+        </div>
+        <div className="needs-you-meta-line">
+          <SiteFavicon originOrHost={challenge.origin} mode={adapter.mode} size={13} className="site-favicon-inline" />
+          <span>{formatHost(challenge.origin)}</span>
+          <span>{challenge.profileName ?? challenge.profileId}</span>
+        </div>
+        <div className="needs-you-actions">
+          <button type="button" className="btn-secondary btn-sm" disabled={busy || !adapter.respondChallenge}
+            onClick={() => void respond({ decision: "cancel" })}>Dismiss</button>
+          <button type="button" className="btn-primary btn-sm" disabled={!adapter.takeover || !onOpenTakeover || !challenge.nodeId}
+            onClick={() => onOpenTakeover?.(challenge)}>Take over</button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
   /* 02: Sign-in Code (OTP) */
   if (challenge.kind === "otp") {
     const digits = challenge.digits ?? 6;
@@ -132,6 +165,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-warn">OTP</span>
         </div>
 
@@ -232,6 +266,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
         </div>
         <div className="needs-you-meta-line">
           <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
@@ -328,6 +363,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-warn">Ask</span>
         </div>
         <div className="needs-you-meta-line">
@@ -387,6 +423,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
         </div>
         <div className="needs-you-meta-line">
           <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
@@ -471,6 +508,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className={challenge.vetted ? "badge is-good" : "badge is-warn"}>
             {challenge.vetted ? "Vetted" : "Unvetted"}
           </span>
@@ -555,6 +593,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-muted">App scan</span>
         </div>
 
@@ -621,6 +660,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-good">Waiting…</span>
         </div>
 
@@ -673,6 +713,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-warn">Ask</span>
         </div>
 
@@ -757,6 +798,7 @@ function ChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
+        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
         <span className="badge is-warn">Ask</span>
       </div>
 
@@ -804,8 +846,10 @@ export function LiveChallengeBanner({
   adapter,
   formatClientName,
   highlightId,
+  nowMs = Date.now(),
   onRefresh,
   onChallengeResolved,
+  onOpenTakeover,
   onNotify,
 }: LiveChallengeBannerProps) {
   const [resolvedIds, setResolvedIds] = useState<Record<string, true>>({});
@@ -819,9 +863,9 @@ export function LiveChallengeBanner({
         (c) =>
           !resolvedIds[c.id] &&
           (!c.status || c.status === "pending") &&
-          (!c.expiresAt || Date.parse(c.expiresAt) > Date.now())
+          (!c.expiresAt || Date.parse(c.expiresAt) > nowMs)
       ),
-    [challenges, resolvedIds]
+    [challenges, resolvedIds, nowMs]
   );
 
   if (active.length === 0) return null;
@@ -833,10 +877,12 @@ export function LiveChallengeBanner({
           key={challenge.id}
           challenge={challenge}
           adapter={adapter}
+          nowMs={nowMs}
           clientLabel={challenge.clientName ?? (challenge.clientId ? formatClientName(challenge.clientId) : "MCP Client")}
           highlighted={highlightId === `challenge:${challenge.id}`}
           onRefresh={onRefresh}
           onResolved={markResolved}
+          onOpenTakeover={onOpenTakeover}
           onNotify={onNotify}
         />
       ))}

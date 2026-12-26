@@ -4,6 +4,25 @@ HansOnHub keeps secret resolution strictly on the local host daemon. Remote agen
 
 This guide documents all four local vault pathways supported in `HANSONHUB_HOME/credential-providers.json` so operators and agents can connect built-in vaults or build custom local bridges for unsupported password managers, OAuth token brokers, and internal secret stores, along with setup custody and remembered-account boundaries.
 
+## Provider and setup reference
+
+| Pathway | Install and unlock on the host | Supported actions after scope and binding checks |
+| --- | --- | --- |
+| Infisical CLI | Install and sign in with `infisical`, then set the project, environment, and folder. | Bound sign-in and secret fills, with scoped key discovery. |
+| Infisical Direct API | Configure API credentials in the local Portal and OS credential store. | Bound sign-in and secret fills through the daemon. |
+| 1Password | Install `op` and authorize its local session. | Password and TOTP retrieval for blind fills, scoped item discovery, and supported card fills. |
+| Bitwarden | Install and unlock `bw` locally. | Login and secret fills, TOTP with Premium, and Type 3 card fills. |
+| KeePassXC | Install `keepassxc-cli` and configure and unlock the local database. | Bound password and TOTP fills. |
+| Custom local CLI or stdio MCP | Install and configure the operator-reviewed executable locally. | Only the bridge's configured operations. |
+
+Implementation support describes what the node can invoke. Check readiness on the actual host with `hansonhub vault status` and verify the intended account and origin in the local Portal. Apple Passwords has import guidance. Chrome Password Manager autofill remains an operator action in Chrome.
+
+## Common blind-injection flow
+
+1. Set up and verify the provider locally, then bind the intended login or secret to the profile and exact HTTPS origin. For scoped discovery, select the intended handle and verify the current destination.
+2. Call the authorized sign-in or fill tool for the current tab. **Block** denies, **Ask** pauses for approval, and **Allow** permits the operation when the remaining origin, scope, and provider checks pass.
+3. Handle any human challenge in the Control Portal. After sign-in, confirm the resulting account with `read_page`.
+
 ## Pathways
 
 ### 1. Built-in Local CLI Presets (`kind: "cli"`)
@@ -113,8 +132,8 @@ Use `providerOrder` or per-binding `providers: ["infisical", "local-mcp-vault"]`
 
 HansOnHub does not store credit card numbers or CVVs. Payment providers are managed inside the unified **Account & Devices -> Vaults** section alongside password and secret vaults (each provider displays capability icons for passwords, secrets, and payments):
 
-- **Policy (`agentPayments`):** Inherited across `Global -> Device -> Profile -> Site / Client` with deny-wins conflict resolution (`block` beats `ask`). Restricted to `"block" | "ask"` (default `"ask"`, never `"allow"`).
-- **MCP tools:** `list_payment_methods` returns strictly masked descriptors (`handle`, `provider`, `label`, `brand`, `last4`, `expMonth`, `expYear`, optional `cardholderName`; never PANs, CVVs, or Bitwarden item UUIDs). `fill_payment_method` always issues a single-use `payment_fill` Portal approval card showing merchant origin, masked card, expiry, and optional amount/merchant hints before reading the card locally, filling checkout inputs (including Stripe Elements / Braintree / Adyen iframes), tagging inputs and payment iframe hosts with `data-hansonhub-secret-field="1"`, wiping the ephemeral card payload in `finally`, and leaving final Pay / Place order confirmation to the operator.
+- **Policy (`agentPayments`):** Inherited across `Global -> Device -> Profile -> Site / Client` with the stricter sibling Site/Client setting winning (`block` > `ask` > `allow`). Defaults to `ask`.
+- **MCP tools:** `list_payment_methods` returns strictly masked descriptors (`handle`, `provider`, `label`, `brand`, `last4`, `expMonth`, `expYear`, optional `cardholderName`; never PANs, CVVs, or Bitwarden item UUIDs). `fill_payment_method` issues a single-use `payment_fill` Portal approval card under `Ask` showing merchant origin, masked card, expiry, and optional amount/merchant hints before reading the card locally. Under `Allow`, the daemon proceeds once the other checks pass. The daemon fills checkout inputs (including Stripe Elements / Braintree / Adyen iframes), tags inputs and payment iframe hosts with `data-hansonhub-secret-field="1"`, wipes the ephemeral card payload in `finally`, and leaves final Pay / Place order confirmation to the operator.
 - **Built-in bridges:** Bitwarden Type 3 cards (`bw list items` / `bw get item` on Bitwarden Free), 1Password Credit Card blind fill (`op item list` + post-approval `op item get <id> --format json` with `YYYYMM` and `MM/YY` expiry parsing, flag-injection guard, and immediate field wiping in `src/browser/vault/payments.ts`), and Stripe Link browser wallet handoff (`pm_stripe_link`).
 
 ## Non-Secret Readiness Sync & Apple Passwords Import Onboarding

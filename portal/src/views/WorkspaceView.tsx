@@ -1,4 +1,6 @@
 import "./workspace-notifications.css";
+import { NotificationAge } from "../components/NotificationAge";
+import { PageHeading } from "../components/PageHeading";
 import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
@@ -36,7 +38,6 @@ import {
   buildProfileSiteRows,
   formatExpiry,
   formatHost,
-  formatNotificationTimestamp,
   formatSettingLabel,
   formatTierLabel,
   getRecoveryNotificationState,
@@ -278,6 +279,7 @@ export function WorkspaceView({
   const [strictMode, setStrictMode] = useState<boolean>(false);
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [watchingProfileKey, setWatchingProfileKey] = useState<string | null>(null);
+  const [signInHandoff, setSignInHandoff] = useState<{ profileKey: string; id: string } | null>(null);
   const [showAllAudit, setShowAllAudit] = useState(false);
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
   const [localDismissedSignatures, setLocalDismissedSignatures] = useState<Set<string>>(() =>
@@ -320,6 +322,7 @@ export function WorkspaceView({
   const clientNameById = useMemo(() => new Map(clients.map((c) => [c.id, c.name])), [clients]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const profileIndex = useMemo(() => buildProfileLookupIndex(profiles), [profiles]);
+  const signInProfile = signInHandoff ? profileIndex.byExactKey.get(signInHandoff.profileKey) : undefined;
 
   const formatClientName = (clientId: string) => clientNameById.get(clientId) ?? clientId;
 
@@ -717,11 +720,7 @@ export function WorkspaceView({
             <strong>{settingLabel}</strong>
             {renderInlineStatus(resolved?.state)}
             <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
-            {item.createdAt && (
-              <span className="notif-age" title={item.createdAt}>
-                {formatNotificationTimestamp(item.createdAt, nowTick)}
-              </span>
-            )}
+            <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
             {expiry && <span className="muted-tag">{expiry}</span>}
           </div>
         </div>
@@ -759,7 +758,9 @@ export function WorkspaceView({
     );
   };
 
-  const hasUrgentTier = liveRecoveries.length > 0 || pendingChallenges.length > 0;
+  const urgentChallenges = pendingChallenges.filter((challenge) => challenge.kind !== "auto_launch");
+  const systemRequests = pendingChallenges.filter((challenge) => challenge.kind === "auto_launch");
+  const hasUrgentTier = derivedNotifications.counts.hasUrgent;
   const hasProfilePendingRequests = profiles.some((profile) => {
     const pKey = makeProfileKey(profile.nodeId, profile.id);
     return (
@@ -768,6 +769,7 @@ export function WorkspaceView({
     );
   });
   const hasRequestsTier =
+    systemRequests.length > 0 ||
     pendingVaultPlugins.length > 0 ||
     hasProfilePendingRequests ||
     ownershipBuckets.otherSettings.length > 0 ||
@@ -786,7 +788,7 @@ export function WorkspaceView({
             <span
               className={
                 notificationIds.length > 0
-                  ? liveRecoveries.length > 0 || pendingChallenges.some((c) => c.kind !== "auto_launch")
+                  ? hasUrgentTier
                     ? "notif-count is-urgent tabular-nums"
                     : "notif-count tabular-nums"
                   : "notif-count is-empty tabular-nums"
@@ -853,6 +855,7 @@ export function WorkspaceView({
           </div>
         </summary>
         <div className="disclosure-body">
+          {status.runtimeWarning && <p className="inline-notice is-warn" role="status">{status.runtimeWarning}</p>}
           {status.notificationSyncWarning && (
             <p className="inline-notice is-warn" role="status" aria-live="polite">
               {status.notificationSyncWarning}
@@ -883,18 +886,25 @@ export function WorkspaceView({
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
                 refresh={onRefresh}
+                nowMs={nowTick}
                 onDismiss={isLockedLive ? undefined : () => dismissRecovery(profile)}
               />
             );
           })}
           {/* Urgency 1b: Live interactive challenges (OTP / Push / QR / Payments / Account Select) */}
           <LiveChallengeBanner
-            challenges={pendingChallenges}
+            challenges={urgentChallenges}
+            nowMs={nowTick}
             adapter={adapter}
             formatClientName={formatClientName}
             highlightId={highlightId}
             onRefresh={onRefresh}
             onChallengeResolved={markChallengeResolved}
+            onOpenTakeover={(challenge) => {
+              if (!challenge.nodeId) return;
+              setWatchingProfileKey(null);
+              setSignInHandoff({ profileKey: makeProfileKey(challenge.nodeId, challenge.profileId), id: challenge.id });
+            }}
             onNotify={onNotify}
           />
           {showTierHeaders && hasRequestsTier && (
@@ -902,17 +912,23 @@ export function WorkspaceView({
               <span>Approvals &amp; requests</span>
             </div>
           )}
-          {/* Urgency 2: Vault plugin proposals, profile approvals, and policy/setting requests */}
+          {/* Urgency 2: Approvals and requests */}
+          <LiveChallengeBanner
+            challenges={systemRequests}
+            nowMs={nowTick}
+            adapter={adapter}
+            formatClientName={formatClientName}
+            highlightId={highlightId}
+            onRefresh={onRefresh}
+            onChallengeResolved={markChallengeResolved}
+            onNotify={onNotify}
+          />
           {pendingVaultPlugins.map((item) => (
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
                 <div className="site-origin-line">
                   <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
-                  {item.createdAt && (
-                    <span className="notif-age" title={item.createdAt}>
-                      {formatNotificationTimestamp(item.createdAt, nowTick)}
-                    </span>
-                  )}
+                  <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
                 <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, undefined, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
                 <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
@@ -937,6 +953,7 @@ export function WorkspaceView({
                     decidingApprovals, formatClientName, onClearResolved, onSelectSiteMode, onCustomizeSite,
                     onDecideProposalTier, onDecideApproval, pendingApprovals, visibleProposals }}
                   activeTab="pending"
+                  nowMs={nowTick}
                   siteRows={[]}
                   resolvedInProfileCount={0}
                 />
@@ -970,11 +987,7 @@ export function WorkspaceView({
                     </div>
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatNotificationTimestamp(item.createdAt, nowTick)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
@@ -1029,11 +1042,7 @@ export function WorkspaceView({
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
                     <div className="notif-card-top-meta">
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatNotificationTimestamp(item.createdAt, nowTick)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                       <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
                     </div>
                   </div>
@@ -1077,6 +1086,7 @@ export function WorkspaceView({
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
                 refresh={onRefresh}
+                nowMs={nowTick}
                 onDismiss={() => dismissRecovery(profile)}
               />
             );
@@ -1143,9 +1153,7 @@ export function WorkspaceView({
   if (profiles.length === 0) {
     return (
       <div className="page-stack">
-        <div className="page-head">
-          <h1 className="page-title">Workspace &amp; Policies</h1>
-        </div>
+        <PageHeading title="Workspace &amp; Policies" />
         {notifications}
         {blockedSuggestions}
 
@@ -1362,10 +1370,20 @@ export function WorkspaceView({
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <h1 className="page-title">Workspace &amp; Policies</h1>
-      </div>
+      <PageHeading title="Workspace &amp; Policies" />
       {notifications}
+      {signInHandoff && signInProfile && !signInProfile.isProtected && (
+        <Recovery
+          key={signInHandoff.id}
+          studioOnly
+          handoffId={signInHandoff.id}
+          {...{ adapter, clients, nodes, policies }}
+          profiles={[signInProfile]}
+          focus={signInProfile.id}
+          refresh={onRefresh}
+          onStudioClose={() => setSignInHandoff(null)}
+        />
+      )}
       {legacyFocusMatches.length > 1 && <p className="empty-inline">
         More than one device has this profile. Open the exact device and profile from Account &amp; Devices.
       </p>}

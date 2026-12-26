@@ -146,4 +146,6 @@ export const RevokePolicyInputSchema = z.object({
 export const SessionStatusInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema.optional(),
+  tabId: SafeIdentifierSchema.optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
 });

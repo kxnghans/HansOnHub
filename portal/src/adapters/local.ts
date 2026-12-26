@@ -296,6 +296,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         keepAwake?: boolean;
         detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
         detectedPayments?: import("../types").PortalDetectedPayment[];
+        runtimeWarning?: string;
         update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
       }>("/api/status"),
       localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt" | "headlessMode">>(
@@ -411,6 +412,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         planTier: "local",
         detectedVaults: statusRes.detectedVaults,
         detectedPayments: statusRes.detectedPayments,
+        runtimeWarning: statusRes.runtimeWarning,
         notificationSyncWarning:
           failedSources.length === 0
             ? null

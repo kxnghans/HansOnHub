@@ -751,13 +751,35 @@
 }
 
 /* Sculptural Visual Scope & Impact Inspector */
+.modal-card.impact-sheet {
+  --impact-inline-padding: var(--s-5);
+  --impact-action-bottom: var(--s-3);
+  padding-inline: var(--impact-inline-padding);
+  padding-bottom: 0;
+  scroll-padding-bottom: calc(var(--touch-min) + var(--s-3) + var(--impact-action-bottom));
+}
+
+.impact-sheet .modal-title-group,
+.impact-sheet .modal-header-actions {
+  flex: 1 1 auto;
+}
+
+.impact-sheet .modal-header-actions {
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.impact-sheet .modal-header-actions > .icon-btn {
+  flex-shrink: 0;
+}
+
 .impact-inspector {
   gap: var(--s-4);
 }
 
 .impact-scope-chip {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  min-width: 0;
   max-width: 196px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1265,13 +1287,13 @@
 
 .impact-modal-actions {
   position: sticky;
-  bottom: calc(var(--s-4) * -1);
+  bottom: 0;
   z-index: 2;
   display: grid;
-  grid-template-columns: auto 1fr;
-  gap: var(--s-3);
-  margin: var(--s-2) calc(var(--s-4) * -1) calc(var(--s-4) * -1);
-  padding: var(--s-3) var(--s-4) max(var(--s-4), env(safe-area-inset-bottom));
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s-2);
+  margin-inline: calc(var(--impact-inline-padding) * -1);
+  padding: var(--s-3) var(--impact-inline-padding) var(--impact-action-bottom);
   border-top: 1px solid var(--line);
   background: var(--glass-bg-dense);
   backdrop-filter: blur(var(--glass-blur));
@@ -1280,6 +1302,13 @@
 
 .impact-modal-actions button {
   min-height: var(--touch-min);
+}
+
+@media (max-width: 640px) {
+  .modal-card.impact-sheet {
+    --impact-inline-padding: var(--s-4);
+    --impact-action-bottom: calc(var(--s-3) + env(safe-area-inset-bottom));
+  }
 }
 
 @media (max-width: 480px) {

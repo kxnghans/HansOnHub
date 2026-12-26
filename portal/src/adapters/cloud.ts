@@ -1,4 +1,5 @@
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
+import { DetectedPaymentHealthSummarySchema } from "@hansonhub/contracts";
 import { RELAY_MAX } from "../data/catalog";
 import { isDevicePairLocation, savePendingAuthReturn } from "../utils/auth-handoff";
 import { bytesToBase64Url } from "../utils/challenge-e2ee";
@@ -1907,6 +1908,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       bitwarden: "Bitwarden",
       keepassxc: "KeePassXC",
       stripe_link: "Stripe Link",
+      custom: "Custom payment bridges",
     };
     const vaultStateRank: Record<"not_installed" | "needs_setup" | "locked" | "ready", number> = {
       not_installed: 0,
@@ -1993,12 +1995,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
       if (Array.isArray(rawVaultHealth.detected_payments)) {
         for (const entry of rawVaultHealth.detected_payments) {
-          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
-          const rec = entry as Record<string, unknown>;
-          const id = String(rec.id);
-          const state = normalizeHealthState(rec.state);
-          const configured = rec.configured === true;
-          const cardCount = typeof rec.cardCount === "number" ? rec.cardCount : undefined;
+          const parsed = DetectedPaymentHealthSummarySchema.safeParse(entry);
+          if (!parsed.success) continue;
+          const { id, state, configured } = parsed.data;
+          const cardCount = state === "ready" ? parsed.data.cardCount : undefined;
           const prev = mergedPayments.get(id);
           if (!prev) {
             mergedPayments.set(id, {
@@ -2011,22 +2011,22 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               online,
             });
           } else {
-            const betterState =
-              vaultStateRank[state] > vaultStateRank[prev.state] ||
-              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
-            const nextState = betterState ? state : prev.state;
-            const nextCards =
-              cardCount !== undefined && prev.cardCount !== undefined
-                ? Math.max(prev.cardCount, cardCount)
-                : (cardCount ?? prev.cardCount);
+            const betterState = online === prev.online
+              ? vaultStateRank[state] > vaultStateRank[prev.state]
+              : online;
+            const best = betterState ? { state, cardCount, online } : prev;
+            const comparable = online === prev.online && state === prev.state;
+            const nextCards = comparable && cardCount !== undefined
+              ? Math.max(prev.cardCount ?? 0, cardCount)
+              : best.cardCount;
             mergedPayments.set(id, {
               id,
               label: prev.label,
-              installed: nextState !== "not_installed",
-              state: nextState,
+              installed: best.state !== "not_installed",
+              state: best.state,
               configured: prev.configured || configured,
               ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
-              online: prev.online || online,
+              online: best.online,
             });
           }
         }

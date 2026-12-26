@@ -13,6 +13,13 @@ import {
 } from "../../contracts";
 import type { PaymentProviderEntry } from "../../contracts/controls";
 import {
+  inspectCustomPaymentHealth,
+  listCustomPaymentCards,
+  readCustomPaymentCard,
+  type PaymentBridgeScope,
+  type PaymentControls,
+} from "./custom-payment-bridges";
+import {
   buildVaultSubprocessEnv,
   config as vaultConfigSchema,
   detectInstalledVaultProviders,
@@ -31,7 +38,7 @@ export type PaymentCliRunner = (
 ) => Promise<string>;
 
 /**
- * Ephemeral in-memory card payload created strictly AFTER explicit operator approval
+ * Ephemeral in-memory card payload created only after Payments authorizes the read
  * inside `fill_payment_method`. Zeroed immediately in a `finally` block; never persisted,
  * logged, returned over MCP, or transmitted through Cloud/Relay.
  */
@@ -51,9 +58,11 @@ export interface EphemeralCardPayload {
 export interface ResolvedPaymentMethod {
   descriptor: PaymentMethodDescriptor;
   fingerprint: string;
-  provider: "bitwarden" | "1password" | "stripe_link";
+  provider: "bitwarden" | "1password" | "stripe_link" | "custom";
   itemId?: string;
   source?: Extract<RuntimeCredentialProvider, { kind: "cli" }>;
+  onePasswordIdentity?: { vaultId?: string; version?: number };
+  customBridge?: { controlId: string; version: string };
 }
 
 const defaultPaymentCliRunner: PaymentCliRunner = async (source, args) => {
@@ -366,6 +375,14 @@ export async function readBitwardenCardForApprovedFill(
 
 const ONEPASSWORD_ITEM_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
+function isOnePasswordId(id: unknown): id is string {
+  return typeof id === "string" && ONEPASSWORD_ITEM_ID_PATTERN.test(id) && !id.startsWith("-");
+}
+
+function isOnePasswordCard(category: unknown): boolean {
+  return typeof category === "string" && /^credit[ _]card$/i.test(category);
+}
+
 function parseOnePasswordExpiry(raw: unknown): { expMonth: string; expYear: string } {
   if (typeof raw === "number" && Number.isFinite(raw)) {
     const str = String(Math.trunc(raw));
@@ -419,27 +436,34 @@ export async function readOnePasswordCardForApprovedFill(
   itemId: string,
   paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
   runOp: PaymentCliRunner = defaultPaymentCliRunner,
+  expected?: ResolvedPaymentMethod["onePasswordIdentity"],
+  expectedSource?: ResolvedPaymentMethod["source"],
 ): Promise<ApprovedCardReadResult> {
   if (!isProviderEnabled("1password", paymentControls)) {
     return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
   }
   const trimmedId = itemId.trim();
-  if (!ONEPASSWORD_ITEM_ID_PATTERN.test(trimmedId) || trimmedId.startsWith("-")) {
+  if (!isOnePasswordId(trimmedId)) {
     return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
   }
   const opSource = resolveConfiguredCliSource(home, "1password");
   if (!opSource) {
     return { locked: false, errorCode: "VAULT_EXECUTABLE_MISSING" };
   }
+  if (expectedSource && JSON.stringify(opSource) !== JSON.stringify(expectedSource)) {
+    return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
+  }
 
   try {
-    const stdout = await runOp(opSource, ["item", "get", trimmedId, "--format", "json"]);
+    const stdout = await runOp(opSource, [
+      "item", "get", trimmedId, "--format", "json",
+      ...(expected?.vaultId ? ["--vault", expected.vaultId] : []),
+    ]);
     const item = JSON.parse(stdout) as Record<string, unknown>;
-    if (!item || typeof item !== "object" || !Array.isArray(item.fields)) {
-      return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
-    }
-    const category = typeof item.category === "string" ? item.category.toUpperCase() : "";
-    if (category && category !== "CREDIT_CARD" && category !== "CREDIT CARD") {
+    const vault = item?.vault as { id?: unknown } | undefined;
+    if (item?.id !== trimmedId || !isOnePasswordCard(item.category) || !Array.isArray(item.fields) ||
+        (expected?.vaultId !== undefined && vault?.id !== expected.vaultId) ||
+        (expected?.version !== undefined && item.version !== expected.version)) {
       return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
     }
 
@@ -459,7 +483,7 @@ export async function readOnePasswordCardForApprovedFill(
       const strVal = typeof rawVal === "string" ? rawVal : typeof rawVal === "number" ? String(rawVal) : "";
 
       if (fid === "ccnum" || flabel === "card number" || flabel === "number") {
-        if (!number) number = digitsOnly(strVal, 19);
+        if (!number && typeof rawVal === "string") number = rawVal.replace(/[ -]/g, "");
       } else if (
         fid === "cvv" ||
         fid === "cvc" ||
@@ -490,7 +514,7 @@ export async function readOnePasswordCardForApprovedFill(
       field.value = "";
     }
 
-    if (!number) {
+    if (!/^\d{12,19}$/.test(number)) {
       return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
     }
     return {
@@ -521,34 +545,36 @@ export async function readOnePasswordCardForApprovedFill(
  * Lightweight 1Password Credit Card CLI detection & non-secret descriptor metadata.
  * Returns `[]` gracefully when `op` is absent, locked, or unconfigured.
  */
-export async function listOnePasswordPaymentMethods(
-  home: string,
-  paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
-  runOp: PaymentCliRunner = defaultPaymentCliRunner,
-): Promise<ResolvedPaymentMethod[]> {
-  if (!isProviderEnabled("1password", paymentControls)) return [];
-  const opSource = resolveConfiguredCliSource(home, "1password");
-  if (!opSource) return [];
-
+async function discoverOnePasswordCards(
+  opSource: NonNullable<ResolvedPaymentMethod["source"]>,
+  runOp: PaymentCliRunner,
+): Promise<{ cards: ResolvedPaymentMethod[]; state: "ready" | "locked" | "needs_setup" }> {
   try {
     const stdout = await runOp(opSource, ["item", "list", "--categories", "Credit Card", "--format=json"]);
     const parsed = JSON.parse(stdout) as unknown;
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return { cards: [], state: "needs_setup" };
     const results: ResolvedPaymentMethod[] = [];
+    const seenIds = new Set<string>();
     for (const row of parsed.slice(0, MAX_PAYMENT_ITEMS)) {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const item = row as Record<string, unknown>;
-      const id = sanitizeText(item.id, 128);
-      if (!id) continue;
-      const title = sanitizeText(item.title, 80) || "Credit Card";
-      const additionalInfo = sanitizeText(item.additional_information, 40);
-      const last4Match = /\b(\d{4})\b/.exec(additionalInfo);
-      const last4 = last4Match?.[1] ?? "";
+      const id = item.id;
+      if (!isOnePasswordId(id) || !isOnePasswordCard(item.category) || seenIds.has(id)) continue;
+      const vaultId = (item.vault as { id?: unknown } | undefined)?.id;
+      if (vaultId !== undefined && !isOnePasswordId(vaultId)) continue;
+      const identity = {
+        ...(vaultId !== undefined ? { vaultId } : {}),
+        ...(typeof item.version === "number" && Number.isSafeInteger(item.version) ? { version: item.version } : {}),
+      };
+      seenIds.add(id);
+      const additionalInfo = sanitizeText(item.additional_information, 80);
+      const last4 = /^(\d{4})$/.exec(additionalInfo)?.[1] ??
+        /(?:[*•…]{2,}|ending in)\s*(\d{4})$/i.exec(additionalInfo)?.[1] ?? "";
       const brand = inferCardBrand(additionalInfo, "");
       const descriptor: PaymentMethodDescriptor = {
         handle: computeStablePaymentHandle("1password", id),
         provider: "1password",
-        label: title,
+        label: last4 ? `${brand} •••• ${last4}` : `1Password Card ${results.length + 1}`,
         brand,
         last4,
         expMonth: "",
@@ -556,16 +582,29 @@ export async function listOnePasswordPaymentMethods(
       };
       results.push({
         descriptor,
-        fingerprint: computePaymentFingerprint(descriptor, id),
+        fingerprint: computePaymentFingerprint(descriptor, JSON.stringify([id, identity, opSource])),
         provider: "1password",
         itemId: id,
         source: opSource,
+        onePasswordIdentity: identity,
       });
     }
-    return results;
-  } catch {
-    return [];
+    return { cards: results, state: "ready" };
+  } catch (error) {
+    const err = error as { stderr?: unknown; message?: unknown; killed?: boolean } | null;
+    const diagnostic = [err?.stderr, err?.message].filter(value => typeof value === "string").join(" ");
+    return { cards: [], state: err?.killed || VAULT_LOCKED_PATTERN.test(diagnostic) ? "locked" : "needs_setup" };
   }
+}
+
+export async function listOnePasswordPaymentMethods(
+  home: string,
+  paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
+  runOp: PaymentCliRunner = defaultPaymentCliRunner,
+): Promise<ResolvedPaymentMethod[]> {
+  if (!isProviderEnabled("1password", paymentControls)) return [];
+  const source = resolveConfiguredCliSource(home, "1password");
+  return source ? (await discoverOnePasswordCards(source, runOp)).cards : [];
 }
 
 function buildStripeLinkMethod(): ResolvedPaymentMethod {
@@ -588,14 +627,36 @@ function buildStripeLinkMethod(): ResolvedPaymentMethod {
 /** Resolve all enabled local payment bridges internally (including hidden itemId references). */
 export async function resolvePaymentMethods(
   home: string,
-  paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
+  paymentControls?: PaymentControls,
   runners?: { runBw?: PaymentCliRunner; runOp?: PaymentCliRunner },
+  scope?: PaymentBridgeScope,
 ): Promise<ResolvedPaymentMethod[]> {
   const [bwCards, opCards] = await Promise.all([
     listBitwardenPaymentMethods(home, paymentControls, runners?.runBw),
     listOnePasswordPaymentMethods(home, paymentControls, runners?.runOp),
   ]);
   const out: ResolvedPaymentMethod[] = [...bwCards, ...opCards];
+  if (scope) {
+    for (const { id, last4, controlId, version } of listCustomPaymentCards(home, scope, paymentControls)) {
+      const identity = JSON.stringify([scope.clientId, scope.profileId, scope.origin, controlId, id]);
+      const descriptor = {
+        handle: computeStablePaymentHandle("custom", identity),
+        provider: "custom",
+        label: `Custom Card •••• ${last4}`,
+        brand: "Card",
+        last4,
+        expMonth: "",
+        expYear: "",
+      };
+      out.push({
+        descriptor,
+        provider: "custom",
+        fingerprint: computePaymentFingerprint(descriptor, JSON.stringify([identity, version])),
+        itemId: id,
+        customBridge: { controlId, version },
+      });
+    }
+  }
   if (isProviderEnabled("stripe_link", paymentControls)) {
     out.push(buildStripeLinkMethod());
   }
@@ -605,23 +666,42 @@ export async function resolvePaymentMethods(
 /** Return strictly non-secret masked payment descriptors safe for MCP `list_payment_methods`. */
 export async function listPaymentMethods(
   home: string,
-  paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
+  paymentControls?: PaymentControls,
   runners?: { runBw?: PaymentCliRunner; runOp?: PaymentCliRunner },
+  scope?: PaymentBridgeScope,
 ): Promise<PaymentMethodDescriptor[]> {
-  const methods = await resolvePaymentMethods(home, paymentControls, runners);
+  const methods = await resolvePaymentMethods(home, paymentControls, runners, scope);
   return methods.map((m) => ({ ...m.descriptor }));
 }
 
 export async function resolvePaymentMethodByHandle(
   home: string,
   handle: string,
-  paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
+  paymentControls?: PaymentControls,
   runners?: { runBw?: PaymentCliRunner; runOp?: PaymentCliRunner },
+  scope?: PaymentBridgeScope,
 ): Promise<ResolvedPaymentMethod | null> {
   const trimmed = handle.trim();
   if (!trimmed) return null;
-  const methods = await resolvePaymentMethods(home, paymentControls, runners);
+  const methods = await resolvePaymentMethods(home, paymentControls, runners, scope);
   return methods.find((m) => m.descriptor.handle === trimmed) ?? null;
+}
+
+export async function readPaymentCardForFill(
+  home: string,
+  method: ResolvedPaymentMethod,
+  scope: PaymentBridgeScope,
+  paymentControls?: PaymentControls,
+): Promise<ApprovedCardReadResult> {
+  if (!method.itemId) return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+  if (method.provider === "custom" && method.customBridge) {
+    return readCustomPaymentCard(home, method.customBridge.controlId, method.customBridge.version, method.itemId, scope, paymentControls);
+  }
+  if (method.provider === "1password") {
+    return readOnePasswordCardForApprovedFill(home, method.itemId, paymentControls, undefined, method.onePasswordIdentity, method.source);
+  }
+  if (method.provider === "bitwarden") return readBitwardenCardForApprovedFill(home, method.itemId, paymentControls);
+  return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
 }
 
 function hasConfiguredCliProvider(home: string, presetId: "bitwarden" | "1password"): boolean {
@@ -683,6 +763,7 @@ export function inspectPaymentHealth(home: string): DetectedPaymentSummary[] {
       configured: true,
       verification: "verified",
     },
+    ...inspectCustomPaymentHealth(home),
   ];
 }
 
@@ -751,18 +832,12 @@ export async function verifyPaymentHealth(
         }
       }
       if (summary.id === "1password") {
-        const cards = await listOnePasswordPaymentMethods(home, undefined, runOp);
-        if (cards.length > 0) {
-          const { setupHint: _ignored, ...rest } = summary;
-          return {
-            ...rest,
-            state: "ready" as const,
-            configured: true,
-            cardCount: cards.length,
-            verification: "verified" as const,
-          };
-        }
-        return { ...summary, verification: "unverified" as const };
+        const source = resolveConfiguredCliSource(home, "1password");
+        if (!source) return { ...summary, verification: "unverified" as const };
+        const { cards, state } = await discoverOnePasswordCards(source, runOp);
+        const { setupHint: _hint, cardCount: _count, ...rest } = summary;
+        if (state === "ready") return { ...rest, state, cardCount: cards.length, verification: "verified" as const };
+        return { ...rest, state, verification: state === "locked" ? "locked" as const : "disconnected" as const };
       }
       return summary;
     }),

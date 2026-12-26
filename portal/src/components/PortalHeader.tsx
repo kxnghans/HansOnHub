@@ -149,22 +149,24 @@ export function PortalHeader({
               )}
 
               {searchSlot}
-
-              <button
-                type="button"
-                className="icon-btn header-refresh-btn"
-                aria-label="Refresh workspace"
-                title="Refresh now"
-                disabled={refreshing}
-                onClick={onRefresh}
-              >
-                <PortalIcon
-                  name="refresh"
-                  size={15}
-                  className={refreshing ? "is-spinning" : undefined}
-                />
-              </button>
             </>
+          )}
+
+          {!requiresSignIn && (activePage === "oauth" || activePage === "pair") && (
+            <button
+              type="button"
+              className="icon-btn header-refresh-btn"
+              aria-label="Refresh workspace"
+              title="Refresh now"
+              disabled={refreshing}
+              onClick={onRefresh}
+            >
+              <PortalIcon
+                name="refresh"
+                size={15}
+                className={refreshing ? "is-spinning" : undefined}
+              />
+            </button>
           )}
 
           <button

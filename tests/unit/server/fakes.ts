@@ -856,6 +856,12 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
       byteLength: Buffer.from(pngBase64, "base64").byteLength,
       width: 1,
       height: 1,
+      captureMode: "viewport",
+      pathCategory: "root",
+      capturedAt: new Date(0).toISOString(),
+      effectiveViewport: null,
+      geometryCheck: "unverified",
+      evidenceMode: false,
     };
   }
 

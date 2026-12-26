@@ -44,6 +44,7 @@ const CONTROL_PLANE_TOOL_NAMES = new Set([
   "restart_profile",
   "list_vault_accounts",
   "list_payment_methods",
+  "clear_takeover_handoff",
 ]);
 
 const MUTATING_MCP_TOOL_NAMES = new Set([

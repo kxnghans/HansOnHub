@@ -113,6 +113,7 @@ describe("beta.13 built-in set_viewport validation, presets, and always-allowed 
   test("applies viewport size and CDP device metrics override via setPageViewport", async () => {
     const calls: string[] = [];
     const mockPage = {
+      evaluate: async () => null,
       setViewportSize: async (size: { width: number; height: number }) => {
         calls.push(`viewport:${size.width}x${size.height}`);
       },
@@ -128,8 +129,9 @@ describe("beta.13 built-in set_viewport validation, presets, and always-allowed 
       }),
     } as unknown as Page;
 
+    const tab = { profileId: "work", page: mockPage } as never;
     const mobileRes = await setPageViewport({
-      tab: { profileId: "work", page: mockPage } as never,
+      tab,
       options: { preset: "mobile" },
     });
     expect(mobileRes.profile).toBe("work");
@@ -140,11 +142,11 @@ describe("beta.13 built-in set_viewport validation, presets, and always-allowed 
 
     calls.length = 0;
     const resetRes = await setPageViewport({
-      tab: { profileId: "work", page: mockPage } as never,
+      tab,
       options: { preset: "reset" },
     });
     expect(resetRes.reset).toBe(true);
-    expect(calls[1]).toContain("Emulation.clearDeviceMetricsOverride");
+    expect(calls[0]).toContain("Emulation.clearDeviceMetricsOverride");
   });
 
   test("set_viewport MCP tool is always exposed and executable even when write/files/advanced are disabled", async () => {

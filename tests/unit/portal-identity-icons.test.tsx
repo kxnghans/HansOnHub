@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server
 import {
   BrowserIdentityIcon,
   OsIdentityIcon,
+  VaultIdentityIcon,
   resolveBrowserIdentity,
   resolveOsIdentity,
 } from "../../packages/ui/src/identity-icons";
@@ -51,6 +52,25 @@ describe("typed OS and browser identity icon registry", () => {
     expect(chromeSvg).toContain('viewBox="0 0 24 24"');
     expect(chromeSvg).toContain('aria-label="Chrome"');
     expect(chromeSvg).toContain('#EA4335');
+  });
+
+  test("renders known vault providers with canonical marks and unknown providers with a neutral glyph", () => {
+    const bitwarden = renderToStaticMarkup(createElement(VaultIdentityIcon, { vaultId: "bitwarden" }));
+    expect(bitwarden).toContain('aria-label="Bitwarden"');
+    expect(bitwarden).toContain('viewBox="0 0 24 24"');
+    expect(bitwarden).toContain('#175DDC');
+
+    const custom = renderToStaticMarkup(createElement(VaultIdentityIcon, { vaultId: "my-bitwarden" }));
+    expect(custom).toContain('aria-label="Vault"');
+    expect(custom).not.toContain('#175DDC');
+
+    const stripe = renderToStaticMarkup(createElement(VaultIdentityIcon, {
+      vaultId: "stripe_link",
+      size: 24,
+      decorative: true,
+    }));
+    expect(stripe).toContain('width="24"');
+    expect(stripe).toContain('aria-hidden="true"');
   });
 
   test("resolves all compatible MCP clients and real wire clientInfo identifiers to dedicated glyphs", () => {

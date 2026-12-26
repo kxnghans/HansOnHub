@@ -652,6 +652,12 @@ export async function runCliCommand(
       fetchImpl: context.fetchImpl,
     });
 
+  if (parsed.command === "up" || (parsed.command === "start" && !parsed.foreground) ||
+      (parsed.command === "doctor" && parsed.fix)) {
+    const { inspectOrphans } = await import("../server/daemon-ownership");
+    await inspectOrphans(homeDir, true);
+  }
+
   switch (parsed.command) {
     case "help":
       writeOut(formatHelp());
@@ -709,6 +715,8 @@ export async function runCliCommand(
       });
 
       const { startLocalDaemon } = await import("../bootstrap.ts");
+      const { lockDaemonHome } = await import("../server/daemon-ownership");
+      const release = lockDaemonHome(homeDir);
       const handle = await startLocalDaemon({
         homeDir,
         host: HANSON_DEFAULT_HOST,
@@ -720,7 +728,7 @@ export async function runCliCommand(
           resolveStopped?.(reason ?? "operator");
         },
         ...context.daemonOptions,
-      });
+      }).catch((error) => { release(); throw error; });
 
       const boundPort = handle.daemon.port;
       const startupLines = [
@@ -739,7 +747,7 @@ export async function runCliCommand(
       }
 
       // Keep foreground daemon process alive until interrupted, stopped via API, or recycled by RSS watchdog.
-      const stopReason = await stoppedPromise;
+      const stopReason = await stoppedPromise.finally(release);
 
       if (stopReason === "watchdog") {
         // Under an OS service supervisor, exit non-zero (EX_TEMPFAIL = 75) so Task Scheduler / systemd / launchd restarts immediately.
@@ -864,7 +872,7 @@ export async function runCliCommand(
     case "status": {
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const status = await createClient(parsed.port).status();
-      const warnings: string[] = [];
+      const warnings: string[] = status.runtimeWarning ? [status.runtimeWarning] : [];
       let relayOrigin: string | null = null;
       let relayHealth = null;
       let legacyRelayUrl = false;
@@ -951,7 +959,7 @@ export async function runCliCommand(
         }
         case "sign-in": {
           const { operatorSignIn } = await import("./operator-sign-in");
-          const result = await operatorSignIn(client, homeDir, parsed.profileId, parsed.finish);
+          const result = await operatorSignIn(client, homeDir, parsed.profileId, parsed.finish, parsed.account);
           writeOut(result);
           return result === "verified" ? 0 : 1;
         }
@@ -1391,7 +1399,10 @@ export async function runCliCommand(
         platform: context.platform,
         fetchImpl: context.fetchImpl,
       });
-      const profiles = await createClient(parsed.port).listProfiles().catch(() => []);
+      const client = createClient(parsed.port);
+      const warning = await client.status().then(status => status.runtimeWarning).catch(() => undefined);
+      if (warning) report.checks.push({ name: "Runtime", status: "warn", summary: warning });
+      const profiles = await client.listProfiles().catch(() => []);
       let consoleErrors = 0, networkErrors = 0;
       for (const profile of profiles) {
         if ("consoleErrors" in profile && typeof profile.consoleErrors === "number") consoleErrors += profile.consoleErrors;

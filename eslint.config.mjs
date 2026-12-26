@@ -32,6 +32,29 @@ const UI_TOKEN_RESTRICTED_SYNTAX = [
   },
 ];
 
+const UI_SOURCE_FILES = ["portal/src/**/*.{ts,tsx}", "packages/ui/src/**/*.{ts,tsx}"];
+const INLINE_SVG_SOURCES = [
+  "packages/ui/src/icons.tsx",
+  // Existing artwork, import illustrations, charts and progress bars.
+  "portal/src/components/BrandMark.tsx",
+  "portal/src/components/ImportPasswordsModal.tsx",
+  "portal/src/components/UsageAnalyticsBoard.tsx",
+  "portal/src/views/DataPrivacyView.tsx",
+  "portal/src/views/UsageBillingView.tsx",
+  "portal/src/views/WorkspaceView.tsx",
+];
+
+const UI_IDENTITY_RESTRICTED_SYNTAX = [
+  {
+    selector: "ImportSpecifier[imported.name='IdentityGlyph']",
+    message: "Use OsIdentityIcon, BrowserIdentityIcon or VaultIdentityIcon with reported metadata.",
+  },
+  {
+    selector: "JSXOpeningElement[name.name=/^(Os|Browser|Vault)IdentityIcon$/] > JSXAttribute[name.name=/^(className|style|width|height|fill|stroke|color)$/]",
+    message: "Use the shared identity mark size and style its surrounding layout.",
+  },
+];
+
 /* Single-file global telemetry guardrails banning direct PostHog calls outside src/contracts/telemetry.ts. */
 const TELEMETRY_RESTRICTED_IMPORTS = [
   "error",
@@ -192,7 +215,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["portal/src/**/*.{ts,tsx}", "packages/ui/src/**/*.{ts,tsx}"],
+    files: UI_SOURCE_FILES,
     languageOptions: {
       globals: {
         ...globals.browser,
@@ -203,6 +226,42 @@ export default tseslint.config(
       "@typescript-eslint/no-explicit-any": "error",
       "no-restricted-imports": TELEMETRY_RESTRICTED_IMPORTS,
       "no-restricted-syntax": [...UI_TOKEN_RESTRICTED_SYNTAX, ...TELEMETRY_RESTRICTED_SYNTAX],
+    },
+  },
+  {
+    files: UI_SOURCE_FILES,
+    ignores: INLINE_SVG_SOURCES,
+    plugins: {
+      ui: {
+        rules: {
+          "no-inline-svg": {
+            create(context) {
+              return {
+                JSXOpeningElement(node) {
+                  if (node.name.name === "svg") {
+                    context.report({
+                      node,
+                      message: "Use a shared icon component. Keep raw SVG in the icon registry or a dedicated illustration.",
+                    });
+                  }
+                },
+              };
+            },
+          },
+        },
+      },
+    },
+    rules: { "ui/no-inline-svg": "error" },
+  },
+  {
+    files: UI_SOURCE_FILES,
+    ignores: ["packages/ui/src/identity-icons.tsx"],
+    rules: {
+      "no-restricted-syntax": [
+        ...UI_TOKEN_RESTRICTED_SYNTAX,
+        ...TELEMETRY_RESTRICTED_SYNTAX,
+        ...UI_IDENTITY_RESTRICTED_SYNTAX,
+      ],
     },
   },
   {
@@ -239,6 +298,7 @@ export default tseslint.config(
       "no-restricted-syntax": [
         ...UI_TOKEN_RESTRICTED_SYNTAX,
         ...TELEMETRY_RESTRICTED_SYNTAX,
+        ...UI_IDENTITY_RESTRICTED_SYNTAX,
         {
           selector: "Literal[value=/127\\.0\\.0\\.1/]",
           message: "Use 'localhost' instead of raw '127.0.0.1' in user-facing Portal UI copy.",

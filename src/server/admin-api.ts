@@ -127,6 +127,7 @@ export interface AdminApiOptions {
   getVaultHealth?: () => DetectedVaultSummary[];
   getPaymentHealth?: () => DetectedPaymentSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
+  getRuntimeWarning?: () => string | undefined;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
   eventBus?: LocalNotificationEventBus;
@@ -488,6 +489,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           startedAt,
           uptimeSeconds,
           rssBytes: process.memoryUsage().rss,
+          runtimeWarning: options.getRuntimeWarning?.(),
           browserDiscovery,
           profilesCount: profiles.length,
           activeBrowsersCount: activeProfileIds.length,
