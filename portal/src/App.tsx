@@ -124,7 +124,7 @@ function PortalAppContent({
     NotificationPermission | "unsupported"
   >(() => getBrowserNotificationPermission());
 
-  const { snapshot, loading, refreshing, nowTick, refresh } = usePortalSnapshot(
+  const { snapshot, loading, refreshing, connectionError, nowTick, refresh } = usePortalSnapshot(
     adapter,
     handleSnapshotError,
     { browserAlertsEnabled: browserAlertsEnabled && browserAlertsPermission === "granted" }
@@ -877,6 +877,7 @@ function PortalAppContent({
         }
         pendingCount={unresolvedPendingCount}
         refreshing={refreshing}
+        connectionError={connectionError}
         onRefresh={() => void refresh(true)}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((prev) => !prev)}

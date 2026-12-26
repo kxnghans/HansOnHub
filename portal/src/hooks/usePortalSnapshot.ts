@@ -86,6 +86,10 @@ export function usePortalSnapshot(
   const queryClient = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [browserOffline, setBrowserOffline] = useState<boolean>(
+    () => typeof navigator !== "undefined" && navigator.onLine === false
+  );
+  const [lastFetchError, setLastFetchError] = useState<string | null>(null);
   const forceNextRef = useRef(true);
   const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
   const queryKey = useMemo(() => portalKeys.snapshot(adapter.mode), [adapter.mode]);
@@ -98,6 +102,7 @@ export function usePortalSnapshot(
       const force = forceNextRef.current;
       forceNextRef.current = false;
       const next = await adapter.loadSnapshot({ force });
+      setLastFetchError(null);
       if (!force && snapshotsEqual(snapshotRef.current, next)) {
         return snapshotRef.current;
       }
@@ -118,10 +123,29 @@ export function usePortalSnapshot(
   });
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      setBrowserOffline(false);
+      void queryClient.refetchQueries({ queryKey, exact: true });
+    };
+    const handleOffline = () => {
+      setBrowserOffline(true);
+    };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [queryClient, queryKey]);
+
+  useEffect(() => {
     if (!query.error) return;
     const err = query.error;
     if (err instanceof Error && err.name === "StaleSessionError") return;
-    onError(formatPortalError(err));
+    const formatted = formatPortalError(err);
+    setLastFetchError(formatted);
+    onError(formatted);
   }, [query.error, onError]);
 
   // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
@@ -242,10 +266,15 @@ export function usePortalSnapshot(
     await queryClient.invalidateQueries({ queryKey, exact: true });
   }, [queryClient, queryKey]);
 
+  const connectionError = browserOffline
+    ? "You're offline. Check your connection and retry."
+    : lastFetchError;
+
   return {
     snapshot: query.data,
     loading: query.dataUpdatedAt === 0 && !query.isError,
     refreshing: refreshing || (query.isFetching && query.dataUpdatedAt > 0 && forceNextRef.current),
+    connectionError,
     nowTick,
     refresh,
     invalidate,

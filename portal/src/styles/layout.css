@@ -469,3 +469,18 @@
   }
 }
 
+.portal-offline-banner {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+  gap: 12px;
+  border: 1px solid var(--danger);
+}
+
+.portal-offline-banner-text {
+  flex: 1 1 220px;
+}
+
+.portal-offline-retry {
+  min-height: 44px;
+  flex-shrink: 0;
+}

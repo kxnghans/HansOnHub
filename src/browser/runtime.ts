@@ -106,6 +106,7 @@ import {
   runtimeIsHeadlessNavBlock,
   runtimeRestartProfileForClient,
   runtimeTryAutoHeadedFallback,
+  runtimeTryIdleHeadedStepDown,
   type RuntimeHeadlessFallbackHost,
 } from "./runtime/headless-fallback";
 import {
@@ -197,6 +198,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly borrowedTakeoverPages = new WeakSet<Page>();
   private readonly takeoverTargets = new TakeoverTargets<{ tab: OwnedClientTab; page: Page; url: string; dismissed?: boolean }>();
   private readonly profileRestarts = new Map<string, Promise<void>>();
+  private readonly lastProfileActivityMs = new Map<string, number>();
   onActivity?: (active:boolean)=>void;
   public setPendingRequestHandler(handler: (() => void) | undefined): void {
     this.onPendingRequestCreated = handler;
@@ -1346,6 +1348,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             throw new HansonError("BROWSER_UNAVAILABLE", "Stop the other browser using this directory first.");
         }
       }
+      this.touchProfileActivity(safeId);
       const state = await this.launcher.launchProfile(safeId, {
         ...options,
         profileDirectory: storedProfile?.profileDirectory,
@@ -1479,6 +1482,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async detachAll(options?: { preserveTabs?: boolean }): Promise<void> {
     this.keepAlive.stop();
     this.takeoverPages.clear();
+    this.lastProfileActivityMs.clear();
     await this.takeoverSessions.stopAll();
     if (options?.preserveTabs) {
       await this.tabs.detachAllPreservingPages();
@@ -1505,7 +1509,37 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.takeoverPages.delete(safeId);
     await this.takeoverSessions.stop(safeId);
     await this.tabs.releaseProfile(safeId);
+    this.lastProfileActivityMs.delete(safeId);
     return this.launcher.stopProfileBrowser(safeId);
+  }
+
+  /**
+   * Sweep attached headed browsers for `runInBackground: "auto"` profiles that have been idle
+   * beyond `minIdleMs` and cleanly step them back to headless execution (Principle #6).
+   */
+  public async sweepIdleHeadedProfiles(options?: {
+    minIdleMs?: number;
+    nowMs?: number;
+  }): Promise<string[]> {
+    const activeIds = await this.listActiveProfileIds();
+    const steppedDown: string[] = [];
+    for (const profileId of activeIds) {
+      const safeId = this.canonicalTabProfileId(profileId);
+      const lastActivityMs = this.lastProfileActivityMs.get(safeId);
+      try {
+        const didStepDown = await runtimeTryIdleHeadedStepDown(this.headlessFallbackHost(), safeId, {
+          lastActivityMs,
+          minIdleMs: options?.minIdleMs,
+          nowMs: options?.nowMs,
+        });
+        if (didStepDown) {
+          steppedDown.push(safeId);
+        }
+      } catch {
+        // Keep background idle step-down best-effort and non-fatal to other profiles.
+      }
+    }
+    return steppedDown;
   }
 
   public async cleanupStaleLocks(): Promise<{
@@ -2914,12 +2948,20 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return runtimeIsHeadlessNavBlock(result);
   }
 
+  private touchProfileActivity(profileId: string): void {
+    this.lastProfileActivityMs.set(this.canonicalTabProfileId(profileId), Date.now());
+  }
+
   private async tryAutoHeadedFallback(
     clientId: string,
     profileId: string,
     context: { origin: string; blocked: boolean; tabId?: string }
   ): Promise<OwnedClientTab | null> {
-    return runtimeTryAutoHeadedFallback(this.headlessFallbackHost(), clientId, profileId, context);
+    const tab = await runtimeTryAutoHeadedFallback(this.headlessFallbackHost(), clientId, profileId, context);
+    if (tab) {
+      this.touchProfileActivity(profileId);
+    }
+    return tab;
   }
 
 
@@ -2980,8 +3022,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       () => undefined
     );
     this.opQueues.set(key, tail);
+    this.touchProfileActivity(profileId);
     this.onActivity?.(true);
     void tail.finally(() => {
+      this.touchProfileActivity(profileId);
       if (this.opQueues.get(key) === tail) {
         this.opQueues.delete(key);
         if (!this.opQueues.size) this.onActivity?.(false);

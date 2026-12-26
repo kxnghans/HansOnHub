@@ -553,4 +553,102 @@ export async function runtimeTryAutoHeadedFallback(
     }
   }
 
+export const DEFAULT_IDLE_HEADED_STEP_DOWN_MS = 10 * 60 * 1000;
+
+/**
+ * Principle #6 ("Stay invisible until visibility is required"):
+ * Step an idle `runInBackground: "auto"` profile back from headed to headless once no
+ * client operations, takeover sessions, pending auth challenges, human activity, or
+ * manually opened operator tabs remain active. Fails closed on every safety boundary.
+ */
+export async function runtimeTryIdleHeadedStepDown(
+  host: RuntimeHeadlessFallbackHost,
+  profileId: string,
+  options?: {
+    lastActivityMs?: number;
+    minIdleMs?: number;
+    nowMs?: number;
+  }
+): Promise<boolean> {
+  const safeId = host.canonicalTabProfileId(profileId);
+  if (host.store?.getPaused()) return false;
+  if (host.profileRestarts.has(safeId)) return false;
+
+  const handle = host.launcher.getAttachedHandle(safeId);
+  if (!handle || handle.state.headless) return false;
+
+  const storedProfile = host.store?.getProfile(safeId);
+  if (!storedProfile || storedProfile.isProtected || storedProfile.unmanaged) return false;
+  if (host.resolveRunInBackgroundMode(safeId, storedProfile) !== "auto") return false;
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const minIdleMs = Math.max(0, options?.minIdleMs ?? DEFAULT_IDLE_HEADED_STEP_DOWN_MS);
+  if (options?.lastActivityMs === undefined || nowMs - options.lastActivityMs < minIdleMs) {
+    return false;
+  }
+
+  if (
+    host.takeoverSessions.isActive(safeId) ||
+    host.getDedicatedTakeoverPage(safeId) ||
+    host.store?.recovery?.state(safeId).paused ||
+    host.tabs.isAnyHumanActiveOnProfile(safeId)
+  ) {
+    return false;
+  }
+
+  if (host.authChallenges.listPending().some((challenge) => challenge.profileId === safeId)) {
+    return false;
+  }
+
+  for (const key of host.opQueues.keys()) {
+    if (key.startsWith(`${safeId}:`)) {
+      return false;
+    }
+  }
+
+  if (!host.isContextReconciled(handle.context)) {
+    if (!(await host.ensureContextReconciled(safeId, handle))) {
+      return false;
+    }
+  }
+
+  // Never close a visible window if the human operator opened a manual tab inside it.
+  const hasManualOperatorTab = handle.context.pages().some((page) =>
+    !page.isClosed() &&
+    host.tabs.getPageOwner(page) === null &&
+    !handle.reattachedOrphanPages?.has(page) &&
+    !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
+  );
+  if (hasManualOperatorTab) {
+    return false;
+  }
+
+  let releaseRestart!: () => void;
+  const restartBarrier = new Promise<void>((resolve) => {
+    releaseRestart = resolve;
+  });
+  host.profileRestarts.set(safeId, restartBarrier);
+  try {
+    host.store?.appendAudit({
+      clientId: "daemon",
+      profileId: safeId,
+      origin: "about:blank",
+      action: "browser.auto_headless_step_down",
+      decision: "allow",
+      reasonCode: "IDLE_HEADED_STEP_DOWN",
+    });
+
+    if (!(await host.stopProfileBrowser(safeId))) {
+      return false;
+    }
+    const relaunched = await host.launchProfile(safeId, { headless: true });
+    return Boolean(relaunched.headless);
+  } finally {
+    if (host.profileRestarts.get(safeId) === restartBarrier) {
+      host.profileRestarts.delete(safeId);
+    }
+    releaseRestart();
+  }
+}
+
   /** Serialize write dispatches per profile so concurrent clients wait instead of colliding on recovery state. */

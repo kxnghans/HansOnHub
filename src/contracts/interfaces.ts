@@ -346,6 +346,7 @@ export interface IPolicyEvaluator {
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   setPendingRequestHandler?(handler: (() => void) | undefined): void;
+  sweepIdleHeadedProfiles?(options?: { minIdleMs?: number; nowMs?: number }): Promise<string[]>;
   autofill?(id:string,origin:string):Promise<void>;
   takeOver?(
     profileId: string,

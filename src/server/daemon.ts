@@ -72,6 +72,7 @@ import type { UpdateCheckResult } from "../cli/update.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
 export const DEFAULT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_IDLE_STEP_DOWN_SWEEP_INTERVAL_MS = 60 * 1000;
 
 export type DaemonStopReason = "operator" | "watchdog";
 
@@ -107,6 +108,7 @@ export interface DaemonServerOptions {
   checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
   installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   pruneIntervalMs?: number;
+  idleStepDownSweepIntervalMs?: number;
 }
 
 /**
@@ -200,6 +202,7 @@ export class DaemonServer implements IDaemonServer {
   private rssWatchdog: IdleRssWatchdog | null = null;
   private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
+  private idleStepDownTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
   private readonly lifecycleGate = new ProfileLifecycleGate();
   private readonly eventBus = new LocalNotificationEventBus();
@@ -239,6 +242,7 @@ export class DaemonServer implements IDaemonServer {
   private readonly autoUpdateInitialDelayMs?: number;
   private readonly checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
   private readonly pruneIntervalMs: number;
+  private readonly idleStepDownSweepIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
   private vaultHealth: VaultHealthMonitor | undefined;
 
@@ -305,6 +309,10 @@ export class DaemonServer implements IDaemonServer {
     this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
     this.checkForUpdatesImpl = options.checkForUpdatesImpl;
     this.pruneIntervalMs = Math.max(10, Math.floor(options.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS));
+    this.idleStepDownSweepIntervalMs = Math.max(
+      10,
+      Math.floor(options.idleStepDownSweepIntervalMs ?? DEFAULT_IDLE_STEP_DOWN_SWEEP_INTERVAL_MS)
+    );
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
 
@@ -376,6 +384,18 @@ export class DaemonServer implements IDaemonServer {
       }, this.pruneIntervalMs);
       if (typeof this.pruneTimer === "object" && this.pruneTimer !== null && "unref" in this.pruneTimer) {
         (this.pruneTimer as NodeJS.Timeout).unref();
+      }
+    }
+    if (this.browser.sweepIdleHeadedProfiles) {
+      this.idleStepDownTimer = setInterval(() => {
+        void this.browser.sweepIdleHeadedProfiles?.().catch(() => undefined);
+      }, this.idleStepDownSweepIntervalMs);
+      if (
+        typeof this.idleStepDownTimer === "object" &&
+        this.idleStepDownTimer !== null &&
+        "unref" in this.idleStepDownTimer
+      ) {
+        (this.idleStepDownTimer as NodeJS.Timeout).unref();
       }
     }
     this.syncKeepAwake();
@@ -1167,6 +1187,10 @@ export class DaemonServer implements IDaemonServer {
         if (this.pruneTimer !== null) {
           clearInterval(this.pruneTimer);
           this.pruneTimer = null;
+        }
+        if (this.idleStepDownTimer) {
+          clearInterval(this.idleStepDownTimer);
+          this.idleStepDownTimer = null;
         }
 
         if (this.rssWatchdog) {

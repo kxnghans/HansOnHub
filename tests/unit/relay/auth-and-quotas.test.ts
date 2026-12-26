@@ -1278,3 +1278,120 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
     expect((await cancelPromise).status).toBe(200);
   });
 });
+
+describe("relay usage lease cache (reserve_relay_usage RPC reduction)", () => {
+  test("caches uncapped paid-tier leases within TTL, evicts immediately on /connect, and never caches capped Free-tier counts", async () => {
+    let clockMs = 1_700_000_000_000;
+    const nodeToken = "hsn_node_abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let proReserveCalls = 0;
+    let freeReserveCalls = 0;
+    let proNodesPaused = false;
+
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      usageLeaseTtlMs: 30_000,
+      fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) return Response.json(true);
+        if (url.endsWith("/rpc/verify_node_relay_token")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
+          const tier = body.p_node_id === "node-free-lease" ? "free" : "pro";
+          return Response.json({ authorized: true, relay_tier: tier });
+        }
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
+          if (body.p_node_id === "node-free-lease") {
+            freeReserveCalls += 1;
+            return Response.json({
+              allowed: true,
+              tier: "free",
+              used: freeReserveCalls,
+              cap: 3000,
+              nodes_paused: false,
+            });
+          }
+          proReserveCalls += 1;
+          return Response.json({
+            allowed: !proNodesPaused,
+            tier: "pro",
+            used: proReserveCalls,
+            cap: null,
+            nodes_paused: proNodesPaused,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const { env, getDO } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+      now: () => clockMs,
+    });
+
+    async function connectNode(nodeId: string): Promise<void> {
+      const res = await worker.fetch(
+        new Request(`https://relay.hansonhub.dev/nodes/${nodeId}/connect`, {
+          headers: { Upgrade: "websocket", [RELAY_SECRET_HEADER]: nodeToken },
+        }),
+        env
+      );
+      expect(res.status).toBe(200);
+    }
+
+    async function sendMcpCall(nodeId: string): Promise<Response> {
+      const pending = worker.fetch(
+        new Request(`https://relay.hansonhub.dev/nodes/${nodeId}/mcp`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer hsn_client_token",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }),
+        env
+      );
+      await Bun.sleep(10);
+      const doEntry = getDO(nodeId);
+      const sock = doEntry.serverSockets[doEntry.serverSockets.length - 1];
+      if (sock) {
+        respondToLatestMcpFrame(doEntry.doInstance, sock);
+      }
+      return pending;
+    }
+
+    await connectNode("node-pro-lease");
+    for (let i = 0; i < 5; i += 1) {
+      const res = await sendMcpCall("node-pro-lease");
+      expect(res.status).toBe(200);
+    }
+    expect(proReserveCalls).toBe(1);
+
+    clockMs += 31_000;
+    expect((await sendMcpCall("node-pro-lease")).status).toBe(200);
+    expect(proReserveCalls).toBe(2);
+
+    proNodesPaused = true;
+    await connectNode("node-pro-lease");
+    const pausedRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-lease/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      }),
+      env
+    );
+    expect(pausedRes.status).toBe(503);
+    expect(proReserveCalls).toBe(3);
+
+    await connectNode("node-free-lease");
+    for (let i = 0; i < 3; i += 1) {
+      const res = await sendMcpCall("node-free-lease");
+      expect(res.status).toBe(200);
+    }
+    expect(freeReserveCalls).toBe(3);
+  });
+});
