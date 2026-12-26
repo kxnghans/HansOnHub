@@ -80,9 +80,20 @@ async function ensureProcessExited(pid: number | null, timeoutMs = 5_000): Promi
     } catch {
       // Process may have exited between the liveness probe and signal delivery.
     }
-    const hardDeadline = Date.now() + timeoutMs;
-    while (Date.now() < hardDeadline && isProcessAlive(pid)) {
+    const termDeadline = Date.now() + Math.max(1_000, Math.floor(timeoutMs / 2));
+    while (Date.now() < termDeadline && isProcessAlive(pid)) {
       await Bun.sleep(50);
+    }
+    if (isProcessAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Process exited between liveness probe and SIGKILL.
+      }
+      const hardDeadline = Date.now() + Math.max(1_000, Math.floor(timeoutMs / 2));
+      while (Date.now() < hardDeadline && isProcessAlive(pid)) {
+        await Bun.sleep(50);
+      }
     }
   }
 }

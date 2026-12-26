@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { downloadStatus } from "../../src/browser/download-jobs";
 import { PlaywrightBrowserRuntime } from "../../src/browser/runtime";
+import { forceKillPid, removeTempDirWithRetry } from "../helpers/test-cleanup";
 import { PolicyEvaluator } from "../../src/core/policy";
 import { SqliteStateStore } from "../../src/core/store";
 
@@ -176,7 +177,14 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
     driveOrigin = drive.origin;
   });
 
+  const trackedDirs = new Set<string>();
+  const trackedPids = new Set<number>();
+
   afterAll(async () => {
+    for (const pid of trackedPids) await forceKillPid(pid, 1_000);
+    trackedPids.clear();
+    for (const dir of trackedDirs) await removeTempDirWithRetry(dir);
+    trackedDirs.clear();
     if (previousLoopback === undefined) delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
     else process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = previousLoopback;
     if (previousReserve === undefined) delete process.env.HANSONHUB_STAGING_DISK_RESERVE_BYTES;
@@ -190,11 +198,13 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
     "transfers 22 MB, 54 MB (past 53.7 MB chooser failure), and 637 MB piano clip end-to-end with exact SHA-256 and flat receipts",
     async () => {
       const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-e2e-large-"));
+      trackedDirs.add(workDir);
       const homeDir = path.join(workDir, "home");
       fs.mkdirSync(homeDir, { recursive: true });
       const store = new SqliteStateStore(path.join(homeDir, "state.db"));
       const policy = new PolicyEvaluator(store);
       const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, store, paceMinIntervalMs: 0 });
+      let mediaPid: number | null = null;
 
       try {
         store.createProfile({
@@ -219,7 +229,9 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           interactMode: "allow",
         });
 
-        await runtime.launchProfile("media", { headless: true });
+        const launchedMedia = await runtime.launchProfile("media", { headless: true });
+        mediaPid = launchedMedia.pid;
+        trackedPids.add(mediaPid);
 
         const transfers = [
           { selector: "#dl-22", bytes: 22 * 1024 * 1024, asyncMode: false },
@@ -308,8 +320,13 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
       } finally {
         await runtime.stopProfileBrowser("media").catch(() => {});
         await runtime.detachAll().catch(() => {});
+        if (mediaPid) {
+          await forceKillPid(mediaPid, 1_000);
+          trackedPids.delete(mediaPid);
+        }
         store.close();
-        fs.rmSync(workDir, { recursive: true, force: true });
+        await removeTempDirWithRetry(workDir);
+        trackedDirs.delete(workDir);
       }
     },
     240_000,
@@ -319,11 +336,13 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
     "enforces real Chromium native-fallback GUID progress limits and cross-origin iframe data: provenance",
     async () => {
       const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-e2e-native-"));
+      trackedDirs.add(workDir);
       const homeDir = path.join(workDir, "home");
       fs.mkdirSync(homeDir, { recursive: true });
       const store = new SqliteStateStore(path.join(homeDir, "state.db"));
       const policy = new PolicyEvaluator(store);
       const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, store, paceMinIntervalMs: 0 });
+      let nativePid: number | null = null;
 
       // Cross-origin iframe server on localhost (different origin from 127.0.0.1) with Files disabled.
       const iframeSrv = await startServer((_req, res) => {
@@ -395,7 +414,9 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           sites: { [iframeOrigin]: { files: false } },
         });
 
-        await runtime.launchProfile("native", { headless: true });
+        const launchedNative = await runtime.launchProfile("native", { headless: true });
+        nativePid = launchedNative.pid;
+        trackedPids.add(nativePid);
         await runtime.navigate(client.id, "native", `${nativeSrv.origin}/`);
         await Bun.sleep(300);
 
@@ -442,10 +463,15 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
       } finally {
         await runtime.stopProfileBrowser("native").catch(() => {});
         await runtime.detachAll().catch(() => {});
+        if (nativePid) {
+          await forceKillPid(nativePid, 1_000);
+          trackedPids.delete(nativePid);
+        }
         await new Promise<void>((resolve) => nativeSrv.server.close(() => resolve()));
         await new Promise<void>((resolve) => iframeSrv.server.close(() => resolve()));
         store.close();
-        fs.rmSync(workDir, { recursive: true, force: true });
+        await removeTempDirWithRetry(workDir);
+        trackedDirs.delete(workDir);
       }
     },
     60_000,

@@ -105,7 +105,7 @@ type Entry = {
   rowIdentity?: string;
 };
 const REF_TTL_MS = 90_000;
-const snapshots = new WeakMap<Page, { entries: Map<string, Entry>; expiresAt: number }>();
+const snapshots = new WeakMap<Page, { entries: Map<string, Entry>; expiresAt: number; timer?: ReturnType<typeof setTimeout> }>();
 let sequence = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
 
 type FrameCandidate = PrioritizableRefCandidate & {
@@ -127,9 +127,16 @@ export async function snapshotRefs(
   const scopeSelector = options?.scopeSelector?.trim() || undefined;
   const queryLower = options?.query?.trim().toLowerCase() || undefined;
   const previous = snapshots.get(page);
-  if (previous) for (const { handle } of previous.entries.values()) void handle.dispose().catch(() => {});
+  if (previous) {
+    if (previous.timer) clearTimeout(previous.timer);
+    for (const { handle } of previous.entries.values()) void handle.dispose().catch(() => {});
+    previous.entries.clear();
+  }
   const entries = new Map<string, Entry>();
-  const snapshot = { entries, expiresAt: Number.POSITIVE_INFINITY };
+  const snapshot: { entries: Map<string, Entry>; expiresAt: number; timer?: ReturnType<typeof setTimeout> } = {
+    entries,
+    expiresAt: Number.POSITIVE_INFINITY,
+  };
   snapshots.set(page, snapshot);
 
   const allCandidates: FrameCandidate[] = [];
@@ -616,11 +623,13 @@ export async function snapshotRefs(
 
   snapshot.expiresAt = Date.now() + REF_TTL_MS;
   const timer = setTimeout(() => {
+    snapshot.timer = undefined;
     if (snapshots.get(page) !== snapshot) return;
     for (const { handle } of entries.values()) void handle.dispose().catch(() => {});
     entries.clear();
   }, REF_TTL_MS);
   timer.unref();
+  snapshot.timer = timer;
   return refs;
 }
 
