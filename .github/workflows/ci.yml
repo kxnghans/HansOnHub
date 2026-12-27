@@ -83,6 +83,9 @@ jobs:
       - name: Unit tests
         run: bun run test:unit
 
+      - name: Browser retention after warmup
+        run: bun scripts/browser-retention.mjs
+
       - name: End-to-end tests (Linux)
         if: runner.os == 'Linux'
         run: bun run test:e2e

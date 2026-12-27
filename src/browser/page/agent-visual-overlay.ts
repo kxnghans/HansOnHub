@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import { redactSensitiveValue } from "../../core/redaction";
+import { diagnosticPath, redactSensitiveValue } from "../../core/redaction";
 
 export interface AgentVisualActionEvent {
   type: string;
@@ -48,7 +48,7 @@ export function sanitizeTelemetryTabUrl(rawUrl: string | undefined): string | un
       return undefined;
     }
     const cleanPath = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, "") : parsed.pathname;
-    const combined = `${parsed.origin}${cleanPath}`;
+    const combined = `${parsed.origin}${diagnosticPath(cleanPath)}`;
     return combined.length > MAX_URL_CHARS ? `${combined.slice(0, MAX_URL_CHARS - 3)}...` : combined;
   } catch {
     return undefined;

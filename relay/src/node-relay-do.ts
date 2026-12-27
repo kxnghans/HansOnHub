@@ -1276,7 +1276,7 @@ export class NodeRelayDO {
       );
     }
 
-    if (rec.action === "vault_setup" && request.headers.get("x-hansonhub-internal-vault-setup") !== "1") {
+    if ((rec.action === "vault_setup" || rec.action === "vault_plugin_decision") && request.headers.get("x-hansonhub-internal-vault-setup") !== "1") {
       return jsonSecurityResponse(
         { error: { code: "FORBIDDEN", message: "Dedicated vault setup route required" } },
         403

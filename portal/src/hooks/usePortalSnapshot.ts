@@ -86,6 +86,11 @@ export function usePortalSnapshot(
   const queryClient = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [browserOffline, setBrowserOffline] = useState<boolean>(
+    () => typeof navigator !== "undefined" && navigator.onLine === false
+  );
+
+  const lastToastedErrorRef = useRef<string | null>(null);
   const forceNextRef = useRef(true);
   const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
   const queryKey = useMemo(() => portalKeys.snapshot(adapter.mode), [adapter.mode]);
@@ -107,6 +112,10 @@ export function usePortalSnapshot(
     },
     refetchInterval: (q) => {
       if (q.state.data?.auth.requiresSignIn) return false;
+      // Pause cloud polling while the browser reports offline; local Guest Mode still works over loopback.
+      if (adapter.mode === "cloud" && browserOffline) return false;
+      // Back off on fetch errors to avoid polling storms when the hub or cloud is unreachable.
+      if (q.state.status === "error") return 15_000;
       if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
         return 15_000;
       }
@@ -114,15 +123,42 @@ export function usePortalSnapshot(
     },
     refetchIntervalInBackground: browserAlertsEnabled,
     refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    networkMode: adapter.mode === "local" ? "always" : "online",
+    refetchOnReconnect: "always",
   });
 
   useEffect(() => {
-    if (!query.error) return;
-    const err = query.error;
-    if (err instanceof Error && err.name === "StaleSessionError") return;
-    onError(formatPortalError(err));
-  }, [query.error, onError]);
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      setBrowserOffline(false);
+    };
+    const handleOffline = () => {
+      setBrowserOffline(true);
+    };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  const lastFetchError = query.error && query.error.name !== "StaleSessionError"
+    ? formatPortalError(query.error) : null;
+  useEffect(() => {
+    if (!lastFetchError || query.data.auth.requiresSignIn) {
+      lastToastedErrorRef.current = null;
+      return;
+    }
+    // Avoid duplicate retry toasts when the persistent offline banner is already shown in cloud mode.
+    if (adapter.mode === "cloud" && browserOffline) {
+      return;
+    }
+    if (lastToastedErrorRef.current !== lastFetchError) {
+      lastToastedErrorRef.current = lastFetchError;
+      onError(lastFetchError);
+    }
+  }, [lastFetchError, query.data.auth.requiresSignIn, onError, adapter.mode, browserOffline]);
 
   // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
   useEffect(() => {
@@ -242,10 +278,24 @@ export function usePortalSnapshot(
     await queryClient.invalidateQueries({ queryKey, exact: true });
   }, [queryClient, queryKey]);
 
+  const isCloudBrowserOffline = adapter.mode === "cloud" && browserOffline;
+  const connectionError = query.data.auth.requiresSignIn
+    ? null
+    : isCloudBrowserOffline
+      ? "No internet connection. Showing last verified status — actions are paused until you're back online."
+      : lastFetchError
+        ? adapter.mode === "local"
+          ? `Local Hub unreachable (${lastFetchError}). Check that hansonhub is running and retry.`
+          : `Cloud unreachable (${lastFetchError}). Showing last verified status — actions are paused until reconnected.`
+        : null;
+  const lastVerifiedAt = query.dataUpdatedAt > 0 ? query.dataUpdatedAt : null;
+
   return {
     snapshot: query.data,
     loading: query.dataUpdatedAt === 0 && !query.isError,
     refreshing: refreshing || (query.isFetching && query.dataUpdatedAt > 0 && forceNextRef.current),
+    connectionError,
+    lastVerifiedAt,
     nowTick,
     refresh,
     invalidate,

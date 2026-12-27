@@ -26,7 +26,7 @@ import {
   type ReadPageResult,
 } from "../../contracts";
 import { redactSensitiveValue } from "../../core/redaction";
-import { mcpRequestSignal } from "../../core/recovery";
+import { assertRequestNotAborted, mcpRequestSignal } from "../../core/recovery";
 import { AGENT_OVERLAY_ATTR, sanitizeTelemetryTabUrl } from "./agent-visual-overlay";
 import { checkErrorDocument, clearNavigationFailure, navigationFailure } from "./navigation-recovery";
 import { getOrAttachPageTelemetry } from "./page-telemetry";
@@ -394,6 +394,7 @@ export async function navigatePage(params: {
   }
 
   await interceptor.ensureAttached();
+  assertRequestNotAborted("navigate");
   interceptor.clearLastBlocked();
   clearNavigationFailure(tab);
   tab.softAuthRedirectUrl = undefined;
@@ -445,6 +446,7 @@ export async function navigatePage(params: {
     }
   };
   page.on("response", onMainFrameResponse);
+  const endAction = tab.telemetry?.beginAction();
 
   try {
     try {
@@ -680,6 +682,7 @@ export async function navigatePage(params: {
       ...(auth.advisory ? { untrustedContentNotice: UNTRUSTED_CONTENT_NOTICE } : {}),
     };
   } finally {
+    endAction?.();
     page.off("response", onMainFrameResponse);
   }
 }

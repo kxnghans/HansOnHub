@@ -1,9 +1,11 @@
+import type { ResolvedVaultBinding } from "./vault/bindings";
 import type { BrowserContext, Page } from "playwright-core";
 import {
   AUTH_SUBDOMAIN_PATTERN,
   detectAndSurfaceActiveChallenge,
   detectAuthWallHeuristics,
   getPageId,
+  executeHeuristicSignIn,
   localLogin,
   loginSite,
   SignInChallengeRegistry,
@@ -21,6 +23,7 @@ import { cancelDownloads, hasActiveDownloadJobs } from "./download-jobs";
 import { resolveEffectiveFilePolicy } from "./file-policy";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
+import { OperationQueue, withOperationDeadline } from "./runtime/operation-queue";
 import { assertRequestNotAborted, getActiveRequestSignal } from "../core/recovery";
 import { recoverDestination } from "./page/navigation-recovery";
 import { summarizeNodeHealth } from "../server/node-health";
@@ -127,48 +130,13 @@ export interface PlaywrightBrowserRuntimeOptions {
   store?: IStateStore;
   pacer?: InteractionPacer;
   paceMinIntervalMs?: number;
-  /** Hard per-operation deadline for serialized profile/client queues so hung popups/CDP calls never wedge the queue. */
+  /** Caller deadline. In-flight browser work retains ownership until it settles. */
   opQueueTimeoutMs?: number;
   /** Optional immediate sync/webhook nudge invoked when pauses or challenges are created. */
   onPendingRequestCreated?: () => void;
 }
 
 const DEFAULT_OP_QUEUE_TIMEOUT_MS = 45_000;
-
-function withBoundedQueueTimeout<T>(operation: () => Promise<T>, timeoutMs: number): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return operation();
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      reject(
-        new HansonError(
-          "UNKNOWN_OUTCOME",
-          "Browser operation timed out waiting for the tab. Reconcile with read_page and read_daemon_logs before retrying.",
-          { reasonCode: "CDP_OPERATION_TIMEOUT" },
-        ),
-      );
-    }, timeoutMs);
-    timer.unref?.();
-    Promise.resolve()
-      .then(operation)
-      .then(
-        (value) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(value);
-        },
-        (err) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        },
-      );
-  });
-}
 
 /**
  * Concrete `IBrowserRuntime` orchestrating detached Chromium lifecycle,
@@ -201,8 +169,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public setPendingRequestHandler(handler: (() => void) | undefined): void {
     this.onPendingRequestCreated = handler;
   }
-  private readonly opQueues = new Map<string, Promise<unknown>>();
-  private readonly profileWriteQueues = new Map<string, Promise<unknown>>();
+  private readonly operations = new OperationQueue();
+  private readonly opQueues = this.operations.active;
+  private readonly profileWrites = new OperationQueue();
 
   constructor(options: PlaywrightBrowserRuntimeOptions) {
     this.homeDir = path.resolve(options.homeDir);
@@ -1847,6 +1816,33 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.tabs.getExistingTab(profileId, clientId);
   }
 
+  public async verifyVaultLogin(
+    clientId: string, profileId: string, binding: ResolvedVaultBinding,
+    current: () => boolean,
+  ): Promise<boolean> {
+    const id = assertSafeProfileId(profileId);
+    const origin = binding.origin;
+    const target = this.tabs.getExistingTab(id, clientId);
+    if (!target || target.page.isClosed() || this.policy.normalizeOrigin(target.page.url()) !== origin) return false;
+    return this.enqueueClientOp(id, clientId, () => this.enqueueProfileWrite(id, async () => {
+      const tab = await this.requireExistingClientTab(clientId, id, target.tabId);
+      const authorize = () => !getActiveRequestSignal()?.aborted && tab === target && !tab.page.isClosed() &&
+        this.tabs.getExistingTab(id, clientId) === tab && this.policy.normalizeOrigin(tab.page.url()) === origin &&
+        !this.store?.recovery?.state(id).paused && current();
+      if (!authorize()) return false;
+      await this.yieldForHumanActivity(tab);
+      if (!authorize()) return false;
+      let verified = false;
+      const submit = () => executeHeuristicSignIn({
+        page: tab.page, binding, clientId, profileId: id, expectedOrigin: origin, authorize,
+        challenges: this.authChallenges, circuitBreaker: this.signInBreaker, takeoverUrl: "",
+        onVerifiedCredentialSubmit: () => { verified = true; },
+      });
+      const result = await (tab.humanActivity ? tab.humanActivity.runAsAgent(submit) : submit());
+      return result.status === "signed_in" && verified && authorize();
+    }));
+  }
+
   public async signInWithVault(
     clientId: string,
     profileId: string,
@@ -2678,7 +2674,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           ...settledResult,
           tabId: tab.tabId,
           active: false,
-          activeTabId: livePreviousActive.tabId,
+          ...(!options?.taskId ? { activeTabId: livePreviousActive.tabId } : {}),
         };
       } catch (error) {
         await this.tabs.closeOwnedTab(tab).catch(() => {});
@@ -2924,8 +2920,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
 
   private enqueueProfileWrite<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
-    const prior = this.profileWriteQueues.get(profileId) ?? Promise.resolve();
-    const next = prior.catch(() => {}).then(() => {
+    return this.profileWrites.run(profileId, () => {
       this.takeoverSessions.assertNotUnderTakeover(profileId, "write operation");
       if (this.store?.recovery?.state(profileId).paused) {
         throw new HansonError(
@@ -2933,32 +2928,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           `Profile "${profileId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profileId}\`.`,
         );
       }
-      return withBoundedQueueTimeout(operation, this.opQueueTimeoutMs);
+      return operation();
     });
-    const tail = next.then(() => undefined, () => undefined);
-    this.profileWriteQueues.set(profileId, tail);
-    void tail.finally(() => {
-      if (this.profileWriteQueues.get(profileId) === tail) {
-        this.profileWriteQueues.delete(profileId);
-      }
-    });
-    return next;
   }
 
-  /**
-   * Serialize concurrent page operations for a single `(profileId, clientId)` tab
-   * so overlapping navigate/read/interact calls never race on page state or interceptors.
-   */
   private enqueueClientOp<T>(
     profileId: string,
     clientId: string,
     operation: () => Promise<T>,
     options?: { allowPausedHeadedRecovery?: boolean; timeoutMs?: number; tabId?: string },
   ): Promise<T> {
-    const key = options?.tabId ? `${profileId}:${clientId}:${options.tabId}` : `${profileId}:${clientId}`;
-    const prior = this.opQueues.get(key) ?? Promise.resolve();
-    const next = prior.catch(() => {}).then(async () => {
-      assertRequestNotAborted();
+    const run = async () => {
       // Wait for any in-progress Auto headless-to-visible restart to settle before touching tabs.
       while (this.profileRestarts.has(profileId)) {
         await this.profileRestarts.get(profileId);
@@ -2973,21 +2953,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           `Profile "${profileId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profileId}\`.`,
         );
       }
-      return withBoundedQueueTimeout(operation, options?.timeoutMs ?? this.opQueueTimeoutMs);
-    });
-    const tail = next.then(
-      () => undefined,
-      () => undefined
-    );
-    this.opQueues.set(key, tail);
-    this.onActivity?.(true);
-    void tail.finally(() => {
-      if (this.opQueues.get(key) === tail) {
-        this.opQueues.delete(key);
+      return operation();
+    };
+    return withOperationDeadline(options?.timeoutMs ?? this.opQueueTimeoutMs, async () => {
+      this.onActivity?.(true);
+      try {
+        return await this.operations.run(`${profileId}:${clientId}`, run, options?.tabId);
+      } finally {
         if (!this.opQueues.size) this.onActivity?.(false);
       }
     });
-    return next;
   }
 
   private async requireClientTab(
@@ -3011,7 +2986,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (this.store?.getPaused()) return false;
     if (this.store?.recovery?.state(profileId).paused) return false;
     if (this.store?.getProfile(profileId)?.unmanaged) return false;
-    if (this.profileWriteQueues.has(profileId)) return false;
+    if (this.profileWrites.active.has(profileId)) return false;
     for (const key of this.opQueues.keys()) {
       if (key.startsWith(profileId + ":")) return false;
     }

@@ -60,3 +60,22 @@ test("substituted key, wrong node or key, plaintext, wrong purpose, expired and 
   now = 300_001;
   expect(await enroll.receive(await seal(third, { ...bind, secret: third.secret }), apply)).toBeNull();
 });
+
+test("hosted first login requires explicit approval and expires during provider I/O", async () => {
+  let now = 1000;
+  const enroll = new VaultSetupEnrollment("device", () => now);
+  const ticket = await enroll.issue("bind");
+  const message = (approveSubmit: boolean) => seal(ticket, {
+    action: "bind", nodeId: ticket.nodeId, secret: ticket.secret, receipt: "t".repeat(43),
+    input: { profileId: "work", vault: "infisical", key: "ACCOUNT", origin: "https://example.com",
+      login: { clientId: "client", username: "owner", approveSubmit } },
+  });
+  expect(await enroll.receive(await message(false), () => { throw Error("unexpected"); })).toBeNull();
+  const command = await message(true);
+  await expect(enroll.receive(command, async (_, current) => {
+    expect(current()).toBe(true);
+    now = ticket.expiresAt;
+    if (!current()) throw Error("expired");
+  })).rejects.toThrow("expired");
+  expect(await enroll.receive(command, () => { throw Error("replay"); })).toBeNull();
+});

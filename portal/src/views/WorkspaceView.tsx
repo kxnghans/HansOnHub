@@ -636,17 +636,17 @@ export function WorkspaceView({
       onClearResolved();
     }
   };
-  const decideVaultPlugin = async (id: string, decision: "approve" | "deny") => {
+  const decideVaultPlugin = async ({ id, nodeId }: PortalVaultPluginProposal, decision: "approve" | "deny") => {
     if (!adapter.decideVaultPluginProposal || vaultPluginDecision) return;
     setVaultPluginDecision(id);
     setVaultPluginError(false);
     try {
-      await adapter.decideVaultPluginProposal(id, decision);
+      await adapter.decideVaultPluginProposal(id, decision, nodeId);
+      setVaultPluginProposals((items) => items.filter((entry) => entry.id !== id));
       onRefresh();
     } catch {
       setVaultPluginError(true);
     } finally {
-      setVaultPluginProposals((items) => items.filter((item) => item.id !== id));
       setVaultPluginDecision(null);
     }
   };
@@ -930,14 +930,14 @@ export function WorkspaceView({
                   <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
                   <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
-                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, undefined, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
-                <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
+                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
+                <div className="muted-tag">{item.nodeId ? nodeById.get(item.nodeId)?.name ?? item.nodeId : "This device"} only. Expires shortly. Your Secrets & sign-in setting governs each fill.</div>
               </div>
               <div className="row-actions">
                 <button type="button" className="btn-secondary btn-sm" disabled={vaultPluginDecision !== null}
-                  onClick={() => void decideVaultPlugin(item.id, "deny")}>Deny</button>
+                  onClick={() => void decideVaultPlugin(item, "deny")}>Deny</button>
                 <button type="button" className="btn-primary btn-sm" disabled={vaultPluginDecision !== null}
-                  onClick={() => void decideVaultPlugin(item.id, "approve")}>Approve</button>
+                  onClick={() => void decideVaultPlugin(item, "approve")}>Approve</button>
               </div>
             </div>
           ))}

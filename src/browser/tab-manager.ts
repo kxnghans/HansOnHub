@@ -718,9 +718,9 @@ export class ClientTabManager {
     const onFrameNavigated = (frame: unknown) => {
       if (frame === page.mainFrame()) ownedTab.softAuthRedirectUrl = undefined;
     };
-    const onMainResponse = (response: { frame: () => unknown; status: () => number }) => {
+    const onMainResponse = (response: { frame: () => unknown; status: () => number; request?: () => { isNavigationRequest(): boolean } }) => {
       try {
-        if (response.frame() === page.mainFrame()) {
+        if (response.frame() === page.mainFrame() && response.request?.().isNavigationRequest() !== false) {
           ownedTab.lastHttpStatus = response.status();
         }
       } catch {
@@ -734,6 +734,7 @@ export class ClientTabManager {
       if (disposed) return;
       disposed = true;
       disposePageTelemetry(page);
+      for (const popup of interceptor.getAllowedPopups()) disposePageTelemetry(popup);
       syncErrorCounts();
       if (ownedTab.emulationCdp) {
         const cdp = ownedTab.emulationCdp;

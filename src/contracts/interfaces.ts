@@ -1,3 +1,4 @@
+import type { ResolvedVaultBinding } from "../browser/vault/bindings";
 import type { ControlStore } from "../core/controls";
 import type {
   AgentAuthBlockerPayload,
@@ -518,6 +519,11 @@ export interface IBrowserRuntime {
     expectedOrigin: string,
     approvalId: string
   ): Promise<ApprovalReviewScreenshotResult>;
+  /** Operator-approved first login on an already owned tab. No binding is persisted by the runtime. */
+  verifyVaultLogin?(
+    clientId: string, profileId: string, binding: ResolvedVaultBinding,
+    current: () => boolean,
+  ): Promise<boolean>;
   /** Origin-bound agent sign-in using local vault descriptors & smart heuristic detector. */
   signInWithVault?(
     clientId: string,

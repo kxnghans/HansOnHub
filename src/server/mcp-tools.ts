@@ -2328,7 +2328,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     "propose_vault_plugin",
     {
       title: "Propose Local Vault Adapter",
-      description: "List or request an operator-reviewed, device-local adapter for this exact client, profile and HTTPS origin. Approval is only in the local Portal. This never installs software or permits arbitrary configuration.",
+      description: "List or request an operator-reviewed, device-local adapter for this exact client, profile and HTTPS origin. Review in the local or paired hosted Portal. This never installs software or permits arbitrary configuration.",
       inputSchema: z.object({
         profileId: SafeIdentifierSchema,
         origin: z.string().trim().min(1).max(320),
@@ -2355,7 +2355,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           decision: "pending_approval", reasonCode: "LOCAL_VAULT_ADAPTER_REVIEW_REQUIRED" });
         return jsonTextResult({
           status: "pending", proposalId: proposal.id, expiresAt: proposal.expiresAt,
-          next_action: "Open Notifications in the paired device's local Guest Console to review. This does not approve secret use.",
+          next_action: "Review the device and scope in Portal Notifications. Secrets & sign-in controls still apply.",
         });
       } catch (err) {
         return handleToolError({ err, store, clientId, profileId: args.profileId,

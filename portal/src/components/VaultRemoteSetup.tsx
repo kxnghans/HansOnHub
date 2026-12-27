@@ -8,9 +8,10 @@ import { PortalIcon } from "./Icons";
 import { InfisicalApiForm } from "./InfisicalApiForm";
 
 export function VaultRemoteSetup({
-  adapter, devices, profiles,
+  adapter, devices, profiles, clients = [],
 }: {
   adapter: PortalAdapter;
+  clients?: Array<{ id: string; nodeId?: string; name: string }>;
   devices: Array<{ id: string; name: string }>;
   profiles: Array<{ id: string; nodeId?: string; name: string; isProtected?: boolean }>;
 }) {
@@ -20,6 +21,9 @@ export function VaultRemoteSetup({
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [didComplete, setDidComplete] = useState(false);
+  const [login, setLogin] = useState(false);
+  const [username, setUsername] = useState("");
+  const [clientId, setClientId] = useState("");
   const [bindProfile, setBindProfile] = useState("");
   const [bindOrigin, setBindOrigin] = useState("");
   const [bindKey, setBindKey] = useState("");
@@ -44,6 +48,7 @@ export function VaultRemoteSetup({
       const challenge = newVaultSetupChallenge();
       const proof = await send(code, { action: "check", nodeId: code.nodeId, secret: code.secret, challenge });
       if (proof.challenge !== challenge) throw new Error("Device did not prove possession.");
+      setLogin(false); setUsername(""); setClientId(""); setBindKey(""); setBindProfile(""); setBindOrigin("");
       setTicket(code);
     } catch {
       setStatus("Could not verify the paired device. Generate a fresh code in that device’s Guest Console.");
@@ -111,8 +116,9 @@ export function VaultRemoteSetup({
         setBusy(true); setStatus("");
         void Promise.resolve().then(() => apply({ action: "bind", input: VaultSetupBindingSchema.parse({
           profileId: bindProfile, origin: bindOrigin, vault: bindVault, key: bindKey,
-        }) })).catch(() => setStatus("The device did not confirm the binding. Check the exact site and scoped key on the device.")).finally(() => {
-          setBusy(false); setBindKey(""); setTicket(undefined);
+          ...(login ? { login: { username, clientId, approveSubmit: true } } : {}),
+        }) })).catch(() => setStatus(login ? "Login or save unconfirmed. Check the device and account before trying again." : "The device did not confirm the binding. Check the exact site and scoped key on the device.")).finally(() => {
+          setBusy(false); setUsername(""); setBindKey(""); setTicket(undefined);
         });
       }}>
         <label>Profile <Select className="select-input" value={bindProfile} required onChange={e => setBindProfile(e.target.value)}>
@@ -124,7 +130,16 @@ export function VaultRemoteSetup({
           <option value="infisical-api">Infisical Direct API</option><option value="infisical">Infisical CLI</option>
         </Select></label>
         <label>Scoped key name (not the secret) <input className="text-input" required value={bindKey} maxLength={128} autoComplete="off" onChange={e => setBindKey(e.target.value)} /></label>
-        <button className="btn-primary btn-sm" type="submit" disabled={busy}>Bind site on device</button>
+        <label><input type="checkbox" checked={login} onChange={e => setLogin(e.target.checked)} /> Use this key as a password for the first sign-in</label>
+        {login && <>
+          <label>Client with the sign-in tab open <Select className="select-input" required value={clientId} onChange={e => setClientId(e.target.value)}>
+            <option value="">Choose client</option>
+            {clients.filter(c => c.nodeId === ticket.nodeId).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </Select></label>
+          <label>Username or email <input className="text-input" required maxLength={160} autoComplete="off" value={username} onChange={e => setUsername(e.target.value)} /></label>
+          <small>Approve one sign-in on this client’s active tab at the exact origin above. The device saves the binding only if the site confirms this account.</small>
+        </>}
+        <button className="btn-primary btn-sm" type="submit" disabled={busy}>{login ? "Approve Bind & Sign In" : "Bind site on device"}</button>
       </form>}
     </>}
     {status && <p role="status">{status}</p>}

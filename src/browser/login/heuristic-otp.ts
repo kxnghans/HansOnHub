@@ -1,3 +1,4 @@
+import { assertRequestNotAborted } from "../../core/recovery";
 import type { Page } from "playwright-core";
 import {
   parseCanonicalOrigin,
@@ -78,7 +79,9 @@ export async function executeHeuristicInsertSecret(params: {
     takeover_url: takeoverUrl,
   });
   if (params.authorize && !params.authorize()) return policyChanged();
+  assertRequestNotAborted("insert_secret");
   const secretOutcome = await vaultReader.readSecret(binding);
+  assertRequestNotAborted("insert_secret");
   if (params.authorize && !params.authorize()) return policyChanged();
   if (secretOutcome.locked) {
     return {

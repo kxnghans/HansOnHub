@@ -26,6 +26,11 @@ export const VaultSetupBindingSchema = z.object({
   origin: z.string().max(320),
   vault: z.string().min(1).max(120),
   key: z.string().min(1).max(128),
+  login: z.object({
+    clientId: z.string().min(1).max(128),
+    username: z.string().trim().min(1).max(160),
+    approveSubmit: z.literal(true),
+  }).strict().optional(),
 }).strict();
 
 // Remote setup targets official HTTPS Infisical Cloud regions (US / EU). Custom self-hosted
@@ -57,3 +62,7 @@ export const VaultSetupMessageSchema = z.discriminatedUnion("action", [
 export type VaultSetupPurpose = z.infer<typeof setupPurpose>;
 export type VaultSetupTicket = z.infer<typeof VaultSetupTicketSchema>;
 export type VaultSetupMessage = z.infer<typeof VaultSetupMessageSchema>;
+
+export const VaultPluginDecisionSchema = z.object({
+  id: z.uuid(), decision: z.enum(["approve", "deny"]),
+}).strict();

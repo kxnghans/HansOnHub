@@ -24,6 +24,9 @@ export interface PortalShellProps {
   searchSlot?: ReactNode;
   pendingCount: number;
   refreshing: boolean;
+  connectionError?: string | null;
+  lastVerifiedAt?: number | null;
+  nowTick?: number;
   onRefresh: () => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
@@ -49,6 +52,9 @@ export function PortalShell({
   searchSlot,
   pendingCount,
   refreshing,
+  connectionError,
+  lastVerifiedAt,
+  nowTick,
   onRefresh,
   drawerOpen,
   onToggleDrawer,
@@ -103,6 +109,28 @@ export function PortalShell({
       />
 
       <main className="portal-main">
+        {connectionError && (
+          <div className="inline-alert is-danger portal-offline-banner" role="status" aria-live="polite">
+            <div className="portal-offline-banner-text">
+              <div>{connectionError}</div>
+              {lastVerifiedAt ? (
+                <div className="portal-offline-banner-meta">
+                  Last verified {Math.max(0, Math.floor(((nowTick ?? Date.now()) - lastVerifiedAt) / 1000)) < 60
+                    ? "just now"
+                    : `${Math.floor(((nowTick ?? Date.now()) - lastVerifiedAt) / 60_000)}m ago`}
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm portal-offline-retry"
+              onClick={onRefresh}
+              disabled={refreshing}
+            >
+              {refreshing ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        )}
         <PageRefreshContext.Provider value={{ refreshing, onRefresh }}>
           {children}
         </PageRefreshContext.Provider>

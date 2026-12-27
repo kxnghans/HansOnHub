@@ -311,6 +311,7 @@ function resolveBlindSecretPasteGate(
 
 async function pasteBlindClipboardViaKeyboard(page: Page): Promise<void> {
   const pasteShortcut = process.platform === "darwin" ? "Meta+v" : "Control+v";
+  assertRequestNotAborted("paste");
   await page.keyboard.press(pasteShortcut);
 }
 
@@ -742,7 +743,8 @@ export async function executeInteraction(params: InteractionParams): Promise<Int
   const previousBlock = tab.interceptor.getLastBlockedDocument?.();
   params.onTargetPage?.(targetPage);
 
-  const result = await executeInteractionOnPage(params, targetPage);
+  const endAction = targetPage === tab.page ? tab.telemetry?.beginAction() : undefined;
+  const result = await executeInteractionOnPage(params, targetPage).finally(endAction);
   if (result.status !== "executed" ||
       action.type === "upload_file" || action.type === "capture_download" ||
       action.type === "cleanup_staged_file") return result;
@@ -1698,8 +1700,10 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
   const hasSelector = action.selector.trim().length > 0;
   const hasCoords = action.x !== undefined && action.y !== undefined;
   const hasTextFallback = Boolean(action.text && action.text.trim().length > 0);
-  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
-    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> => {
+    assertRequestNotAborted("browser input");
+    return tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  };
 
   // Selector-optional page-level `press` (inspects `document.activeElement` for submit/secret gating).
   if (action.type === "press" && !hasSelector && !hasCoords && !hasTextFallback) {
@@ -2518,8 +2522,10 @@ async function authorizeAndDispatch(params: {
         targetSummary,
       });
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
-  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
-    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> => {
+    assertRequestNotAborted("browser input");
+    return tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  };
 
   const targetBox =
     typeof handle.boundingBox === "function"

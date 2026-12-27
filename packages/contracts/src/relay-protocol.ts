@@ -165,6 +165,7 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "challenge_respond",
   "challenge_cancel",
   "vault_setup",
+  "vault_plugin_decision",
 ] as const;
 
 export type RelayTakeoverAction = (typeof RELAY_TAKEOVER_ACTIONS)[number];

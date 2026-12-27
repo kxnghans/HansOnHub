@@ -1,3 +1,5 @@
+import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
+import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
 import { logDaemonEvent, rotateDaemonLogIfNeeded } from "./daemon-log";
 import { VaultSetupEnrollment } from "./vault-setup";
@@ -515,17 +517,29 @@ export class DaemonServer implements IDaemonServer {
               const denied = { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault setup code unavailable or expired." } };
               if (!vaultSetupEnrollment || !this.relayConfig || frame.profileId !== "vault-setup" || this.store.getSettings().paused) return denied;
               try {
-                const result = await vaultSetupEnrollment.receive(payload, async (operation) => {
+                const result = await vaultSetupEnrollment.receive(payload, async (operation, current) => {
                   if (this.store.getSettings().paused) throw new Error("paused");
                   if (operation.action === "connect") {
                     configureInfisicalApiProvider(this.homeDir, operation.input, this.keychainBackend);
                   } else {
+                    const { login, profileId, origin, vault } = operation.input;
                     const requireProfile = () => {
                       const profile = this.store.getProfile(operation.input.profileId);
-                      if (!profile || profile.isProtected || this.store.getSettings().paused) throw new Error("unavailable");
+                      if (!current() || checkFresh() || !profile || profile.isProtected || this.store.getSettings().paused ||
+                          this.store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === vault.toLowerCase() && !v.enabled)) {
+                        throw new Error("unavailable");
+                      }
+                      if (login) {
+                        const mode = this.policy.evaluateAgentSecretsSignIn?.(login.clientId, profileId, origin).mode;
+                        if ((mode !== "ask" && mode !== "allow") ||
+                            !this.policy.evaluateNavigation(login.clientId, profileId, origin).allowed) throw new Error("denied");
+                      }
                     };
                     requireProfile();
-                    await bindScopedInfisicalKey(this.homeDir, operation.input, undefined, requireProfile);
+                    await bindScopedInfisicalKey(this.homeDir, {
+                      ...operation.input, kind: login ? "login" : "secret", username: login?.username,
+                    }, undefined, requireProfile, login ? async (binding, eligible) =>
+                      await this.browser.verifyVaultLogin?.(login.clientId, profileId, binding, eligible) ?? false : undefined);
                   }
                   this.store.appendAudit({
                     action: "relay.vault.setup",
@@ -583,7 +597,26 @@ export class DaemonServer implements IDaemonServer {
             }
             if (action === "challenges_list") {
               const challenges = this.browser.listAuthChallenges?.() ?? [];
-              return { status: 200, ok: true, data: { challenges } };
+              const vaultPluginProposals = listVaultPluginProposals(this.homeDir,
+                scope => allowedVaultPluginScope(this.store, this.policy, scope));
+              return { status: 200, ok: true, data: { challenges, vaultPluginProposals } };
+            }
+            if (action === "vault_plugin_decision") {
+              const parsed = VaultPluginDecisionSchema.safeParse(payload);
+              if (parsed.success && frame.profileId === "vault-setup" && this.relayConfig) {
+                try {
+                  const { id, decision } = parsed.data;
+                  const proposal = decideVaultPluginProposal(this.homeDir, id, decision === "approve",
+                    scope => allowedVaultPluginScope(this.store, this.policy, scope));
+                  this.store.appendAudit({
+                    clientId: proposal.clientId, profileId: proposal.profileId, origin: proposal.origin,
+                    action: "relay.vault_plugin.decision", decision: decision === "approve" ? "allow" : "deny",
+                    reasonCode: decision.toUpperCase(),
+                  });
+                  return { status: 200, ok: true, data: { complete: true } };
+                } catch { /* Do not expose adapter details or the reason a scope was revoked. */ }
+              }
+              return { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault request unavailable." } };
             }
             if (action === "challenge_respond") {
               const challengeId = typeof payload?.challengeId === "string" ? payload.challengeId.trim() : "";

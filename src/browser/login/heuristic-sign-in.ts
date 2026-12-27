@@ -1,3 +1,4 @@
+import { getActiveRequestSignal } from "../../core/recovery";
 import type { Frame, Page } from "playwright-core";
 import {
   parseCanonicalOrigin,
@@ -196,7 +197,7 @@ export async function executeHeuristicSignIn(params: {
   let activeTarget: AuthEvalTarget = initialAuthFrame?.frame ?? page;
   const targetOrigin = expectedOrigin;
   const credentialTargetIsLive = () => {
-    if (authorize?.() === false || getPageOrigin() !== hostOrigin) return false;
+    if (getActiveRequestSignal()?.aborted || authorize?.() === false || getPageOrigin() !== hostOrigin) return false;
     if (!requiredChildOrigin) return activeTarget === page;
     return activeTarget !== page &&
       isLiveTrustedAuthFrame(page, hostOrigin, activeTarget as Frame, requiredChildOrigin);

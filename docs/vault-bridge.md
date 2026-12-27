@@ -46,6 +46,8 @@ hansonhub vault bind --profile default --origin https://example.com --key SITE_P
 
 You can also configure Infisical CLI scope, Direct API credentials, site login/secret bindings, and local payment card bridge access directly in the local Control Portal under **Account & Devices -> Vaults**.
 
+For a first login from the hosted Portal, open the exact HTTPS sign-in page in the intended client’s active tab. Generate a one-use **Bind a site** code in the Guest Console. Verify the paired device, choose its profile, provider and key, then select the first sign-in option and confirm the client and username. **Approve Bind & Sign In** authorizes one attempt. The device saves a reference only after the page shows the expected identity and sign-out control. If the result is uncertain, inspect the site and local bindings before trying again. A new setup code invalidates the previous one.
+
 ### 2. Direct Local-Daemon HTTPS API (`kind: "infisical-api"`)
 
 Configure in the local Control Portal under **Account & Devices -> Vaults -> Infisical -> Configure Direct API** (`POST /api/vaults/infisical-api`). Credentials (`infisicalApiToken` or `infisicalClientId` + `infisicalClientSecret`) are stored exclusively in the native OS credential store (Windows DPAPI, macOS Keychain, Linux `secret-tool`) and never written to `credential-providers.json`, Relay metadata, or cloud sync.
@@ -178,12 +180,10 @@ reference (not the actual credential), and visible field selector.
 
 With Advanced tools enabled, an agent can call `propose_vault_plugin` with the
 exact profile and origin to list opaque adapter IDs, then specify an ID to
-draft an approval. Review it in **Notifications** on the host device's
-authenticated local Control Portal. Approval makes one **secret descriptor**
+draft an approval. Review it in **Notifications** in the local or hosted Control Portal. Check the device, client, profile and exact origin. Approval makes one **secret descriptor**
 available to that client at that origin until the proposal's ten-minute
 expiry; it does not authorize use, unlock a provider, or create a login
-binding. Use the existing `insert_secret` flow, which still requires a
-separate approval for each fill. Protected profiles, paused or revoked
+binding. Use `insert_secret` under the effective Secrets & sign-in setting. Ask requires a separate decision for each fill. Protected profiles, paused or revoked
 clients, navigation denies, and a Block sign-in policy stay blocked.
 
 The approval matches the exact local configuration and reviewed executable
@@ -194,6 +194,6 @@ small operator-owned wrapper in front of a larger implementation (inspect
 and manage its dependencies locally). The executable and its dependencies
 remain trusted local software; this does not make running unknown plugins
 safe. Agents cannot provide commands, environments, paths, credentials,
-or endpoint URLs. Use an operator-installed stdio wrapper for an HTTP-backed
-vault; native arbitrary HTTP adapters and hosted Portal approvals are not
-supported by this flow.
+or endpoint URLs.
+
+For a reviewed HTTP adapter, set the catalog provider to `{"kind":"http","port":8765,"version":"v1","publicKey":"<Ed25519 SPKI PEM>"}`. The device sends only `adapterId`, `version` and a fresh `nonce` to `POST http://127.0.0.1:8765/v1/secret`. Map the adapter ID to the local key. Return JSON with `value` and a base64url Ed25519 `signature` over the UTF-8 bytes of `JSON.stringify(["hansonhub-vault-v1", adapterId, version, nonce, value])`. No redirects or proxy transport are used. Responses must fit 16 KiB and arrive within five seconds. Changing the reviewed configuration requires new approval.

@@ -1,10 +1,10 @@
+import { resolveEffectiveSiteTier } from "./site-tier";
 import {
   evaluatePolicyCascade,
   isSsrfBlockedHostname,
   matchesPolicyOrigin,
   parseCanonicalOrigin,
   type ActionCategory,
-  type ActionRuleMap,
   type PermissionTier,
   type PolicyCascadeLevel,
 } from "@hansonhub/contracts";
@@ -158,58 +158,6 @@ function makeDecision(params: {
     conflict,
     provenance: params.provenance,
   };
-}
-
-function resolveEffectiveSiteTier(params: {
-  policy: PolicySiteGrant;
-  category: ActionCategory;
-  globalDefaults: ActionRuleMap;
-  cascadeTier: PermissionTier | null;
-}): PermissionTier {
-  const { policy, category, globalDefaults, cascadeTier } = params;
-
-  const explicit = policy.actionRules?.[category];
-  if (explicit) {
-    // Non-escalation invariant: global defaults can still restrict, never loosen.
-    const globalRule = globalDefaults[category];
-    if (globalRule === "block") {
-      return "block";
-    }
-    if (globalRule === "ask" && explicit === "auto") {
-      return "ask";
-    }
-    return explicit;
-  }
-
-  let tier: PermissionTier =
-    category === "wait" || category === "scroll"
-      ? (globalDefaults[category] ?? "auto")
-      : category === "evaluate"
-        ? (globalDefaults.evaluate ?? "ask")
-        : policy.interactMode === "allow"
-          ? "auto"
-          : policy.interactMode === "approve"
-            ? "ask"
-            : "block";
-
-  if (cascadeTier) {
-    tier = cascadeTier;
-  }
-
-  const globalTier = globalDefaults[category];
-  if (globalTier === "block") {
-    return "block";
-  }
-  if (globalTier === "ask" && tier === "auto") {
-    return "ask";
-  }
-
-  // Agent-granted site policies cannot escalate mutating actions to unattended `auto`.
-  if (policy.grantedBy === "agent" && tier === "auto" && category !== "wait" && category !== "scroll") {
-    return "ask";
-  }
-
-  return tier;
 }
 
 /**
@@ -546,7 +494,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     });
   }
 
-  if (globalDefaults[action] === "block") {
+  if (!activeSitePolicy && globalDefaults[action] === "block") {
     return makeDecision({
       allowed: false,
       requiresApproval: false,
@@ -555,7 +503,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
       winningScope: "global",
       action,
       origin: normalizedOrigin,
-      policyId: activeSitePolicy?.id ?? null,
+      policyId: null,
       provenance,
     });
   }
@@ -575,6 +523,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
       category: action,
       globalDefaults,
       cascadeTier: actionCascade?.tier ?? null,
+      submitAndDelete: resolved.submitAndDelete,
     });
 
     if (tier === "block") {

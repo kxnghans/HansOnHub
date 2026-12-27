@@ -210,3 +210,16 @@ export function redactRecord<T>(value: T): T {
   const seen = new WeakSet<object>();
   return redactUnknown(value, seen) as T;
 }
+
+/** Keep ordinary routes useful while excluding bearer links from evidence and diagnostics. */
+export function diagnosticPath(pathname: string): string {
+  let sensitive = false;
+  return pathname.split("/").map(part => {
+    if (!part) return "";
+    let value: string;
+    try { value = decodeURIComponent(part); } catch { return REDACTED; }
+    if (sensitive || /[/?#]/.test(value) || /[a-z0-9_-]{24,}/i.test(value)) return REDACTED;
+    sensitive = /^(invite|invitation|invitations|access|reset|verify|magic-link|token|join|share)$/i.test(value);
+    return redactSensitiveValue(value) === value ? part : REDACTED;
+  }).join("/");
+}

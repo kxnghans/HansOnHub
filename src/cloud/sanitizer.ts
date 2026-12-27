@@ -282,16 +282,17 @@ export function sanitizeVaultHealthSummaries(
   return sanitized;
 }
 
-/** Strict non-secret allowlist for payment health summaries (`{ id, state, configured, cardCount? }`). */
+/** Strict non-secret allowlist for payment health summaries (`{ id, state, configured, cardCount?, verification? }`). */
+type PaymentHealth = ReturnType<typeof DetectedPaymentHealthSummarySchema.parse>;
+
 export function sanitizePaymentHealthSummaries(
   entries: readonly Partial<DetectedPaymentSummary>[] | undefined
-): Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; cardCount?: number }> | undefined {
-  if (entries === undefined) {
-    return undefined;
-  }
-  const sanitized: Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; cardCount?: number }> = [];
+): PaymentHealth[] | undefined {
+  if (entries === undefined) return undefined;
+  const sanitized: PaymentHealth[] = [];
   for (const entry of entries.slice(0, 32)) {
     if (!entry || typeof entry.id !== "string") continue;
+    const id = entry.id.trim();
     const state =
       entry.state === "not_installed" ||
       entry.state === "needs_setup" ||
@@ -302,12 +303,23 @@ export function sanitizePaymentHealthSummaries(
           ? "needs_setup"
           : "not_installed";
     const candidate: Record<string, unknown> = {
-      id: entry.id.trim(),
+      id,
       state,
       configured: Boolean(entry.configured),
     };
     if (state === "ready" && typeof entry.cardCount === "number" && Number.isFinite(entry.cardCount)) {
       candidate.cardCount = Math.max(0, Math.min(10_000, Math.floor(entry.cardCount)));
+    }
+    if (id === "custom") {
+      // Custom payment bridges infer presence from an executable path only; never report them as verified.
+      candidate.verification = "unverified";
+    } else if (
+      entry.verification === "verified" ||
+      entry.verification === "locked" ||
+      entry.verification === "disconnected" ||
+      entry.verification === "unverified"
+    ) {
+      candidate.verification = entry.verification;
     }
     const parsed = DetectedPaymentHealthSummarySchema.safeParse(candidate);
     if (parsed.success) {

@@ -401,6 +401,9 @@ export interface InspectConsoleEntry {
 }
 
 export interface InspectNetworkEntry {
+  phase?: "response" | "failed";
+  /** Page-local ordinal of the operation during which this request started. */
+  actionId?: number;
   method: string;
   origin: string;
   pathname: string;
@@ -760,6 +763,7 @@ export interface DetectedPaymentHealthSummary {
   state: VaultHealthState;
   configured: boolean;
   cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
 }
 
 export interface DetectedPaymentSummary {

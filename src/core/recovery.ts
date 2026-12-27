@@ -1,3 +1,4 @@
+import { reconcileLegacyRecoveryTable } from "./migrations/legacy-upgrade";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Database } from "bun:sqlite";
 import { HansonError } from "../contracts";
@@ -47,14 +48,7 @@ export class Recovery {
       profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
       paused INTEGER NOT NULL DEFAULT 0, pending TEXT, owner TEXT, origin TEXT,
       action TEXT, target TEXT, recorded_at TEXT, paused_at TEXT)`);
-    // Upgrade existing SQLite databases idempotently without losing recovery rows.
-    const cols = new Set(
-      db.query<{ name: string }, []>("PRAGMA table_info(recovery)").all().map((col) => col.name),
-    );
-    if (!cols.has("action")) db.exec("ALTER TABLE recovery ADD COLUMN action TEXT");
-    if (!cols.has("target")) db.exec("ALTER TABLE recovery ADD COLUMN target TEXT");
-    if (!cols.has("recorded_at")) db.exec("ALTER TABLE recovery ADD COLUMN recorded_at TEXT");
-    if (!cols.has("paused_at")) db.exec("ALTER TABLE recovery ADD COLUMN paused_at TEXT");
+    reconcileLegacyRecoveryTable(db);
   }
 
   state(id: string) {
@@ -169,6 +163,8 @@ export class Recovery {
   finish(id: string, key: string) {
     const k = id.toLowerCase();
     if (this.active.get(k) === key) this.active.delete(k);
+    // A late browser acknowledgement cannot prove delivery to an aborted caller.
+    if (getActiveRequestSignal()?.aborted) return;
     const commit = () =>
       this.db.run(
         "UPDATE recovery SET pending=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL,origin=CASE WHEN paused=1 THEN origin ELSE NULL END WHERE profile=? AND pending=?",

@@ -925,7 +925,7 @@ export function AccountView({
             );
           })}
         </div>
-        <VaultRemoteSetup adapter={adapter} devices={nodes} profiles={profiles} />
+        <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes} profiles={profiles} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {

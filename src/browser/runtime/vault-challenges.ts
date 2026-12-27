@@ -141,7 +141,8 @@ export async function runtimeInsertVaultSecret(
       const resolvePlugin = () => pluginAllowed()
         ? listVaultPluginBindings(host.homeDir, pluginScope, effectiveSecretHandle)[0]
         : undefined;
-      const binding = isPlugin ? resolvePlugin() : await resolveVaultBindingByHandleAsync(
+      const plugin = isPlugin ? resolvePlugin() : undefined;
+      const binding = isPlugin ? plugin : await resolveVaultBindingByHandleAsync(
         host.homeDir,
         safeId,
         origin,
@@ -261,6 +262,7 @@ export async function runtimeInsertVaultSecret(
           takeoverUrl,
           ...(explicitRef ? { ref: explicitRef } : {}),
           ...(explicitSelector ? { selector: explicitSelector } : {}),
+          vaultReader: plugin?.vaultReader,
           ...(isPlugin ? { authorize: () => resolvePlugin()?.fingerprint === binding.fingerprint } : {}),
         });
       const result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert());

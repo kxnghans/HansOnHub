@@ -165,3 +165,28 @@ describe("device-local reviewed vault adapter proposals", () => {
   });
 
 });
+
+test("reviewed loopback HTTP pins the response to the approved version and nonce, bounds bytes and rejects redirects", async () => {
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { readReviewedHttp } = await import("../../src/browser/vault/reviewed-http");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  let mode = "success";
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (mode === "redirect") return Response.redirect("http://127.0.0.1:1/");
+    if (mode === "oversize") return Response.json({ value: "x".repeat(20000) });
+    const { adapterId: id, version, nonce } = await request.json();
+    const value = "fixture";
+    const message = JSON.stringify(["hansonhub-vault-v1", id, version, mode === "replay" ? "old" : nonce, value]);
+    return Response.json({ value, signature: sign(null, Buffer.from(message), privateKey).toString("base64url") });
+  } });
+  try {
+    const provider = { kind: "http" as const, port: server.port!, version: "v1",
+      publicKey: publicKey.export({ type: "spki", format: "pem" }).toString() };
+    expect(await readReviewedHttp(provider, adapterId)).toEqual({ value: "fixture", locked: false });
+    for (mode of ["replay", "redirect", "oversize"]) {
+      expect(await readReviewedHttp(provider, adapterId)).toEqual({ locked: false, errorCode: "VAULT_PROVIDER_ERROR" });
+    }
+  } finally {
+    server.stop(true);
+  }
+});

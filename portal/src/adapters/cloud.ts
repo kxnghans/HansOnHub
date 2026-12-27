@@ -24,6 +24,7 @@ import type {
   PortalAuditEvent,
   PortalHubControls,
   PortalLiveChallenge,
+  PortalVaultPluginProposal,
   PortalSettingKey,
   PortalSnapshot,
   PortalSubscriptionInfo,
@@ -808,6 +809,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (data && "screenshot" in data && data.screenshot?.base64) return data.screenshot;
     if (data && "data" in data && data.data?.base64) return data.data;
     return null;
+  }
+
+  public async decideVaultPluginProposal(id: string, decision: "approve" | "deny", nodeId?: string) {
+    const token = this.session?.access_token;
+    if (!token || !nodeId) throw new Error("Select the paired device for this request.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/vault-plugin-decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id, decision }),
+    });
+    if (!res.ok || (await res.json()).complete !== true) throw new Error("Device did not confirm the decision.");
   }
 
   public async respondChallenge(
@@ -1844,6 +1856,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     let challengeFetchHadError = false;
     let challengeFetchHadTransient = false;
     const onlineNodes = portalNodes.filter((node) => node.status === "online");
+    const vaultPluginProposals: PortalVaultPluginProposal[] = [];
     const liveChallengesByNode = await Promise.all(
       onlineNodes.map(async (node) => {
         const fetchNodeChallenges = async (token: string) =>
@@ -1872,7 +1885,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             challengeFetchHadError = true;
             return [] as PortalLiveChallenge[];
           }
-          const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+          const data = safeJsonParse(await res.text()) as {
+            challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
+          } | null;
+          if (Array.isArray(data?.vaultPluginProposals)) {
+            for (const item of data.vaultPluginProposals.slice(0, 64)) {
+              if (item && [item.id, item.adapterId, item.clientId, item.profileId, item.origin, item.expiresAt]
+                .every(value => typeof value === "string" && value.length <= 320)) {
+                vaultPluginProposals.push({ ...item, nodeId: node.id });
+              }
+            }
+          }
           return Array.isArray(data?.challenges)
             ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
             : [];
@@ -1947,6 +1970,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         state: "not_installed" | "needs_setup" | "locked" | "ready";
         configured: boolean;
         cardCount?: number;
+        verification?: "verified" | "locked" | "disconnected" | "unverified";
         online: boolean;
       }
     >();
@@ -1999,6 +2023,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           if (!parsed.success) continue;
           const { id, state, configured } = parsed.data;
           const cardCount = state === "ready" ? parsed.data.cardCount : undefined;
+          // Backward-compatible honesty guard: custom bridges from older nodes without verification stay unverified.
+          const verification = id === "custom" ? "unverified" : parsed.data.verification;
           const prev = mergedPayments.get(id);
           if (!prev) {
             mergedPayments.set(id, {
@@ -2008,13 +2034,14 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               state,
               configured,
               ...(cardCount !== undefined ? { cardCount } : {}),
+              ...(verification !== undefined ? { verification } : {}),
               online,
             });
           } else {
             const betterState = online === prev.online
               ? vaultStateRank[state] > vaultStateRank[prev.state]
               : online;
-            const best = betterState ? { state, cardCount, online } : prev;
+            const best = betterState ? { state, cardCount, verification, online } : prev;
             const comparable = online === prev.online && state === prev.state;
             const nextCards = comparable && cardCount !== undefined
               ? Math.max(prev.cardCount ?? 0, cardCount)
@@ -2026,6 +2053,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               state: best.state,
               configured: prev.configured || configured,
               ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
+              ...(best.verification !== undefined ? { verification: best.verification } : {}),
               online: best.online,
             });
           }
@@ -2053,6 +2081,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             state: entry.state,
             configured: entry.configured,
             ...(entry.cardCount !== undefined ? { cardCount: entry.cardCount } : {}),
+            ...(entry.verification !== undefined ? { verification: entry.verification } : {}),
           }))
         : undefined;
 
@@ -2212,6 +2241,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         expiresAt: String(a.expires_at),
       })),
       challenges: liveChallenges,
+      vaultPluginProposals,
       proposals: proposals.map((pr) => ({
         id: String(pr.id),
         nodeId: String(pr.node_id),

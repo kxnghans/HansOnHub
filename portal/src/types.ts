@@ -569,6 +569,7 @@ export type TakeoverCallResult =
   | void;
 
 export interface PortalVaultPluginProposal {
+  nodeId?: string;
   id: string;
   clientId: string;
   profileId: string;
@@ -617,7 +618,7 @@ export interface PortalAdapter {
   approveDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   denyDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
-  decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
+  decideVaultPluginProposal?(id: string, decision: "approve" | "deny", nodeId?: string): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
   saveHubControls?(

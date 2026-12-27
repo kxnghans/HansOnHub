@@ -1177,3 +1177,22 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
     }
   });
 });
+
+test("main response survives commit with its initiating action, sanitized path and no prior document data", () => {
+  const buffer = new PageTelemetryBuffer();
+  buffer.onMainFrameNavigation("https://old.example/");
+  buffer.recordConsole("info", "prior");
+  const request = {};
+  const end = buffer.beginAction();
+  buffer.markRequestStart(request);
+  end();
+  buffer.recordResponse({ request, method: "GET", resourceType: "document", status: 401,
+    url: "https://new.example/invite/ShortToken?key=no", incoming: true, documentOrigin: "https://new.example" });
+  expect(buffer.snapshot().networkRequests).toHaveLength(0);
+  buffer.onMainFrameNavigation("https://new.example/invite/ShortToken");
+  const page = buffer.snapshot({ expectedOrigin: "https://new.example" });
+  expect(page.consoleMessages).toHaveLength(0);
+  expect(page.networkRequests).toMatchObject([{ actionId: 1, phase: "response", status: 401, pathname: "/invite/[REDACTED]" }]);
+  buffer.onMainFrameNavigation("https://elsewhere.example/");
+  expect(buffer.snapshot().networkRequests).toHaveLength(0);
+});
