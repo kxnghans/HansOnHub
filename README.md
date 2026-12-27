@@ -32,7 +32,7 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Quick start
 
-1. **Start Hub on the browser host.** Install Chromium, Chrome, Brave, or Edge, then run:
+1. **Start Hub on the browser host.** For the npm beta, install Node.js 18+, Bun 1.2+, and Chromium, Chrome, Brave, or Edge. The launcher uses Bun if a native package is unavailable. Run:
 
    ```bash
    npx @hansonhub/cli@beta init --auto

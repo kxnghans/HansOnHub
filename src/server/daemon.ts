@@ -1143,6 +1143,7 @@ export class DaemonServer implements IDaemonServer {
             hardThresholdBytes: meta?.hardThresholdBytes,
             idleForMs: meta?.idleForMs,
             triggerReason: meta?.triggerReason,
+            rssLast15m: this.health.rssLast15m,
             memoryUsage,
           }));
           this.store.appendAudit({

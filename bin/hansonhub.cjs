@@ -229,7 +229,7 @@ function formatMissingBinaryMessage(spec) {
   const expectedPkg = spec ? spec.pkg : `@hansonhub/cli-${process.platform}-${process.arch}`;
   return [
     `HansOnHub native binary (${expectedPkg}) was not found.`,
-    "If you installed with --omit=optional, reinstall without --omit=optional, or install directly:",
+    "Install Bun 1.2+ and retry the npm command, or use a prebuilt binary:",
     "  Homebrew: brew install kxnghans/tap/hansonhub",
     "  Releases: https://github.com/kxnghans/HansOnHub/releases",
     "",

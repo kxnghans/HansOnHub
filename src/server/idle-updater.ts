@@ -139,7 +139,7 @@ export class IdleAutoUpdater {
     try {
       const result = await this.checkImpl();
       const command = result.updateAvailable
-        ? (result.updateCommand ?? getUpgradeCommandForSource(result.installSource ?? this.installSource))
+        ? (result.updateCommand ?? getUpgradeCommandForSource(result.installSource ?? this.installSource, result.currentVersion))
         : null;
       this.status = {
         ...this.status,

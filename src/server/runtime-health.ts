@@ -67,10 +67,12 @@ export class RuntimeHealth {
     void inspectOrphans(this.home).then(count => { this.orphanCount = count; });
   }
 
+  get rssLast15m() { return this.rss.summary(); }
+
   sample(store: IStateStore) {
     const counts = store.runtimeCounts?.();
     return {
-      rssLast15m: this.rss.summary(),
+      rssLast15m: this.rssLast15m,
       watchdogRestartsLastHour: counts?.watchdogRestartsLastHour ?? 0,
       cdpTimeoutsLast15m: counts?.cdpTimeoutsLast15m ?? 0,
       orphanDaemonPidsCount: this.orphanCount,

@@ -332,6 +332,19 @@ jobs:
           '
           echo "Generated release-assets/SHA256SUMS.txt.sig"
 
+      - name: Check the signed manifest against the key shipped in the CLI
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          bun -e '
+            import { verifyReleaseSignature } from "./src/cli/update.ts";
+            import { readFileSync } from "node:fs";
+            const check = verifyReleaseSignature({
+              sumsBytes: readFileSync("release-assets/SHA256SUMS.txt"),
+              signature: readFileSync("release-assets/SHA256SUMS.txt.sig"),
+            });
+            if (!check.valid) throw new Error(check.reason);
+          '
+
       - name: Render Homebrew formula with release checksums
         shell: bash
         run: |
@@ -370,7 +383,7 @@ jobs:
 
   npm-publish:
     name: Publish @hansonhub/cli and platform binaries to npm (OIDC Trusted Publishing)
-    needs: build
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -423,6 +436,12 @@ jobs:
             pkg_version="$(node -p "require('./${pkg_dir}package.json').version")"
             echo "Publishing ${pkg_name}@${pkg_version}..."
             if (cd "$pkg_dir" && npm publish --provenance --access public $TAG_ARGS); then
+              PUBLISHED_PKGS+=("${pkg_name}=${pkg_version}")
+            elif [[ -z "$TAG_ARGS" ]]; then
+              # A partial rerun can reuse a platform package only if its tarball matches.
+              integrity="$(cd "$pkg_dir" && npm pack --dry-run --json | node -p 'JSON.parse(require("fs").readFileSync(0))[0].integrity')"
+              published="$(npm view "${pkg_name}@${pkg_version}" dist.integrity)"
+              test -n "$published" && test "$published" = "$integrity" || exit 1
               PUBLISHED_PKGS+=("${pkg_name}=${pkg_version}")
             else
               echo "::warning::Skipping optionalDependencies entry for ${pkg_name}@${pkg_version} (npm publish failed; bootstrap package + OIDC Trusted Publishing on npmjs.com if new)."

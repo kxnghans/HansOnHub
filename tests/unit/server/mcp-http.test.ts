@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { HansonError } from "../../../src/contracts/index.ts";
 import { MCP_RECOVERY_INSTRUCTIONS } from "../../../src/contracts/mcp-guidance";
+import { assertRequestNotAborted, getActiveRequestSignal } from "../../../src/core/recovery";
 import { PolicyEvaluator } from "../../../src/core/policy.ts";
 import { SqliteStateStore } from "../../../src/core/store.ts";
 import { DaemonServer, startStdioMcpServer } from "../../../src/server/index.ts";
@@ -156,6 +157,58 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(result.nodeHealth).toBeDefined();
       expect(JSON.stringify(result)).not.toContain(fakeProviderOutput);
     } finally {
+      await client.close();
+    }
+  });
+
+  it("propagates a real HTTP disconnect before dispatch and leaves the same session usable", async () => {
+    const origin = "https://portal.example.test";
+    const { client: caller, token } = store.createClient("Disconnect");
+    store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "work") });
+    store.upsertPolicy({ clientId: caller.id, profileId: "work", origin, readAllowed: true, interactMode: "allow" });
+    const auth = { Authorization: `Bearer ${token}` };
+    const transport = new StreamableHTTPClientTransport(mcpUrl, { requestInit: { headers: auth } });
+    const client = new Client({ name: "disconnect", version: "1" });
+    const controller = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<unknown>();
+    let writes = 0;
+    Object.assign(browser, { interact: async () => {
+      const signal = getActiveRequestSignal()!;
+      entered.resolve();
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 2000);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      try {
+        assertRequestNotAborted("click");
+        writes++;
+        stopped.resolve(null);
+      } catch (err) {
+        stopped.resolve(err);
+        throw err;
+      }
+    } });
+    await client.connect(transport);
+    try {
+      const pending = fetch(mcpUrl, {
+        method: "POST", signal: controller.signal,
+        headers: { ...auth, "content-type": "application/json", accept: "application/json, text/event-stream",
+          "mcp-session-id": transport.sessionId!, "mcp-protocol-version": "2025-11-25" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 77, method: "tools/call", params: {
+          name: "interact", arguments: { profileId: "work", type: "click", selector: "#submit" },
+        } }),
+      }).then(async res => { throw Error("Unexpected reply " + res.status + " " + (await res.text()).slice(0, 160)); },
+        (err: Error) => err.name);
+      await Promise.race([entered.promise, pending]);
+      controller.abort();
+      expect(await pending).toBe("AbortError");
+      expect(await stopped.promise).toMatchObject({ code: "REQUEST_ABORTED", httpStatus: 499 });
+      expect(writes).toBe(0);
+      expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+      expect(store.listAudit(10).some(row => row.reasonCode === "REQUEST_ABORTED")).toBe(true);
+    } finally {
+      controller.abort();
       await client.close();
     }
   });

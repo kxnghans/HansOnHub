@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   atomicReplaceBinary,
   checkDaemonIdleForUpdate,
+  checkForUpdates,
   detectInstallSource,
   getUpgradeCommandForSource,
   parseSha256Sums,
@@ -118,7 +119,32 @@ describe("install source detection (PA-11)", () => {
     ).toBe("source");
 
     expect(getUpgradeCommandForSource("homebrew")).toBe("brew upgrade hansonhub");
-    expect(getUpgradeCommandForSource("npm")).toBe("npm i -g @hansonhub/cli@latest");
+    expect(getUpgradeCommandForSource("npm", "1.0.0")).toBe("npm i -g @hansonhub/cli@latest");
+  });
+
+  test("an npm beta installation checks and recommends its own channel", async () => {
+    const urls: string[] = [];
+    const result = await performUpdate({
+      currentVersion: "0.1.0-beta.18", installSource: "npm",
+      fetchImpl: (async (url: string) => {
+        urls.push(url);
+        return Response.json({ version: "0.1.0-beta.19" });
+      }) as unknown as typeof fetch,
+    });
+    expect(urls).toEqual(["https://registry.npmjs.org/@hansonhub%2fcli/beta"]);
+    expect(result.updateCommand).toBe("npm i -g @hansonhub/cli@beta");
+  });
+
+  test("a registry outage cannot silently move a beta check to a stable or draft release", async () => {
+    const result = await checkForUpdates({
+      currentVersion: "0.1.0-beta.18", installSource: "npm",
+      fetchImpl: (async (url: string) => url.endsWith("/releases") ? Response.json([
+        { tag_name: "v0.2.0" }, { tag_name: "v0.2.1-beta.1", draft: true },
+        { tag_name: "v0.1.0-beta.9" }, { tag_name: "v0.1.0-beta.19" },
+      ]) : new Response(null, { status: 503 })) as unknown as typeof fetch,
+    });
+    expect(result).toMatchObject({ source: "github", latestVersion: "0.1.0-beta.19",
+      status: "update_available", updateCommand: "npm i -g @hansonhub/cli@beta" });
   });
 
   test("performUpdate prints package manager command for npm and homebrew without touching files", async () => {
@@ -272,7 +298,7 @@ describe("Ed25519 signature & SHA-256 verification (PA-11)", () => {
     const targetPath = path.join(dir, "hansonhub");
     fs.writeFileSync(targetPath, "old-version-binary");
 
-    const newBinary = Buffer.from("new-verified-binary-0.2.0");
+    const newBinary = Buffer.from('#!/bin/sh\n[ "$1" = "--version" ] || exit 1\necho 0.2.0\n');
     const assetName = "hansonhub-macos-arm64";
     const bundle = createSignedBundle(assetName, newBinary);
 
@@ -310,7 +336,7 @@ describe("Ed25519 signature & SHA-256 verification (PA-11)", () => {
       return new Response("Not Found", { status: 404 });
     }) as unknown as typeof fetch;
 
-    const signedRes = await performUpdate({
+    const signedOptions = {
       currentVersion: "0.1.0",
       installSource: "standalone",
       platform: "darwin",
@@ -319,6 +345,20 @@ describe("Ed25519 signature & SHA-256 verification (PA-11)", () => {
       publicKeyPem: bundle.publicKeyPem,
       isDaemonRunning: () => false,
       fetchImpl: signedFetch,
+    } as const;
+    let probes = 0;
+    const busy = await performUpdate({ ...signedOptions, isDaemonRunning: () => ++probes > 1 });
+    expect(busy.status).toBe("busy");
+    expect(fs.readFileSync(targetPath, "utf8")).toBe("old-version-binary");
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      const failed = await performUpdate({ ...signedOptions, platform, readInstalledVersion: () => "0.1.0" });
+      expect(failed.status).toBe("replace_failed");
+      expect(failed.rolledBack).toBe(true);
+      expect(fs.readFileSync(targetPath, "utf8")).toBe("old-version-binary");
+    }
+    const signedRes = await performUpdate({
+      ...signedOptions,
+      readInstalledVersion: process.platform === "win32" ? () => "0.2.0" : undefined,
     });
     expect(signedRes.status).toBe("updated");
     expect(signedRes.verified).toBe(true);
@@ -359,6 +399,22 @@ describe("atomic binary swap & Windows rollback (PA-11)", () => {
       activeBrowsersCount: () => 0,
     });
     expect(idle.safeToRestart).toBe(true);
+  });
+
+  test("keeps the previous binary recoverable when restoring a failed replacement also fails", () => {
+    const dir = createTempDir("hanson-swap-recovery-");
+    const target = path.join(dir, "hansonhub");
+    fs.writeFileSync(target, "original");
+    const swap = atomicReplaceBinary({
+      targetPath: target, newBinaryBytes: Buffer.from("bad"), platform: "linux",
+      healthCheck: () => { throw Error("startup failed"); },
+      renameSyncImpl: (from, to) => {
+        if (String(from).endsWith(".old")) throw Error("restore denied");
+        fs.renameSync(from, to);
+      },
+    });
+    expect(swap).toMatchObject({ replaced: false, rolledBack: false, error: "startup failed" });
+    expect(fs.readFileSync(swap.backupPath!, "utf8")).toBe("original");
   });
 
   test("performs Windows .old rename-aside swap and rolls back automatically on failure", () => {
@@ -500,6 +556,7 @@ describe("zero-prereq launcher & platform packaging (PA-09)", () => {
       pkg: "@hansonhub/cli-darwin-arm64",
       bin: "hansonhub",
     });
+    expect(msg).toContain("Bun 1.2+");
     expect(msg).toContain("brew install kxnghans/tap/hansonhub");
     expect(msg).toContain("https://github.com/kxnghans/HansOnHub/releases");
   });
