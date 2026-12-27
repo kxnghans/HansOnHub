@@ -1,0 +1,165 @@
+/*
+ * Antigravity-inspired fluid pull-to-refresh stage for the HansOnHub Control Portal.
+ * Zero raw color literals: every surface, stroke, and glow references canonical tokens.css variables.
+ */
+
+html,
+body {
+  overscroll-behavior-y: contain;
+}
+
+.ptr-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  contain: layout style;
+}
+
+.ptr-stage.is-active {
+  will-change: height;
+}
+
+.ptr-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ptr-horizon {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: 46px;
+  pointer-events: none;
+}
+
+.ptr-mark-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  transform-origin: center 72%;
+  will-change: transform, opacity;
+}
+
+.ptr-glow {
+  position: absolute;
+  inset: -6px;
+  border-radius: var(--radius-pill);
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent) 44%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 12%, transparent) 46%,
+    transparent 74%
+  );
+  filter: blur(8px);
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.ptr-mark-svg {
+  position: relative;
+  z-index: 1;
+  display: block;
+  overflow: visible;
+}
+
+.ptr-wing {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ptr-globe {
+  transform-origin: 512px 512px;
+}
+
+.ptr-orbit-layer {
+  transform-origin: 512px 512px;
+  transform: rotate(-24deg);
+  transition: opacity var(--dur-med) var(--ease-silk);
+}
+
+.ptr-orbit-arc {
+  stroke-dasharray: 290 760;
+  stroke-dashoffset: 0;
+}
+
+.ptr-stage.is-refreshing .ptr-orbit-arc,
+.ptr-stage.is-snapping .ptr-orbit-arc {
+  animation: ptr-orbit-glide 1.05s var(--ease-in-out) infinite;
+}
+
+.ptr-stage.is-refreshing .ptr-globe {
+  animation: ptr-globe-breathe 1.35s var(--ease-in-out) infinite;
+}
+
+.ptr-stage.is-refreshing .ptr-wing-left {
+  animation: ptr-wing-left-breathe 1.35s var(--ease-in-out) infinite;
+}
+
+.ptr-stage.is-refreshing .ptr-wing-right {
+  animation: ptr-wing-right-breathe 1.35s var(--ease-in-out) infinite;
+}
+
+.ptr-stage.is-reduced {
+  transition: height var(--dur-fast) var(--ease-out);
+}
+
+.ptr-reduced-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  letter-spacing: 0.01em;
+}
+
+@keyframes ptr-orbit-glide {
+  0% {
+    stroke-dashoffset: 0;
+  }
+  100% {
+    stroke-dashoffset: -1050;
+  }
+}
+
+@keyframes ptr-globe-breathe {
+  0%,
+  100% {
+    transform: scale(0.98);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+@keyframes ptr-wing-left-breathe {
+  0%,
+  100% {
+    transform: translateX(-10px);
+  }
+  50% {
+    transform: translateX(-16px);
+  }
+}
+
+@keyframes ptr-wing-right-breathe {
+  0%,
+  100% {
+    transform: translateX(10px);
+  }
+  50% {
+    transform: translateX(16px);
+  }
+}

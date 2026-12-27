@@ -4257,28 +4257,6 @@ body:has(.modal-backdrop) {
   font-size: 16px;
 }
 
-.ptr-pill {
-  position: fixed;
-  top: max(8px, env(safe-area-inset-top));
-  left: 50%;
-  z-index: 85;
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  color: var(--ink-muted);
-  font-size: 12px;
-  font-weight: 500;
-  pointer-events: none;
-  box-shadow: var(--shadow-sm);
-}
-
-.ptr-pill.is-ready {
-  color: var(--ink);
-  border-color: var(--line-strong);
-}
 
 @media (max-width: 768px) {
   .takeover-overlay {
