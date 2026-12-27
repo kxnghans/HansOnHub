@@ -151,11 +151,21 @@ describe("PullToRefresh component rendering and CSS token discipline", () => {
     expect(html).not.toContain("ptr-fx-front");
   });
 
-  test("pull-to-refresh.css uses zero raw hex or rgb color literals", () => {
+  test("pull-to-refresh.css uses zero raw color literals and scopes will-change to active state", () => {
     const cssPath = resolve(import.meta.dir, "../../portal/src/styles/pull-to-refresh.css");
     const css = readFileSync(cssPath, "utf8");
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(css).not.toMatch(/\brgba?\s*\(/i);
     expect(css).toContain("var(--accent)");
+    expect(css).toContain(".ptr-stage.is-active .ptr-emblem-wrap");
+  });
+
+  test("PullToRefresh handles touchcancel separately and guards promise rejections", () => {
+    const compPath = resolve(import.meta.dir, "../../portal/src/components/PullToRefresh.tsx");
+    const src = readFileSync(compPath, "utf8");
+    expect(src).toContain('addEventListener("touchcancel", onTouchCancel');
+    expect(src).toContain("isInsideScrolledContainer");
+    expect(src).toContain("clearCompletionTimer");
+    expect(src).toContain("Promise.resolve(maybePromise).then(");
   });
 });

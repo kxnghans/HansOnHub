@@ -19,6 +19,7 @@ import {
 const OVERLAY_SELECTOR = '.takeover-overlay, .modal-backdrop, [role="dialog"]';
 const INTERACTIVE_TARGET_SELECTOR = 'input, textarea, select, [contenteditable="true"]';
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+const LIGHT_SCHEME_QUERY = "(prefers-color-scheme: light)";
 
 const SHARD_PATHS: ReadonlyArray<{ d: string; kind: "teal" | "contrast" }> = [
   { d: "M87.0 126.5Q85.0 125.0 87.5 125.0L205.0 125.0Q211.0 125.0 215.8 128.6L323.2 207.4Q328.0 211.0 330.4 216.5L334.6 226.5Q337.0 232.0 337.0 238.0L336.0 413.0Q336.0 419.0 331.1 415.6L262.9 368.4Q258.0 365.0 257.9 359.0L257.1 263.0Q257.0 257.0 252.2 253.3Z", kind: "teal" },
@@ -33,6 +34,16 @@ const SHARD_PATHS: ReadonlyArray<{ d: string; kind: "teal" | "contrast" }> = [
   { d: "M765.0 632.0Q765.0 638.0 759.9 634.8L698.1 595.2Q693.0 592.0 687.0 591.8L636.0 590.2Q630.0 590.0 632.2 584.4L639.8 565.6Q642.0 560.0 643.7 554.2L649.3 534.8Q651.0 529.0 657.0 529.0L759.0 529.0Q765.0 529.0 765.0 535.0Z", kind: "contrast" },
 ];
 
+interface CanvasPalette {
+  accent: [number, number, number];
+  bright: [number, number, number];
+  isLight: boolean;
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -41,13 +52,9 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-function resolveCanvasPalette(): {
-  accent: [number, number, number];
-  bright: [number, number, number];
-  isLight: boolean;
-} {
+function resolveCanvasPalette(): CanvasPalette {
   if (typeof document === "undefined") {
-    return { accent: [104, 235, 208], bright: [194, 255, 243], isLight: false };
+    return { accent: [104, 235, 208], bright: [204, 255, 244], isLight: false };
   }
   const theme = document.documentElement.getAttribute("data-theme");
   const isLight =
@@ -55,10 +62,25 @@ function resolveCanvasPalette(): {
     (!theme &&
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-color-scheme: light)").matches);
+      window.matchMedia(LIGHT_SCHEME_QUERY).matches);
   return isLight
     ? { accent: [15, 118, 110], bright: [20, 184, 166], isLight: true }
     : { accent: [104, 235, 208], bright: [204, 255, 244], isLight: false };
+}
+
+function isInsideScrolledContainer(target: EventTarget | null): boolean {
+  if (typeof window === "undefined" || !(target instanceof Element)) return false;
+  let el: Element | null = target;
+  while (el && el !== document.body && el !== document.documentElement) {
+    if (el.scrollTop > 2 && el.scrollHeight > el.clientHeight + 1) {
+      const overflowY = window.getComputedStyle(el).overflowY;
+      if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") {
+        return true;
+      }
+    }
+    el = el.parentElement;
+  }
+  return false;
 }
 
 function syncCanvas(canvas: HTMLCanvasElement | null, w: number, h: number): CanvasRenderingContext2D | null {
@@ -75,6 +97,14 @@ function syncCanvas(canvas: HTMLCanvasElement | null, w: number, h: number): Can
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   return ctx;
+}
+
+function clearCanvas(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
 }
 
 export interface PullToRefreshProps {
@@ -104,6 +134,7 @@ export function PullToRefresh({
   const [reducedMotion, setReducedMotion] = useState<boolean>(
     () => forceReducedMotion ?? prefersReducedMotion(),
   );
+  const [palette, setPalette] = useState<CanvasPalette>(() => resolveCanvasPalette());
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const backCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -114,10 +145,21 @@ export function PullToRefresh({
   const meridianRRef = useRef<SVGPathElement | null>(null);
   const shardRefs = useRef<Array<SVGGElement | null>>([]);
 
+  const mountedRef = useRef(true);
+  const disabledRef = useRef(disabled);
   const refreshingRef = useRef(refreshing);
   const onRefreshRef = useRef(onRefresh);
+  const reducedMotionRef = useRef(reducedMotion);
+  const paletteRef = useRef(palette);
+  const completeTimerRef = useRef<number | null>(null);
+  const clearCompletionTimerRef = useRef<(() => void) | null>(null);
+  const scheduleCompletionRef = useRef<((runId: number, succeeded: boolean) => void) | null>(null);
+
+  disabledRef.current = disabled;
   refreshingRef.current = refreshing;
   onRefreshRef.current = onRefresh;
+  reducedMotionRef.current = reducedMotion;
+  paletteRef.current = palette;
 
   // Mutable animation engine state (no React state churn during 60/120fps frames)
   const engineRef = useRef<{
@@ -134,6 +176,8 @@ export function PullToRefresh({
     collapseT: number;
     refreshStartedAt: number;
     awaitingRefresh: boolean;
+    awaitingPromise: boolean;
+    runId: number;
     dragging: boolean;
     startY: number | null;
     startX: number | null;
@@ -157,6 +201,8 @@ export function PullToRefresh({
     collapseT: 0,
     refreshStartedAt: 0,
     awaitingRefresh: false,
+    awaitingPromise: false,
+    runId: 0,
     dragging: false,
     startY: null,
     startX: null,
@@ -168,6 +214,18 @@ export function PullToRefresh({
     burstSparks: [],
   });
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (completeTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(completeTimerRef.current);
+        completeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Track prefers-reduced-motion changes.
   useEffect(() => {
     if (forceReducedMotion !== undefined) {
       setReducedMotion(forceReducedMotion);
@@ -181,34 +239,86 @@ export function PullToRefresh({
     return () => media.removeEventListener("change", update);
   }, [forceReducedMotion]);
 
-  // Trigger magnetic snap-lock once external refresh completes (after minRefreshMs).
+  // Cache theme palette via MutationObserver + color-scheme media listener (zero per-frame DOM polling).
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    const syncPalette = () => {
+      const next = resolveCanvasPalette();
+      paletteRef.current = next;
+      setPalette((prev) => (prev.isLight === next.isLight ? prev : next));
+    };
+    syncPalette();
+
+    const observer =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(syncPalette)
+        : null;
+    observer?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+
+    const media =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(LIGHT_SCHEME_QUERY)
+        : null;
+    media?.addEventListener("change", syncPalette);
+
+    return () => {
+      observer?.disconnect();
+      media?.removeEventListener("change", syncPalette);
+    };
+  }, []);
+
+  // Keep inline height clean when entering reduced motion or disabling.
   useEffect(() => {
     const eng = engineRef.current;
-    if (!eng.awaitingRefresh || refreshing || eng.phase !== "refreshing") return;
-    const elapsed = Date.now() - eng.refreshStartedAt;
-    const remaining = Math.max(0, PTR_CONFIG.minRefreshMs - elapsed);
-    const timer = window.setTimeout(() => {
-      if (!eng.awaitingRefresh || eng.phase !== "refreshing") return;
-      eng.awaitingRefresh = false;
-      portalHaptic("success");
-      if (prefersReducedMotion()) {
-        eng.phase = "idle";
-        eng.stageHeight = 0;
-        setPhase("idle");
-        return;
+    if (reducedMotion) {
+      if (stageRef.current) {
+        stageRef.current.style.height = "";
       }
-      eng.phase = "snap-lock";
+      clearCanvas(backCanvasRef.current);
+      clearCanvas(frontCanvasRef.current);
+    }
+    if (disabled) {
+      if (completeTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(completeTimerRef.current);
+        completeTimerRef.current = null;
+      }
+      eng.runId += 1;
+      eng.awaitingRefresh = false;
+      eng.awaitingPromise = false;
+      eng.dragging = false;
+      eng.startY = null;
+      eng.startX = null;
+      eng.stageHeight = 0;
+      eng.heightVel = 0;
+      eng.fracture = 0;
+      eng.fractureVel = 0;
+      eng.orbitBlend = 0;
       eng.snapBurstT = 0;
-      eng.holdElapsed = 0;
       eng.collapseT = 0;
-      eng.fractureVel = -8.4;
-      eng.burstSeed += 1;
-      const burst = createSnapBurstGeometry(eng.burstSeed);
-      eng.burstRays = burst.rays;
-      eng.burstSparks = burst.sparks;
-      setPhase("snap-lock");
-    }, remaining);
-    return () => window.clearTimeout(timer);
+      if (stageRef.current) {
+        stageRef.current.style.height = "";
+      }
+      clearCanvas(backCanvasRef.current);
+      clearCanvas(frontCanvasRef.current);
+      if (eng.phase !== "idle") {
+        eng.phase = "idle";
+        setPhase("idle");
+      }
+    }
+  }, [disabled, reducedMotion]);
+
+  // Prop-driven completion fallback when onRefresh() does not return a Promise.
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng.awaitingRefresh || eng.awaitingPromise || eng.phase !== "refreshing") return;
+    if (refreshing) {
+      clearCompletionTimerRef.current?.();
+      return;
+    }
+    scheduleCompletionRef.current?.(eng.runId, true);
   }, [refreshing, phase]);
 
   useEffect(() => {
@@ -216,10 +326,19 @@ export function PullToRefresh({
 
     const eng = engineRef.current;
 
+    const clearCompletionTimer = () => {
+      if (completeTimerRef.current !== null) {
+        window.clearTimeout(completeTimerRef.current);
+        completeTimerRef.current = null;
+      }
+    };
+
     const setPhaseClean = (next: PullToRefreshPhase) => {
       if (eng.phase !== next) {
         eng.phase = next;
-        setPhase(next);
+        if (mountedRef.current) {
+          setPhase(next);
+        }
       }
     };
 
@@ -297,12 +416,10 @@ export function PullToRefresh({
 
     const renderFrame = () => {
       const stageEl = stageRef.current;
-      if (!stageEl) return;
+      if (!stageEl || reducedMotionRef.current) return;
 
       const h = Math.max(0, eng.stageHeight);
       stageEl.style.height = `${h.toFixed(1)}px`;
-
-      if (prefersReducedMotion()) return;
 
       const w = stageEl.clientWidth || window.innerWidth || 390;
       const ctxB = syncCanvas(backCanvasRef.current, w, h);
@@ -345,7 +462,7 @@ export function PullToRefresh({
 
       if (!ctxB || !ctxF || h < 2) return;
 
-      const { accent, bright, isLight } = resolveCanvasPalette();
+      const { accent, bright, isLight } = paletteRef.current;
       const [ar, ag, ab] = accent;
       const [br, bg, bb] = bright;
       const cx = w * 0.5;
@@ -367,8 +484,8 @@ export function PullToRefresh({
 
       if (glowStrength > 0.01) {
         const grad = ctxB.createRadialGradient(cx, cy, 3, cx, cy, 86);
-        grad.addColorStop(0, `rgba(${br},${bg},${bb},${(glowStrength * (isLight ? 0.38 : 0.64)).toFixed(3)})`);
-        grad.addColorStop(0.45, `rgba(${ar},${ag},${ab},${(glowStrength * (isLight ? 0.16 : 0.28)).toFixed(3)})`);
+        grad.addColorStop(0, `rgba(${br},${bg},${bb},${(glowStrength * (isLight ? 0.34 : 0.64)).toFixed(3)})`);
+        grad.addColorStop(0.45, `rgba(${ar},${ag},${ab},${(glowStrength * (isLight ? 0.14 : 0.28)).toFixed(3)})`);
         grad.addColorStop(1, `rgba(${ar},${ag},${ab},0)`);
         ctxB.fillStyle = grad;
         ctxB.fillRect(0, 0, w, h);
@@ -469,7 +586,7 @@ export function PullToRefresh({
         }
       }
 
-      // Foreground additive Snap-Lock Impact Shockwave + Volumetric Radial Needles
+      // Foreground additive Snap-Lock Impact Shockwave + Optical Core Flash + Volumetric Radial Needles
       if (eng.phase === "snap-lock" && eng.snapBurstT < 0.96) {
         const bEase = 1 - Math.pow(1 - eng.snapBurstT, 3.2);
         const bFade = Math.max(0, 1 - Math.pow(eng.snapBurstT, 1.35));
@@ -483,6 +600,18 @@ export function PullToRefresh({
         ctxF.beginPath();
         ctxF.arc(cx, cy, ringR, 0, Math.PI * 2);
         ctxF.stroke();
+
+        const flashEnv = Math.max(0, 1 - eng.snapBurstT * 2.6);
+        if (flashEnv > 0.01) {
+          const flashG = ctxF.createRadialGradient(cx, cy, 0, cx, cy, 38);
+          flashG.addColorStop(0, `rgba(${br},${bg},${bb},${(flashEnv * (isLight ? 0.45 : 0.78)).toFixed(3)})`);
+          flashG.addColorStop(0.55, `rgba(${ar},${ag},${ab},${(flashEnv * 0.28).toFixed(3)})`);
+          flashG.addColorStop(1, `rgba(${ar},${ag},${ab},0)`);
+          ctxF.fillStyle = flashG;
+          ctxF.beginPath();
+          ctxF.arc(cx, cy, 38, 0, Math.PI * 2);
+          ctxF.fill();
+        }
 
         const flareEnv = Math.sin(clamp(eng.snapBurstT * 2.1, 0, 1) * Math.PI);
         if (flareEnv > 0.01) {
@@ -553,6 +682,11 @@ export function PullToRefresh({
     };
 
     const tick = (now: number) => {
+      if (!mountedRef.current || disabledRef.current) {
+        eng.rafId = null;
+        return;
+      }
+
       const dt = clamp((now - eng.lastFrameMs) / 1000, 0.001, 1 / 30);
       eng.lastFrameMs = now;
       eng.waveTime += dt;
@@ -622,9 +756,69 @@ export function PullToRefresh({
     };
 
     const ensureLoop = () => {
-      if (eng.rafId !== null) return;
-      eng.lastFrameMs = performance.now();
+      if (eng.rafId !== null || !mountedRef.current || disabledRef.current) return;
+      eng.lastFrameMs = nowMs();
       eng.rafId = window.requestAnimationFrame(tick);
+    };
+
+    const scheduleCompletion = (runId: number, succeeded: boolean) => {
+      if (!mountedRef.current || disabledRef.current) return;
+      if (!eng.awaitingRefresh || eng.runId !== runId || eng.phase !== "refreshing") return;
+      clearCompletionTimer();
+      const elapsed = Date.now() - eng.refreshStartedAt;
+      const remaining = Math.max(0, PTR_CONFIG.minRefreshMs - elapsed);
+      completeTimerRef.current = window.setTimeout(() => {
+        completeTimerRef.current = null;
+        if (!mountedRef.current || disabledRef.current) return;
+        if (!eng.awaitingRefresh || eng.runId !== runId || eng.phase !== "refreshing") return;
+        eng.awaitingRefresh = false;
+        eng.awaitingPromise = false;
+
+        if (reducedMotionRef.current) {
+          if (succeeded) portalHaptic("success");
+          eng.stageHeight = 0;
+          setPhaseClean("idle");
+          return;
+        }
+
+        if (!succeeded) {
+          setPhaseClean("returning");
+          ensureLoop();
+          return;
+        }
+
+        portalHaptic("success");
+        eng.snapBurstT = 0;
+        eng.holdElapsed = 0;
+        eng.collapseT = 0;
+        eng.fractureVel = -8.4;
+        eng.burstSeed += 1;
+        const burst = createSnapBurstGeometry(eng.burstSeed);
+        eng.burstRays = burst.rays;
+        eng.burstSparks = burst.sparks;
+        setPhaseClean("snap-lock");
+        ensureLoop();
+      }, remaining);
+    };
+
+    clearCompletionTimerRef.current = clearCompletionTimer;
+    scheduleCompletionRef.current = scheduleCompletion;
+
+    const abortActiveDrag = () => {
+      eng.startY = null;
+      eng.startX = null;
+      if (!eng.dragging) return;
+      eng.dragging = false;
+      if (reducedMotionRef.current) {
+        eng.stageHeight = 0;
+        eng.fracture = 0;
+        setPhaseClean("idle");
+        return;
+      }
+      if (eng.phase === "pulling" || eng.phase === "armed") {
+        setPhaseClean("returning");
+        ensureLoop();
+      }
     };
 
     const isBlocked = (target: EventTarget | null): boolean => {
@@ -640,7 +834,8 @@ export function PullToRefresh({
         eng.phase === "refreshing" ||
         eng.phase === "snap-lock" ||
         eng.phase === "y-collapse" ||
-        isBlocked(event.target)
+        isBlocked(event.target) ||
+        isInsideScrolledContainer(event.target)
       ) {
         eng.startY = null;
         eng.startX = null;
@@ -657,9 +852,7 @@ export function PullToRefresh({
     const onTouchMove = (event: TouchEvent) => {
       if (eng.startY === null || eng.startX === null) return;
       if (event.touches.length !== 1 || isBlocked(event.target)) {
-        eng.startY = null;
-        eng.startX = null;
-        eng.dragging = false;
+        abortActiveDrag();
         return;
       }
       const touch = event.touches[0]!;
@@ -667,7 +860,7 @@ export function PullToRefresh({
       const dx = touch.clientX - eng.startX;
 
       if (!eng.dragging) {
-        if (window.scrollY > 2 || dy <= PTR_CONFIG.deadzonePx) return;
+        if (window.scrollY > 2 || isInsideScrolledContainer(event.target) || dy <= PTR_CONFIG.deadzonePx) return;
         if (Math.abs(dx) > Math.abs(dy) * 1.15) {
           eng.startY = null;
           eng.startX = null;
@@ -696,7 +889,9 @@ export function PullToRefresh({
         eng.armedHapticFired = false;
       }
       setPhaseClean(armed ? "armed" : "pulling");
-      ensureLoop();
+      if (!reducedMotionRef.current) {
+        ensureLoop();
+      }
     };
 
     const onTouchEnd = () => {
@@ -708,59 +903,62 @@ export function PullToRefresh({
 
       const shouldRefresh = eng.stageHeight >= PTR_CONFIG.thresholdPx && !refreshingRef.current;
       if (shouldRefresh) {
+        const activeRunId = (eng.runId += 1);
         eng.refreshStartedAt = Date.now();
         eng.awaitingRefresh = true;
         eng.heightVel = -62;
         eng.fractureVel = 2.6;
         setPhaseClean("refreshing");
-        ensureLoop();
-
-        const maybePromise = onRefreshRef.current();
-        if (maybePromise && typeof (maybePromise as Promise<unknown>).finally === "function") {
-          void (maybePromise as Promise<unknown>).finally(() => {
-            if (!eng.awaitingRefresh) return;
-            const elapsed = Date.now() - eng.refreshStartedAt;
-            const remaining = Math.max(0, PTR_CONFIG.minRefreshMs - elapsed);
-            window.setTimeout(() => {
-              if (!eng.awaitingRefresh || eng.phase !== "refreshing") return;
-              eng.awaitingRefresh = false;
-              portalHaptic("success");
-              if (prefersReducedMotion()) {
-                eng.stageHeight = 0;
-                setPhaseClean("idle");
-                renderFrame();
-                return;
-              }
-              eng.snapBurstT = 0;
-              eng.holdElapsed = 0;
-              eng.collapseT = 0;
-              eng.fractureVel = -8.4;
-              eng.burstSeed += 1;
-              const burst = createSnapBurstGeometry(eng.burstSeed);
-              eng.burstRays = burst.rays;
-              eng.burstSparks = burst.sparks;
-              setPhaseClean("snap-lock");
-              ensureLoop();
-            }, remaining);
-          });
+        if (!reducedMotionRef.current) {
+          ensureLoop();
         }
+
+        let maybePromise: void | Promise<unknown>;
+        try {
+          maybePromise = onRefreshRef.current();
+        } catch {
+          eng.awaitingPromise = false;
+          scheduleCompletion(activeRunId, false);
+          return;
+        }
+
+        if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
+          eng.awaitingPromise = true;
+          Promise.resolve(maybePromise).then(
+            () => scheduleCompletion(activeRunId, true),
+            () => scheduleCompletion(activeRunId, false),
+          );
+        } else {
+          eng.awaitingPromise = false;
+        }
+      } else if (reducedMotionRef.current) {
+        eng.stageHeight = 0;
+        eng.fracture = 0;
+        setPhaseClean("idle");
       } else {
         setPhaseClean("returning");
         ensureLoop();
       }
     };
 
+    const onTouchCancel = () => {
+      abortActiveDrag();
+    };
+
     window.addEventListener("touchstart", onTouchStart, { passive: true });
     window.addEventListener("touchmove", onTouchMove, { passive: false });
     window.addEventListener("touchend", onTouchEnd, { passive: true });
-    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    window.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
+      clearCompletionTimerRef.current = null;
+      scheduleCompletionRef.current = null;
+      clearCompletionTimer();
       stopLoop();
       window.removeEventListener("touchstart", onTouchStart);
       window.removeEventListener("touchmove", onTouchMove);
       window.removeEventListener("touchend", onTouchEnd);
-      window.removeEventListener("touchcancel", onTouchEnd);
+      window.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [disabled]);
 
@@ -781,6 +979,7 @@ export function PullToRefresh({
   const globeFillId = `hh-ptr-globe-${uid}`;
   const globeCoreId = `hh-ptr-core-${uid}`;
   const globeMaskId = `hh-ptr-tiles-${uid}`;
+  const specularToken = palette.isLight ? "var(--bg)" : "var(--ink)";
 
   if (reducedMotion) {
     return (
@@ -818,7 +1017,7 @@ export function PullToRefresh({
               <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.62" />
             </linearGradient>
             <linearGradient id={rimTealId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--ink)" stopOpacity="0.45" />
+              <stop offset="0%" stopColor={specularToken} stopOpacity={palette.isLight ? "0.52" : "0.45"} />
               <stop offset="50%" stopColor="var(--accent)" stopOpacity="0.22" />
               <stop offset="100%" stopColor="var(--bg)" stopOpacity="0.38" />
             </linearGradient>
@@ -828,13 +1027,13 @@ export function PullToRefresh({
               <stop offset="100%" stopColor="var(--ink-muted)" stopOpacity="0.72" />
             </linearGradient>
             <linearGradient id={rimContrastId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--ink)" stopOpacity="0.58" />
+              <stop offset="0%" stopColor={specularToken} stopOpacity={palette.isLight ? "0.48" : "0.58"} />
               <stop offset="100%" stopColor="var(--bg)" stopOpacity="0.35" />
             </linearGradient>
             <radialGradient id={globeFillId} cx="34%" cy="28%" r="70%">
-              <stop offset="0%" stopColor="var(--ink)" stopOpacity="0.35" />
+              <stop offset="0%" stopColor={specularToken} stopOpacity={palette.isLight ? "0.42" : "0.35"} />
               <stop offset="30%" stopColor="var(--accent)" stopOpacity="0.98" />
-              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.55" />
+              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.58" />
             </radialGradient>
             <radialGradient id={globeCoreId} cx="50%" cy="50%" r="50%">
               <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.55" />
@@ -877,8 +1076,8 @@ export function PullToRefresh({
               cy="512"
               r="116.5"
               fill="none"
-              stroke="var(--ink)"
-              strokeOpacity="0.28"
+              stroke={specularToken}
+              strokeOpacity="0.32"
               strokeWidth="3"
               mask={`url(#${globeMaskId})`}
             />
