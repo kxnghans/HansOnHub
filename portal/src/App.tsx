@@ -4,7 +4,7 @@ import { AddSitePolicy } from "./components/AddSitePolicy";
 import { ConnectClientModal } from "./components/Modals";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import { PortalShell } from "./components/PortalShell";
-import { PullToRefreshIndicator, usePullToRefresh } from "./components/PullToRefresh";
+import { PullToRefresh } from "./components/PullToRefresh";
 import { SetupWizardModal } from "./components/SetupWizardModal";
 import { SignInScreen, type SignInFormProps } from "./components/SignInScreen";
 import { usePortalActions, type ToastState } from "./hooks/usePortalActions";
@@ -763,11 +763,6 @@ function PortalAppContent({
         }, "Signed out")
     : undefined;
 
-  const pullToRefresh = usePullToRefresh({
-    refreshing,
-    onRefresh: () => refresh(true),
-  });
-
   const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
   const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
   const signInProps: SignInFormProps = {
@@ -795,10 +790,9 @@ function PortalAppContent({
         onSelectPage={selectPage}
         onBrandClick={handleBrandClick}
         pullToRefreshSlot={
-          <PullToRefreshIndicator
-            phase={pullToRefresh.phase}
-            visuals={pullToRefresh.visuals}
-            reducedMotion={pullToRefresh.reducedMotion}
+          <PullToRefresh
+            refreshing={refreshing}
+            onRefresh={() => refresh(true)}
           />
         }
         searchSlot={

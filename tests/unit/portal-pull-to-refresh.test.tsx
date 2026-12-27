@@ -3,40 +3,42 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
-import { PullToRefreshIndicator } from "../../portal/src/components/PullToRefresh";
+import { PullToRefresh } from "../../portal/src/components/PullToRefresh";
 import {
   PTR_CONFIG,
-  computePullVisuals,
+  PTR_SHARDS,
+  computeEmblemPose,
+  computeGlobeMeridianPaths,
   computeRubberBandDistance,
+  computeShardPose,
+  createSnapBurstGeometry,
   stepDampedSpring,
 } from "../../portal/src/utils/pull-to-refresh";
 
-describe("pull-to-refresh physics", () => {
+describe("pull-to-refresh Omni-Fluid physics & kinematics", () => {
   test("respects deadzone and increases monotonically toward maxPullPx", () => {
     expect(computeRubberBandDistance(0)).toBe(0);
     expect(computeRubberBandDistance(PTR_CONFIG.deadzonePx)).toBe(0);
 
     const d40 = computeRubberBandDistance(40);
-    const d120 = computeRubberBandDistance(120);
-    const d400 = computeRubberBandDistance(400);
-    const d1200 = computeRubberBandDistance(1200);
+    const d140 = computeRubberBandDistance(140);
+    const d500 = computeRubberBandDistance(500);
+    const d1500 = computeRubberBandDistance(1500);
 
     expect(d40).toBeGreaterThan(0);
-    expect(d120).toBeGreaterThan(d40);
-    expect(d400).toBeGreaterThan(d120);
-    expect(d1200).toBeLessThanOrEqual(PTR_CONFIG.maxPullPx);
-    expect(d1200).toBeGreaterThan(PTR_CONFIG.thresholdPx);
+    expect(d140).toBeGreaterThan(d40);
+    expect(d500).toBeGreaterThan(d140);
+    expect(d1500).toBeLessThanOrEqual(PTR_CONFIG.maxPullPx);
+    expect(d1500).toBeGreaterThan(PTR_CONFIG.thresholdPx);
   });
 
-  test("damped harmonic spring converges to target with bounded dt stability", () => {
-    let state = { value: 96, velocity: -5 };
+  test("damped harmonic spring converges cleanly with bounded dt spike safety", () => {
+    let state = { value: 168, velocity: -62 };
     let settled = false;
-    let undershot = false;
 
-    for (let i = 0; i < 180; i += 1) {
-      const step = stepDampedSpring(state, PTR_CONFIG.holdHeightPx, 1 / 60, 270, 21, 0.25);
+    for (let i = 0; i < 200; i += 1) {
+      const step = stepDampedSpring(state, PTR_CONFIG.holdHeightPx, 1 / 60, 220, 19, 0.2);
       state = step.state;
-      if (state.value < PTR_CONFIG.holdHeightPx) undershot = true;
       if (step.settled) {
         settled = true;
         break;
@@ -46,92 +48,107 @@ describe("pull-to-refresh physics", () => {
     expect(settled).toBe(true);
     expect(state.value).toBe(PTR_CONFIG.holdHeightPx);
     expect(state.velocity).toBe(0);
-    expect(undershot).toBe(true);
 
-    const spike = stepDampedSpring({ value: 80, velocity: 0 }, 0, 5.0);
+    const spike = stepDampedSpring({ value: 120, velocity: 0 }, 0, 5.0);
     expect(Number.isFinite(spike.state.value)).toBe(true);
     expect(Number.isFinite(spike.state.velocity)).toBe(true);
   });
 
-  test("computes elastic stretch on pull, poise on refresh, and upward lift-off on complete", () => {
-    const idle = computePullVisuals({ pullPx: 0, phase: "idle" });
-    expect(idle.stageHeightPx).toBe(0);
-    expect(idle.markOpacity).toBe(0);
-    expect(idle.horizonOpacity).toBe(0);
+  test("computes 10 modular shard poses across radial pull, 3D orbital swirl, and lock-in", () => {
+    expect(PTR_SHARDS.length).toBe(10);
 
-    const armed = computePullVisuals({
-      pullPx: PTR_CONFIG.thresholdPx + 24,
-      phase: "armed",
-    });
-    expect(armed.progress).toBe(1);
-    expect(armed.overpull).toBeGreaterThan(0);
-    expect(armed.markScaleY).toBeGreaterThan(1.15);
-    expect(armed.markScaleX).toBeLessThan(0.95);
-    expect(armed.wingSpreadUnits).toBeGreaterThan(16);
-    expect(armed.horizonOpacity).toBeGreaterThan(0.8);
-    expect(armed.orbitOpacity).toBeGreaterThan(0.5);
+    const locked = computeShardPose(PTR_SHARDS[0]!, 0, 0, 0);
+    expect(locked.svgTransform).toBe("");
+    expect(locked.opacity).toBe(1);
 
-    const refreshing = computePullVisuals({
-      pullPx: PTR_CONFIG.holdHeightPx,
-      phase: "refreshing",
-    });
-    expect(refreshing.markScaleX).toBe(1);
-    expect(refreshing.markScaleY).toBe(1);
-    expect(refreshing.orbitOpacity).toBe(1);
-    expect(refreshing.horizonOpacity).toBe(0);
+    const fractured = computeShardPose(PTR_SHARDS[0]!, 1.0, 0, 0);
+    expect(fractured.tx).toBeLessThan(-100);
+    expect(fractured.ty).toBeLessThan(-80);
+    expect(fractured.svgTransform).toContain("translate(");
 
-    const completingMid = computePullVisuals({
-      pullPx: PTR_CONFIG.holdHeightPx,
-      phase: "completing",
-      completeProgress: 0.45,
-    });
-    expect(completingMid.markTranslateYPx).toBeLessThan(0);
-    expect(completingMid.globeGlowOpacity).toBeGreaterThan(0.5);
+    const orbiting = computeShardPose(PTR_SHARDS[2]!, 1.0, 1.0, 1.4);
+    expect(orbiting.opacity).toBeGreaterThanOrEqual(0.55);
+    expect(orbiting.opacity).toBeLessThanOrEqual(1.0);
+  });
 
-    const completingEnd = computePullVisuals({
-      pullPx: PTR_CONFIG.holdHeightPx,
-      phase: "completing",
-      completeProgress: 1,
+  test("emblem folds cleanly into Y-axis during y-collapse exit", () => {
+    const idle = computeEmblemPose({
+      phase: "idle",
+      stageHeightPx: 0,
+      fracture: 0,
+      waveTime: 0,
+      snapBurstT: 0,
+      collapseT: 0,
     });
-    expect(completingEnd.stageHeightPx).toBeCloseTo(0, 4);
-    expect(completingEnd.markOpacity).toBeCloseTo(0, 4);
-    expect(completingEnd.wingSpreadUnits).toBeCloseTo(0, 4);
+    expect(idle.opacity).toBe(0);
+
+    const midCollapse = computeEmblemPose({
+      phase: "y-collapse",
+      stageHeightPx: PTR_CONFIG.holdHeightPx * 0.5,
+      fracture: 0,
+      waveTime: 1,
+      snapBurstT: 1,
+      collapseT: 0.5,
+    });
+    expect(midCollapse.scaleX).toBeLessThan(0.7);
+    expect(midCollapse.scaleY).toBeGreaterThan(1.05);
+
+    const endCollapse = computeEmblemPose({
+      phase: "y-collapse",
+      stageHeightPx: 4,
+      fracture: 0,
+      waveTime: 1,
+      snapBurstT: 1,
+      collapseT: 0.98,
+    });
+    expect(endCollapse.scaleX).toBeLessThan(0.06);
+    expect(endCollapse.opacity).toBeLessThan(0.08);
+  });
+
+  test("generates animated globe meridians and deterministic snap-lock burst geometry", () => {
+    const m0 = computeGlobeMeridianPaths(0, 1);
+    const m1 = computeGlobeMeridianPaths(Math.PI / 2, 1);
+    expect(m0.left).not.toBe(m1.left);
+    expect(m0.right).not.toBe(m1.right);
+
+    const b1 = createSnapBurstGeometry(42);
+    const b2 = createSnapBurstGeometry(42);
+    expect(b1.rays.length).toBe(40);
+    expect(b1.sparks.length).toBe(32);
+    expect(b1.rays[0]).toEqual(b2.rays[0]);
   });
 });
 
-describe("PullToRefreshIndicator rendering and token discipline", () => {
-  test("renders accessible modular SVG emblem and horizon curve when armed", () => {
-    const visuals = computePullVisuals({
-      pullPx: PTR_CONFIG.thresholdPx + 10,
-      phase: "armed",
-    });
+describe("PullToRefresh component rendering and CSS token discipline", () => {
+  test("renders dual back/front canvases and 10 sculpted modular shards", () => {
     const html = renderToStaticMarkup(
-      createElement(PullToRefreshIndicator, { phase: "armed", visuals }),
+      createElement(PullToRefresh, {
+        refreshing: false,
+        onRefresh: () => {},
+        initialPhase: "armed",
+        forceReducedMotion: false,
+      }),
     );
     expect(html).toContain('role="status"');
     expect(html).toContain("Release to refresh");
-    expect(html).toContain("ptr-horizon");
-    expect(html).toContain("ptr-wing-left");
-    expect(html).toContain("ptr-wing-right");
-    expect(html).toContain("ptr-globe");
-    expect(html).toContain("ptr-orbit-arc");
+    expect(html).toContain("ptr-fx-back");
+    expect(html).toContain("ptr-fx-front");
+    expect(html).toContain("ptr-globe-wrap");
+    expect((html.match(/class="ptr-shard"/g) ?? []).length).toBe(10);
   });
 
-  test("renders calm reduced-motion fallback without SVG motion layers", () => {
-    const visuals = computePullVisuals({
-      pullPx: PTR_CONFIG.holdHeightPx,
-      phase: "refreshing",
-    });
+  test("renders calm reduced-motion fallback without canvas or shard layers", () => {
     const html = renderToStaticMarkup(
-      createElement(PullToRefreshIndicator, {
-        phase: "refreshing",
-        visuals,
-        reducedMotion: true,
+      createElement(PullToRefresh, {
+        refreshing: true,
+        onRefresh: () => {},
+        initialPhase: "refreshing",
+        forceReducedMotion: true,
       }),
     );
     expect(html).toContain("is-reduced");
     expect(html).toContain("Refreshing Control Portal");
-    expect(html).not.toContain("ptr-orbit-arc");
+    expect(html).not.toContain("ptr-fx-front");
   });
 
   test("pull-to-refresh.css uses zero raw hex or rgb color literals", () => {

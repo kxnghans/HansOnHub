@@ -1,6 +1,6 @@
 /*
- * Antigravity-inspired fluid pull-to-refresh stage for the HansOnHub Control Portal.
- * Zero raw color literals: every surface, stroke, and glow references canonical tokens.css variables.
+ * Studio-grade Omni-Fluid pull-to-refresh stage for the HansOnHub Control Portal.
+ * Zero raw color literals: every surface, glow, and drop-shadow references canonical tokens.css variables.
  */
 
 html,
@@ -14,9 +14,15 @@ body {
   align-items: center;
   justify-content: center;
   width: 100%;
+  height: 0;
   overflow: hidden;
   pointer-events: none;
   contain: layout style;
+  background: radial-gradient(
+    ellipse 90% 95% at 50% 44%,
+    color-mix(in srgb, var(--accent) 10%, var(--bg)) 0%,
+    var(--bg) 76%
+  );
 }
 
 .ptr-stage.is-active {
@@ -35,83 +41,50 @@ body {
   border: 0;
 }
 
-.ptr-horizon {
+.ptr-fx-back,
+.ptr-fx-front {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0;
   width: 100%;
-  height: 46px;
+  height: 100%;
   pointer-events: none;
 }
 
-.ptr-mark-wrap {
+.ptr-fx-back {
+  z-index: 1;
+}
+
+.ptr-fx-front {
+  z-index: 4;
+}
+
+.ptr-emblem-wrap {
   position: relative;
+  z-index: 2;
+  width: 116px;
+  height: 116px;
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
-  transform-origin: center 72%;
+  transform-origin: center center;
+  will-change: transform, opacity;
+  opacity: 0;
+}
+
+.ptr-emblem-svg {
+  width: 116px;
+  height: 116px;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 8px 16px color-mix(in srgb, var(--bg) 78%, transparent));
+}
+
+.ptr-shard {
   will-change: transform, opacity;
 }
 
-.ptr-glow {
-  position: absolute;
-  inset: -6px;
-  border-radius: var(--radius-pill);
-  background: radial-gradient(
-    circle,
-    color-mix(in srgb, var(--accent) 44%, transparent) 0%,
-    color-mix(in srgb, var(--accent) 12%, transparent) 46%,
-    transparent 74%
-  );
-  filter: blur(8px);
-  pointer-events: none;
-  transition: opacity var(--dur-fast) var(--ease-out);
-}
-
-.ptr-mark-svg {
-  position: relative;
-  z-index: 1;
-  display: block;
-  overflow: visible;
-}
-
-.ptr-wing {
-  transform-box: fill-box;
-  transform-origin: center;
-}
-
-.ptr-globe {
+.ptr-globe-wrap {
   transform-origin: 512px 512px;
-}
-
-.ptr-orbit-layer {
-  transform-origin: 512px 512px;
-  transform: rotate(-24deg);
-  transition: opacity var(--dur-med) var(--ease-silk);
-}
-
-.ptr-orbit-arc {
-  stroke-dasharray: 290 760;
-  stroke-dashoffset: 0;
-}
-
-.ptr-stage.is-refreshing .ptr-orbit-arc,
-.ptr-stage.is-snapping .ptr-orbit-arc {
-  animation: ptr-orbit-glide 1.05s var(--ease-in-out) infinite;
-}
-
-.ptr-stage.is-refreshing .ptr-globe {
-  animation: ptr-globe-breathe 1.35s var(--ease-in-out) infinite;
-}
-
-.ptr-stage.is-refreshing .ptr-wing-left {
-  animation: ptr-wing-left-breathe 1.35s var(--ease-in-out) infinite;
-}
-
-.ptr-stage.is-refreshing .ptr-wing-right {
-  animation: ptr-wing-right-breathe 1.35s var(--ease-in-out) infinite;
+  will-change: transform;
 }
 
 .ptr-stage.is-reduced {
@@ -123,43 +96,4 @@ body {
   font-weight: 500;
   color: var(--ink-muted);
   letter-spacing: 0.01em;
-}
-
-@keyframes ptr-orbit-glide {
-  0% {
-    stroke-dashoffset: 0;
-  }
-  100% {
-    stroke-dashoffset: -1050;
-  }
-}
-
-@keyframes ptr-globe-breathe {
-  0%,
-  100% {
-    transform: scale(0.98);
-  }
-  50% {
-    transform: scale(1.06);
-  }
-}
-
-@keyframes ptr-wing-left-breathe {
-  0%,
-  100% {
-    transform: translateX(-10px);
-  }
-  50% {
-    transform: translateX(-16px);
-  }
-}
-
-@keyframes ptr-wing-right-breathe {
-  0%,
-  100% {
-    transform: translateX(10px);
-  }
-  50% {
-    transform: translateX(16px);
-  }
 }

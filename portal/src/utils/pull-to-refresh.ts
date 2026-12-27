@@ -1,18 +1,19 @@
 /**
- * Physics and choreography math for the Antigravity-inspired HansOnHub
- * Control Portal pull-to-refresh gesture.
+ * Pure TypeScript kinematics, damped harmonic spring physics, and 10-shard
+ * orbital / Y-axis collapse math for the HansOnHub Control Portal pull-to-refresh.
  *
- * Pure TypeScript (zero DOM/React dependencies) so spring convergence,
- * rubber-band resistance, and phase transitions are deterministic and unit-tested.
+ * Zero DOM or React dependencies so all motion curves, spring convergence,
+ * and phase geometry are deterministic and unit-tested.
  */
 
 export type PullToRefreshPhase =
   | "idle"
   | "pulling"
   | "armed"
-  | "snapping"
   | "refreshing"
-  | "completing";
+  | "snap-lock"
+  | "y-collapse"
+  | "returning";
 
 export interface PullToRefreshConfig {
   /** Minimum downward finger travel before engaging pull-to-refresh. */
@@ -25,56 +26,91 @@ export interface PullToRefreshConfig {
   resistanceTau: number;
   /** Resting stage height while a refresh is actively running. */
   holdHeightPx: number;
-  /** Minimum visible refresh breath so fast local 127.0.0.1 syncs never flicker. */
+  /** Minimum visible orbital refresh breath so fast local 127.0.0.1 syncs feel intentional. */
   minRefreshMs: number;
-  /** Duration of the completion glow and upward lift-off exit. */
-  completeDurationMs: number;
+  /** Brief poised hold after magnetic snap-lock before the Y-axis collapse begins. */
+  holdLockedMs: number;
+  /** Duration of the clean Y-axis horizontal fold and vertical filament taper. */
+  yCollapseMs: number;
 }
 
 export const PTR_CONFIG: Readonly<PullToRefreshConfig> = {
-  deadzonePx: 10,
-  thresholdPx: 68,
-  maxPullPx: 124,
-  resistanceTau: 78,
-  holdHeightPx: 62,
-  minRefreshMs: 560,
-  completeDurationMs: 420,
+  deadzonePx: 8,
+  thresholdPx: 88,
+  maxPullPx: 168,
+  resistanceTau: 94,
+  holdHeightPx: 152,
+  minRefreshMs: 780,
+  holdLockedMs: 360,
+  yCollapseMs: 440,
 };
+
+export interface ShardSpec {
+  cx: number;
+  cy: number;
+  ex: number;
+  ey: number;
+  erot: number;
+  orbitAngle: number;
+  orbitR: number;
+  orbitTilt: number;
+  stagger: number;
+}
+
+/**
+ * Centroids, radial fracture vectors, elliptical 3D orbital tracks, and
+ * inner-first micro-stagger offsets for the 10 modular HansOnHub H-shards.
+ */
+export const PTR_SHARDS: ReadonlyArray<ShardSpec> = [
+  { cx: 235, cy: 250, ex: -152, ey: -118, erot: -24, orbitAngle: -2.35, orbitR: 328, orbitTilt: -20, stagger: 0.10 },
+  { cx: 760, cy: 310, ex:  160, ey: -108, erot:  22, orbitAngle: -0.78, orbitR: 340, orbitTilt:  18, stagger: 0.08 },
+  { cx: 814, cy: 365, ex:  192, ey:  -32, erot:  16, orbitAngle: -0.18, orbitR: 368, orbitTilt:  26, stagger: 0.14 },
+  { cx: 255, cy: 715, ex: -160, ey:  112, erot: -22, orbitAngle:  2.36, orbitR: 340, orbitTilt: -18, stagger: 0.08 },
+  { cx: 210, cy: 660, ex: -192, ey:   36, erot: -16, orbitAngle:  2.96, orbitR: 368, orbitTilt: -26, stagger: 0.14 },
+  { cx: 785, cy: 765, ex:  152, ey:  118, erot:  24, orbitAngle:  0.79, orbitR: 328, orbitTilt:  20, stagger: 0.10 },
+  { cx: 210, cy: 365, ex: -124, ey:  -52, erot: -32, orbitAngle: -2.75, orbitR: 270, orbitTilt: -32, stagger: 0.03 },
+  { cx: 325, cy: 445, ex:  -84, ey:  -88, erot: -28, orbitAngle: -1.65, orbitR: 235, orbitTilt: -16, stagger: 0.00 },
+  { cx: 814, cy: 660, ex:  124, ey:   52, erot:  32, orbitAngle:  0.39, orbitR: 270, orbitTilt:  32, stagger: 0.03 },
+  { cx: 695, cy: 580, ex:   84, ey:   88, erot:  28, orbitAngle:  1.49, orbitR: 235, orbitTilt:  16, stagger: 0.00 },
+];
 
 export interface SpringState {
   value: number;
   velocity: number;
 }
 
-export interface PullVisualFrame {
-  /** Normalized progress [0, 1] toward armed threshold. */
-  progress: number;
-  /** Excess tension [0, 1] beyond the armed threshold. */
-  overpull: number;
-  /** Stage height in pixels for the pull-to-refresh reveal slot. */
-  stageHeightPx: number;
-  /** Vertical translation applied to content while active. */
-  contentOffsetPx: number;
-  /** Overall opacity of the brand emblem [0, 1]. */
-  markOpacity: number;
-  /** Vertical offset of the emblem inside the stage (negative = lift-off). */
-  markTranslateYPx: number;
-  /** Horizontal scale of the emblem (narrows under stretch, widens on squash). */
-  markScaleX: number;
-  /** Vertical scale of the emblem (stretches elastically during pull). */
-  markScaleY: number;
-  /** Horizontal outward drift of the modular left/right H-wings in SVG units. */
-  wingSpreadUnits: number;
-  /** Scale of the central 16-tile spherical globe. */
+export interface ShardPose {
+  tx: number;
+  ty: number;
+  rotDeg: number;
+  scaleX: number;
+  scaleY: number;
+  opacity: number;
+  svgTransform: string;
+}
+
+export interface EmblemPose {
+  opacity: number;
+  translateYPx: number;
+  scaleX: number;
+  scaleY: number;
   globeScale: number;
-  /** Opacity of the radial teal glow behind the central globe. */
-  globeGlowOpacity: number;
-  /** Opacity of the orbital ring arc around the globe. */
-  orbitOpacity: number;
-  /** SVG quadratic Bezier path for the Antigravity elastic horizon curve. */
-  horizonPath: string;
-  /** Opacity of the elastic horizon curve. */
-  horizonOpacity: number;
+}
+
+export interface BurstRay {
+  angle: number;
+  inner: number;
+  len: number;
+  speed: number;
+  width: number;
+}
+
+export interface BurstSpark {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  r: number;
 }
 
 export function clamp(value: number, min: number, max: number): number {
@@ -83,10 +119,13 @@ export function clamp(value: number, min: number, max: number): number {
   return value;
 }
 
+export function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
 /**
  * Asymptotic exponential rubber-band mapping from raw finger travel (px)
- * to damped visual pull distance (px). Smoothly resists over-pulling without
- * a hard linear wall.
+ * to damped visual pull distance (px).
  */
 export function computeRubberBandDistance(
   rawDy: number,
@@ -98,14 +137,14 @@ export function computeRubberBandDistance(
 }
 
 /**
- * Semi-implicit Euler damped harmonic spring step.
- * Clamps dt to 1/30s so backgrounded tabs or frame drops never destabilize the spring.
+ * Semi-implicit Euler damped harmonic spring integrator with clamped dt
+ * so backgrounded tabs or frame drops never destabilize the spring.
  */
 export function stepDampedSpring(
   state: SpringState,
   target: number,
   dtSec: number,
-  stiffness = 260,
+  stiffness = 240,
   damping = 20,
   epsilon = 0.002,
 ): { state: SpringState; settled: boolean } {
@@ -129,151 +168,155 @@ export function stepDampedSpring(
 }
 
 /**
- * Computes all GPU-friendly transform, SVG geometry, and opacity parameters
- * for a single animation frame across all 6 lifecycle phases.
+ * Computes an individual modular H-shard's 3D-banked SVG transform blending
+ * radial pull fracture into an elliptical orbital swirl around the 16-tile globe.
  */
-export function computePullVisuals(params: {
-  pullPx: number;
-  phase: PullToRefreshPhase;
-  /** Spring-driven squash/stretch impulse around 0 (+ = tall stretch, - = wide squash). */
-  stretchImpulse?: number;
-  /** Normalized progress [0, 1] through the completing exit animation. */
-  completeProgress?: number;
-  config?: Readonly<PullToRefreshConfig>;
-}): PullVisualFrame {
-  const config = params.config ?? PTR_CONFIG;
-  const pullPx = Math.max(0, params.pullPx);
-  const phase = params.phase;
-  const stretchImpulse = params.stretchImpulse ?? 0;
-  const completeProgress = clamp(params.completeProgress ?? 0, 0, 1);
+export function computeShardPose(
+  shard: ShardSpec,
+  fracture: number,
+  orbitBlend: number,
+  orbitSpin: number,
+): ShardPose {
+  const f = clamp((fracture - shard.stagger * 0.35) / (1 - shard.stagger * 0.35), 0, 1.25);
+  if (f <= 0.0005) {
+    return { tx: 0, ty: 0, rotDeg: 0, scaleX: 1, scaleY: 1, opacity: 1, svgTransform: "" };
+  }
 
-  if (phase === "idle" && pullPx <= 0.1) {
+  const radX = shard.ex * f;
+  const radY = shard.ey * f;
+  const radRot = shard.erot * f;
+
+  const angle = shard.orbitAngle + orbitSpin * 0.96;
+  const targetOx = 512 + Math.cos(angle) * shard.orbitR;
+  const targetOy = 512 + Math.sin(angle) * (shard.orbitR * 0.54);
+  const orbX = (targetOx - shard.cx) * f;
+  const orbY = (targetOy - shard.cy) * f;
+  const depthZ = Math.sin(angle);
+  const scaleX = 1 + (depthZ * 0.16 - 0.05) * orbitBlend * f;
+  const scaleY = 1 + (depthZ * 0.12 - 0.03) * orbitBlend * f;
+  const orbRot = shard.orbitTilt * Math.cos(angle) * f;
+
+  const tx = lerp(radX, orbX, orbitBlend);
+  const ty = lerp(radY, orbY, orbitBlend);
+  const rotDeg = lerp(radRot, orbRot, orbitBlend);
+  const opacity = lerp(1, 0.58 + (depthZ + 1) * 0.21, orbitBlend * f);
+
+  const svgTransform = `translate(${tx.toFixed(1)} ${ty.toFixed(1)}) rotate(${rotDeg.toFixed(1)} ${shard.cx} ${shard.cy}) translate(${shard.cx} ${shard.cy}) scale(${scaleX.toFixed(3)} ${scaleY.toFixed(3)}) translate(${-shard.cx} ${-shard.cy})`;
+
+  return { tx, ty, rotDeg, scaleX, scaleY, opacity, svgTransform };
+}
+
+/**
+ * Computes whole-emblem transform and globe scale across all lifecycle phases,
+ * including the clean horizontal Y-axis collapse exit.
+ */
+export function computeEmblemPose(params: {
+  phase: PullToRefreshPhase;
+  stageHeightPx: number;
+  fracture: number;
+  waveTime: number;
+  snapBurstT: number;
+  collapseT: number;
+  config?: Readonly<PullToRefreshConfig>;
+}): EmblemPose {
+  const config = params.config ?? PTR_CONFIG;
+  const { phase, stageHeightPx, fracture, waveTime, snapBurstT, collapseT } = params;
+
+  if (phase === "idle" && stageHeightPx <= 0.5) {
+    return { opacity: 0, translateYPx: -14, scaleX: 0.64, scaleY: 0.64, globeScale: 0.86 };
+  }
+
+  if (phase === "y-collapse") {
+    const t = clamp(collapseT, 0, 1);
+    const easeIn = Math.pow(t, 2.35);
+    const scaleX = Math.max(0.012, 1 - Math.pow(t, 1.6) * 0.988);
+    const scaleY =
+      t < 0.52
+        ? 0.96 + Math.sin((t / 0.52) * Math.PI * 0.5) * 0.24
+        : Math.max(0.015, 1.2 * (1 - Math.pow((t - 0.52) / 0.48, 1.85)));
     return {
-      progress: 0,
-      overpull: 0,
-      stageHeightPx: 0,
-      contentOffsetPx: 0,
-      markOpacity: 0,
-      markTranslateYPx: -14,
-      markScaleX: 0.86,
-      markScaleY: 0.86,
-      wingSpreadUnits: 0,
-      globeScale: 0.72,
-      globeGlowOpacity: 0,
-      orbitOpacity: 0,
-      horizonPath: "M 0 44 Q 180 44 360 44",
-      horizonOpacity: 0,
+      opacity: clamp(1 - Math.pow(t, 2.7), 0, 1),
+      translateYPx: -30 * easeIn,
+      scaleX,
+      scaleY,
+      globeScale: 1,
     };
   }
 
-  const progress = clamp(pullPx / config.thresholdPx, 0, 1);
-  const overpull = clamp(
-    (pullPx - config.thresholdPx) / Math.max(1, config.maxPullPx - config.thresholdPx),
-    0,
-    1,
-  );
-
-  const easeOut = 1 - Math.pow(1 - progress, 3);
-  const exitEase = Math.pow(completeProgress, 2.2);
-
-  const pullTension =
-    phase === "pulling" || phase === "armed"
-      ? Math.pow(progress, 1.35) * 0.24 + overpull * 0.18
-      : 0;
-
-  const combinedStretch = pullTension + stretchImpulse;
-  const markScaleY =
-    phase === "completing"
-      ? 1 - exitEase * 0.14
-      : clamp(1 + combinedStretch, 0.76, 1.42);
-  const markScaleX =
-    phase === "completing"
-      ? 1 - exitEase * 0.14
-      : clamp(1 - combinedStretch * 0.42, 0.8, 1.22);
-
-  let wingSpreadUnits = 0;
-  if (phase === "pulling" || phase === "armed") {
-    wingSpreadUnits = 16 * easeOut + 18 * overpull;
-  } else if (phase === "snapping" || phase === "refreshing") {
-    wingSpreadUnits = 12;
-  } else if (phase === "completing") {
-    wingSpreadUnits = 12 * (1 - clamp(completeProgress * 1.8, 0, 1));
-  }
+  const p = clamp(stageHeightPx / config.thresholdPx, 0, 1.35);
+  const punchScale =
+    phase === "snap-lock"
+      ? 0.96 + Math.sin(clamp(snapBurstT * 1.9, 0, 1) * Math.PI) * 0.09
+      : 0.64 + 0.34 * clamp(p, 0, 1);
 
   const globeScale =
-    phase === "completing"
-      ? 1 + Math.sin(completeProgress * Math.PI) * 0.08
-      : 0.74 + 0.26 * easeOut;
-
-  let globeGlowOpacity = 0;
-  if (phase === "pulling") {
-    globeGlowOpacity = 0.22 * progress;
-  } else if (phase === "armed") {
-    globeGlowOpacity = 0.52 + 0.18 * overpull;
-  } else if (phase === "snapping" || phase === "refreshing") {
-    globeGlowOpacity = 0.65;
-  } else if (phase === "completing") {
-    globeGlowOpacity = Math.sin(clamp(completeProgress * 1.25, 0, 1) * Math.PI) * 0.95;
-  }
-
-  const orbitOpacity =
     phase === "refreshing"
-      ? 1
-      : phase === "snapping"
-        ? 0.85
-        : phase === "armed"
-          ? 0.55 + 0.35 * overpull
-          : phase === "completing"
-            ? Math.max(0, 1 - completeProgress * 2.4)
-            : 0;
-
-  const archStrength =
-    phase === "pulling" || phase === "armed"
-      ? 24 * easeOut + 14 * overpull
-      : phase === "snapping"
-        ? Math.max(0, 10 * (pullPx / config.holdHeightPx) + stretchImpulse * 28)
-        : 0;
-  const apexY = Number((44 - archStrength).toFixed(2));
-  const horizonPath = `M 0 44 Q 180 ${apexY} 360 44`;
-
-  const horizonOpacity =
-    phase === "pulling"
-      ? clamp(progress * 0.85, 0, 0.85)
-      : phase === "armed"
-        ? 0.95
-        : phase === "snapping"
-          ? clamp((pullPx / config.holdHeightPx) * 0.4, 0, 0.4)
-          : 0;
-
-  const markOpacity =
-    phase === "completing"
-      ? clamp(1 - exitEase, 0, 1)
-      : clamp(progress * 1.25, 0, 1);
-
-  const markTranslateYPx =
-    phase === "completing"
-      ? -18 * exitEase
-      : phase === "pulling" || phase === "armed"
-        ? (1 - easeOut) * -10 + overpull * 4
-        : 0;
-
-  const stageHeightPx =
-    phase === "completing" ? pullPx * (1 - exitEase) : pullPx;
+      ? 1.15 + Math.sin(waveTime * 4.4) * 0.055
+      : phase === "snap-lock"
+        ? 1.0 + Math.sin(clamp(snapBurstT * 2.1, 0, 1) * Math.PI) * 0.14
+        : 0.86 + 0.24 * clamp(fracture, 0, 1.15);
 
   return {
-    progress,
-    overpull,
-    stageHeightPx,
-    contentOffsetPx: stageHeightPx,
-    markOpacity,
-    markTranslateYPx,
-    markScaleX,
-    markScaleY,
-    wingSpreadUnits,
+    opacity: clamp(p * 1.35, 0, 1),
+    translateYPx: (1 - clamp(p, 0, 1)) * -14,
+    scaleX: punchScale,
+    scaleY: punchScale,
     globeScale,
-    globeGlowOpacity,
-    orbitOpacity,
-    horizonPath,
-    horizonOpacity,
   };
+}
+
+/**
+ * Computes animated meridian curves for the central 16-tile spherical globe
+ * so it reads as a rotating 3D sphere during orbital refresh.
+ */
+export function computeGlobeMeridianPaths(orbitSpin: number, orbitBlend: number): {
+  left: string;
+  right: string;
+} {
+  const shift = Math.sin(orbitSpin * 1.1) * 14 * clamp(orbitBlend, 0, 1);
+  return {
+    left: `M458 396 Q${(436 + shift).toFixed(1)} 512 458 628`,
+    right: `M566 396 Q${(588 + shift).toFixed(1)} 512 566 628`,
+  };
+}
+
+/**
+ * Deterministic radial burst ray & micro-spark generator for magnetic snap-lock impact.
+ */
+export function createSnapBurstGeometry(seed = 1): {
+  rays: BurstRay[];
+  sparks: BurstSpark[];
+} {
+  let s = seed >>> 0 || 1;
+  const rand = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 0xffffffff;
+  };
+
+  const rays: BurstRay[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    const angle = (i / 40) * Math.PI * 2 + (rand() - 0.5) * 0.12;
+    rays.push({
+      angle,
+      inner: 14 + rand() * 14,
+      len: 28 + rand() * 58,
+      speed: 92 + rand() * 105,
+      width: 0.9 + rand() * 1.4,
+    });
+  }
+
+  const sparks: BurstSpark[] = [];
+  for (let i = 0; i < 32; i += 1) {
+    const angle = rand() * Math.PI * 2;
+    const spd = 48 + rand() * 124;
+    sparks.push({
+      x: Math.cos(angle) * (12 + rand() * 16),
+      y: Math.sin(angle) * (12 + rand() * 16),
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      r: 0.9 + rand() * 1.5,
+    });
+  }
+
+  return { rays, sparks };
 }
