@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { BrowserContext, Page } from "playwright-core";
-import type { BrowserRuntimeState, ProfileRecord, RunInBackgroundMode } from "../../../src/contracts";
+import type { ProfileRecord, RunInBackgroundMode } from "../../../src/contracts";
 import type { AttachedBrowserHandle } from "../../../src/browser/launcher";
 import {
   DEFAULT_IDLE_HEADED_STEP_DOWN_MS,
@@ -52,11 +52,14 @@ function makeHost(overrides?: {
       : {
           id: "work",
           name: "Work",
-          browser: "chrome",
+          userDataDir: "/tmp/hh-work",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          browserKind: "chrome",
           isProtected: false,
           unmanaged: false,
           ...overrides?.profile,
-        } as ProfileRecord;
+        };
 
   const handle: AttachedBrowserHandle = {
     profileId: "work",
@@ -66,9 +69,13 @@ function makeHost(overrides?: {
     } as unknown as BrowserContext,
     state: {
       profileId: "work",
-      running: true,
+      pid: 4242,
+      cdpPort: 9222,
+      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
+      executablePath: "/usr/bin/chromium",
       headless: overrides?.headless ?? false,
-    } as BrowserRuntimeState,
+      startedAt: "2026-01-01T00:00:00.000Z",
+    },
     startupPage,
     reattachedOrphanPages: overrides?.reattachedOrphanPages,
   };
@@ -122,12 +129,16 @@ function makeHost(overrides?: {
       }
       return {
         profileId,
-        running: true,
+        pid: 4243,
+        cdpPort: 9222,
+        wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/test",
+        executablePath: "/usr/bin/chromium",
         headless:
           options?.headless === true
             ? (overrides?.relaunchHeadless ?? true)
             : Boolean(options?.headless),
-      } as BrowserRuntimeState;
+        startedAt: "2026-01-01T00:00:00.000Z",
+      };
     },
     requireClientTab: async () => {
       throw new Error("unexpected requireClientTab");
@@ -273,15 +284,15 @@ describe("Principle #6 idle headed -> headless step-down", () => {
       await runtimeTryIdleHeadedStepDown(reconcileFail.host, "work", { lastActivityMs: staleActivityMs, nowMs })
     ).toBe(false);
 
-    let toctouHost!: RuntimeHeadlessFallbackHost;
+    const toctouRef: { host?: RuntimeHeadlessFallbackHost } = {};
     const toctouCase = makeHost({
       reconciled: false,
       ensureReconciled: async () => {
-        toctouHost.opQueues.set("work:client-race", Promise.resolve());
+        toctouRef.host?.opQueues.set("work:client-race", Promise.resolve());
         return true;
       },
     });
-    toctouHost = toctouCase.host;
+    toctouRef.host = toctouCase.host;
     expect(
       await runtimeTryIdleHeadedStepDown(toctouCase.host, "work", { lastActivityMs: staleActivityMs, nowMs })
     ).toBe(false);

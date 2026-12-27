@@ -30,9 +30,10 @@ describe("custom payment bridge health honesty and fail-closed verification", ()
             profileId: "work",
             origin: "https://checkout.example.com",
             provider: {
-              kind: "exec",
+              kind: "cli",
               executable: helperPath,
-              args: ["{{item}}"],
+              args: ["$key"],
+              valuePath: [],
             },
             cards: [{ id: "card_1", last4: "4242" }],
           },
@@ -74,7 +75,7 @@ describe("custom payment bridge health honesty and fail-closed verification", ()
     }
   });
 
-  test("fails closed on disabled/revoked providers, mismatched card identity/last4, tampered executable, and malicious metadata", async () => {
+  test.skipIf(process.platform === "win32")("fails closed on disabled/revoked providers, mismatched card identity/last4, tampered executable, and malicious metadata", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-pay-failclosed-"));
     try {
       const helperPath = writeExecutableScript(
@@ -91,9 +92,10 @@ describe("custom payment bridge health honesty and fail-closed verification", ()
             profileId: "work",
             origin: "https://checkout.example.com",
             provider: {
-              kind: "exec",
+              kind: "cli",
               executable: helperPath,
-              args: ["{{item}}"],
+              args: ["$key"],
+              valuePath: [],
             },
             cards: [{ id: "card_1", last4: "4242" }],
           },
@@ -104,16 +106,16 @@ describe("custom payment bridge health honesty and fail-closed verification", ()
 
       // 1. Disabled/revoked provider in controls returns no cards and fails closed on read.
       expect(
-        listCustomPaymentCards(home, scope, [{ id: "corp_cards", kind: "exec", enabled: false }]),
+        listCustomPaymentCards(home, scope, [{ id: "corp_cards", kind: "cli", enabled: false }]),
       ).toEqual([]);
       const revokedRead = await readCustomPaymentCard(home, "corp_cards", "any-version", "card_1", scope, [
-        { id: "corp_cards", kind: "exec", enabled: false },
+        { id: "corp_cards", kind: "cli", enabled: false },
       ]);
       expect(revokedRead.card).toBeUndefined();
       expect(revokedRead.errorCode).toBe("VAULT_SECRET_NOT_FOUND");
 
       // 2. Enabled provider lists card metadata without raw PAN; mismatched last4 (9999 vs 4242) fails closed.
-      const enabledControls = [{ id: "corp_cards", kind: "exec" as const, enabled: true }];
+      const enabledControls = [{ id: "corp_cards", kind: "cli" as const, enabled: true }];
       const cards = listCustomPaymentCards(home, scope, enabledControls);
       expect(cards).toHaveLength(1);
       expect(JSON.stringify(cards)).not.toContain("4242424242429999");
@@ -151,7 +153,7 @@ describe("custom payment bridge health honesty and fail-closed verification", ()
             clientId: "client_1",
             profileId: "work",
             origin: "http://insecure.example.com",
-            provider: { kind: "exec", executable: helperPath, args: [] },
+            provider: { kind: "cli", executable: helperPath, args: [], valuePath: [] },
             cards: [{ id: "card_1", last4: "4242" }],
           },
         ]),

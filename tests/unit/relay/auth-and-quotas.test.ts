@@ -1393,7 +1393,7 @@ describe("relay authoritative quota, pause, and tier enforcement without reconne
     proNodesPaused = true;
     const pausedRes = await sendMcpCall("node-pro-live", false);
     expect(pausedRes.status).toBe(503);
-    expect((await pausedRes.json()).error.code).toBe("NODES_PAUSED");
+    expect(((await pausedRes.json()) as { error: { code: string } }).error.code).toBe("NODES_PAUSED");
     expect(proReserveCalls).toBe(4);
 
     // 3. Tier downgrade / cap exhaustion takes effect immediately WITHOUT reconnecting.
@@ -1401,7 +1401,7 @@ describe("relay authoritative quota, pause, and tier enforcement without reconne
     proDowngradedToCappedFree = true;
     const downgradedRes = await sendMcpCall("node-pro-live", false);
     expect(downgradedRes.status).toBe(429);
-    expect((await downgradedRes.json()).error.code).toBe("RELAY_MONTHLY_CAP_EXCEEDED");
+    expect(((await downgradedRes.json()) as { error: { code: string } }).error.code).toBe("RELAY_MONTHLY_CAP_EXCEEDED");
     expect(proReserveCalls).toBe(5);
 
     // 4. Free tier counts remain exact on every call.
