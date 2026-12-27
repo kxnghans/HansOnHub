@@ -1,3 +1,4 @@
+import { providerActions } from "@hansonhub/contracts/provider-issues";
 import { Badge, Button, Card, Input } from "@hansonhub/ui";
 import { PageHeading } from "../components/PageHeading";
 import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
@@ -28,6 +29,8 @@ import { setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
 import { getActiveHubClients } from "../utils/workspace";
 
 interface AccountViewProps {
+  vaultProvider?: string;
+  vaultDevice?: string;
   refresh: () => Promise<void>;
   adapter: PortalAdapter;
   profiles: PortalProfile[];
@@ -206,6 +209,7 @@ function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[
 }
 
 export function AccountView({
+  vaultProvider, vaultDevice,
   refresh,
   adapter,
   profiles,
@@ -261,6 +265,19 @@ export function AccountView({
     });
     return () => window.cancelAnimationFrame(id);
   }, [mode]);
+  const focusedDevice = nodes.find(node => node.id === vaultDevice);
+  const focusedNodeId = focusedDevice?.id;
+  const focusedIssue = focusedDevice?.issues?.find(issue => issue.id === vaultProvider);
+  useEffect(() => {
+    if (!vaultProvider || !focusedNodeId) return;
+    setOpenVault(vaultProvider);
+    const frame = requestAnimationFrame(() => {
+      const panel = document.getElementById("vault-detail-" + vaultProvider) ?? document.getElementById("vaults");
+      panel?.scrollIntoView({ block: "center" });
+      panel?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [vaultProvider, focusedNodeId]);
   const [verifyingVault, setVerifyingVault] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importTargetVaultId, setImportTargetVaultId] = useState<string>("bitwarden");
@@ -690,7 +707,10 @@ export function AccountView({
                       >Manage</button>
                     </div>
                   </div>
-                  <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  <div id={detailId} tabIndex={-1} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  {focusedIssue?.id === vault.id && <p role="status" className="inline-notice is-warn">
+                    {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
+                  </p>}
                     <div className="vault-custom-form vault-copy">
                       <ol className="vault-setup-steps">
                         <li>Uses your browser&apos;s built-in saved wallet handoff on checkout pages.</li>
@@ -736,7 +756,8 @@ export function AccountView({
                       ? { label: "Needs setup", good: false }
                       : null
                 : null;
-            const displayBadge = badge ? { label: badge, good: connected } : cloudBadge;
+            const displayBadge = focusedIssue?.id === vault.id
+              ? { label: "Needs attention", good: false } : badge ? { label: badge, good: connected } : cloudBadge;
             const cardCountSuffix =
               paymentEntry?.enabled &&
               detectedPayment?.state === "ready" &&
@@ -791,7 +812,10 @@ export function AccountView({
                     >{action}</button>
                   </div>
                 </div>
-                <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                <div id={detailId} tabIndex={-1} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  {focusedIssue?.id === vault.id && <p role="status" className="inline-notice is-warn">
+                    {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
+                  </p>}
                   <div className="vault-custom-form vault-copy">
                     {mode === "cloud" ? (
                       vault.id === "infisical" ? (
@@ -925,7 +949,9 @@ export function AccountView({
             );
           })}
         </div>
-        <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes} profiles={profiles} />
+        <VaultRemoteSetup key={vaultDevice} clients={activeClients} adapter={adapter} devices={nodes} profiles={profiles}
+          targetProvider={vaultProvider}
+          targetNode={vaultProvider === "infisical" || vaultProvider === "bitwarden" ? focusedDevice?.id : undefined} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {

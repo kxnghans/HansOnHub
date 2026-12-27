@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const base64url = /^[A-Za-z0-9_-]+$/;
 const ticketSecret = z.string().length(43).regex(base64url);
-const setupPurpose = z.enum(["connect", "bind"]);
+export const setupPurpose = z.enum(["connect", "bind", "unlock_bitwarden"]);
 
 export const VaultSetupTicketSchema = z.object({
   version: z.literal(1),
@@ -55,6 +55,9 @@ export const VaultSetupConnectSchema = z.discriminatedUnion("authMode", [
 const addressed = z.object({ nodeId: VaultSetupTicketSchema.shape.nodeId, secret: ticketSecret });
 export const VaultSetupMessageSchema = z.discriminatedUnion("action", [
   addressed.extend({ action: z.literal("check"), challenge: ticketSecret }).strict(),
+  addressed.extend({ action: z.literal("unlock_bitwarden"), receipt: ticketSecret,
+    input: z.object({ password: z.string().min(1).max(2048).refine(value => !value.includes("\0")) }).strict(),
+  }).strict(),
   addressed.extend({ action: z.literal("connect"), receipt: ticketSecret, input: VaultSetupConnectSchema }).strict(),
   addressed.extend({ action: z.literal("bind"), receipt: ticketSecret, input: VaultSetupBindingSchema }).strict(),
 ]);

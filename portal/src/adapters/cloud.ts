@@ -1,3 +1,4 @@
+import { providerActions, providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { DetectedPaymentHealthSummarySchema } from "@hansonhub/contracts";
 import { RELAY_MAX } from "../data/catalog";
@@ -1332,7 +1333,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public startOAuth(provider: "google" | "github"): void {
     const hostname = window.location.hostname.toLowerCase();
     const returnPath = `${window.location.pathname}${window.location.search}`;
-    if (returnPath.includes("/oauth") || returnPath.includes("/pair")) {
+    if (returnPath.includes("/oauth") || returnPath.includes("/pair") || new URLSearchParams(window.location.search).has("focus")) {
       savePendingAuthReturn(returnPath);
     }
     const isProd = isProductionHostname(hostname);
@@ -1743,7 +1744,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : null;
     const account = accountRow ?? {};
     const now = Date.now();
-    const portalNodes = nodes.map((n) => {
+    const portalNodes: import("../types").PortalNode[] = nodes.map((n) => {
       const nodeId = String(n.id);
       const version = String(n.daemon_version || "");
       this.nodeVersions.set(nodeId, version);
@@ -1857,6 +1858,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     let challengeFetchHadTransient = false;
     const onlineNodes = portalNodes.filter((node) => node.status === "online");
     const vaultPluginProposals: PortalVaultPluginProposal[] = [];
+    const watchHosts = new Map<string, Map<string, string>>();
     const liveChallengesByNode = await Promise.all(
       onlineNodes.map(async (node) => {
         const fetchNodeChallenges = async (token: string) =>
@@ -1874,9 +1876,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               res = await fetchNodeChallenges(tokenToUse);
             }
           }
-          if (res.status === 503) {
-            return [] as PortalLiveChallenge[];
-          }
           if (res.status === 502 || res.status === 504) {
             challengeFetchHadTransient = true;
             return [] as PortalLiveChallenge[];
@@ -1886,8 +1885,28 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             return [] as PortalLiveChallenge[];
           }
           const data = safeJsonParse(await res.text()) as {
+            issues?: ProviderIssue[];
+            loginService?: import("../types").PortalNode["loginService"];
+            watchHosts?: { profileId: string; host: string }[];
             challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
           } | null;
+          if (!Array.isArray(data?.challenges)) challengeFetchHadError = true;
+          if (Array.isArray(data?.issues)) {
+            node.issues = data.issues.filter(item => typeof item?.id === "string" &&
+              Object.hasOwn(providerLabels, item.id) && typeof item.reason === "string" &&
+              Object.hasOwn(providerActions, item.reason)).slice(0, 6);
+          }
+          if (data?.loginService === "installed" || data?.loginService === "missing" || data?.loginService === "opted_out") {
+            node.loginService = data.loginService;
+          }
+          if (Array.isArray(data?.watchHosts)) {
+            const hosts = new Map<string, string>();
+            for (const entry of data.watchHosts) {
+              if (typeof entry?.profileId === "string" && typeof entry.host === "string" &&
+                  /^[a-zA-Z0-9.-]{1,253}$/.test(entry.host)) hosts.set(entry.profileId, entry.host);
+            }
+            watchHosts.set(node.id, hosts);
+          }
           if (Array.isArray(data?.vaultPluginProposals)) {
             for (const item of data.vaultPluginProposals.slice(0, 64)) {
               if (item && [item.id, item.adapterId, item.clientId, item.profileId, item.origin, item.expiresAt]
@@ -1897,7 +1916,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             }
           }
           return Array.isArray(data?.challenges)
-            ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+            ? data.challenges.map((ch) => ({ ...ch, nodeId: node.id }))
             : [];
         } catch {
           challengeFetchHadTransient = true;
@@ -2189,6 +2208,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           name: String(p.display_name || p.profile_id),
           healthStatus,
           browserRunning,
+          watchHost: watchHosts.get(nodeId)?.get(String(p.profile_id)),
           browserKind: typeof p.browser_kind === "string" ? p.browser_kind : undefined,
           streamMode,
           updatedAt:

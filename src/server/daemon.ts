@@ -1,3 +1,5 @@
+import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
+import { providerIssues } from "@hansonhub/contracts/provider-issues";
 import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
 import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
@@ -348,6 +350,12 @@ export class DaemonServer implements IDaemonServer {
     }
     rotateDaemonLogIfNeeded(this.homeDir);
 
+    try {
+      await this.browser.cleanupStaleLocks?.();
+    } catch {
+      logDaemonEvent(this.homeDir, { level: "warn", event: "daemon.recovered", reasonCode: "LOCK_INSPECTION_FAILED" });
+    }
+
     this.browser.onActivity = (active) => {
       this.activeJob = active;
       this.lastActivityAt = Date.now();
@@ -449,6 +457,8 @@ export class DaemonServer implements IDaemonServer {
       // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
       let lastRelayState: string | null = null;
       let relayDisconnects = 0;
+      const { loginServiceState } = await import("../cli/service");
+      const loginService = loginServiceState({ homeDir: this.homeDir, port: this.boundPort });
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: (relayStatus) => {
@@ -519,7 +529,12 @@ export class DaemonServer implements IDaemonServer {
               try {
                 const result = await vaultSetupEnrollment.receive(payload, async (operation, current) => {
                   if (this.store.getSettings().paused) throw new Error("paused");
-                  if (operation.action === "connect") {
+                  if (operation.action === "unlock_bitwarden") {
+                    const eligible = () => current() && !checkFresh() && !this.store.getSettings().paused &&
+                      !this.store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
+                    await unlockBitwarden(this.homeDir, this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env),
+                      operation.input.password, eligible);
+                  } else if (operation.action === "connect") {
                     configureInfisicalApiProvider(this.homeDir, operation.input, this.keychainBackend);
                   } else {
                     const { login, profileId, origin, vault } = operation.input;
@@ -541,6 +556,7 @@ export class DaemonServer implements IDaemonServer {
                     }, undefined, requireProfile, login ? async (binding, eligible) =>
                       await this.browser.verifyVaultLogin?.(login.clientId, profileId, binding, eligible) ?? false : undefined);
                   }
+                  void this.vaultHealth?.refresh().catch(() => undefined);
                   this.store.appendAudit({
                     action: "relay.vault.setup",
                     decision: "allow",
@@ -599,7 +615,15 @@ export class DaemonServer implements IDaemonServer {
               const challenges = this.browser.listAuthChallenges?.() ?? [];
               const vaultPluginProposals = listVaultPluginProposals(this.homeDir,
                 scope => allowedVaultPluginScope(this.store, this.policy, scope));
-              return { status: 200, ok: true, data: { challenges, vaultPluginProposals } };
+              // Live operator metadata travels with the existing authenticated poll, never in stored history.
+              const watchHosts = this.store.listProfiles().flatMap(profile => {
+                const host = this.browser.getWatchHost?.(profile.id);
+                return host ? [{ profileId: profile.id, host }] : [];
+              });
+              const controls = this.store.controls?.read().controls;
+              const issues = providerIssues(this.vaultHealth?.snapshot() ?? [], controls?.vaults,
+                this.vaultHealth?.paymentSnapshot(), controls?.payments);
+              return { status: 200, ok: true, data: { challenges, vaultPluginProposals, watchHosts, issues, loginService } };
             }
             if (action === "vault_plugin_decision") {
               const parsed = VaultPluginDecisionSchema.safeParse(payload);

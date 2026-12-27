@@ -1,6 +1,7 @@
 import { createContext, lazy, Suspense, useContext, useEffect, useState, type ReactNode } from "react";
 import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../types";
 import { makeProfileKey } from "../utils/workspace";
+import { SiteFavicon } from "./SiteFavicon";
 import { BrowserIdentityIcon, resolveBrowserIdentity } from "./Icons";
 
 const Studio = lazy(() => import("./Recovery").then(({ Recovery }) => ({ default: Recovery })));
@@ -17,7 +18,7 @@ export function liveSessions(snapshot: PortalSnapshot): Session[] {
   });
 }
 
-const WatchContext = createContext<{ sessions: Session[]; open: (key: string) => void } | null>(null);
+const WatchContext = createContext<{ mode: PortalAdapter["mode"]; sessions: Session[]; open: (key: string) => void } | null>(null);
 
 export function LiveSessions({ snapshot, adapter, offline, refresh, children }: {
   snapshot: PortalSnapshot;
@@ -35,7 +36,7 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
   }, [key, active]);
 
   return (
-    <WatchContext.Provider value={{ sessions, open: setKey }}>
+    <WatchContext.Provider value={{ mode: adapter.mode, sessions, open: setKey }}>
       {children}
       {active && (
         <Suspense fallback={<div role="status" className="toast-bar">Opening live view…</div>}>
@@ -53,12 +54,16 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   const watch = useContext(WatchContext)!;
   const { profile, device, key } = session;
   const kind = profile.local?.browserKind ?? profile.browserKind;
-  const label = `Watch ${profile.name} live · ${resolveBrowserIdentity(kind).label} on ${device}`;
+  const label = `Watch ${profile.name} live · ${resolveBrowserIdentity(kind).label} on ${device}${profile.watchHost ? " · " + profile.watchHost : ""}`;
   return (
     <button type="button" aria-haspopup="dialog" aria-label={label} title={label}
       className={compact ? "icon-btn session-icon" : "btn-watch-live"}
       onClick={() => watch.open(key)}>
       <BrowserIdentityIcon browserKind={kind} size={compact ? 18 : 16} decorative />
+      {compact && profile.watchHost && (
+        <SiteFavicon key={profile.watchHost} originOrHost={profile.watchHost} mode={watch.mode}
+          size={13} className="session-site" />
+      )}
       {!compact && "Watch live"}
     </button>
   );

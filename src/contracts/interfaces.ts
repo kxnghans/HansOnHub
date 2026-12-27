@@ -364,6 +364,7 @@ export interface IBrowserRuntime {
     },
   ): Promise<TakeoverFrameSnapshot | undefined | void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
+  getWatchHost?(profileId: string): string | undefined;
   getAttachedBrowserKind?(profileId: string): BrowserKind | undefined;
   getTakeoverStreamMode?(profileId: string): TakeoverMode | null;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;

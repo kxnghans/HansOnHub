@@ -1,3 +1,4 @@
+import type { ProviderIssue } from "./provider-issues";
 import type { InteractMode } from "./presets";
 import type { ObservedViewport } from "./agent-secrets";
 import type { RelayStatusSummary } from "./relay";
@@ -723,6 +724,7 @@ export interface PrivacyExport {
 export type VaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
 
 export interface DetectedVaultSummary {
+  diagnostic?: "runtime_error" | "unauthenticated";
   id: string;
   label: string;
   installed: boolean;
@@ -767,6 +769,7 @@ export interface DetectedPaymentHealthSummary {
 }
 
 export interface DetectedPaymentSummary {
+  diagnostic?: "runtime_error" | "unauthenticated";
   id: string;
   label: string;
   installed: boolean;
@@ -817,6 +820,7 @@ export interface DaemonStatusResponse {
   keepAwakeStatus?: KeepAwakeStatusSummary;
   cloudSync?: { syncGap: boolean; syncGapHint: string | null } | null;
   relay?: RelayStatusSummary;
+  issues?: ProviderIssue[];
   detectedVaults?: DetectedVaultSummary[];
   detectedPayments?: DetectedPaymentSummary[];
   update?: DaemonUpdateStatus | null;

@@ -10,10 +10,12 @@ export const PageRefreshContext = createContext<{
 export function PageHeading({
   title,
   subtitle,
+  showSessions = true,
   children,
 }: {
   title: string;
   subtitle?: string;
+  showSessions?: boolean;
   children?: ReactNode;
 }) {
   const refresh = useContext(PageRefreshContext);
@@ -59,7 +61,7 @@ export function PageHeading({
         </div>
         {subtitle && <p className="page-sub">{subtitle}</p>}
       </div>
-      <SessionIcons />
+      {showSessions && <SessionIcons />}
       {children}
     </div>
   );

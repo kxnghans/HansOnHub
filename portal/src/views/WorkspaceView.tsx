@@ -1,3 +1,4 @@
+import { providerActions, providerLabels } from "@hansonhub/contracts/provider-issues";
 import "./workspace-notifications.css";
 import { NotificationAge } from "../components/NotificationAge";
 import { PageHeading } from "../components/PageHeading";
@@ -5,7 +6,7 @@ import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
 import { ReadReceipt } from "../components/ReadReceipt";
-import { WatchLive } from "../components/LiveSessions";
+import { SessionIcons, WatchLive } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
 import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
 import type { Navigate } from "../types";
@@ -763,6 +764,7 @@ export function WorkspaceView({
   });
   const hasRequestsTier =
     systemRequests.length > 0 ||
+    derivedNotifications.providerIssues.length > 0 ||
     pendingVaultPlugins.length > 0 ||
     hasProfilePendingRequests ||
     ownershipBuckets.otherSettings.length > 0 ||
@@ -773,7 +775,10 @@ export function WorkspaceView({
 
   /* Compact disclosure for account-level or unowned/ambiguous pending requests. */
   const notifications = (
-      <details className="panel-card disclosure-card workspace-notifications" open={notificationsOpen} onToggle={(e) => setNotificationsOpen(e.currentTarget.open)}>
+    <div className="panel-card workspace-notifications">
+      <SessionIcons />
+      {status.notificationSyncWarning && <p className="inline-notice is-warn" role="status">{status.notificationSyncWarning}</p>}
+      <details className="disclosure-card" open={notificationsOpen} onToggle={(e) => setNotificationsOpen(e.currentTarget.open)}>
 
         <summary className="disclosure-summary is-compact">
           <div className="disclosure-title-inline">
@@ -787,7 +792,7 @@ export function WorkspaceView({
                   : "notif-count is-empty tabular-nums"
               }
             >
-              {notificationIds.length}
+              {status.notificationSyncWarning && !notificationIds.length ? "—" : notificationIds.length}
             </span>
             {liveRecoveries.length > 0 && (
               <span className="notif-active-pill tabular-nums">
@@ -849,11 +854,6 @@ export function WorkspaceView({
         </summary>
         <div className="disclosure-body">
           {status.runtimeWarning && <p className="inline-notice is-warn" role="status">{status.runtimeWarning}</p>}
-          {status.notificationSyncWarning && (
-            <p className="inline-notice is-warn" role="status" aria-live="polite">
-              {status.notificationSyncWarning}
-            </p>
-          )}
           {vaultPluginError && (
             <p className="inline-notice is-danger" role="alert">
               The local adapter could not be authorized. Request fresh review.
@@ -915,6 +915,16 @@ export function WorkspaceView({
             onChallengeResolved={markChallengeResolved}
             onNotify={onNotify}
           />
+          {derivedNotifications.providerIssues.map(issue => (
+            <div className="line-row" key={issue.focusId}>
+              <div className="person">
+                <strong>{providerLabels[issue.id]} · {nodeById.get(issue.nodeId)?.name}</strong>
+                <small>{providerActions[issue.reason]}</small>
+              </div>
+              <button type="button" className="btn-secondary btn-sm"
+                onClick={() => navigate("account", "vault-detail-" + issue.id, issue.nodeId)}>Review</button>
+            </div>
+          ))}
           {pendingVaultPlugins.map((item) => (
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
@@ -952,7 +962,7 @@ export function WorkspaceView({
               </section>
             ) : null;
           })}
-          {notificationIds.length === 0 && visibleRecoveries.length === 0 && (
+          {!status.notificationSyncWarning && notificationIds.length === 0 && visibleRecoveries.length === 0 && (
             <div className="notif-empty-state">
               <PortalIcon name="check" size={14} className="good-icon" />
               <span>You’re all caught up.</span>
@@ -1085,6 +1095,7 @@ export function WorkspaceView({
           })}
         </div>
       </details>
+    </div>
   );
 
   const blockedSuggestions = (ownershipBuckets.otherBlocked.length > 0 || ownershipBuckets.blockedByProfile.size > 0) && (
@@ -1145,7 +1156,7 @@ export function WorkspaceView({
   if (profiles.length === 0) {
     return (
       <div className="page-stack">
-        <PageHeading title="Workspace &amp; Policies" />
+        <PageHeading title="Workspace &amp; Policies" showSessions={false} />
         {notifications}
         {blockedSuggestions}
 
@@ -1168,18 +1179,17 @@ export function WorkspaceView({
                 </h2>
                 <p className="card-sub">
                   {mode === "cloud"
-                    ? "Run the CLI on your device to sync browser profiles while cookies stay on localhost."
+                    ? "Pair a device to sync profiles. Cookies stay on that device."
                     : "Create or load a local browser profile to manage domain permissions."}
                 </p>
               </div>
               {mode === "cloud" && (
                 <SegmentedControl
-                  className="compact-seg"
+                  className="launch-format-seg"
                   ariaLabel="Launch command format"
                   role="tablist"
                   display="text-only"
                   size="sm"
-                  equalWidth
                   value={cmdVariant}
                   onChange={setCmdVariant}
                   options={[
@@ -1362,7 +1372,7 @@ export function WorkspaceView({
 
   return (
     <div className="page-stack">
-      <PageHeading title="Workspace &amp; Policies" />
+      <PageHeading title="Workspace &amp; Policies" showSessions={false} />
       {notifications}
       {signInHandoff && signInProfile && !signInProfile.isProtected && (
         <Recovery

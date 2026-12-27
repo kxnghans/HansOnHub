@@ -717,6 +717,10 @@ export async function runCliCommand(
       const { startLocalDaemon } = await import("../bootstrap.ts");
       const { lockDaemonHome } = await import("../server/daemon-ownership");
       const release = lockDaemonHome(homeDir);
+      // Only the process holding the home lock may repair stale state.
+      const { checkDaemonState } = await import("./doctor");
+      const recovered = checkDaemonState(homeDir, true).details?.cleaned === true;
+      const hadWal = fs.existsSync(getDbPath(homeDir) + "-wal");
       const handle = await startLocalDaemon({
         homeDir,
         host: HANSON_DEFAULT_HOST,
@@ -729,6 +733,11 @@ export async function runCliCommand(
         },
         ...context.daemonOptions,
       }).catch((error) => { release(); throw error; });
+      if (recovered || hadWal) {
+        const { logDaemonEvent } = await import("../server/daemon-log");
+        logDaemonEvent(homeDir, { level: "info", event: "daemon.recovered",
+          reasonCode: hadWal ? "STORE_OPENED_WITH_WAL" : "STALE_STATE_REPLACED" });
+      }
 
       const boundPort = handle.daemon.port;
       const startupLines = [
@@ -873,6 +882,7 @@ export async function runCliCommand(
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const status = await createClient(parsed.port).status();
       const warnings: string[] = status.runtimeWarning ? [status.runtimeWarning] : [];
+      let loginService: string | undefined;
       let relayOrigin: string | null = null;
       let relayHealth = null;
       let legacyRelayUrl = false;
@@ -899,7 +909,10 @@ export async function runCliCommand(
 
       const configuredRelayUrl = (effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
       if (configuredRelayUrl.length > 0) {
-        const { CANONICAL_RELAY_ORIGIN, isLegacyRelayOrigin, probeRelayHealth } = await import("./doctor.ts");
+        const { checkLoginService, CANONICAL_RELAY_ORIGIN, isLegacyRelayOrigin, probeRelayHealth } = await import("./doctor.ts");
+        const service = await checkLoginService(homeDir, resolvePort(parsed.port), context.platform, context.userHome);
+        loginService = String(service.details?.state);
+        if (service.status === "warn") warnings.push(service.summary);
         relayOrigin = configuredRelayUrl.replace(/\/+$/, "");
         if (isLegacyRelayOrigin(relayOrigin)) {
           legacyRelayUrl = true;
@@ -917,7 +930,7 @@ export async function runCliCommand(
 
       const diagnostics: StatusDiagnostics | undefined =
         warnings.length > 0 || relayHealth
-          ? { relayOrigin, relayHealth, legacyRelayUrl, syncGap, warnings }
+          ? { relayOrigin, relayHealth, legacyRelayUrl, syncGap, warnings, loginService }
           : undefined;
 
       writeOut(formatStatus(status, parsed.json, diagnostics));
@@ -1245,6 +1258,12 @@ export async function runCliCommand(
         }
       }
 
+      if (!bridgeToDaemon) {
+        const configured = mergeConfigIntoEnv(homeDir, env);
+        if (configured.HANSONHUB_RELAY_URL || configured.HANSONHUB_CLOUD_ACCESS_TOKEN) {
+          console.error("HansOnHub is using standalone stdio. The paired daemon is unavailable. Run hansonhub up to restore Relay and Portal notifications.");
+        }
+      }
       const runtime = bridgeToDaemon ? null : (await import("../bootstrap.ts")).createLocalRuntime({ homeDir });
 
       let resolveClosed: (() => void) | null = null;

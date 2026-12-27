@@ -828,7 +828,7 @@ describe("CloudSupabaseAdapter", () => {
     expect(new TextDecoder().decode(plainBuf)).toBe(secret);
   });
 
-  test("treats 503 NODE_OFFLINE on /challenges as empty while flagging 500 and proxies same-origin dev relay URLs", async () => {
+  test("flags an unavailable live feed, recovers with exact-node metadata and uses same-origin dev relay URLs", async () => {
     const devHost = "mac.tail1234.ts.net";
     const devOrigin = `https://${devHost}`;
     installMockWindow({
@@ -861,6 +861,11 @@ describe("CloudSupabaseAdapter", () => {
       }
       if (url.includes("/challenges")) {
         challengeUrls.push(url);
+        if (challengeStatus === 200) return jsonRes({
+          challenges: [{ id: "c", kind: "otp", nodeId: "other-node" }],
+          loginService: "missing", issues: [{ id: "bitwarden", reason: "locked" }, { id: "other", reason: "secret" }],
+          watchHosts: [{ profileId: "work", host: "example.com" }],
+        });
         if (challengeStatus === 503) {
           return jsonRes({ error: "NODE_OFFLINE" }, 503);
         }
@@ -873,7 +878,12 @@ describe("CloudSupabaseAdapter", () => {
     const betaSnap = await adapter.loadSnapshot();
     expect(challengeUrls).toEqual([`${devOrigin}/_dev-relay/beta/nodes/node-offline-ws/challenges`]);
     expect(betaSnap.challenges).toEqual([]);
-    expect(betaSnap.status.notificationSyncWarning).toBeNull();
+    expect(betaSnap.status.notificationSyncWarning).toBe("Live alerts temporarily unavailable — retrying.");
+    challengeStatus = 200;
+    const recovered = await adapter.loadSnapshot();
+    expect(recovered.status.notificationSyncWarning).toBeNull();
+    expect(recovered.challenges?.[0]?.nodeId).toBe("node-offline-ws");
+    expect(recovered.nodes[0]).toMatchObject({ loginService: "missing", issues: [{ id: "bitwarden", reason: "locked" }] });
 
     // Even when runtimeConfig is beta, cfg("prod") routes to the same-origin prod dev proxy path.
     const cfgFn = (adapter as unknown as { cfg: (env?: "prod" | "qa") => { relayUrl: string } }).cfg.bind(adapter);

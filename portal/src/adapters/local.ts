@@ -1,3 +1,5 @@
+import type { VaultSetupPurpose } from "../../../src/contracts/vault-setup";
+import type { ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import type { CompanionPreset } from "../../../src/contracts/presets";
 import type {
   PermissionTier,
@@ -195,7 +197,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
-  public async createVaultSetupTicket(purpose: "connect" | "bind"): Promise<unknown> {
+  public async createVaultSetupTicket(purpose: VaultSetupPurpose): Promise<unknown> {
     return localFetch("/api/vaults/setup-ticket", { method: "POST", body: JSON.stringify({ purpose }) });
   }
 
@@ -294,6 +296,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         settings?: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
         paused?: boolean;
         keepAwake?: boolean;
+        issues?: ProviderIssue[];
         detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
         detectedPayments?: import("../types").PortalDetectedPayment[];
         runtimeWarning?: string;
@@ -319,6 +322,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           recovery?: PortalProfile["recovery"];
           streamMode?: PortalProfile["streamMode"];
           browserRunning?: boolean;
+          watchHost?: string;
           autoLaunch?: boolean;
           stagingEnabled?: boolean;
         }>;
@@ -365,6 +369,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       local:{unmanaged:!!p.unmanaged, browserKind:p.browserKind, fallback:p.fallback,
         consoleErrors:p.consoleErrors ?? 0, networkErrors:p.networkErrors ?? 0},
       recovery:p.recovery,
+      watchHost: p.watchHost,
       browserRunning: Boolean(p.running || p.browserRunning),
       streamMode: p.streamMode ?? null,
       healthStatus: p.recovery?.paused ? "waiting_for_login" : p.running || p.browserRunning ? "authenticated" : "browser_stopped",
@@ -451,6 +456,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         {
           id: "local-node",
           name: "This device (Guest Mode)",
+          issues: statusRes.issues,
           platform: "local",
           daemonVersion: statusRes.version,
           status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",

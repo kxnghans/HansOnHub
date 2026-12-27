@@ -1,3 +1,5 @@
+import { providerIssues } from "@hansonhub/contracts/provider-issues";
+import { setupPurpose } from "../contracts/vault-setup";
 import type { VaultSetupEnrollment } from "./vault-setup";
 import { PolicyEvaluator } from "../core/policy";
 import { allowedVaultPluginScope, clearVaultPluginRequests, decideVaultPluginProposal, listVaultPluginProposals, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
@@ -479,6 +481,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const settings = store.getSettings();
         const keepAwake = store.getKeepAwake();
         const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
+        const providerControls = store.controls?.read().controls;
         const detectedPayments: DetectedPaymentSummary[] = getPaymentHealth?.() ?? inspectPaymentHealth(homeDir);
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
@@ -510,6 +513,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           detectedVaults,
           detectedPayments,
+          issues: providerIssues(detectedVaults, providerControls?.vaults, detectedPayments, providerControls?.payments),
           update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),
         };
@@ -580,6 +584,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
                     cachedLoginSite(profile.id, p.origin, vaults, controlsRev),
                 )?.origin,
               browserRunning: runtimeStatus.running,
+              watchHost: runtimeStatus.running ? browser.getWatchHost?.(profile.id) : undefined,
               attached: runtimeStatus.attached,
               cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
               headless: runtimeStatus.runtime?.headless ?? null,
@@ -1574,7 +1579,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             getRelayStatus?.().state !== "connected") {
           throw new HansonError("FORBIDDEN", "Generate a setup code on the paired device while its Relay is connected.");
         }
-        const input = parseInput(z.object({ purpose: z.enum(["connect", "bind"]) }).strict(), await readJsonBody(request));
+        const input = parseInput(z.object({ purpose: setupPurpose }).strict(), await readJsonBody(request));
         return jsonResponse(await options.vaultSetupEnrollment.issue(input.purpose), 201);
       }
 

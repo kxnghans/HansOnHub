@@ -1,3 +1,4 @@
+import { providerIssues } from "@hansonhub/contracts/provider-issues";
 import { createHash } from "node:crypto";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -329,12 +330,30 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       canRequestAccess: !!blocked.length && !profile?.isProtected && !store.getPaused(),
     };
   };
+  const hostedPortal = () => {
+    const relay = getDiagnosticsContext?.().relayStatus?.relayOrigin?.replace(/\/+$/, "");
+    return relay === "https://beta-relay.hansonhub.dev" || relay === "https://qa-relay.hansonhub.dev"
+      ? "https://beta.hansonhub.dev/portal" : "https://hansonhub.dev/portal";
+  };
   const reviewNodeId = () => cloudEnabled()
     ? options.pairedNodeId ?? getDiagnosticsContext?.().nodeId : "local-node";
-  const portalUrl = (kind: "proposal" | "approval" | "site" | "takeover" | "controls" | "add-site" | "background", id?: string | null) => {
-    const base = cloudEnabled() ? "https://hansonhub.dev/portal"
+  const portalUrl = (kind: "vault" | "proposal" | "approval" | "site" | "takeover" | "controls" | "add-site" | "background", id?: string | null) => {
+    const base = cloudEnabled() ? hostedPortal()
       : (dashboardBaseUrl ?? "http://127.0.0.1:" + HANSON_DEFAULT_PORT).replace(/\/+$/, "");
+    if (kind === "takeover" && id && !id.startsWith("[") && !id.includes("::") && cloudEnabled()) {
+      const node = reviewNodeId();
+      if (node) id = node + "::" + id;
+    }
     return base + (id ? "/?focus=" + kind + ":" + encodeURIComponent(id) : "/");
+  };
+
+  const vaultRecovery = (entries: readonly DetectedVaultSummary[] = options.getVaultHealth?.() ?? []) => {
+    const node = reviewNodeId();
+    if (!node) return {};
+    const controls = store.controls?.read().controls.vaults ?? [];
+    const issues = providerIssues(entries, controls);
+    const recovery = issues.map(issue => ({ ...issue, portalUrl: portalUrl("vault", node + ":" + issue.id) }));
+    return recovery[0] ? { portalUrl: recovery[0].portalUrl, vaultRecovery: recovery } : {};
   };
 
   const observedTakeoverUrl = (profileId: string, handoffId?: string) => {
@@ -346,7 +365,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   const resolveProposalUrl = (kind: "policy" | "setting", proposalId: string): string => {
     if (cloudEnabled()) {
-      return "https://hansonhub.dev/portal/";
+      return hostedPortal() + "/";
     }
     if (dashboardBaseUrl) {
       const param = kind === "policy" ? "proposal" : "settingProposal";
@@ -670,6 +689,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           allowedOrigins: Array<{ origin: string; readAllowed: boolean; interactMode: string }>;
         }> = [];
 
+        const pendingSignIns = new Set((browser.listAuthChallenges?.() ?? [])
+          .filter(item => item.kind === "takeover_handoff" && item.clientId === clientId)
+          .map(item => item.profileId));
         for (const profileId of visibleProfileIds) {
           const profile = store.getProfile(profileId);
           if (!profile) {
@@ -703,7 +725,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           profiles.push({
             profileId: profile.id,
             name: profile.name,
-            ...await diagnostics(profile.id),
+            ...await diagnostics(profile.id, pendingSignIns.has(profile.id) ? "needs_reauth" : undefined),
             browserRunning: activeIds.has(profile.id),
             autoLaunch: profile.autoLaunch === true,
             isProtected: profile.isProtected === true,
@@ -807,6 +829,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...status,
+          ...(status.activeOrigin && policy.evaluateAgentSecretsSignIn?.(clientId, args.profileId, status.activeOrigin)?.mode === "block" ? {} : vaultRecovery()),
           ...await diagnostics(args.profileId, status.status, undefined, status.challengeDetected === true),
           ...(status.activeOrigin && (status.activeChallenge || status.signal_reason === "auth_method_selector")
             ? authReadGuidance(args.profileId, status.activeOrigin, status.status, status.activeChallenge,
@@ -1963,7 +1986,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           },
           recentAudit,
           portalUrl: cloudEnabled()
-            ? "https://hansonhub.dev/portal/"
+            ? hostedPortal() + "/"
             : (dashboardBaseUrl ?? "http://127.0.0.1:4321"),
         });
       } catch (err) {
@@ -2485,7 +2508,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           .filter((p) => p.enabled && p.installed && p.state === "locked")
           .map((p) => p.id);
         const setupProviderIds = providers
-          .filter((p) => p.enabled && p.installed && !p.configured && p.state === "needs_setup")
+          .filter((p) => p.enabled && p.installed && p.state === "needs_setup")
           .map((p) => p.id);
 
         const queryTerm = queryArg?.toLowerCase() ?? "";
@@ -2526,6 +2549,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const suggestedBindings = [...suggestions.values()];
         const matchedLogins = filteredAccounts.filter((item) => item.kind === "login" && item.scope !== "vault_folder");
+        const recovery = vaultRecovery(rawVaultHealth);
         const guidance = [];
         if (pagedAccounts.length > 0) {
           guidance.push(matchedLogins.length > 1
@@ -2538,6 +2562,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           guidance.push("No vault items matched the query. Try a different item name or sign in via Take Over.");
         } else if (folderKeys.length > 0) {
           guidance.push("Search by vault item name with query or browse folder items with includeFolderKeys: true.");
+        } else if (recovery.portalUrl) {
+          guidance.push("Share portalUrl with the operator to review the affected vault. Never request credentials in chat.");
         } else if (lockedProviderIds.length > 0) {
           guidance.push(`Ask the operator to unlock the local vault(s) (${lockedProviderIds.join(", ")}) or sign in via Take Over.`);
         } else if (setupProviderIds.length > 0) {
@@ -2563,6 +2589,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             includeFolderKeys,
           },
           providers,
+          ...recovery,
           accounts: pagedAccounts,
           ...(suggestedBindings.length > 0 ? { suggestedBindings } : {}),
           guidance: guidance.join(" "),
@@ -2607,7 +2634,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.signInWithVault) {
           throw new HansonError("INTERNAL_ERROR", "Origin-bound sign-in is unavailable on this runtime");
         }
-        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
+        const effectivePortalBase = cloudEnabled() ? hostedPortal() : dashboardBaseUrl;
         const result = await browser.signInWithVault(clientId, profile.id, origin, {
           ...(args.tabId ? { tabId: args.tabId } : {}),
           accountHandle: args.account_handle,
@@ -2636,11 +2663,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const currentHeadless = (await browser.getProfileRuntimeStatus?.(profile.id).catch(() => null))?.runtime?.headless ?? null;
         const guided = agentAuthResponse(result, nodeCapabilities(true).supportsOtp, { headless: currentHeadless });
-        const resolvedTakeoverUrl = result.takeoverHandoffId
+        const resolvedTakeoverUrl = result.takeoverHandoffId || (guided.takeover_url && cloudEnabled())
           ? observedTakeoverUrl(profile.id, result.takeoverHandoffId)
           : guided.takeover_url;
         return jsonTextResult({
           ...guided,
+          ...(result.status === "blocked" || result.status === "signed_in" ? {} : vaultRecovery()),
           takeover_url: resolvedTakeoverUrl,
           takeoverUrl: resolvedTakeoverUrl,
         });
@@ -2686,7 +2714,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.insertVaultSecret) {
           throw new HansonError("INTERNAL_ERROR", "Origin-bound secret insertion is unavailable on this runtime");
         }
-        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
+        const effectivePortalBase = cloudEnabled() ? hostedPortal() : dashboardBaseUrl;
         const result = await browser.insertVaultSecret(clientId, profile.id, origin, args.secret_handle, {
           ...(args.tabId ? { tabId: args.tabId } : {}),
           ...(args.ref ? { ref: args.ref } : {}),
@@ -2758,7 +2786,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (rawCode && rawEncrypted) {
           throw new HansonError("VALIDATION_ERROR", "Provide either code or encrypted_code, not both");
         }
-        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
+        const effectivePortalBase = cloudEnabled() ? hostedPortal() : dashboardBaseUrl;
         if (options.viaRelay && !rawEncrypted) {
           store.appendAudit({
             clientId,
@@ -2958,7 +2986,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.fillPaymentMethod) {
           throw new HansonError("INTERNAL_ERROR", "Blind payment fill is unavailable on this runtime");
         }
-        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
+        const effectivePortalBase = cloudEnabled() ? hostedPortal() : dashboardBaseUrl;
         const result = await browser.fillPaymentMethod(
           clientId,
           profile.id,

@@ -13,6 +13,8 @@ a sleeping machine reachable, provide a GUI session before login, or bypass
 an OS shutdown or desktop lock. Linux hosts without a systemd user manager
 continue using the normal local startup path.
 
+The login service records runtime directories at install time so vault CLIs can find Node after a restart. After moving Node or a vault CLI, stop idle services and run `hansonhub service install` again. For paired hosts, `hansonhub doctor` and `hansonhub status` flag a missing or disabled login service. Standalone stdio warns on stderr when the paired daemon is unavailable. It cannot deliver live Portal requests.
+
 A Windows supervisor waits for the prior process to close before restarting
 it, backs off after failures, and stops retrying after five restarts in a
 minute. A clean operator stop doesn't trigger a restart. On macOS launchd

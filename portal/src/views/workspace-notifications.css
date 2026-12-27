@@ -1,3 +1,23 @@
+.panel-card.workspace-notifications {
+  padding: 0;
+  gap: 0;
+  min-width: 0;
+}
+
+.workspace-notifications > .session-icons {
+  margin: 10px 14px 0;
+  max-width: calc(100% - 28px);
+  align-self: flex-start;
+}
+
+.workspace-notifications > .disclosure-card {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.workspace-notifications > .inline-notice { margin: 10px 14px 0; }
+
 .workspace-notifications .disclosure-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

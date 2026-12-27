@@ -127,6 +127,11 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
   return presetSummaries;
 }
 
+export function isCliRuntimeFailure(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return ["ENOENT", "EACCES", "ENOEXEC", 126, 127].includes(code ?? "");
+}
+
 type VaultProbeResult = NonNullable<DetectedVaultSummary["verification"]>;
 type VaultCliProbe = (
   source: Extract<RuntimeCredentialProvider, { kind: "cli" }>, args: readonly string[],
@@ -215,6 +220,7 @@ export async function verifyVaultHealth(
         : id.toLowerCase() === summary.id || detectPresetForSource(src) === summary.id ||
           (src.kind === "infisical-api" && summary.id === "infisical"));
     const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
+    let diagnostic: DetectedVaultSummary["diagnostic"];
     let verification: VaultProbeResult = "unverified";
     if (!source || !summary.configured) return { ...summary, verification };
     if (source.kind === "infisical-api" && summary.id === "infisical") {
@@ -246,7 +252,7 @@ export async function verifyVaultHealth(
     if (!args?.length || remaining === 0) return { ...summary, verification };
     remaining -= 1;
     try {
-      if (!existsSync(source.executable)) verification = "disconnected";
+      if (!existsSync(source.executable)) { verification = "disconnected"; diagnostic = "runtime_error"; }
       else if (isInfisicalCli) {
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
@@ -266,6 +272,7 @@ export async function verifyVaultHealth(
         if (isBitwarden) {
           // Return only the state, never server URL, email, user ID or raw output.
           const state = z.object({ status: z.enum(["unlocked", "locked", "unauthenticated"]) }).safeParse(json);
+          if (state.success && state.data.status === "unauthenticated") diagnostic = "unauthenticated";
           if (state.success) verification = state.data.status === "unlocked" ? "verified"
             : state.data.status === "locked" ? "locked" : "disconnected";
         } else {
@@ -273,7 +280,10 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
-    } catch { verification = isOnePassword ? "locked" : "disconnected"; }
+    } catch (error) {
+      if (isCliRuntimeFailure(error)) diagnostic = "runtime_error";
+      verification = isOnePassword && !diagnostic ? "locked" : "disconnected";
+    }
     if ((isBitwarden || isOnePassword) && verification === "verified") {
       const { setupHint: _ignoredHint, ...rest } = summary;
       return { ...rest, state: "ready" as const, verification };
@@ -283,7 +293,10 @@ export async function verifyVaultHealth(
       verification,
       ...(verification === "locked" || verification === "disconnected" ? {
         state: verification === "locked" ? "locked" : "needs_setup",
-        setupHint: isBitwarden
+        ...(diagnostic ? { diagnostic } : {}),
+        setupHint: diagnostic === "runtime_error" ? "Check the installed CLI and login service PATH."
+          : diagnostic === "unauthenticated" ? "Sign in to Bitwarden on this device."
+          : isBitwarden
           ? "Reconnect or unlock Bitwarden on this device."
           : isOnePassword
             ? "Sign in to 1Password CLI (op signin) or enable desktop app integration on this device."

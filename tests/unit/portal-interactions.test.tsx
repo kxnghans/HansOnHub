@@ -46,6 +46,11 @@ test("session actions respect device identity, viewer access, and revocation", (
   const buttons = () => win.document.querySelectorAll("button.session-icon");
   await render();
   expect(Array.from(buttons(), b => b.title)).toEqual(["Watch Work live · Chrome on Mac", "Watch Work live · Chrome on Laptop"]);
+  snapshot.profiles[0] = { ...work, watchHost: "mail.yahoo.com" };
+  await render();
+  expect(buttons()[0]?.title).toContain("mail.yahoo.com");
+  expect(buttons()[0]?.querySelector(".session-site")).not.toBeNull();
+  expect(buttons()[1]?.querySelector(".session-site")).toBeNull();
   expect(win.document.querySelector(".btn-watch-live")?.textContent).toContain("Watch live");
   const refresh = win.document.querySelector<HTMLButtonElement>(".page-refresh-btn")!;
   refresh.click();

@@ -1244,6 +1244,19 @@
   flex-wrap: wrap;
 }
 
+.seg-pill-track:is(.launch-format-seg, .mcp-mode-seg, .byo-mode-seg) .seg-pill-btn {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 32px;
+  padding: 4px clamp(5px, 2vw, 11px);
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  .launch-format-seg { width: 100%; }
+  :is(.mcp-mode-seg, .byo-mode-seg) .seg-pill-icon { display: none; }
+}
+
 .launch-cmd-box {
   display: flex;
   flex-direction: column;
@@ -2810,6 +2823,7 @@ body:has(.modal-backdrop) {
 
 .needs-you-otp-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -2818,7 +2832,7 @@ body:has(.modal-backdrop) {
   flex: 1 1 120px;
   min-width: 0;
   letter-spacing: 0.22em;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   background: var(--inner-row-bg);
 }
@@ -3060,7 +3074,14 @@ body:has(.modal-backdrop) {
   gap: 8px;
 }
 
+@media (max-width: 480px) {
+  .needs-you-otp-input { flex-basis: 100%; }
+  .needs-you-otp-row button { flex: 1; min-height: 44px; padding-inline: 6px; }
+}
+
 .needs-you-error {
+  scroll-margin-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+  overflow-wrap: anywhere;
   margin: 0;
   font-size: 12px;
   color: var(--danger);

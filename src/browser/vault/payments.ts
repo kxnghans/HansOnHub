@@ -1,3 +1,4 @@
+import { isCliRuntimeFailure } from "./health";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -815,6 +816,7 @@ export async function verifyPaymentHealth(
               ...summary,
               state: "needs_setup" as const,
               verification: "disconnected" as const,
+              diagnostic: "unauthenticated" as const,
               setupHint: "Sign in to Bitwarden CLI (bw login) on this device.",
             };
           }
@@ -827,8 +829,9 @@ export async function verifyPaymentHealth(
             cardCount: cards.length,
             verification: "verified" as const,
           };
-        } catch {
-          return { ...summary, state: "needs_setup" as const, verification: "disconnected" as const };
+        } catch (error) {
+          return { ...summary, state: "needs_setup" as const, verification: "disconnected" as const,
+            ...(isCliRuntimeFailure(error) ? { diagnostic: "runtime_error" as const } : {}) };
         }
       }
       if (summary.id === "1password") {

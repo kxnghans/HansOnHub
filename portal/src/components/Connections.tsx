@@ -173,6 +173,12 @@ function Connection({
             )}
           </div>
         )}
+        {!client && node.loginService && (
+          <div className="line-row"><span>Startup at login</span>
+            <span>{node.loginService === "installed" ? "Configured" :
+              node.loginService === "opted_out" ? "Disabled" : "Not configured"}</span>
+          </div>
+        )}
         {client && <div className="line-row"><span>Connection</span><span>{locationOf(node.transport)}</span></div>}
         {client && state && (Object.keys(CLIENT_SETTING_OPTIONS) as ClientOverrideKey[]).map((key) => {
           const setting = CLIENT_SETTING_OPTIONS[key];

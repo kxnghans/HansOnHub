@@ -6,6 +6,12 @@ Discover the current catalog (`tools/list` when exposed), then list visible prof
 
 For a low-risk exploratory target on an already loaded page, start with `interact.timeoutMs` of 250–1000 ms. On timeout, refresh with `read_page` and inspect the current state before deciding whether to act again. Use a longer bounded wait for a known slow transition. `settleMs` is a separate post-action delay. Never replay an uncertain write.
 
+## Review a live session
+
+In Workspace, the browser icons above Notifications open Watch on the selected device and profile. A site badge identifies the active agent host when available. The local console uses a globe. Watch follows the current agent page. To resume one specific sign-in tab, use the handoff card instead.
+
+The badge counts requests that need action. Watching a session adds nothing to that count. A warning means the live feed is incomplete. For a locked or disconnected provider, share the device-specific `portalUrl` from `list_vault_accounts`, `session_status` or `sign_in`. Only the operator should enter a setup code or password. See [vault recovery](vault-bridge.md#vault-setup-custody).
+
 ## Recover by response
 
 `initialize.instructions` gives the agent a short escalation playbook. The first `list_profiles`

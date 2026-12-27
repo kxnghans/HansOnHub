@@ -86,9 +86,11 @@ Contract rules enforced by the daemon:
 Infisical Direct API credentials are saved only in the target daemon's native OS credential store and never fall back to a plaintext file (use the local CLI on systems without a native keychain).
 
 For remote enrollment from another device:
-1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Connect Infisical** or **Bind a site**, and generate a five-minute single-use code.
+1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Unlock Bitwarden**, **Connect Infisical**, or **Bind a site**, and generate a five-minute single-use code.
 2. Transfer that code directly to your signed-in HansOnHub Portal (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
-3. Enrollment is purpose-bound, consumed before any write, limited to the default Infisical HTTPS origin (configure custom endpoints locally), and discarded on daemon restart. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
+3. Enrollment is purpose-bound, consumed before any write, and discarded on daemon restart. Infisical accepts only its US and EU Cloud endpoints remotely. Configure custom endpoints locally. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
+
+Bitwarden unlock requires a signed-in, locked CLI on the paired host and a native OS keychain. The operator enters the password only in the verified setup form. The host passes it to the [Bitwarden CLI](https://bitwarden.com/help/cli/) in the unlock process environment. The daemon checks the resulting session before storing it in the keychain. A missing runtime, disabled provider, expired authorization or failed verification stops the operation. Other vaults still use their own local authentication.
 
 ## Remembered Vault Account Choice
 

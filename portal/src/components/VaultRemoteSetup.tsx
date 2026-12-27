@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Select } from "@hansonhub/ui";
-import type { VaultSetupMessage, VaultSetupTicket } from "../../../src/contracts/vault-setup";
+import type { VaultSetupMessage, VaultSetupTicket, VaultSetupPurpose } from "../../../src/contracts/vault-setup";
 import { VaultSetupBindingSchema, VaultSetupConnectSchema } from "../../../src/contracts/vault-setup";
 import type { PortalAdapter } from "../types";
 import { newVaultSetupChallenge, parseDeviceSetupCode, sealVaultSetup } from "../utils/vault-setup";
@@ -8,16 +8,18 @@ import { PortalIcon } from "./Icons";
 import { InfisicalApiForm } from "./InfisicalApiForm";
 
 export function VaultRemoteSetup({
-  adapter, devices, profiles, clients = [],
+  adapter, devices, profiles, clients = [], targetNode, targetProvider,
 }: {
   adapter: PortalAdapter;
+  targetNode?: string;
+  targetProvider?: string;
   clients?: Array<{ id: string; nodeId?: string; name: string }>;
   devices: Array<{ id: string; name: string }>;
   profiles: Array<{ id: string; nodeId?: string; name: string; isProtected?: boolean }>;
 }) {
   const [raw, setRaw] = useState("");
   const [ticket, setTicket] = useState<VaultSetupTicket>();
-  const [purpose, setPurpose] = useState<"connect" | "bind">("connect");
+  const [purpose, setPurpose] = useState<VaultSetupPurpose>(targetProvider === "bitwarden" ? "unlock_bitwarden" : "connect");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [didComplete, setDidComplete] = useState(false);
@@ -44,6 +46,10 @@ export function VaultRemoteSetup({
     setBusy(true); setTicket(undefined); setStatus(""); setDidComplete(false);
     try {
       const code = parseDeviceSetupCode(raw);
+      if (targetNode && code.nodeId !== targetNode) throw new Error("Wrong device.");
+      if (targetProvider && (targetProvider === "bitwarden") !== (code.purpose === "unlock_bitwarden")) {
+        throw new Error("Wrong provider.");
+      }
       if (!devices.some(device => device.id === code.nodeId)) throw new Error("Unpaired device.");
       const challenge = newVaultSetupChallenge();
       const proof = await send(code, { action: "check", nodeId: code.nodeId, secret: code.secret, challenge });
@@ -55,10 +61,11 @@ export function VaultRemoteSetup({
     } finally { setBusy(false); setRaw(""); }
   }
   async function apply(message:
+    { action: "unlock_bitwarden"; input: { password: string } } |
     { action: "connect"; input: ReturnType<typeof VaultSetupConnectSchema.parse> } |
     { action: "bind"; input: ReturnType<typeof VaultSetupBindingSchema.parse> }
   ) {
-    if (!ticket || message.action !== ticket.purpose) throw new Error("Verify a new setup code.");
+    if (!ticket || (targetNode && ticket.nodeId !== targetNode) || message.action !== ticket.purpose) throw new Error("Verify a new setup code.");
     const nonce = newVaultSetupChallenge();
     let confirmation: Record<string, unknown>;
     try {
@@ -76,7 +83,7 @@ export function VaultRemoteSetup({
     setDidComplete(true);
   }
   if (!adapter.createVaultSetupTicket && !adapter.sendVaultSetupEnvelope) return null;
-  return <details className="vault-custom-disclosure">
+  return <details key={targetNode} open={targetNode ? true : undefined} className="vault-custom-disclosure">
     <summary className="vault-row">
       <span className="vault-identity">
         <span className="icon-bay" aria-hidden="true"><PortalIcon name="smartphone" size={16} /></span>
@@ -92,8 +99,8 @@ export function VaultRemoteSetup({
     <div className="vault-custom-form vault-detail-panel">
     {adapter.createVaultSetupTicket ? <>
       <small>Generate a one-use code on the device that owns this vault. Paste it only into your own signed-in HansOnHub Portal. A new code invalidates the last.</small>
-      <Select className="select-input" aria-label="Setup purpose" value={purpose} onChange={e => { setPurpose(e.target.value === "bind" ? "bind" : "connect"); setRaw(""); }}>
-        <option value="connect">Connect Infisical</option><option value="bind">Bind a site</option>
+      <Select className="select-input" aria-label="Setup purpose" value={purpose} onChange={e => { setPurpose(e.target.value as VaultSetupPurpose); setRaw(""); }}>
+        <option value="unlock_bitwarden">Unlock Bitwarden</option><option value="connect">Connect Infisical</option><option value="bind">Bind a site</option>
       </Select>
       <button type="button" className="btn-secondary btn-sm" disabled={busy} onClick={() => void createCode()}>Generate 5-minute code</button>
       {raw && <textarea className="text-input" aria-label="One-time device setup code" readOnly value={raw} onFocus={e => e.target.select()} />}
@@ -106,6 +113,25 @@ export function VaultRemoteSetup({
       </form>}
       {didComplete && <p role="status">The paired device confirmed the update. <button className="btn-secondary btn-sm" type="button" onClick={() => setDidComplete(false)}>Use another code</button></p>}
       {ticket && <small>Verified: {devices.find(device => device.id === ticket.nodeId)?.name}. <button className="btn-secondary btn-sm" type="button" onClick={() => setTicket(undefined)}>Cancel remote setup</button></small>}
+      {ticket?.purpose === "unlock_bitwarden" && (
+        <form className="vault-custom-form" onSubmit={event => {
+          event.preventDefault();
+          if (busy) return;
+          const field = event.currentTarget.elements.namedItem("vault-password") as HTMLInputElement;
+          const password = field.value;
+          field.value = "";
+          setBusy(true);
+          void apply({ action: "unlock_bitwarden", input: { password } })
+            .catch(() => setStatus("Unlock not confirmed. Check the device before generating another code."))
+            .finally(() => setBusy(false));
+        }}>
+          <label>Bitwarden master password
+            <input className="text-input" type="password" name="vault-password" autoComplete="off" required maxLength={2048} />
+          </label>
+          <small>Encrypted for this device. Only the unlocked session is saved in its OS keychain.</small>
+          <button type="submit" className="btn-primary btn-sm" disabled={busy}>Unlock Bitwarden</button>
+        </form>
+      )}
       {ticket?.purpose === "connect" && <InfisicalApiForm sealedRemote onConfigured={() => undefined} configure={async input => {
         const parsed = VaultSetupConnectSchema.parse(input);
         await apply({ action: "connect", input: parsed });

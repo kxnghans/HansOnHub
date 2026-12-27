@@ -1087,6 +1087,21 @@ summary:focus-visible {
   outline-offset: -2px;
 }
 
+.session-site {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  box-shadow: 0 0 0 1px var(--line-strong);
+}
+
+.session-site > * { grid-area: 1 / 1; }
+
 .session-icon::after {
   content: "";
   position: absolute;

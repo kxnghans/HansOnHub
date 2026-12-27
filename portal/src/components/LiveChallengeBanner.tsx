@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { pastedOtp } from "../utils/otp";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChallengeResponsePayload,
   PortalAdapter,
@@ -87,6 +88,11 @@ function ChallengeCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [otpCode, setOtpCode] = useState("");
+  const otpInput = useRef<HTMLInputElement>(null);
+  const errorNotice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (error) errorNotice.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
   const [rememberAccount, setRememberAccount] = useState(false);
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>(() =>
     challenge.kind === "account_select" && challenge.accounts.length > 0 ? [challenge.accounts[0]!.id] : []
@@ -153,6 +159,12 @@ function ChallengeCard({
   if (challenge.kind === "otp") {
     const digits = challenge.digits ?? 6;
     const maxLen = Math.max(digits, 12);
+    const paste = (text: string) => {
+      const code = pastedOtp(text, digits);
+      setOtpCode(code ?? "");
+      setError(code ? "" : "Copy just the sign-in code or enter it manually.");
+      otpInput.current?.focus();
+    };
     const cleanCode = otpCode.replace(/\s+/g, "");
     return (
       <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in code challenge">
@@ -208,14 +220,32 @@ function ChallengeCard({
             type="text"
             inputMode="numeric"
             autoComplete="one-time-code"
-            maxLength={maxLen}
+            ref={otpInput}
+            onPaste={event => {
+              event.preventDefault();
+              paste(event.clipboardData.getData("text/plain"));
+            }}
             className="text-input needs-you-otp-input mono"
             placeholder={"0".repeat(digits)}
             aria-label={`${digits}-digit sign-in code`}
             value={otpCode}
             disabled={busy}
-            onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, maxLen))}
+            onChange={event => {
+              setError("");
+              setOtpCode(event.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, maxLen));
+            }}
           />
+          <button type="button" className="btn-secondary btn-sm" disabled={busy}
+            onClick={async () => {
+              const input = otpInput.current;
+              try {
+                const text = await navigator.clipboard.readText();
+                if (input && input === otpInput.current && !input.disabled) paste(text);
+              } catch {
+                setError("Clipboard access unavailable. Paste into the code field or type the code.");
+                otpInput.current?.focus();
+              }
+            }}>Paste</button>
           <button
             type="button"
             className="btn-secondary btn-sm"
@@ -232,7 +262,7 @@ function ChallengeCard({
             Submit
           </button>
         </form>
-        {error && <p className="needs-you-error" role="alert">{error}</p>}
+        {error && <p ref={errorNotice} className="needs-you-error" role="alert">{error}</p>}
       </section>
     );
   }

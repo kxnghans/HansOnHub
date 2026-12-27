@@ -1,3 +1,4 @@
+import { providerLabels } from "@hansonhub/contracts/provider-issues";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddSitePolicy } from "./components/AddSitePolicy";
@@ -333,6 +334,10 @@ function PortalAppContent({
     if (nextPage === "oauth" || nextPage === "pair") {
       window.history.replaceState(null, "", `${parsed.pathname}${parsed.search}`);
       setActivePage(nextPage);
+    } else if (parsed.searchParams.has("focus") && !new URLSearchParams(window.location.search).has("focus")) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("focus", parsed.searchParams.get("focus")!);
+      window.history.replaceState(window.history.state, "", url);
     }
   }, [loading, snapshot.auth.requiresSignIn]);
 
@@ -608,6 +613,15 @@ function PortalAppContent({
     [actions.clearResolvedPending, selectPage]
   );
 
+  const openVaultFocus = useCallback((focus: string) => {
+    const [kind, device, provider, ...rest] = focus.split(":");
+    if (kind !== "vault" || rest.length || !provider || !Object.hasOwn(providerLabels, provider) ||
+        !snapshot.nodes.some(node => node.id === device)) return false;
+    selectPage("account");
+    setTarget({ section: "vault-detail-" + provider, device });
+    return true;
+  }, [selectPage, snapshot.nodes]);
+
   const prevNotificationIdsRef = useRef<Set<string> | null>(null);
   useEffect(() => {
     if (loading || snapshot.auth.requiresSignIn) return;
@@ -627,6 +641,7 @@ function PortalAppContent({
       fireBrowserNotification(alert.title, alert.message, {
         tag: alert.focusId ?? "hansonhub-alert",
         onClick: () => {
+          if (alert.focusId && openVaultFocus(alert.focusId)) return;
           if (alert.focusId?.startsWith("takeover:")) {
             const takeover = parseTakeoverFocus(alert.focusId);
             selectPage("workspace");
@@ -660,6 +675,7 @@ function PortalAppContent({
     loading,
     snapshot,
     derivedNotifications,
+    openVaultFocus,
     activePage,
     workspaceTab,
     showToast,
@@ -681,14 +697,20 @@ function PortalAppContent({
     const url = new URL(window.location.href);
     const focus = url.searchParams.get("focus");
     if (focus === null) return;
+    if (focus.startsWith("vault:")) {
+      url.searchParams.delete("focus");
+      window.history.replaceState(window.history.state, "", url);
+      if (!openVaultFocus(focus)) showToast({ message: "Vault or device unavailable.", tone: "danger" });
+      return;
+    }
     if (focus.startsWith("takeover:") || focus.startsWith("controls:")) {
       const takeover = parseTakeoverFocus(focus);
       if (
         focus.startsWith("controls:") ||
         (takeover &&
-          snapshot.profiles.some(
+          snapshot.profiles.filter(
             (p) => p.id === takeover.profileId && (!takeover.nodeId || p.nodeId === takeover.nodeId)
-          ))
+          ).length === 1)
       ) {
         url.searchParams.delete("focus");
         window.history.replaceState(window.history.state, "", url);
@@ -722,7 +744,7 @@ function PortalAppContent({
     window.history.replaceState(window.history.state, "", url);
     if (resolvedFocus) handleSearchJump(resolvedFocus);
     else showToast({ message: "That request or site is no longer available.", tone: "danger" });
-  }, [adapter, loading, snapshot, handleSearchJump, selectPage, showToast]);
+  }, [adapter, loading, snapshot, handleSearchJump, openVaultFocus, selectPage, showToast]);
 
   const resetIdentityUiState = useCallback(() => {
     actions.resetOptimisticState();
@@ -1066,6 +1088,8 @@ function PortalAppContent({
 
             {activePage === "account" && (
               <LazyAccountView
+                vaultProvider={target.section?.startsWith("vault-detail-") ? target.section.slice(13) : undefined}
+                vaultDevice={target.device}
                 refresh={async () => {
                   await refresh(true);
                 }}
