@@ -197,9 +197,9 @@ describe("Principle #6 idle headed -> headless step-down", () => {
   });
 
   test("refuses when runInBackground is not auto or browser is already headless", async () => {
-    const neverMode = makeHost({ runInBackground: "never" });
+    const offMode = makeHost({ runInBackground: "off" });
     expect(
-      await runtimeTryIdleHeadedStepDown(neverMode.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+      await runtimeTryIdleHeadedStepDown(offMode.host, "work", { lastActivityMs: staleActivityMs, nowMs })
     ).toBe(false);
 
     const alreadyHeadless = makeHost({ headless: true });
