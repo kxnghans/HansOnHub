@@ -50,15 +50,15 @@ function makeHost(overrides?: {
     overrides?.profile === null
       ? null
       : {
-          id: "work",
-          name: "Work",
-          userDataDir: "/tmp/hh-work",
-          createdAt: "2026-01-01T00:00:00.000Z",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-          browserKind: "chrome",
-          isProtected: false,
-          unmanaged: false,
           ...overrides?.profile,
+          id: overrides?.profile?.id ?? "work",
+          name: overrides?.profile?.name ?? "Work",
+          userDataDir: overrides?.profile?.userDataDir ?? "/tmp/hh-work",
+          createdAt: overrides?.profile?.createdAt ?? "2026-01-01T00:00:00.000Z",
+          updatedAt: overrides?.profile?.updatedAt ?? "2026-01-01T00:00:00.000Z",
+          browserKind: overrides?.profile?.browserKind ?? "chrome",
+          isProtected: overrides?.profile?.isProtected ?? false,
+          unmanaged: overrides?.profile?.unmanaged ?? false,
         };
 
   const handle: AttachedBrowserHandle = {
