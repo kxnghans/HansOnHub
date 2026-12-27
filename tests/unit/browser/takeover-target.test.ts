@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { derivePortalNotifications } from "../../../portal/src/utils/notifications";
+import type { PortalLiveChallenge } from "../../../portal/src/types";
 import { parseTakeoverFocus } from "../../../portal/src/utils/takeover-target";
 import { discoverBrowser } from "../../../src/browser/discovery";
 import { getPageTargetId } from "../../../src/browser/launcher";
@@ -75,6 +77,19 @@ test("exact auth handoff streams the observed owned tab without navigation or cl
     expect(read.takeoverHandoffId).toBe(result.takeoverHandoffId);
     const handoffId = read.takeoverHandoffId!;
     expect(handoffId).toBeTruthy();
+    // Feed the real runtime record through the same device binding and count used by the Portal.
+    const notifications = (nodeId = "mac", isProtected = false) => derivePortalNotifications({
+      approvals: [], proposals: [], settingProposals: [],
+      profiles: [{ id: "work", name: "Work", nodeId, healthStatus: "unknown", isProtected }],
+      challenges: runtime.listAuthChallenges().map(entry => ({ ...entry, nodeId: "mac" }) as PortalLiveChallenge),
+    });
+    expect(runtime.getWatchHost("work")).toBe("login.example.test");
+    const pending = notifications();
+    expect(pending.actionableIds).toEqual(["challenge:" + handoffId]);
+    expect(pending.challenges[0]).toMatchObject({ kind: "takeover_handoff", origin, profileId: "work" });
+    expect(pending.describeNewItems(new Set(pending.actionableIds))).toBeNull();
+    expect(notifications("other").counts.total).toBe(0);
+    expect(notifications("mac", true).counts.total).toBe(0);
     const exact = context.pages().find((page) => page.url() === login)!;
     await expect(runtime.takeOver("other", true, undefined, { remote: true, handoffId }))
       .rejects.toThrow(/exact sign-in tab/);
@@ -92,6 +107,7 @@ test("exact auth handoff streams the observed owned tab without navigation or cl
     expect(exact.isClosed()).toBe(false);
     expect(unrelated.isClosed()).toBe(false);
     await exact.goto(origin + "/other");
+    expect(notifications().counts.total).toBe(0);
     await expect(runtime.takeOver("work", true, undefined, { remote: true, handoffId }))
       .rejects.toThrow(/exact sign-in tab/);
     expect(await runtime.getTakeoverTargetId("work")).toBeUndefined();

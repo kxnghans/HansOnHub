@@ -682,7 +682,7 @@ export async function checkForUpdates(
   const timeoutMs = Math.min(Math.max(100, options.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS), 4_000);
   const npmUrl = options.npmRegistryUrl ?? `${NPM_PACKAGE_URL}/${npmChannel(currentVersion)}`;
   const beta = npmChannel(currentVersion) === "beta";
-  const githubUrl = options.githubReleasesUrl ?? (beta ? GITHUB_RELEASES_URL : `${GITHUB_RELEASES_URL}/latest`);
+  const githubUrl = options.githubReleasesUrl ?? (beta ? `${GITHUB_RELEASES_URL}?per_page=100` : `${GITHUB_RELEASES_URL}/latest`);
   const installSource = options.installSource ?? detectInstallSource();
   const updateCommand = getUpgradeCommandForSource(installSource, currentVersion);
 

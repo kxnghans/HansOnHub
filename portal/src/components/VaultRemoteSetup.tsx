@@ -12,7 +12,7 @@ export function VaultRemoteSetup({
 }: {
   adapter: PortalAdapter;
   targetNode?: string;
-  targetProvider?: string;
+  targetProvider?: "bitwarden" | "infisical";
   clients?: Array<{ id: string; nodeId?: string; name: string }>;
   devices: Array<{ id: string; name: string }>;
   profiles: Array<{ id: string; nodeId?: string; name: string; isProtected?: boolean }>;
@@ -83,7 +83,7 @@ export function VaultRemoteSetup({
     setDidComplete(true);
   }
   if (!adapter.createVaultSetupTicket && !adapter.sendVaultSetupEnvelope) return null;
-  return <details key={targetNode} open={targetNode ? true : undefined} className="vault-custom-disclosure">
+  return <details open={targetNode ? true : undefined} className="vault-custom-disclosure">
     <summary className="vault-row">
       <span className="vault-identity">
         <span className="icon-bay" aria-hidden="true"><PortalIcon name="smartphone" size={16} /></span>

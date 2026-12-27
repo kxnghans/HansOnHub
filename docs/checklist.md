@@ -1,6 +1,6 @@
 # HansOnHub: Execution & Context Tracker
 
-Canonical gap analysis and proposed mitigations live in [project review and open gaps](review.md); current implemented boundaries live in [architecture](architecture.md); full target-state product requirements, scope guardrails, and pricing live in [PRD](PRD.md). Commercial site, Control Portal hosting, Supabase schema (`0001` through `0031`), Stripe billing, and **HansOn Cloud** / **HansOn Teams** work live in private `kxnghans/hansonhub-cloud/docs/checklist.md`.
+Canonical gap analysis and proposed mitigations live in [project review and open gaps](review.md); current implemented boundaries live in [architecture](architecture.md); full target-state product requirements, scope guardrails, and pricing live in [PRD](PRD.md). Commercial site, Control Portal hosting, Supabase schema (`0001` through `0033`), Stripe billing, and **HansOn Cloud** / **HansOn Teams** work live in private `kxnghans/hansonhub-cloud/docs/checklist.md`.
 
 ## Summary of All Completed Milestones
 
@@ -101,7 +101,7 @@ Numbers follow the December 26 proposal. The December 27 additions are listed se
 
 | Items | Evidence on the development branches | Remaining acceptance check |
 | --- | --- | --- |
-| Dec 27 · Notifications and setup | The operator feed carries the active host, service state and vault issues per device. A Mac Executor session created and cleared a sign-in handoff. [Paste and recovery cases](../tests/unit/portal-recovery.test.ts) cover copied codes and issue counts. | Verify the signed-in count, exact-tab handoff, encrypted unlock and mobile setup controls on physical iOS Safari and T3. |
+| Dec 27 · Notifications and setup | The operator feed carries the active host, service state and vault issues per device. A Mac Executor session created and cleared a sign-in handoff. The [browser fixture](../tests/unit/browser/takeover-target.test.ts) counts the exact handoff once and clears it after navigation. [Paste and recovery cases](../tests/unit/portal-recovery.test.ts) cover copied codes and issue counts. | Verify the signed-in count, exact-tab handoff, encrypted unlock and mobile setup controls on physical iOS Safari and T3. |
 | Dec 27 · Startup | [Service definitions](../src/cli/service.ts) capture runtime paths. Startup checks stale state under the home lock. Standalone stdio warns when the paired daemon is unavailable. | Reboot enrolled hosts and confirm Relay, sync and provider readiness after login. |
 | 1–4, 6 · Browser operations | [Browser fixtures](../tests/unit/browser/hardening-and-staging.test.ts) exercise visible targets, offline recovery, scoped staging, early diagnostics and nested scrolling. | Repeat the hidden-panel and offline reload cases on both hosts. Confirm recovery retains the original origin check. |
 | 5, 10–11 · Sign-in and payments | [Trusted frames](../tests/unit/browser/trusted-auth-frame-and-apple-login.test.ts), [card adapters](../tests/unit/browser/payment-adapters.test.ts) and [notifications](../tests/unit/portal-workspace-notifications.test.tsx) cover scoped access, challenge state and handoff cleanup. | Verify provider unlock and challenge completion with the operator. Check paired card counts after Cloud migration 0031. |

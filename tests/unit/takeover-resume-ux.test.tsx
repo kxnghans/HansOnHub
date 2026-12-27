@@ -728,6 +728,7 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
     const adapter = { mode: "cloud", takeover: async () => ({}) } as unknown as PortalAdapter;
     const html = renderToStaticMarkup(
       createElement(WorkspaceView, {
+        env: "qa",
         navigate: () => {},
         target: { takeover: "mac", device: "node-1" },
         adapter,

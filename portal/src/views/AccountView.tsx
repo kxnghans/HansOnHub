@@ -267,6 +267,7 @@ export function AccountView({
   }, [mode]);
   const focusedDevice = nodes.find(node => node.id === vaultDevice);
   const focusedNodeId = focusedDevice?.id;
+  const remoteProvider = vaultProvider === "infisical" || vaultProvider === "bitwarden" ? vaultProvider : undefined;
   const focusedIssue = focusedDevice?.issues?.find(issue => issue.id === vaultProvider);
   useEffect(() => {
     if (!vaultProvider || !focusedNodeId) return;
@@ -949,9 +950,9 @@ export function AccountView({
             );
           })}
         </div>
-        <VaultRemoteSetup key={vaultDevice} clients={activeClients} adapter={adapter} devices={nodes} profiles={profiles}
-          targetProvider={vaultProvider}
-          targetNode={vaultProvider === "infisical" || vaultProvider === "bitwarden" ? focusedDevice?.id : undefined} />
+        <VaultRemoteSetup key={JSON.stringify([vaultDevice, remoteProvider])} clients={activeClients}
+          adapter={adapter} devices={nodes} profiles={profiles}
+          targetProvider={remoteProvider} targetNode={remoteProvider ? vaultDevice : undefined} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {

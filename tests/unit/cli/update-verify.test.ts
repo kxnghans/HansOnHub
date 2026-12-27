@@ -138,7 +138,8 @@ describe("install source detection (PA-11)", () => {
   test("a registry outage cannot silently move a beta check to a stable or draft release", async () => {
     const result = await checkForUpdates({
       currentVersion: "0.1.0-beta.18", installSource: "npm",
-      fetchImpl: (async (url: string) => url.endsWith("/releases") ? Response.json([
+      fetchImpl: (async (url: string) => url.endsWith("/releases?per_page=100") ? Response.json([
+        { tag_name: "portal-ui-v0.1.0-beta.20-abcdef0" },
         { tag_name: "v0.2.0" }, { tag_name: "v0.2.1-beta.1", draft: true },
         { tag_name: "v0.1.0-beta.9" }, { tag_name: "v0.1.0-beta.19" },
       ]) : new Response(null, { status: 503 })) as unknown as typeof fetch,

@@ -191,6 +191,11 @@ describe("Step 3: MCP P1 polish", () => {
         state: "needs_setup", verification: "disconnected", diagnostic: "runtime_error" }],
     });
     try {
+      const unscoped = JSON.parse(firstText(await ctx.client.callTool({
+        name: "session_status", arguments: { profileId: "work" },
+      })));
+      expect(unscoped.vaultRecovery).toBeUndefined();
+      expect(unscoped.portalUrl).toBeUndefined();
       for (const name of ["list_vault_accounts", "session_status"]) {
         const payload = JSON.parse(firstText(await ctx.client.callTool({ name, arguments: {
           ...(name === "session_status" ? { profileId: "work" } : { profile: "work" }), origin: "https://example.com",

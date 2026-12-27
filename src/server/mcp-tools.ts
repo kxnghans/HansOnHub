@@ -356,6 +356,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     return recovery[0] ? { portalUrl: recovery[0].portalUrl, vaultRecovery: recovery } : {};
   };
 
+  // An unscoped status read must not disclose provider health. Recheck policy after browser I/O.
+  const scopedVaultRecovery = (profileId: string, origin: string | null) => {
+    if (!origin || !policy.evaluateNavigation(clientId, profileId, origin).allowed ||
+      policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin)?.mode === "block") return {};
+    return vaultRecovery();
+  };
+
   const observedTakeoverUrl = (profileId: string, handoffId?: string) => {
     const nodeId = reviewNodeId();
     return portalUrl("takeover", handoffId && nodeId
@@ -829,7 +836,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...status,
-          ...(status.activeOrigin && policy.evaluateAgentSecretsSignIn?.(clientId, args.profileId, status.activeOrigin)?.mode === "block" ? {} : vaultRecovery()),
+          ...scopedVaultRecovery(args.profileId, auditedOrigin),
           ...await diagnostics(args.profileId, status.status, undefined, status.challengeDetected === true),
           ...(status.activeOrigin && (status.activeChallenge || status.signal_reason === "auth_method_selector")
             ? authReadGuidance(args.profileId, status.activeOrigin, status.status, status.activeChallenge,
@@ -2668,7 +2675,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           : guided.takeover_url;
         return jsonTextResult({
           ...guided,
-          ...(result.status === "blocked" || result.status === "signed_in" ? {} : vaultRecovery()),
+          ...(result.status === "blocked" || result.status === "signed_in" ? {} : scopedVaultRecovery(profile.id, origin)),
           takeover_url: resolvedTakeoverUrl,
           takeoverUrl: resolvedTakeoverUrl,
         });

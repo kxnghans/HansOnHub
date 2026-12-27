@@ -18,6 +18,7 @@ import {
   SAMPLE_PREVIEW_SITES,
 } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PermissionTier,
   PortalAccountInfo,
   PortalApproval,
@@ -77,6 +78,7 @@ interface WorkspaceViewProps {
   target: { device?: string; client?: string; takeover?: string; takeoverHandoffId?: string };
   adapter: import("../types").PortalAdapter;
   mode: PortalMode;
+  env: CloudEnvKey;
   account: PortalAccountInfo;
   status: PortalStatusSummary;
   nodes: PortalNode[];
@@ -225,6 +227,7 @@ export function WorkspaceView({
   navigate,
   target,
   mode,
+  env,
   account,
   status,
   adapter,
@@ -774,6 +777,7 @@ export function WorkspaceView({
     [hasUrgentTier, hasRequestsTier, clearableRecoveries.length > 0].filter(Boolean).length > 1;
 
   /* Compact disclosure for account-level or unowned/ambiguous pending requests. */
+  const lane = env === "qa" ? "Beta" : "Stable";
   const notifications = (
     <div className="panel-card workspace-notifications">
       <SessionIcons />
@@ -965,7 +969,9 @@ export function WorkspaceView({
           {!status.notificationSyncWarning && notificationIds.length === 0 && visibleRecoveries.length === 0 && (
             <div className="notif-empty-state">
               <PortalIcon name="check" size={14} className="good-icon" />
-              <span>You’re all caught up.</span>
+              <span>{mode === "local" ? "You’re all caught up."
+                : nodes.length ? `No pending notifications on ${lane}.`
+                : `No devices paired with ${lane}. Already paired? Check ${env === "qa" ? "Stable" : "Beta"}.`}</span>
             </div>
           )}
           <div className="pending-list" role="list">
@@ -1179,7 +1185,7 @@ export function WorkspaceView({
                 </h2>
                 <p className="card-sub">
                   {mode === "cloud"
-                    ? "Pair a device to sync profiles. Cookies stay on that device."
+                    ? `Pair a device with ${lane} to sync profiles. Cookies stay on the device.`
                     : "Create or load a local browser profile to manage domain permissions."}
                 </p>
               </div>

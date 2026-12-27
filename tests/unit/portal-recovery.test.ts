@@ -6,6 +6,9 @@ import { isCliRuntimeFailure } from "../../src/browser/vault/health";
 
 test("paste finds one complete code before enforcing length and never merges unrelated numbers", () => {
   expect(pastedOtp("Your code is 012 345. Expires in 10 minutes.", 6)).toBe("012345");
+  expect(pastedOtp("Your code is:\n012 345\r\n2026 Acme", 6)).toBe("012345");
+  expect(pastedOtp("123\u202f456\n10 minutes", 6)).toBe("123456");
+  expect(pastedOtp("123456\n987654", 6)).toBeNull();
   expect(pastedOtp(" 12-34-56 ", 6)).toBe("123456");
   expect(pastedOtp("AB23CD", 6)).toBe("AB23CD");
   expect(pastedOtp("123456 or 987654", 6)).toBeNull();

@@ -166,8 +166,8 @@ describe("Portal policy notifications", () => {
     const now = Date.now();
     const createdAt = new Date(now - 5 * 60_000).toISOString();
     const expiresAt = new Date(now + 10 * 60_000).toISOString();
-    const html = renderToStaticMarkup(
-      createElement(WorkspaceView, {
+    const workspace = createElement(WorkspaceView, {
+        env: "qa",
         navigate: () => {},
         target: {},
         adapter,
@@ -285,8 +285,13 @@ describe("Portal policy notifications", () => {
         onOpenAccount: () => {},
         onCopyCommand: () => {},
         onRefresh: () => {},
-      }),
-    );
+      });
+    const html = renderToStaticMarkup(workspace);
+    const empty = renderToStaticMarkup(createElement(WorkspaceView, {
+      ...workspace.props, nodes: [], profiles: [], clients: [], approvals: [], proposals: [], initialVaultPluginProposals: [],
+    }));
+    expect(empty).toContain("Pair a device with Beta to sync profiles.");
+    expect(empty).toContain("No devices paired with Beta. Already paired? Check Stable.");
     expect(html).toContain("Use local vault adapter adapter-");
     expect(html).toContain("example.net");
     expect(html).toContain("example.org");

@@ -861,7 +861,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private prefillEmail: string | null = null;
   private lastKnownNodeIds: string[] = [];
   private lastKnownProfiles: Array<{ nodeId: string; profileId: string }> = [];
-  private consecutiveChallengeFailures = 0;
   // Cache slow-changing endpoints across background polls (invalidated on force refresh or session change) (HH-49).
   private slowCache: {
     gen: number;
@@ -1854,8 +1853,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
-    let challengeFetchHadError = false;
-    let challengeFetchHadTransient = false;
     const onlineNodes = portalNodes.filter((node) => node.status === "online");
     const vaultPluginProposals: PortalVaultPluginProposal[] = [];
     const watchHosts = new Map<string, Map<string, string>>();
@@ -1876,12 +1873,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               res = await fetchNodeChallenges(tokenToUse);
             }
           }
-          if (res.status === 502 || res.status === 504) {
-            challengeFetchHadTransient = true;
-            return [] as PortalLiveChallenge[];
-          }
           if (!res.ok) {
-            challengeFetchHadError = true;
+            recordNotificationFailure("live challenges");
             return [] as PortalLiveChallenge[];
           }
           const data = safeJsonParse(await res.text()) as {
@@ -1890,7 +1883,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             watchHosts?: { profileId: string; host: string }[];
             challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
           } | null;
-          if (!Array.isArray(data?.challenges)) challengeFetchHadError = true;
+          if (!Array.isArray(data?.challenges)) recordNotificationFailure("live challenges");
           if (Array.isArray(data?.issues)) {
             node.issues = data.issues.filter(item => typeof item?.id === "string" &&
               Object.hasOwn(providerLabels, item.id) && typeof item.reason === "string" &&
@@ -1919,20 +1912,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             ? data.challenges.map((ch) => ({ ...ch, nodeId: node.id }))
             : [];
         } catch {
-          challengeFetchHadTransient = true;
+          recordNotificationFailure("live challenges");
           return [] as PortalLiveChallenge[];
         }
       }),
     );
-    if (challengeFetchHadError || challengeFetchHadTransient) {
-      this.consecutiveChallengeFailures += 1;
-      // Avoid flashing a scary warning banner on a single transient 502/504 hiccup.
-      if (challengeFetchHadError || this.consecutiveChallengeFailures >= 2) {
-        recordNotificationFailure("live challenges");
-      }
-    } else {
-      this.consecutiveChallengeFailures = 0;
-    }
     const liveChallenges = liveChallengesByNode.flat();
     const notificationSyncWarning =
       failedNotificationSources.length === 0
@@ -2196,12 +2180,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         const nodeId = String(p.node_id);
         const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
         const healthStatus = String(p.health_status || "unknown");
-        const browserRunning =
-          typeof p.browser_running === "boolean"
-            ? p.browser_running
-            : nodeOnline && healthStatus === "unknown";
-        const streamMode =
-          p.stream_mode === "watch" || p.stream_mode === "control" ? p.stream_mode : null;
+        // Heartbeat data may outlive a disconnected browser. Only active devices can be live.
+        const browserRunning = nodeOnline && (typeof p.browser_running === "boolean"
+          ? p.browser_running
+          : healthStatus === "unknown" || healthStatus === "authenticated");
+        const streamMode = browserRunning && (p.stream_mode === "watch" || p.stream_mode === "control")
+          ? p.stream_mode : null;
         return {
           id: String(p.profile_id),
           nodeId,

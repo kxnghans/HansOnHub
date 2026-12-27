@@ -917,6 +917,7 @@ function PortalAppContent({
 
             {activePage === "workspace" && (
               <LazyWorkspaceView
+                env={snapshot.auth.env}
                 adapter={adapter}
                 navigate={navigate}
                 target={target}
