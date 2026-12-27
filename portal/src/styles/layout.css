@@ -478,6 +478,14 @@
 
 .portal-offline-banner-text {
   flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.portal-offline-banner-meta {
+  font-size: 12px;
+  opacity: 0.85;
 }
 
 .portal-offline-retry {

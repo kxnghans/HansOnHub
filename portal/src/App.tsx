@@ -124,7 +124,7 @@ function PortalAppContent({
     NotificationPermission | "unsupported"
   >(() => getBrowserNotificationPermission());
 
-  const { snapshot, loading, refreshing, connectionError, nowTick, refresh } = usePortalSnapshot(
+  const { snapshot, loading, refreshing, connectionError, lastVerifiedAt, nowTick, refresh } = usePortalSnapshot(
     adapter,
     handleSnapshotError,
     { browserAlertsEnabled: browserAlertsEnabled && browserAlertsPermission === "granted" }
@@ -878,6 +878,8 @@ function PortalAppContent({
         pendingCount={unresolvedPendingCount}
         refreshing={refreshing}
         connectionError={connectionError}
+        lastVerifiedAt={lastVerifiedAt}
+        nowTick={nowTick}
         onRefresh={() => void refresh(true)}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
@@ -886,7 +888,7 @@ function PortalAppContent({
         onOpenConnectClient={() => setConnectModalOpen(true)}
         onSwitchEnv={handleSwitchEnv}
         onSignOut={handleSignOut}
-        busy={actions.busy}
+        busy={actions.busy || Boolean(connectionError)}
         toast={toast}
       >
         {loading ? (
@@ -955,7 +957,7 @@ function PortalAppContent({
                 settingProposals={snapshot.settingProposals}
                 blockedOrigins={snapshot.blockedOrigins}
                 audit={snapshot.audit}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 selectedProfileKey={selectedProfileKey}
                 onSelectProfileKey={handleSelectProfileKey}
                 activeTab={workspaceTab}
@@ -1024,7 +1026,7 @@ function PortalAppContent({
                 audit={snapshot.audit}
                 nodes={snapshot.nodes}
                 clients={snapshot.clients}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 onUpgradeRelay={
                   adapter.openBillingCheckout
                     ? async () => {
@@ -1090,7 +1092,7 @@ function PortalAppContent({
               <LazyDataPrivacyView
                 mode={adapter.mode}
                 snapshot={snapshot}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 onToggleTelemetry={(enabled) =>
                   actions.runAction(
                     () => adapter.setTelemetryEnabled(enabled),
@@ -1120,7 +1122,7 @@ function PortalAppContent({
                 status={snapshot.status}
                 nodes={snapshot.nodes}
                 clients={snapshot.clients}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 onSaveProfile={
                   adapter.updateAccountProfile
                     ? (input) =>

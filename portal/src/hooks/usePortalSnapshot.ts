@@ -90,6 +90,7 @@ export function usePortalSnapshot(
     () => typeof navigator !== "undefined" && navigator.onLine === false
   );
   const [lastFetchError, setLastFetchError] = useState<string | null>(null);
+  const lastToastedErrorRef = useRef<string | null>(null);
   const forceNextRef = useRef(true);
   const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
   const queryKey = useMemo(() => portalKeys.snapshot(adapter.mode), [adapter.mode]);
@@ -102,7 +103,6 @@ export function usePortalSnapshot(
       const force = forceNextRef.current;
       forceNextRef.current = false;
       const next = await adapter.loadSnapshot({ force });
-      setLastFetchError(null);
       if (!force && snapshotsEqual(snapshotRef.current, next)) {
         return snapshotRef.current;
       }
@@ -112,6 +112,10 @@ export function usePortalSnapshot(
     },
     refetchInterval: (q) => {
       if (q.state.data?.auth.requiresSignIn) return false;
+      // Pause cloud polling while the browser reports offline; local Guest Mode still works over loopback.
+      if (adapter.mode === "cloud" && browserOffline) return false;
+      // Back off on fetch errors to avoid polling storms when the hub or cloud is unreachable.
+      if (q.state.status === "error") return 15_000;
       if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
         return 15_000;
       }
@@ -140,13 +144,36 @@ export function usePortalSnapshot(
   }, [queryClient, queryKey]);
 
   useEffect(() => {
+    if (query.data.auth.requiresSignIn) {
+      setLastFetchError(null);
+      lastToastedErrorRef.current = null;
+      return;
+    }
+    if (!query.isError && query.dataUpdatedAt > 0) {
+      setLastFetchError(null);
+      lastToastedErrorRef.current = null;
+    }
+  }, [query.data.auth.requiresSignIn, query.isError, query.dataUpdatedAt]);
+
+  useEffect(() => {
     if (!query.error) return;
     const err = query.error;
-    if (err instanceof Error && err.name === "StaleSessionError") return;
+    if (err instanceof Error && err.name === "StaleSessionError") {
+      setLastFetchError(null);
+      lastToastedErrorRef.current = null;
+      return;
+    }
     const formatted = formatPortalError(err);
     setLastFetchError(formatted);
-    onError(formatted);
-  }, [query.error, onError]);
+    // Avoid duplicate retry toasts when the persistent offline banner is already shown in cloud mode.
+    if (adapter.mode === "cloud" && browserOffline) {
+      return;
+    }
+    if (lastToastedErrorRef.current !== formatted) {
+      lastToastedErrorRef.current = formatted;
+      onError(formatted);
+    }
+  }, [query.error, onError, adapter.mode, browserOffline]);
 
   // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
   useEffect(() => {
@@ -266,15 +293,24 @@ export function usePortalSnapshot(
     await queryClient.invalidateQueries({ queryKey, exact: true });
   }, [queryClient, queryKey]);
 
-  const connectionError = browserOffline
-    ? "You're offline. Check your connection and retry."
-    : lastFetchError;
+  const isCloudBrowserOffline = adapter.mode === "cloud" && browserOffline;
+  const connectionError = query.data.auth.requiresSignIn
+    ? null
+    : isCloudBrowserOffline
+      ? "No internet connection. Showing last verified status — actions are paused until you're back online."
+      : lastFetchError
+        ? adapter.mode === "local"
+          ? `Local Hub unreachable (${lastFetchError}). Check that hansonhub is running and retry.`
+          : `Cloud unreachable (${lastFetchError}). Showing last verified status — actions are paused until reconnected.`
+        : null;
+  const lastVerifiedAt = query.dataUpdatedAt > 0 ? query.dataUpdatedAt : null;
 
   return {
     snapshot: query.data,
     loading: query.dataUpdatedAt === 0 && !query.isError,
     refreshing: refreshing || (query.isFetching && query.dataUpdatedAt > 0 && forceNextRef.current),
     connectionError,
+    lastVerifiedAt,
     nowTick,
     refresh,
     invalidate,

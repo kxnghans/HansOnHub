@@ -34,7 +34,8 @@ export interface RuntimeHeadlessFallbackHost {
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
   requireClientTab(clientId: string, profileId: string, options?: { allowAutoLaunch?: boolean; origin?: string }): Promise<OwnedClientTab>;
   resolveRunInBackgroundMode(profileId: string, profile?: ProfileRecord | null): RunInBackgroundMode;
-  stopProfileBrowser(profileId: string): Promise<boolean>;
+  stopProfileBrowser(profileId: string, options?: { preservePersistedTabs?: boolean }): Promise<boolean>;
+  getLastProfileActivityMs?(profileId: string): number | undefined;
 }
 
 export async function runtimeRestartProfileForClient(
@@ -571,45 +572,61 @@ export async function runtimeTryIdleHeadedStepDown(
   }
 ): Promise<boolean> {
   const safeId = host.canonicalTabProfileId(profileId);
-  if (host.store?.getPaused()) return false;
-  if (host.profileRestarts.has(safeId)) return false;
-
-  const handle = host.launcher.getAttachedHandle(safeId);
-  if (!handle || handle.state.headless) return false;
-
-  const storedProfile = host.store?.getProfile(safeId);
-  if (!storedProfile || storedProfile.isProtected || storedProfile.unmanaged) return false;
-  if (host.resolveRunInBackgroundMode(safeId, storedProfile) !== "auto") return false;
-
   const nowMs = options?.nowMs ?? Date.now();
   const minIdleMs = Math.max(0, options?.minIdleMs ?? DEFAULT_IDLE_HEADED_STEP_DOWN_MS);
-  if (options?.lastActivityMs === undefined || nowMs - options.lastActivityMs < minIdleMs) {
-    return false;
-  }
 
-  if (
-    host.takeoverSessions.isActive(safeId) ||
-    host.getDedicatedTakeoverPage(safeId) ||
-    host.store?.recovery?.state(safeId).paused ||
-    host.tabs.isAnyHumanActiveOnProfile(safeId)
-  ) {
-    return false;
-  }
+  const checkSafeToStepDown = (): AttachedBrowserHandle | null => {
+    if (host.store?.getPaused()) return null;
+    if (host.profileRestarts.has(safeId)) return null;
 
-  if (host.authChallenges.listPending().some((challenge) => challenge.profileId === safeId)) {
-    return false;
-  }
+    const currentHandle = host.launcher.getAttachedHandle(safeId);
+    if (!currentHandle || currentHandle.state.headless) return null;
 
-  for (const key of host.opQueues.keys()) {
-    if (key.startsWith(`${safeId}:`)) {
-      return false;
+    const storedProfile = host.store?.getProfile(safeId);
+    if (!storedProfile || storedProfile.isProtected || storedProfile.unmanaged) return null;
+    if (host.resolveRunInBackgroundMode(safeId, storedProfile) !== "auto") return null;
+
+    const effectiveLastActivityMs = host.getLastProfileActivityMs
+      ? host.getLastProfileActivityMs(safeId)
+      : options?.lastActivityMs;
+    if (effectiveLastActivityMs === undefined || nowMs - effectiveLastActivityMs < minIdleMs) {
+      return null;
     }
-  }
+
+    const recoveryState = host.store?.recovery?.state(safeId);
+    if (
+      host.takeoverSessions.isActive(safeId) ||
+      host.getDedicatedTakeoverPage(safeId) ||
+      recoveryState?.paused ||
+      recoveryState?.pending ||
+      host.tabs.isAnyHumanActiveOnProfile(safeId)
+    ) {
+      return null;
+    }
+
+    if (host.authChallenges.listPending().some((challenge) => challenge.profileId === safeId)) {
+      return null;
+    }
+
+    for (const key of host.opQueues.keys()) {
+      if (key.startsWith(`${safeId}:`)) {
+        return null;
+      }
+    }
+
+    return currentHandle;
+  };
+
+  let handle = checkSafeToStepDown();
+  if (!handle) return false;
 
   if (!host.isContextReconciled(handle.context)) {
     if (!(await host.ensureContextReconciled(safeId, handle))) {
       return false;
     }
+    // Re-verify every synchronous safety boundary after awaiting reconciliation (prevents TOCTOU races).
+    handle = checkSafeToStepDown();
+    if (!handle) return false;
   }
 
   // Never close a visible window if the human operator opened a manual tab inside it.
@@ -623,12 +640,33 @@ export async function runtimeTryIdleHeadedStepDown(
     return false;
   }
 
+  // Final atomic activity & safety recheck immediately before acquiring the restart barrier.
+  handle = checkSafeToStepDown();
+  if (!handle) {
+    return false;
+  }
+
   let releaseRestart!: () => void;
   const restartBarrier = new Promise<void>((resolve) => {
     releaseRestart = resolve;
   });
   host.profileRestarts.set(safeId, restartBarrier);
   try {
+    // Preserve persisted agent_tabs rows so tab IDs and session continuity survive the step-down.
+    if (!(await host.stopProfileBrowser(safeId, { preservePersistedTabs: true }))) {
+      return false;
+    }
+    let relaunched: BrowserRuntimeState | null = null;
+    try {
+      relaunched = await host.launchProfile(safeId, { headless: true });
+    } catch {
+      relaunched = null;
+    }
+    if (!relaunched || !relaunched.headless) {
+      // Roll back to headed mode on failed headless relaunch without replaying any mutation.
+      await host.launchProfile(safeId, { headless: false }).catch(() => undefined);
+      return false;
+    }
     host.store?.appendAudit({
       clientId: "daemon",
       profileId: safeId,
@@ -637,12 +675,7 @@ export async function runtimeTryIdleHeadedStepDown(
       decision: "allow",
       reasonCode: "IDLE_HEADED_STEP_DOWN",
     });
-
-    if (!(await host.stopProfileBrowser(safeId))) {
-      return false;
-    }
-    const relaunched = await host.launchProfile(safeId, { headless: true });
-    return Boolean(relaunched.headless);
+    return true;
   } finally {
     if (host.profileRestarts.get(safeId) === restartBarrier) {
       host.profileRestarts.delete(safeId);

@@ -203,6 +203,7 @@ export class DaemonServer implements IDaemonServer {
   private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private idleStepDownTimer: ReturnType<typeof setInterval> | null = null;
+  private idleStepDownInFlight = false;
   private readonly keepAwake = new KeepAwakeController();
   private readonly lifecycleGate = new ProfileLifecycleGate();
   private readonly eventBus = new LocalNotificationEventBus();
@@ -388,7 +389,14 @@ export class DaemonServer implements IDaemonServer {
     }
     if (this.browser.sweepIdleHeadedProfiles) {
       this.idleStepDownTimer = setInterval(() => {
-        void this.browser.sweepIdleHeadedProfiles?.().catch(() => undefined);
+        if (this.stoppingPromise || this.idleStepDownInFlight) return;
+        this.idleStepDownInFlight = true;
+        void this.browser
+          .sweepIdleHeadedProfiles?.()
+          .catch(() => undefined)
+          .finally(() => {
+            this.idleStepDownInFlight = false;
+          });
       }, this.idleStepDownSweepIntervalMs);
       if (
         typeof this.idleStepDownTimer === "object" &&

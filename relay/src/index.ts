@@ -92,19 +92,12 @@ function withTakeoverCors(request: Request, response: Response): Response {
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
-const DEFAULT_USAGE_LEASE_TTL_MS = 30_000;
-const DEFAULT_USAGE_LEASE_MAX_ENTRIES = 256;
 const TAKEOVER_JWT_CACHE_TTL_MS = 15_000;
 const TAKEOVER_JWT_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_SUPABASE_AUTH_TIMEOUT_MS = 4_000;
 
 interface CachedNodeAuth {
   readonly authorized: true;
-  readonly relayTier: RelayTier;
-  readonly expiresAtMs: number;
-}
-
-interface CachedUsageLease {
   readonly relayTier: RelayTier;
   readonly expiresAtMs: number;
 }
@@ -123,8 +116,6 @@ export interface RelayWorkerDeps {
   now?: () => number;
   authCacheTtlMs?: number;
   authCacheMaxEntries?: number;
-  usageLeaseTtlMs?: number;
-  usageLeaseMaxEntries?: number;
   supabaseAuthTimeoutMs?: number;
 }
 
@@ -272,12 +263,9 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 } {
   const authCache = new Map<string, CachedNodeAuth>();
   const takeoverJwtCache = new Map<string, CachedTakeoverJwtAuth>();
-  const usageLeaseCache = new Map<string, CachedUsageLease>();
   const now = deps?.now ?? Date.now;
   const authCacheTtlMs = Math.max(1, deps?.authCacheTtlMs ?? DEFAULT_AUTH_CACHE_TTL_MS);
   const authCacheMaxEntries = Math.max(1, deps?.authCacheMaxEntries ?? DEFAULT_AUTH_CACHE_MAX_ENTRIES);
-  const usageLeaseTtlMs = Math.max(0, deps?.usageLeaseTtlMs ?? DEFAULT_USAGE_LEASE_TTL_MS);
-  const usageLeaseMaxEntries = Math.max(1, deps?.usageLeaseMaxEntries ?? DEFAULT_USAGE_LEASE_MAX_ENTRIES);
   const supabaseAuthTimeoutMs = Math.max(
     1,
     deps?.supabaseAuthTimeoutMs ?? DEFAULT_SUPABASE_AUTH_TIMEOUT_MS
@@ -322,44 +310,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       relayTier,
       expiresAtMs: nowMs + authCacheTtlMs,
     });
-  }
-
-  function getCachedUsageLease(cacheKey: string, nowMs: number): CachedUsageLease | null {
-    if (usageLeaseTtlMs <= 0) return null;
-    const entry = usageLeaseCache.get(cacheKey);
-    if (!entry) return null;
-    if (entry.expiresAtMs <= nowMs) {
-      usageLeaseCache.delete(cacheKey);
-      return null;
-    }
-    return entry;
-  }
-
-  function setCachedUsageLease(cacheKey: string, relayTier: RelayTier, nowMs: number): void {
-    if (usageLeaseTtlMs <= 0) return;
-    for (const [key, entry] of usageLeaseCache.entries()) {
-      if (entry.expiresAtMs <= nowMs) {
-        usageLeaseCache.delete(key);
-      }
-    }
-    while (usageLeaseCache.size >= usageLeaseMaxEntries) {
-      const oldestKey = usageLeaseCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      usageLeaseCache.delete(oldestKey);
-    }
-    usageLeaseCache.set(cacheKey, {
-      relayTier,
-      expiresAtMs: nowMs + usageLeaseTtlMs,
-    });
-  }
-
-  function evictUsageLeaseForNode(nodeId: string): void {
-    const suffix = `:${nodeId}`;
-    for (const key of usageLeaseCache.keys()) {
-      if (key.endsWith(suffix)) {
-        usageLeaseCache.delete(key);
-      }
-    }
   }
 
   /**
@@ -754,12 +704,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       return { ok: true };
     }
 
-    const leaseCacheKey = `${supabase.origin}:${nodeId}`;
-    const cachedLease = getCachedUsageLease(leaseCacheKey, now());
-    if (cachedLease) {
-      return { ok: true, relayTier: cachedLease.relayTier };
-    }
-
     const receipt = crypto.randomUUID();
     const rpcResult = await callSupabaseRpc(
       supabase.origin,
@@ -771,7 +715,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     );
 
     if (!rpcResult.ok) {
-      evictUsageLeaseForNode(nodeId);
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -806,7 +749,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (parsed.nodesPaused) {
-      evictUsageLeaseForNode(nodeId);
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -823,7 +765,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (!parsed.allowed) {
-      evictUsageLeaseForNode(nodeId);
       const retryAfterSeconds = computeMonthlyRetryAfterSeconds(now(), parsed.periodResetAt);
       return {
         ok: false,
@@ -842,11 +783,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           { "Retry-After": String(retryAfterSeconds) }
         ),
       };
-    }
-
-    // Only lease-cache uncapped paid tiers (`cap === null`) so capped Free-tier monthly counts remain exact.
-    if (parsed.cap === null) {
-      setCachedUsageLease(leaseCacheKey, parsed.tier, now());
     }
 
     return { ok: true, relayTier: parsed.tier, receipt };
@@ -1536,7 +1472,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     if (!authResult.ok) {
       return authResult.response;
     }
-    evictUsageLeaseForNode(nodeId);
 
     const peerVersion = parsePeerProtocolVersion(request);
     const peerCapabilities = parsePeerCapabilities(request);
@@ -1692,7 +1627,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     clearAuthCache(): void {
       authCache.clear();
       takeoverJwtCache.clear();
-      usageLeaseCache.clear();
       oauthTokenVerifier.clear();
     },
     fetch(request: Request, env: RelayEnv): Promise<Response> {

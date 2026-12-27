@@ -1947,6 +1947,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         state: "not_installed" | "needs_setup" | "locked" | "ready";
         configured: boolean;
         cardCount?: number;
+        verification?: "verified" | "locked" | "disconnected" | "unverified";
         online: boolean;
       }
     >();
@@ -1999,6 +2000,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           if (!parsed.success) continue;
           const { id, state, configured } = parsed.data;
           const cardCount = state === "ready" ? parsed.data.cardCount : undefined;
+          // Backward-compatible honesty guard: custom bridges from older nodes without verification stay unverified.
+          const verification = id === "custom" ? "unverified" : parsed.data.verification;
           const prev = mergedPayments.get(id);
           if (!prev) {
             mergedPayments.set(id, {
@@ -2008,13 +2011,14 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               state,
               configured,
               ...(cardCount !== undefined ? { cardCount } : {}),
+              ...(verification !== undefined ? { verification } : {}),
               online,
             });
           } else {
             const betterState = online === prev.online
               ? vaultStateRank[state] > vaultStateRank[prev.state]
               : online;
-            const best = betterState ? { state, cardCount, online } : prev;
+            const best = betterState ? { state, cardCount, verification, online } : prev;
             const comparable = online === prev.online && state === prev.state;
             const nextCards = comparable && cardCount !== undefined
               ? Math.max(prev.cardCount ?? 0, cardCount)
@@ -2026,6 +2030,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               state: best.state,
               configured: prev.configured || configured,
               ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
+              ...(best.verification !== undefined ? { verification: best.verification } : {}),
               online: best.online,
             });
           }
@@ -2053,6 +2058,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             state: entry.state,
             configured: entry.configured,
             ...(entry.cardCount !== undefined ? { cardCount: entry.cardCount } : {}),
+            ...(entry.verification !== undefined ? { verification: entry.verification } : {}),
           }))
         : undefined;
 

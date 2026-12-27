@@ -1279,28 +1279,30 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
   });
 });
 
-describe("relay usage lease cache (reserve_relay_usage RPC reduction)", () => {
-  test("caches uncapped paid-tier leases within TTL, evicts immediately on /connect, and never caches capped Free-tier counts", async () => {
-    let clockMs = 1_700_000_000_000;
+describe("relay authoritative quota, pause, and tier enforcement without reconnect", () => {
+  test("enforces immediate nodes_paused, tier downgrade, and exact paid+Free accounting on every call without reconnecting", async () => {
+    const clockMs = 1_700_000_000_000;
     const nodeToken = "hsn_node_abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
     let proReserveCalls = 0;
     let freeReserveCalls = 0;
     let proNodesPaused = false;
+    let proDowngradedToCappedFree = false;
 
     const worker = createRelayWorker({
       now: () => clockMs,
-      usageLeaseTtlMs: 30_000,
       fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = String(input);
-        if (url.endsWith("/rpc/release_rejected_relay_usage")) return Response.json(true);
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) {
+          return Response.json(true);
+        }
         if (url.endsWith("/rpc/verify_node_relay_token")) {
           const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
-          const tier = body.p_node_id === "node-free-lease" ? "free" : "pro";
+          const tier = body.p_node_id?.startsWith("node-free") ? "free" : "pro";
           return Response.json({ authorized: true, relay_tier: tier });
         }
         if (url.endsWith("/rpc/reserve_relay_usage")) {
           const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
-          if (body.p_node_id === "node-free-lease") {
+          if (body.p_node_id === "node-free-exact") {
             freeReserveCalls += 1;
             return Response.json({
               allowed: true,
@@ -1311,12 +1313,30 @@ describe("relay usage lease cache (reserve_relay_usage RPC reduction)", () => {
             });
           }
           proReserveCalls += 1;
+          if (proNodesPaused) {
+            return Response.json({
+              allowed: false,
+              tier: "pro",
+              used: proReserveCalls,
+              cap: null,
+              nodes_paused: true,
+            });
+          }
+          if (proDowngradedToCappedFree) {
+            return Response.json({
+              allowed: false,
+              tier: "free",
+              used: 3000,
+              cap: 3000,
+              nodes_paused: false,
+            });
+          }
           return Response.json({
-            allowed: !proNodesPaused,
+            allowed: true,
             tier: "pro",
             used: proReserveCalls,
             cap: null,
-            nodes_paused: proNodesPaused,
+            nodes_paused: false,
           });
         }
         return new Response("not found", { status: 404 });
@@ -1339,7 +1359,7 @@ describe("relay usage lease cache (reserve_relay_usage RPC reduction)", () => {
       expect(res.status).toBe(200);
     }
 
-    async function sendMcpCall(nodeId: string): Promise<Response> {
+    async function sendMcpCall(nodeId: string, respond = true): Promise<Response> {
       const pending = worker.fetch(
         new Request(`https://relay.hansonhub.dev/nodes/${nodeId}/mcp`, {
           method: "POST",
@@ -1351,46 +1371,43 @@ describe("relay usage lease cache (reserve_relay_usage RPC reduction)", () => {
         }),
         env
       );
-      await Bun.sleep(10);
-      const doEntry = getDO(nodeId);
-      const sock = doEntry.serverSockets[doEntry.serverSockets.length - 1];
-      if (sock) {
-        respondToLatestMcpFrame(doEntry.doInstance, sock);
+      if (respond) {
+        await Bun.sleep(10);
+        const doEntry = getDO(nodeId);
+        const sock = doEntry.serverSockets[doEntry.serverSockets.length - 1];
+        if (sock) {
+          respondToLatestMcpFrame(doEntry.doInstance, sock);
+        }
       }
       return pending;
     }
 
-    await connectNode("node-pro-lease");
-    for (let i = 0; i < 5; i += 1) {
-      const res = await sendMcpCall("node-pro-lease");
-      expect(res.status).toBe(200);
+    // 1. Every paid call accounts usage authoritatively via reserve_relay_usage.
+    await connectNode("node-pro-live");
+    for (let i = 0; i < 3; i += 1) {
+      expect((await sendMcpCall("node-pro-live")).status).toBe(200);
     }
-    expect(proReserveCalls).toBe(1);
-
-    clockMs += 31_000;
-    expect((await sendMcpCall("node-pro-lease")).status).toBe(200);
-    expect(proReserveCalls).toBe(2);
-
-    proNodesPaused = true;
-    await connectNode("node-pro-lease");
-    const pausedRes = await worker.fetch(
-      new Request("https://relay.hansonhub.dev/nodes/node-pro-lease/mcp", {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer hsn_client_token",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
-      }),
-      env
-    );
-    expect(pausedRes.status).toBe(503);
     expect(proReserveCalls).toBe(3);
 
-    await connectNode("node-free-lease");
+    // 2. Pause takes effect immediately on the very next call WITHOUT reconnecting.
+    proNodesPaused = true;
+    const pausedRes = await sendMcpCall("node-pro-live", false);
+    expect(pausedRes.status).toBe(503);
+    expect((await pausedRes.json()).error.code).toBe("NODES_PAUSED");
+    expect(proReserveCalls).toBe(4);
+
+    // 3. Tier downgrade / cap exhaustion takes effect immediately WITHOUT reconnecting.
+    proNodesPaused = false;
+    proDowngradedToCappedFree = true;
+    const downgradedRes = await sendMcpCall("node-pro-live", false);
+    expect(downgradedRes.status).toBe(429);
+    expect((await downgradedRes.json()).error.code).toBe("RELAY_MONTHLY_CAP_EXCEEDED");
+    expect(proReserveCalls).toBe(5);
+
+    // 4. Free tier counts remain exact on every call.
+    await connectNode("node-free-exact");
     for (let i = 0; i < 3; i += 1) {
-      const res = await sendMcpCall("node-free-lease");
-      expect(res.status).toBe(200);
+      expect((await sendMcpCall("node-free-exact")).status).toBe(200);
     }
     expect(freeReserveCalls).toBe(3);
   });

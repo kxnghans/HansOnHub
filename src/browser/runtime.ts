@@ -544,6 +544,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     },
   ): Promise<TakeoverFrameSnapshot | undefined> {
     this.assertTakeoverAllowed(id);
+    const safeTakeoverId = this.canonicalTabProfileId(id);
+    while (this.profileRestarts.has(safeTakeoverId)) {
+      await this.profileRestarts.get(safeTakeoverId);
+    }
     const mode: TakeoverMode = options?.mode ?? "control";
     if (options?.handoffId) {
       if (!options.remote || mode !== "control") throw new HansonError("FORBIDDEN", "Use remote Control for this exact sign-in tab.");
@@ -915,7 +919,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       launchProfile: (profileId, options) => this.launchProfile(profileId, options),
       requireClientTab: (clientId, profileId, options) => this.requireClientTab(clientId, profileId, options),
       resolveRunInBackgroundMode: (profileId, profile) => this.resolveRunInBackgroundMode(profileId, profile),
-      stopProfileBrowser: (profileId) => this.stopProfileBrowser(profileId),
+      stopProfileBrowser: (profileId, options) => this.stopProfileBrowser(profileId, options),
+      getLastProfileActivityMs: (profileId) => this.lastProfileActivityMs.get(profileId),
     };
   }
 
@@ -1492,7 +1497,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     await this.launcher.detachAll();
   }
 
-  public async stopProfileBrowser(profileId: string): Promise<boolean> {
+  public async stopProfileBrowser(
+    profileId: string,
+    options?: { preservePersistedTabs?: boolean },
+  ): Promise<boolean> {
     const safeId = assertSafeProfileId(profileId);
     const storedProfile = this.store?.getProfile(safeId);
     // Unmanaged external browsers (user's everyday Chrome/Brave/Edge) must NEVER be killed:
@@ -1508,9 +1516,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.authChallenges.revokeByProfile(safeId);
     this.takeoverPages.delete(safeId);
     await this.takeoverSessions.stop(safeId);
-    await this.tabs.releaseProfile(safeId);
-    this.lastProfileActivityMs.delete(safeId);
-    return this.launcher.stopProfileBrowser(safeId);
+    if (options?.preservePersistedTabs) {
+      await this.tabs.detachProfilePreservingTabs(safeId);
+    } else {
+      await this.tabs.releaseProfile(safeId);
+    }
+    const stopped = await this.launcher.stopProfileBrowser(safeId);
+    if (stopped) {
+      this.lastProfileActivityMs.delete(safeId);
+    }
+    return stopped;
   }
 
   /**

@@ -23,7 +23,13 @@ function makeHost(overrides?: {
   takeoverActive?: boolean;
   dedicatedTakeoverPage?: Page;
   recoveryPaused?: boolean;
+  recoveryPending?: boolean;
   humanActive?: boolean;
+  reconciled?: boolean;
+  ensureReconciled?: () => Promise<boolean>;
+  existingRestartBarrier?: boolean;
+  launchThrowsOnHeadless?: boolean;
+  getLastProfileActivityMs?: (profileId: string) => number | undefined;
   pendingChallenges?: Array<{ profileId: string }>;
   opQueueKeys?: string[];
   pages?: Page[];
@@ -37,20 +43,20 @@ function makeHost(overrides?: {
   const pages = overrides?.pages ?? [startupPage];
   const ownedPages = overrides?.ownedPages ?? new Set<Page>();
   const auditEvents: Array<Record<string, unknown>> = [];
-  const stopCalls: string[] = [];
+  const stopCalls: Array<{ profileId: string; preservePersistedTabs?: boolean }> = [];
   const launchCalls: Array<{ profileId: string; headless?: boolean }> = [];
 
   const profile: ProfileRecord | null =
     overrides?.profile === null
       ? null
-      : ({
+      : {
           id: "work",
           name: "Work",
           browser: "chrome",
           isProtected: false,
           unmanaged: false,
           ...overrides?.profile,
-        } as ProfileRecord);
+        } as ProfileRecord;
 
   const handle: AttachedBrowserHandle = {
     profileId: "work",
@@ -80,7 +86,10 @@ function makeHost(overrides?: {
         auditEvents.push(entry);
       },
       recovery: {
-        state: () => ({ paused: overrides?.recoveryPaused ?? false }),
+        state: () => ({
+          paused: overrides?.recoveryPaused ?? false,
+          pending: overrides?.recoveryPending ?? false,
+        }),
       },
     } as unknown as RuntimeHeadlessFallbackHost["store"],
     launcher: {
@@ -97,29 +106,40 @@ function makeHost(overrides?: {
     takeoverSessions: {
       isActive: () => overrides?.takeoverActive ?? false,
     } as unknown as RuntimeHeadlessFallbackHost["takeoverSessions"],
-    profileRestarts: new Map<string, Promise<void>>(),
+    profileRestarts: overrides?.existingRestartBarrier
+      ? new Map<string, Promise<void>>([["work", Promise.resolve()]])
+      : new Map<string, Promise<void>>(),
     opQueues,
     canonicalTabProfileId: (id: string) => id.trim().toLowerCase(),
-    isContextReconciled: () => true,
-    ensureContextReconciled: async () => true,
+    isContextReconciled: () => overrides?.reconciled ?? true,
+    ensureContextReconciled: overrides?.ensureReconciled ?? (async () => true),
     enqueueClientOp: async (_p, _c, op) => op(),
     getDedicatedTakeoverPage: () => overrides?.dedicatedTakeoverPage,
     launchProfile: async (profileId, options) => {
       launchCalls.push({ profileId, headless: options?.headless });
+      if (overrides?.launchThrowsOnHeadless && options?.headless === true) {
+        throw new Error("headless launch failed");
+      }
       return {
         profileId,
         running: true,
-        headless: overrides?.relaunchHeadless ?? Boolean(options?.headless),
+        headless:
+          options?.headless === true
+            ? (overrides?.relaunchHeadless ?? true)
+            : Boolean(options?.headless),
       } as BrowserRuntimeState;
     },
     requireClientTab: async () => {
       throw new Error("unexpected requireClientTab");
     },
     resolveRunInBackgroundMode: () => overrides?.runInBackground ?? "auto",
-    stopProfileBrowser: async (profileId) => {
-      stopCalls.push(profileId);
+    stopProfileBrowser: async (profileId, options) => {
+      stopCalls.push({ profileId, preservePersistedTabs: options?.preservePersistedTabs });
       return overrides?.stopResult ?? true;
     },
+    ...(overrides?.getLastProfileActivityMs
+      ? { getLastProfileActivityMs: overrides.getLastProfileActivityMs }
+      : {}),
   };
 
   return { host, auditEvents, stopCalls, launchCalls };
@@ -129,7 +149,7 @@ describe("Principle #6 idle headed -> headless step-down", () => {
   const nowMs = 1_700_000_000_000;
   const staleActivityMs = nowMs - DEFAULT_IDLE_HEADED_STEP_DOWN_MS - 5_000;
 
-  test("steps down an idle headed auto profile to headless and records audit event", async () => {
+  test("steps down an idle headed auto profile preserving persisted tabs and records audit event", async () => {
     const ownedAgentTab = makeFakePage("https://example.com/dashboard");
     const startupPage = makeFakePage("about:blank");
     const { host, auditEvents, stopCalls, launchCalls } = makeHost({
@@ -144,7 +164,7 @@ describe("Principle #6 idle headed -> headless step-down", () => {
     });
 
     expect(stepped).toBe(true);
-    expect(stopCalls).toEqual(["work"]);
+    expect(stopCalls).toEqual([{ profileId: "work", preservePersistedTabs: true }]);
     expect(launchCalls).toEqual([{ profileId: "work", headless: true }]);
     expect(host.profileRestarts.size).toBe(0);
     expect(auditEvents).toHaveLength(1);
@@ -215,5 +235,81 @@ describe("Principle #6 idle headed -> headless step-down", () => {
 
     expect(stepped).toBe(false);
     expect(stopCalls).toHaveLength(0);
+  });
+
+  test("aborts atomically if activity occurs mid-reconciliation before restart", async () => {
+    let liveActivityMs = staleActivityMs;
+    const { host, stopCalls } = makeHost({
+      reconciled: false,
+      getLastProfileActivityMs: () => liveActivityMs,
+      ensureReconciled: async () => {
+        liveActivityMs = nowMs;
+        return true;
+      },
+    });
+
+    const stepped = await runtimeTryIdleHeadedStepDown(host, "work", {
+      lastActivityMs: staleActivityMs,
+      nowMs,
+    });
+
+    expect(stepped).toBe(false);
+    expect(stopCalls).toHaveLength(0);
+  });
+
+  test("fails closed on recovery.pending, existing restart barrier, failed reconciliation, and TOCTOU op queued mid-reconciliation", async () => {
+    const pendingCase = makeHost({ recoveryPending: true });
+    expect(
+      await runtimeTryIdleHeadedStepDown(pendingCase.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+    ).toBe(false);
+
+    const barrierCase = makeHost({ existingRestartBarrier: true });
+    expect(
+      await runtimeTryIdleHeadedStepDown(barrierCase.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+    ).toBe(false);
+
+    const reconcileFail = makeHost({ reconciled: false, ensureReconciled: async () => false });
+    expect(
+      await runtimeTryIdleHeadedStepDown(reconcileFail.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+    ).toBe(false);
+
+    let toctouHost!: RuntimeHeadlessFallbackHost;
+    const toctouCase = makeHost({
+      reconciled: false,
+      ensureReconciled: async () => {
+        toctouHost.opQueues.set("work:client-race", Promise.resolve());
+        return true;
+      },
+    });
+    toctouHost = toctouCase.host;
+    expect(
+      await runtimeTryIdleHeadedStepDown(toctouCase.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+    ).toBe(false);
+    expect(toctouCase.stopCalls).toHaveLength(0);
+  });
+
+  test("rolls back to headed mode and cleans up restart barrier when headless relaunch throws or returns headed", async () => {
+    const throwingCase = makeHost({ launchThrowsOnHeadless: true });
+    expect(
+      await runtimeTryIdleHeadedStepDown(throwingCase.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+    ).toBe(false);
+    expect(throwingCase.stopCalls).toEqual([{ profileId: "work", preservePersistedTabs: true }]);
+    expect(throwingCase.launchCalls).toEqual([
+      { profileId: "work", headless: true },
+      { profileId: "work", headless: false },
+    ]);
+    expect(throwingCase.host.profileRestarts.size).toBe(0);
+    expect(throwingCase.auditEvents).toHaveLength(0);
+
+    const headedReturnCase = makeHost({ relaunchHeadless: false });
+    expect(
+      await runtimeTryIdleHeadedStepDown(headedReturnCase.host, "work", { lastActivityMs: staleActivityMs, nowMs })
+    ).toBe(false);
+    expect(headedReturnCase.launchCalls).toEqual([
+      { profileId: "work", headless: true },
+      { profileId: "work", headless: false },
+    ]);
+    expect(headedReturnCase.host.profileRestarts.size).toBe(0);
+    expect(headedReturnCase.auditEvents).toHaveLength(0);
   });
 });

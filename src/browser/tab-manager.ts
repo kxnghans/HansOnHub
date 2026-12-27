@@ -897,6 +897,37 @@ export class ClientTabManager {
   }
 
   /**
+   * Release in-memory bindings, listeners, human-activity trackers, interceptors, and
+   * coordinators for a single profile WITHOUT closing pages or deleting persisted `agent_tabs`
+   * rows so an idle headed -> headless step-down preserves tab IDs and session state.
+   */
+  public async detachProfilePreservingTabs(profileId: string): Promise<void> {
+    const matching: OwnedClientTab[] = [];
+    for (const [tabId, tab] of this.tabsById.entries()) {
+      if (tab.profileId === profileId) {
+        matching.push(tab);
+        this.tabsById.delete(tabId);
+        this.tabsByKey.delete(ClientTabManager.makeKey(profileId, tab.clientId));
+        this.ownerByPage.delete(tab.page);
+      }
+    }
+
+    this.disposeTabListeners(matching);
+    await Promise.all(
+      matching.map(async (tab) => {
+        await tab.humanActivity?.detachAll().catch(() => {});
+        await tab.interceptor.detach().catch(() => {});
+      }),
+    );
+
+    const coordinator = this.coordinatorsByProfile.get(profileId);
+    if (coordinator) {
+      this.coordinatorsByProfile.delete(profileId);
+      await coordinator.uninstall().catch(() => {});
+    }
+  }
+
+  /**
    * Close every agent tab and release all bindings across profiles during `detachAll()`.
    */
   public async releaseAll(): Promise<void> {
