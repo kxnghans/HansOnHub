@@ -181,6 +181,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.onPendingRequestCreated = options.onPendingRequestCreated;
     this.takeoverSessions = new TakeoverSessionManager({
       onPageSwitched: (profileId, page) => {
+        const previous = this.takeoverPages.get(profileId);
+        if (previous && this.borrowedTakeoverPages.has(previous)) this.borrowedTakeoverPages.add(page);
         this.takeoverPages.set(profileId, page);
       },
       onSessionExpired: ({ profileId, idleTimeoutMs }) => {
@@ -527,30 +529,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     // Watch mode: stream the live browser without pausing agents, cancelling downloads, or overriding viewport.
     if (mode === "watch") {
+      // A stale Portal snapshot must never launch a browser or open a blank tab.
       const runtime = await this.attachProfile(id);
-      if (!runtime) {
-        await this.launchProfile(id, { headless: true });
-      }
-      const context = this.launcher.getAttachedHandle(id)?.context;
-      if (!context) {
-        throw new HansonError("BROWSER_UNAVAILABLE", "Browser is not running for this profile.");
-      }
-      const activeAgentPage = this.tabs.getMostRecentActivePage(id);
-      const contextPages = context.pages().filter((p) => !p.isClosed());
-      const nonBlankPage = contextPages.find((p) => {
-        const u = p.url();
-        return Boolean(u && u !== "about:blank" && !u.startsWith("chrome://"));
-      });
-      const existingTakeover = this.takeoverPages.get(id);
-      const existingValid =
-        existingTakeover && !existingTakeover.isClosed() && existingTakeover.context() === context
-          ? existingTakeover
-          : null;
-      const borrowedCandidate = activeAgentPage ?? nonBlankPage ?? existingValid ?? contextPages[0] ?? null;
-      const page = borrowedCandidate ?? (await context.newPage());
-      if (borrowedCandidate) {
-        this.borrowedTakeoverPages.add(page);
-      }
+      const context = runtime && this.launcher.getAttachedHandle(id)?.context;
+      if (!context) throw new HansonError("BROWSER_UNAVAILABLE", "Browser stopped. Refresh the device status.");
+      const agent = this.tabs.getMostRecentActivePage(id);
+      const pages = context.pages().filter(p => !p.isClosed());
+      const page = (agent && agent.context() === context ? agent : null)
+        ?? pages.find(p => /^https?:/.test(p.url())) ?? pages[0];
+      if (!page) throw new HansonError("BROWSER_UNAVAILABLE", "No open tabs to watch.");
+      this.assertTakeoverAllowed(id);
+      this.borrowedTakeoverPages.add(page);
       this.takeoverPages.set(id, page);
       const pageOrigin = this.policy.normalizeOrigin(page.url()) ?? origin;
       const hasVaultEntry = Boolean(pageOrigin && this.hasTakeoverVaultEntry(id, pageOrigin));
@@ -615,6 +604,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       });
     }
     return undefined;
+  }
+
+  public getAttachedBrowserKind(id: string) {
+    return this.launcher.getAttachedHandle(id)?.state.browserKind;
   }
 
   public getTakeoverStreamMode(id: string): TakeoverMode | null {
@@ -742,7 +735,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!this.takeoverSessions.isActive(id) && !this.store?.recovery?.state(id).paused) {
       return null;
     }
-    return this.takeoverSessions.getLatestFrame(id, options);
+    this.assertTakeoverAllowed(id);
+    const frame = await this.takeoverSessions.getLatestFrame(id, options);
+    this.assertTakeoverAllowed(id);
+    return frame;
   }
 
   public async sendTakeoverInput(

@@ -5,6 +5,7 @@ import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
 import { ReadReceipt } from "../components/ReadReceipt";
+import { WatchLive } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
 import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
 import type { Navigate } from "../types";
@@ -278,7 +279,6 @@ export function WorkspaceView({
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx" | "prompt">("pair");
   const [strictMode, setStrictMode] = useState<boolean>(false);
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
-  const [watchingProfileKey, setWatchingProfileKey] = useState<string | null>(null);
   const [signInHandoff, setSignInHandoff] = useState<{ profileKey: string; id: string } | null>(null);
   const [showAllAudit, setShowAllAudit] = useState(false);
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
@@ -362,13 +362,6 @@ export function WorkspaceView({
           (!selection.profile || p.id === selection.profile)
       ),
     [profiles, selection.node, selection.profile],
-  );
-  const watchingProfile = useMemo(
-    () =>
-      watchingProfileKey
-        ? profiles.find((p) => makeProfileKey(p.nodeId, p.id) === watchingProfileKey) ?? null
-        : null,
-    [profiles, watchingProfileKey],
   );
   /* Partition all pending requests by exact ownership so every request has one unmistakable home. */
   const ownershipBuckets = useMemo(() => {
@@ -902,7 +895,6 @@ export function WorkspaceView({
             onChallengeResolved={markChallengeResolved}
             onOpenTakeover={(challenge) => {
               if (!challenge.nodeId) return;
-              setWatchingProfileKey(null);
               setSignInHandoff({ profileKey: makeProfileKey(challenge.nodeId, challenge.profileId), id: challenge.id });
             }}
             onNotify={onNotify}
@@ -1460,23 +1452,8 @@ export function WorkspaceView({
           const pKey = makeProfileKey(profile.nodeId, profile.id);
           const profileSites = siteRowsByProfileKey.get(pKey) ?? [];
           const ownerNode = profile.nodeId ? nodeById.get(profile.nodeId) : undefined;
-          const isRunning =
-            profile.browserRunning === true ||
-            profile.healthStatus === "authenticated" ||
-            profile.healthStatus === "waiting_for_login" ||
-            profile.streamMode === "watch" ||
-            profile.streamMode === "control";
-          const canWatchLive = Boolean(
-            !status.paused &&
-              !profile.isProtected &&
-              adapter.takeover &&
-              isRunning &&
-              (!ownerNode || ownerNode.status === "online"),
-          );
           const statusTone =
-            profile.browserRunning === true ||
-            profile.streamMode === "watch" ||
-            profile.healthStatus === "authenticated"
+            profile.browserRunning
               ? "is-good"
               : profile.healthStatus === "waiting_for_login" || profile.healthStatus === "needs_reauth"
                 ? "is-warn"
@@ -1501,17 +1478,7 @@ export function WorkspaceView({
                     <span className="badge is-good">Live</span>
                   )}
                 </div>
-                {canWatchLive && (
-                  <button
-                    type="button"
-                    className="btn-watch-live"
-                    aria-label={`Watch ${profile.name} live`}
-                    onClick={() => setWatchingProfileKey(pKey)}
-                  >
-                    <PortalIcon name="radio" size={13} />
-                    <span>Watch live</span>
-                  </button>
-                )}
+                <WatchLive profile={profile} />
               </div>
               {!profile.isProtected && (
                 <ProfilePolicies
@@ -1541,20 +1508,6 @@ export function WorkspaceView({
           );
         })}
         </div>
-        {watchingProfile && (
-          <Recovery
-            studioOnly
-            initialMode="watch"
-            adapter={adapter}
-            clients={clients}
-            nodes={nodes}
-            policies={policies}
-            profiles={[watchingProfile]}
-            focus={watchingProfile.id}
-            refresh={onRefresh}
-            onStudioClose={() => setWatchingProfileKey(null)}
-          />
-        )}
         {blockedSuggestions}
       </section>
       {/* Workspace-wide disclosures outside individual devices */}

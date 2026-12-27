@@ -680,7 +680,7 @@ export class PagePolicyInterceptor {
   private readonly correlatingCaptureEpochs = new Set<number>();
   private readonly bootstrapId = crypto.randomUUID();
   private activeDownloadCapture: PendingDownloadCapture | null = null;
-  private readonly popupSessions = new Set<CDPSession>();
+  private readonly popupSessions = new Map<CDPSession, () => void>();
   private readonly popupPages = new Set<Page>();
   private readonly guardedPopups = new WeakSet<Page>();
   private readonly inFlightPopups = new Map<Page, Promise<void>>();
@@ -1416,18 +1416,38 @@ export class PagePolicyInterceptor {
     }
 
     try {
-      popup.on("download", this.handleDownload);
       const popupSession = await this.context.newCDPSession(popup);
-      this.popupSessions.add(popupSession);
+      // Own the session before the first guard RPC. The page can disappear
+      // during any await, including a failed Fetch.enable or target lookup.
+      let registeredId: string | undefined;
+      const release = () => {
+        popup.off("download", this.handleDownload);
+        popup.off("close", closed);
+        this.popupPages.delete(popup);
+        this.popupSessions.delete(popupSession);
+      };
+      const closed = () => {
+        release();
+        void popupSession.detach().catch(() => {});
+        if (registeredId) this.onPopupClosed?.(registeredId, popup);
+      };
+      this.popupSessions.set(popupSession, release);
+      popup.once("close", closed);
+      popup.on("download", this.handleDownload);
+      if (popup.isClosed()) return closed();
+      if (!this.attached || this.page.isClosed()) throw new Error("Opener detached");
       const [popupTreeRes, popupTargetRes] = await Promise.all([
         popupSession.send("Page.getFrameTree").catch(() => null),
         popupSession.send("Target.getTargetInfo").catch(() => null),
       ]);
+      if (popup.isClosed()) return;
+      if (!this.attached || this.page.isClosed()) throw new Error("Opener detached");
       const popupMainFrameId = popupTreeRes?.frameTree.frame.id ?? null;
       const popupTargetId = popupTargetRes?.targetInfo?.targetId;
       if (popupTargetId) {
         this.coordinator.registerPopupTarget(popup, this, popupTargetId, popupMainFrameId);
         this.onPopupRegistered?.(popupTargetId, popup);
+        registeredId = popupTargetId;
       } else if (this.onPopupRegistered) {
         // Fail closed when ownership persistence is active so no surviving popup lacks a targetId.
         throw new Error("Popup CDP targetId could not be resolved");
@@ -1467,15 +1487,6 @@ export class PagePolicyInterceptor {
       if (this.awaitingDownload && await popup.evaluate((id) => document.documentElement?.id === id, this.bootstrapId)) {
         void popup.reload({ waitUntil: "commit" }).catch(() => {});
       }
-
-      popup.once("close", () => {
-        this.popupPages.delete(popup);
-        this.popupSessions.delete(popupSession);
-        if (popupTargetId) {
-          this.onPopupClosed?.(popupTargetId, popup);
-        }
-        void popupSession.detach().catch(() => {});
-      });
 
       // Re-check opener liveness after awaits so popups cannot outlive an opener that closed mid-attach.
       if (!this.attached || this.page.isClosed()) {
@@ -1536,9 +1547,9 @@ export class PagePolicyInterceptor {
     }
 
     const popups = Array.from(this.popupSessions);
-    this.popupSessions.clear();
     await Promise.all(
-      popups.map(async (popupSession) => {
+      popups.map(async ([popupSession, release]) => {
+        release();
         await popupSession.send("Fetch.disable").catch(() => {});
         await popupSession.detach().catch(() => {});
       })
@@ -1812,6 +1823,7 @@ export class ContextPolicyCoordinator {
         const closedId = this.pageTargetIds.get(page);
         if (closedId) {
           this.assignedTargetIds.delete(closedId);
+          this.operatorTargetIds.delete(closedId);
         }
       });
     }
@@ -1880,6 +1892,9 @@ export class ContextPolicyCoordinator {
     this.popupTargetOwners.set(targetId, owner);
     if (mainFrameId) {
       this.ownedFrameOwners.set(mainFrameId, owner);
+      popup.once("close", () => {
+        if (this.ownedFrameOwners.get(mainFrameId) === owner) this.ownedFrameOwners.delete(mainFrameId);
+      });
     }
   }
 

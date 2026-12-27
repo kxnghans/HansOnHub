@@ -1546,7 +1546,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       (this.profileStreamColumnsUnsupported
         ? Promise.reject(new Error("profile_stream_cached_unsupported"))
         : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
           ).catch((err) => {
             if (/400|42703|browser_running|stream_mode/i.test(String(err))) {
               this.profileStreamColumnsUnsupported = true;
@@ -2180,7 +2180,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         const browserRunning =
           typeof p.browser_running === "boolean"
             ? p.browser_running
-            : nodeOnline && healthStatus !== "browser_stopped";
+            : nodeOnline && healthStatus === "unknown";
         const streamMode =
           p.stream_mode === "watch" || p.stream_mode === "control" ? p.stream_mode : null;
         return {
@@ -2189,6 +2189,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           name: String(p.display_name || p.profile_id),
           healthStatus,
           browserRunning,
+          browserKind: typeof p.browser_kind === "string" ? p.browser_kind : undefined,
           streamMode,
           updatedAt:
             typeof p.health_changed_at === "string"

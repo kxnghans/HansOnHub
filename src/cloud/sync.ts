@@ -703,6 +703,7 @@ export class SupabaseControlPlaneClient {
               ...(typeof profile.browserRunning === "boolean"
                 ? { browser_running: profile.browserRunning }
                 : {}),
+              browser_kind: profile.browserKind ?? null,
               ...(profile.streamMode !== undefined ? { stream_mode: profile.streamMode } : {}),
             }
           : {}),

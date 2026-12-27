@@ -201,6 +201,22 @@ describe("pull-to-refresh Omni-Fluid + diamond-fold kinematics", () => {
     expect(endCollapse.opacity).toBeLessThan(0.05);
   });
 
+  test("preserves the globe at release and holds the folded silhouette before tapering", () => {
+    const pose = (phase: Parameters<typeof computeEmblemPose>[0]["phase"], h: number, blend = 0, foldT = 0) =>
+      computeEmblemPose({ phase, stageHeightPx: h, fracture: 0.7, waveTime: 3, snapBurstT: 0, foldT, orbitBlend: blend });
+    expect(pose("idle", 0).opacity).toBe(0);
+    expect(pose("returning", 44)).toEqual(pose("pulling", 44));
+    expect(pose("pulling", 88).globeScale).toBe(pose("armed", 88).globeScale);
+    for (const blend of [0, 0.38, 1]) {
+      expect(pose("armed", 95, blend).globeScale).toBeCloseTo(pose("refreshing", 95, blend).globeScale, 8);
+    }
+    const diamond = (t: number) => pose("diamond-fold", 152, 0, t);
+    expect(diamond(0.46)).toEqual(diamond(0.52));
+    expect(diamond(0.52).collapseT).toBe(0);
+    expect(diamond(0.521).collapseT).toBeLessThan(0.000001);
+    expect(diamond(0.76).collapseT).toBeCloseTo(0.5, 8);
+  });
+
   test("generates animated globe meridians and deterministic snap-lock burst geometry", () => {
     const m0 = computeGlobeMeridianPaths(0, 1);
     const m1 = computeGlobeMeridianPaths(Math.PI / 2, 1);

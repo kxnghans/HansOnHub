@@ -807,6 +807,72 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect((await rejectedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
   });
 
+  test("retries admission with one receipt, never retries a forwarded write, and distinguishes an outage", async () => {
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    const receipts: string[] = [];
+    const releases: string[] = [];
+    let writes = 0;
+    env.NODE_RELAY.get = () => ({ fetch: async () => {
+      writes++;
+      return new Response(null, { status: 504 });
+    } });
+    const worker = createRelayWorker({ fetchImpl: async (url, options) => {
+      const { p_receipt } = JSON.parse(String(options?.body));
+      if (String(url).endsWith("/release_rejected_relay_usage")) {
+        releases.push(p_receipt);
+        return Response.json(true);
+      }
+      receipts.push(p_receipt);
+      if (receipts.length === 1) throw new Error("lost response");
+      if (receipts.length === 2) return Response.json({ allowed: true, tier: "free" });
+      if (receipts.length === 5) return new Response(null, { status: 403 });
+      return new Response(null, { status: 503 });
+    } });
+    const send = () => worker.fetch(new Request("https://relay.hansonhub.dev/nodes/fixture/mcp", {
+      method: "POST", headers: { Authorization: "Bearer fixture" },
+      body: JSON.stringify({ method: "tools/call", params: { name: "interact" } }),
+    }), env);
+    expect((await send()).status).toBe(504);
+    expect(receipts[0]).toBe(receipts[1]);
+    expect(writes).toBe(1);
+    const unavailable = await send();
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("Retry-After")).toBe("3");
+    expect((await unavailable.json()).error).toMatchObject({
+      code: "RELAY_QUOTA_UNAVAILABLE", retryable: true, dispatched: false, retryAfterSeconds: 3,
+    });
+    expect(receipts[2]).toBe(receipts[3]);
+    expect(receipts[2]).not.toBe(receipts[0]);
+    expect(releases).toEqual([receipts[2]!]);
+    expect((await (await send()).json()).error.retryable).toBe(false);
+    expect(receipts).toHaveLength(5);
+    expect(writes).toBe(1);
+  });
+
+  test("a client disconnect during admission refunds the receipt without forwarding or retrying", async () => {
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    const abort = new AbortController();
+    const requests: string[] = [];
+    const worker = createRelayWorker({ fetchImpl: async (url) => {
+      requests.push(String(url).split("/").at(-1)!);
+      abort.abort();
+      return Response.json(requests.length === 1 ? { allowed: true, tier: "free" } : true);
+    } });
+    const response = await worker.fetch(new Request("https://relay.hansonhub.dev/nodes/fixture/mcp", {
+      method: "POST", headers: { Authorization: "Bearer fixture" }, signal: abort.signal,
+      body: JSON.stringify({ method: "tools/call", params: { name: "interact" } }),
+    }), env);
+    expect(response.status).toBe(503);
+    expect((await response.json()).error).toMatchObject({ dispatched: false, retryable: false });
+    expect(requests).toEqual(["reserve_relay_usage", "release_rejected_relay_usage"]);
+  });
+
   test("releases rejected reservations once and fails closed on missing quota RPC", async () => {
     const { env } = createMultiTenantHarness({
       supabaseUrl: "https://control.hansonhub.supabase.co",

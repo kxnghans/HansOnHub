@@ -1,4 +1,5 @@
 import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
+import { SessionIcons } from "./LiveSessions";
 import { PortalIcon } from "./Icons";
 
 export const PageRefreshContext = createContext<{
@@ -58,6 +59,7 @@ export function PageHeading({
         </div>
         {subtitle && <p className="page-sub">{subtitle}</p>}
       </div>
+      <SessionIcons />
       {children}
     </div>
   );

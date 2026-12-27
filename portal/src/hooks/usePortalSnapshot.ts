@@ -274,6 +274,15 @@ export function usePortalSnapshot(
     [queryClient, queryKey]
   );
 
+  // Unlike background sync, explicit refresh must never signal success on an
+  // offline, failed or paused query. The normal query error banner owns the copy.
+  const refreshPage = useCallback(async () => {
+    if (adapter.mode === "cloud" && browserOffline) return false;
+    await refresh(true);
+    const state = queryClient.getQueryState(queryKey);
+    return state?.status === "success" && state.fetchStatus === "idle";
+  }, [adapter.mode, browserOffline, refresh, queryClient, queryKey]);
+
   const invalidate = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey, exact: true });
   }, [queryClient, queryKey]);
@@ -298,6 +307,7 @@ export function usePortalSnapshot(
     lastVerifiedAt,
     nowTick,
     refresh,
+    refreshPage,
     invalidate,
   };
 }

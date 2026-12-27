@@ -38,7 +38,7 @@ export interface IdleRssWatchdogOptions {
   getLastActivityAt?: () => number;
   now?: () => number;
   runIdleGc?: () => void;
-  onCheck?: () => void;
+  onCheck?: (rssBytes: number) => void;
   recycleAfter?: number;
   onIdleMaintenance?: () => void;
   isIdle: () => boolean;
@@ -60,7 +60,7 @@ export class IdleRssWatchdog {
   private readonly getLastActivityAt?: () => number;
   private readonly now: () => number;
   private readonly runIdleGc: () => void;
-  private readonly onCheck?: () => void;
+  private readonly onCheck?: (rssBytes: number) => void;
   private readonly recycleAfter: number;
   private readonly onIdleMaintenance?: () => void;
   private readonly isIdle: () => boolean;
@@ -137,7 +137,8 @@ export class IdleRssWatchdog {
   }
 
   public async checkOnce(): Promise<boolean> {
-    this.onCheck?.();
+    let rssBytes = this.getRssBytes();
+    this.onCheck?.(rssBytes);
     if (this.triggered || !this.isIdle()) {
       this.idleBaseline = undefined;
       return false;
@@ -158,7 +159,6 @@ export class IdleRssWatchdog {
       }
     }
 
-    let rssBytes = this.getRssBytes();
     if (
       idleForMs >= IDLE_GC_MIN_QUIET_MS &&
       now - this.lastGcAt >= this.minIdleDurationMs &&

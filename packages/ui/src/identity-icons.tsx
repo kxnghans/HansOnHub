@@ -89,7 +89,7 @@ export function resolveBrowserIdentity(browserKind?: string | null): BrowserIden
   if (normalized === "chrome" || normalized === "google chrome" || normalized === "google-chrome") {
     return BROWSER_IDENTITIES.chrome;
   }
-  if (normalized === "chromium") {
+  if (normalized === "chromium" || normalized === "playwright-chromium") {
     return BROWSER_IDENTITIES.chromium;
   }
   if (

@@ -125,7 +125,7 @@ function PortalAppContent({
     NotificationPermission | "unsupported"
   >(() => getBrowserNotificationPermission());
 
-  const { snapshot, loading, refreshing, connectionError, lastVerifiedAt, nowTick, refresh } = usePortalSnapshot(
+  const { snapshot, loading, refreshing, connectionError, lastVerifiedAt, nowTick, refresh, refreshPage } = usePortalSnapshot(
     adapter,
     handleSnapshotError,
     { browserAlertsEnabled: browserAlertsEnabled && browserAlertsPermission === "granted" }
@@ -765,10 +765,10 @@ function PortalAppContent({
 
   const [refreshRun, setRefreshRun] = useState<PullToRefreshTriggerRun>({ id: 0, promise: null });
   const triggerManualRefresh = useCallback(() => {
-    const promise = refresh(true);
+    const promise = refreshPage();
     setRefreshRun((prev) => ({ id: prev.id + 1, promise }));
     return promise;
-  }, [refresh]);
+  }, [refreshPage]);
 
   const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
   const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
@@ -799,7 +799,7 @@ function PortalAppContent({
         pullToRefreshSlot={
           <PullToRefresh
             refreshing={refreshing}
-            onRefresh={() => refresh(true)}
+            onRefresh={refreshPage}
             triggerRun={refreshRun}
           />
         }
@@ -835,6 +835,7 @@ function PortalAppContent({
         lastVerifiedAt={lastVerifiedAt}
         nowTick={nowTick}
         onRefresh={() => void triggerManualRefresh()}
+        onSessionChange={() => void refresh(true)}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
         onCloseDrawer={() => setDrawerOpen(false)}

@@ -28,5 +28,12 @@ numbers do not appear in the MCP auth response. Never ask the operator to paste 
 
 `BLOCKED_BY_OVERLAY` points to a fresh `read_page` ref for a clearly harmless dismissal.
 `TAB_OWNERSHIP_VIOLATION` points to caller-owned tabs and the separately guarded sole-holder
-restart. After `UNKNOWN_OUTCOME`, reconcile using `read_page` and bounded
-`read_daemon_logs`; do not replay an uncertain write.
+restart.
+
+Relay can retry a transient quota check once before forwarding a request. If it returns
+`RELAY_QUOTA_UNAVAILABLE` with both `dispatched: false` and `retryable: true`, wait for
+`Retry-After` and retry only that request once. If still unavailable, keep the last confirmed
+checkpoint and inspect connectivity through an available authorized connection.
+For `UNKNOWN_OUTCOME` or a missing dispatch receipt, reconcile with `read_page` and
+`read_daemon_logs` before deciding whether any further action is needed. Never replay
+a batch or an uncertain write automatically.

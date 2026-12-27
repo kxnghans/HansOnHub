@@ -156,6 +156,7 @@ export interface PortalProfile {
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
   browserRunning?: boolean;
+  browserKind?: string;
   streamMode?: TakeoverMode | null;
   updatedAt?: string | null;
   id: string;

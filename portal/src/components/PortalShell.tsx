@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import type { ToastState } from "../hooks/usePortalActions";
 import { BurgerMenu } from "./BurgerMenu";
+import { LiveSessions } from "./LiveSessions";
 import { PageRefreshContext } from "./PageHeading";
 import { PortalFooter } from "./PortalFooter";
 import { PortalHeader } from "./PortalHeader";
@@ -29,6 +30,7 @@ export interface PortalShellProps {
   lastVerifiedAt?: number | null;
   nowTick?: number;
   onRefresh: () => void;
+  onSessionChange: () => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onCloseDrawer: () => void;
@@ -58,6 +60,7 @@ export function PortalShell({
   lastVerifiedAt,
   nowTick,
   onRefresh,
+  onSessionChange,
   drawerOpen,
   onToggleDrawer,
   onCloseDrawer,
@@ -136,7 +139,9 @@ export function PortalShell({
           </div>
         )}
         <PageRefreshContext.Provider value={{ refreshing, onRefresh }}>
-          {children}
+          <LiveSessions snapshot={snapshot} adapter={adapter} offline={!!connectionError} refresh={onSessionChange}>
+            {children}
+          </LiveSessions>
         </PageRefreshContext.Provider>
       </main>
 

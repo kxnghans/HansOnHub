@@ -66,6 +66,7 @@ export interface RawCloudProfileInput {
   stagingEnabled?: boolean;
   isProtected?: boolean;
   browserRunning?: boolean;
+  browserKind?: CloudNodeProfileSnapshot["browserKind"];
   streamMode?: "watch" | "control" | null;
 }
 
@@ -609,6 +610,7 @@ export function sanitizeControlPlaneSnapshot(
       ...(typeof profile.browserRunning === "boolean"
         ? { browserRunning: profile.browserRunning }
         : {}),
+      ...(profile.browserKind ? { browserKind: profile.browserKind } : {}),
       ...(profile.streamMode !== undefined ? { streamMode: profile.streamMode } : {}),
     };
   });

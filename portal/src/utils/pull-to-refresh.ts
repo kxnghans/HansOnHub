@@ -150,11 +150,6 @@ export function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-export function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
-  return t * t * (3 - 2 * t);
-}
-
 /**
  * Quintic C2-continuous easing (zero velocity and zero acceleration at both ends)
  * for silky stage open/close and articulated diamond-fold transitions.
@@ -247,7 +242,8 @@ export function computeShardPose(
   }
 
   if (fold > 0.0005) {
-    const eased = smootherstep(0, 1, fold);
+    // The pose already supplies quintic progress. Easing twice causes a sudden flip.
+    const eased = fold;
     tx = lerp(tx, shard.foldX, eased);
     ty = lerp(ty, shard.foldY, eased);
     rotDeg = lerp(rotDeg, shard.foldRot, eased);
@@ -264,6 +260,11 @@ export function computeShardPose(
     `translate(${-shard.cx} ${-shard.cy})`;
 
   return { tx, ty, rotDeg, scaleX, scaleY, opacity, svgTransform };
+}
+
+/** Keep the stage and filament in phase after a short silhouette hold. */
+export function diamondCollapseProgress(t: number): number {
+  return smootherstep(0.52, 1, t);
 }
 
 /**
@@ -302,14 +303,14 @@ export function computeEmblemPose(params: {
     const t = clamp(foldT, 0, 1);
     // 0.00 -> 0.46: C2 smooth articulation into the faceted vertical diamond cradling the globe.
     // 0.46 -> 0.52: Brief poised diamond hold so the silhouette reads cleanly.
-    // 0.46 -> 1.00: C2 smooth elongation and taper into the luminous Y-axis collapse filament.
+    // 0.52 -> 1.00: C2 smooth elongation and taper into the luminous Y-axis collapse filament.
     const diamondFold = smootherstep(0.0, 0.46, t);
-    const collapseT = smootherstep(0.46, 1.0, t);
+    const collapseT = diamondCollapseProgress(t);
 
     const baseX = lerp(0.96, 0.92, diamondFold);
     const baseY = lerp(0.96, 1.06, diamondFold);
     const elongate = Math.sin(collapseT * Math.PI) * 0.24;
-    const sx = Math.max(0.012, baseX * (1 - Math.pow(collapseT, 1.45) * 0.988));
+    const sx = Math.max(0.012, baseX * (1 - Math.pow(collapseT, 1.3) * 0.988));
     const sy = Math.max(0.015, (baseY + elongate) * (1 - smootherstep(0.42, 1.0, collapseT) * 0.985));
 
     return {
@@ -331,7 +332,7 @@ export function computeEmblemPose(params: {
     const smoothP = smootherstep(0, 1, pNorm);
     const unfold = smootherstep(0.14, 0.82, pNorm);
     const diamondFold = 1 - unfold;
-    const elasticStretch = Math.sin(pNorm * Math.PI) * 0.11 * (phase === "pulling" ? 1 : 0.3);
+    const elasticStretch = Math.sin(smoothP * Math.PI) * 0.11;
     const baseScale = lerp(0.64, 0.96, smoothP);
 
     return {
@@ -351,7 +352,7 @@ export function computeEmblemPose(params: {
     const scaleProgress = smootherstep(0.0, 0.68, enterT);
     const baseScale = lerp(0.66, 0.96, scaleProgress);
     const enterStretch = enterT < 1 ? Math.sin(scaleProgress * Math.PI) * 0.06 : 0;
-    const baseGlobe = lerp(0.88, 1.0, smootherstep(0.0, 0.58, enterT));
+    const baseGlobe = lerp(0.88, 1 + 0.14 * clamp(fracture, 0, 1.15), smootherstep(0.0, 0.58, enterT));
 
     return {
       opacity: smootherstep(0.0, 0.42, enterT),

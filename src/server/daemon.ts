@@ -1118,7 +1118,7 @@ export class DaemonServer implements IDaemonServer {
         : 0;
       this.rssWatchdog = new IdleRssWatchdog({
         recycleAfter,
-        onCheck: () => this.health.sweep(),
+        onCheck: bytes => this.health.sweep(bytes),
         thresholdBytes: this.rssWatchdogThresholdBytes,
         hardThresholdBytes: this.rssWatchdogHardThresholdBytes,
         minIdleDurationMs: this.rssWatchdogMinIdleDurationMs,

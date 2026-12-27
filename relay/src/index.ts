@@ -689,7 +689,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
    */
   async function checkRelayUsageAndPause(
     env: RelayEnv,
-    nodeId: string
+    nodeId: string,
+    signal: AbortSignal
   ): Promise<RelayUsageCheckResult> {
     const supabase = resolveSupabaseConfig(env);
     if (!supabase.ok) {
@@ -705,48 +706,39 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       return { ok: true };
     }
 
+    // Retry only admission, before reading or forwarding any MCP body. The
+    // receipt binds both attempts to a single charge even if the reply was lost.
     const receipt = crypto.randomUUID();
-    const rpcResult = await callSupabaseRpc(
-      supabase.origin,
-      supabase.serviceRoleKey,
-      "reserve_relay_usage",
-      { p_node_id: nodeId, p_receipt: receipt },
-      supabaseAuthTimeoutMs,
-      deps?.fetchImpl
+    const reserve = () => callSupabaseRpc(
+      supabase.origin, supabase.serviceRoleKey, "reserve_relay_usage",
+      { p_node_id: nodeId, p_receipt: receipt }, supabaseAuthTimeoutMs, deps?.fetchImpl
     );
-
-    if (!rpcResult.ok) {
-      return {
-        ok: false,
-        response: jsonSecurityResponse(
-          {
-            error: {
-              code: "RELAY_QUOTA_UNAVAILABLE",
-              message:
-                rpcResult.reason === "network_error"
-                  ? "Relay usage check timed out or failed"
-                  : "Unable to verify relay usage quota",
-            },
-          },
-          503
-        ),
-      };
+    let result = await reserve();
+    const transient = (status: number) => [0, 408, 500, 502, 503, 504].includes(status);
+    const retried = !result.ok && transient(result.status);
+    if (retried && !signal.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 100 + Math.random() * 150));
+      if (!signal.aborted) result = await reserve();
     }
 
-    const parsed = parseRelayUsagePayload(rpcResult.payload);
-    if (!parsed) {
-      return {
-        ok: false,
-        response: jsonSecurityResponse(
-          {
-            error: {
-              code: "RELAY_QUOTA_UNAVAILABLE",
-              message: "Invalid response from relay usage quota verifier",
-            },
-          },
-          503
-        ),
-      };
+    const parsed = result.ok ? parseRelayUsagePayload(result.payload) : null;
+    if (!parsed || signal.aborted) {
+      const retryable = !result.ok && transient(result.status) && !signal.aborted;
+      const response = jsonSecurityResponse({
+        error: {
+          code: "RELAY_QUOTA_UNAVAILABLE",
+          message: retryable
+            ? "Relay usage check unavailable. This request was not forwarded. Wait 3 seconds and retry only this request once."
+            : "Relay could not verify usage. This request was not forwarded. Check the Relay connection before continuing.",
+          dispatched: false,
+          retryable,
+          ...(retryable ? { retryAfterSeconds: 3 } : {}),
+        },
+      }, 503, retryable ? { "Retry-After": "3" } : {});
+      // A timeout or malformed response can hide a committed charge.
+      return { ok: false, response: result.ok || retried
+        ? await settleAdmission(env, receipt, response)
+        : response };
     }
 
     if (parsed.nodesPaused) {
@@ -861,7 +853,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const usageCheck = await checkRelayUsageAndPause(env, verified.token.nodeId);
+    const usageCheck = await checkRelayUsageAndPause(env, verified.token.nodeId, request.signal);
     if (!usageCheck.ok) {
       return usageCheck.response;
     }
@@ -1581,7 +1573,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const usageCheck = await checkRelayUsageAndPause(c.env, nodeId);
+    const usageCheck = await checkRelayUsageAndPause(c.env, nodeId, request.signal);
     if (!usageCheck.ok) {
       return usageCheck.response;
     }

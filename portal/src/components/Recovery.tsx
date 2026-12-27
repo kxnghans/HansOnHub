@@ -641,6 +641,7 @@ export function Recovery({
   const [open, setOpen] = useState(studioOnly);
   const [fullscreen, setFullscreen] = useState(() => (studioOnly ? isNarrowViewport() : false));
   const [desktopMode, setDesktopMode] = useState(false);
+  const [magnified, setMagnified] = useState(false);
   const [streamMode, setStreamMode] = useState<TakeoverMode>(initialMode ?? "control");
   const [switchingMode, setSwitchingMode] = useState(false);
   const [bandwidthProfile, setBandwidthProfile] = useState<TakeoverBandwidthProfile>("balanced");
@@ -665,7 +666,7 @@ export function Recovery({
   const [frame, setFrame] = useState<TakeoverFrameSnapshot | null>(null);
   const [remoteRecovery, setRemoteRecovery] = useState<{ pending: string | null; origin?: string } | null>(null);
   const autoStartKeyRef = useRef<string | null>(null);
-  const viewerSessionIdRef = useRef<string>(createViewerSessionId());
+  const [viewerSessionId] = useState(createViewerSessionId);
   const lockIdRef = useRef<string | undefined>(undefined);
   const streamModeRef = useRef<TakeoverMode>(initialMode ?? "control");
   streamModeRef.current = streamMode;
@@ -777,7 +778,7 @@ export function Recovery({
         adapter.takeover?.(target.id, "stop", {
           nodeId: target.nodeId,
           ...(activeLockId ? { lockId: activeLockId } : {}),
-          sessionId: viewerSessionIdRef.current,
+          sessionId: viewerSessionId,
         }),
       )
       .then(() => {}, () => {});
@@ -824,6 +825,7 @@ export function Recovery({
     setOpen(studioOnly);
     setFullscreen(studioOnly ? isNarrowViewport() : false);
     setDesktopMode(false);
+    setMagnified(false);
     setStreamMode(initialMode ?? "control");
     setSwitchingMode(false);
     setTouchKeyboardOpen(false);
@@ -1097,7 +1099,7 @@ export function Recovery({
               const res = await adapter.takeover(activeProfileId, "input", {
                 nodeId: activeNodeId,
                 ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-                sessionId: viewerSessionIdRef.current,
+                sessionId: viewerSessionId,
                 event: {
                   type: "resize",
                   width: spec.width,
@@ -1263,7 +1265,7 @@ export function Recovery({
         ...(kind === "start" ? { mode: requestedMode, bandwidthProfile } : {}),
         ...(initialViewport ? { viewport: initialViewport } : {}),
         ...(kind !== "start" && lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-        sessionId: viewerSessionIdRef.current,
+        sessionId: viewerSessionId,
         pending,
         ...(kind === "resume" && opts?.force && !pending ? { force: true } : {}),
         confirm: true,
@@ -1343,6 +1345,7 @@ export function Recovery({
     const viewportRev = viewportRevRef.current;
     const reqSeq = frameGateRef.current.next();
     setSwitchingMode(true);
+    setMagnified(false);
     setStreamMode(nextMode);
     setError("");
     setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back to agent…");
@@ -1357,7 +1360,7 @@ export function Recovery({
         mode: nextMode,
         ...(nextMode === "watch" && !pending ? { force: true } : {}),
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-        sessionId: viewerSessionIdRef.current,
+        sessionId: viewerSessionId,
       });
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const confirmedMode = extractResponseMode(res) ?? nextMode;
@@ -1398,7 +1401,7 @@ export function Recovery({
         nodeId: p.nodeId,
         bandwidthProfile: nextEntry.id,
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-        sessionId: viewerSessionIdRef.current,
+        sessionId: viewerSessionId,
       });
       frameKickRef.current?.();
     } catch {
@@ -1445,7 +1448,7 @@ export function Recovery({
       const res = await adapter.takeover(p.id, "input", {
         nodeId: p.nodeId,
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-        sessionId: viewerSessionIdRef.current,
+        sessionId: viewerSessionId,
         event,
       });
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
@@ -1853,6 +1856,7 @@ export function Recovery({
   const overlayClass = [
     "takeover-overlay",
     fullscreen ? "is-fullscreen" : "",
+    isWatchMode ? "is-watch-mode" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -1872,7 +1876,7 @@ export function Recovery({
             tabIndex={-1}
             role="dialog"
             aria-modal="true"
-            aria-label={`Remote browser takeover for ${displayHost}`}
+            aria-label={isWatchMode ? `Watching ${p.name} live` : `Remote browser takeover for ${displayHost}`}
             onClick={(e) => {
               if (!fullscreen && e.target === e.currentTarget) handleClose();
             }}
@@ -1918,7 +1922,19 @@ export function Recovery({
                         <PortalIcon name="signal" size={13} />
                         <span>{currentBwLabel}</span>
                       </button>
-                      {!isWatchMode && (
+                      {isWatchMode ? (
+                        <button
+                          type="button"
+                          className={magnified ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                          aria-label="Magnify live preview"
+                          title={magnified ? "Fit preview to screen" : "Magnify preview and pan locally"}
+                          aria-pressed={magnified}
+                          disabled={!frame}
+                          onClick={() => setMagnified(value => !value)}
+                        >
+                          <PortalIcon name="search" size={16} />
+                        </button>
+                      ) : (
                         <button
                           type="button"
                           className={desktopMode ? "takeover-glass-circle takeover-desktop-only is-active" : "takeover-glass-circle takeover-desktop-only"}
@@ -2020,7 +2036,7 @@ export function Recovery({
                   className={
                     takeover
                       ? isWatchMode
-                        ? "takeover-canvas-stage is-watching"
+                        ? `takeover-canvas-stage is-watching${magnified ? " is-magnified" : ""}`
                         : "takeover-canvas-stage is-interactive"
                       : "takeover-canvas-stage"
                   }
@@ -2198,7 +2214,7 @@ export function Recovery({
                   <div className="takeover-dock-pill is-watch-dock">
                     <span className="takeover-watch-indicator">
                       <span className="takeover-pill-dot is-live" aria-hidden="true" />
-                      <span>Agent active</span>
+                      <span>{activeAgentAction ? "Agent active" : "Watching"}</span>
                     </span>
                     <button
                       type="button"

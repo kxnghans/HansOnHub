@@ -1064,3 +1064,37 @@ summary:focus-visible {
   }
 }
 
+
+.session-icons {
+  display: flex;
+  align-self: center;
+  gap: var(--s-1);
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-radius: var(--radius-pill);
+  padding: 2px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.session-icons .session-icon {
+  position: relative;
+  flex: none;
+  width: var(--touch-min);
+  height: var(--touch-min);
+  border-radius: 50%;
+  outline-offset: -2px;
+}
+
+.session-icon::after {
+  content: "";
+  position: absolute;
+  right: 16%;
+  bottom: 16%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--good);
+  box-shadow: 0 0 0 2px var(--surface);
+}

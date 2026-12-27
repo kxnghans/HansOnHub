@@ -21,13 +21,47 @@ function hostMemoryPressure(): Pressure {
   return pressure = available < 0.02 ? "critical" : available < 0.05 ? "warn" : "normal";
 }
 
+const mb = (bytes: number) => Math.round(bytes / 104857.6) / 10;
+
+// Same process and metric as the watchdog. Keep at most 31 samples, never raw logs.
+export class ResidentMemoryWindow {
+  private samples: { at: number; bytes: number }[] = [];
+
+  private prune(now: number) {
+    if ((this.samples.at(-1)?.at ?? now) > now) this.samples.length = 0;
+    while (this.samples.length && this.samples[0]!.at < now - 900_000) this.samples.shift();
+  }
+
+  observe(bytes: number, now = Date.now()) {
+    this.prune(now);
+    const last = this.samples.at(-1);
+    if (!last || now - last.at >= 30_000) this.samples.push({ at: now, bytes });
+  }
+
+  summary(now = Date.now()) {
+    this.prune(now);
+    const first = this.samples[0];
+    const last = this.samples.at(-1);
+    if (!first || !last) return null;
+    return {
+      samples: this.samples.length,
+      spanSeconds: Math.floor((last.at - first.at) / 1000),
+      latestMiB: mb(last.bytes),
+      peakMiB: mb(Math.max(...this.samples.map(s => s.bytes))),
+      deltaMiB: last === first ? null : mb(last.bytes - first.bytes),
+    };
+  }
+}
+
 export class RuntimeHealth {
+  private readonly rss = new ResidentMemoryWindow();
   private orphanCount = 0;
   private scannedAt = 0;
 
   constructor(private home: string) {}
 
-  sweep() {
+  sweep(rssBytes = process.memoryUsage().rss) {
+    this.rss.observe(rssBytes);
     if (Date.now() - this.scannedAt < 600_000) return;
     this.scannedAt = Date.now();
     void inspectOrphans(this.home).then(count => { this.orphanCount = count; });
@@ -36,6 +70,7 @@ export class RuntimeHealth {
   sample(store: IStateStore) {
     const counts = store.runtimeCounts?.();
     return {
+      rssLast15m: this.rss.summary(),
       watchdogRestartsLastHour: counts?.watchdogRestartsLastHour ?? 0,
       cdpTimeoutsLast15m: counts?.cdpTimeoutsLast15m ?? 0,
       orphanDaemonPidsCount: this.orphanCount,
@@ -55,9 +90,8 @@ export function runtimeWarning(stats: ReturnType<RuntimeHealth["sample"]>) {
 
 export function memoryDiagnostics() {
   const { rss, heapUsed, heapTotal, external } = process.memoryUsage();
-  const mb = (bytes: number) => Math.round(bytes / 104857.6) / 10;
   return {
     memoryMb: { rss: mb(rss), heapUsed: mb(heapUsed), heapTotal: mb(heapTotal), external: mb(external) },
-    memoryNote: "MiB. Runtime heap and external estimates can overlap or exceed resident memory. The watchdog uses RSS.",
+    memoryNote: "MiB. Runtime heap and external estimates can overlap or exceed resident memory. RSS and its trend cover this daemon process only. The watchdog uses RSS.",
   };
 }

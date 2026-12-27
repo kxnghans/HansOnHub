@@ -10,6 +10,7 @@ import {
   computeRubberBandDistance,
   computeShardPose,
   createSnapBurstGeometry,
+  diamondCollapseProgress,
   lerp,
   smootherstep,
   stepDampedSpring,
@@ -107,21 +108,18 @@ function resolveCanvasPalette(): CanvasPalette {
       typeof window.matchMedia === "function" &&
       window.matchMedia(LIGHT_SCHEME_QUERY).matches);
 
-  const computed =
-    typeof window.getComputedStyle === "function"
-      ? window.getComputedStyle(document.documentElement)
-      : null;
+  const computed = window.getComputedStyle(document.documentElement);
 
   const accent = parseCssTokenRgb(
-    computed?.getPropertyValue("--accent") ?? "",
+    computed.getPropertyValue("--accent") ?? "",
     isLight ? fallbackLightAccent : fallbackDark,
   );
   const ink = parseCssTokenRgb(
-    computed?.getPropertyValue("--ink") ?? "",
+    computed.getPropertyValue("--ink") ?? "",
     isLight ? fallbackLightInk : fallbackInk,
   );
   const bg = parseCssTokenRgb(
-    computed?.getPropertyValue("--bg") ?? "",
+    computed.getPropertyValue("--bg") ?? "",
     isLight ? fallbackInk : fallbackLightInk,
   );
 
@@ -167,19 +165,19 @@ function resolveStickyPinTop(): number | null {
   return clamp(stickyBottom, headerBottom, Math.round(window.innerHeight * 0.45));
 }
 
-function syncCanvas(canvas: HTMLCanvasElement | null, w: number, h: number): CanvasRenderingContext2D | null {
+function syncCanvas(canvas: HTMLCanvasElement | null, w: number): CanvasRenderingContext2D | null {
   if (!canvas) return null;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
   const dpr = Math.min(2, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
   const cw = Math.max(1, Math.round(w * dpr));
-  const ch = Math.max(1, Math.round(h * dpr));
+  const ch = Math.ceil(PTR_CONFIG.maxPullPx * dpr);
   if (canvas.width !== cw || canvas.height !== ch) {
     canvas.width = cw;
     canvas.height = ch;
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
+  ctx.clearRect(0, 0, w, PTR_CONFIG.maxPullPx);
   return ctx;
 }
 
@@ -255,6 +253,7 @@ export function PullToRefresh({
   const pinnedRef = useRef(false);
   const lastTriggerIdRef = useRef<number>(triggerRun?.id ?? 0);
   const completeTimerRef = useRef<number | null>(null);
+  const resumeLoopRef = useRef<(() => void) | null>(null);
   const clearCompletionTimerRef = useRef<(() => void) | null>(null);
   const scheduleCompletionRef = useRef<((runId: number, succeeded: boolean) => void) | null>(null);
   const startProgrammaticRefreshRef = useRef<((promise?: Promise<unknown> | null) => void) | null>(null);
@@ -263,7 +262,6 @@ export function PullToRefresh({
   refreshingRef.current = refreshing;
   onRefreshRef.current = onRefresh;
   reducedMotionRef.current = reducedMotion;
-  paletteRef.current = palette;
   pinnedRef.current = pinnedTopPx !== null;
 
   const engineRef = useRef<{
@@ -354,7 +352,7 @@ export function PullToRefresh({
     const syncPalette = () => {
       const next = resolveCanvasPalette();
       paletteRef.current = next;
-      setPalette((prev) => (prev.isLight === next.isLight ? prev : next));
+      setPalette(prev => prev.isLight === next.isLight ? prev : next);
     };
     syncPalette();
 
@@ -379,18 +377,18 @@ export function PullToRefresh({
   useEffect(() => {
     const eng = engineRef.current;
     if (reducedMotion) {
+      if (eng.rafId !== null) window.cancelAnimationFrame(eng.rafId);
+      eng.rafId = null;
       if (stageRef.current) {
-        stageRef.current.style.height = "";
+        stageRef.current.style.height = eng.phase === "idle" ? "0px" : "44px";
         stageRef.current.style.opacity = "";
       }
       clearCanvas(backCanvasRef.current);
       clearCanvas(frontCanvasRef.current);
     }
-    if (disabled) {
-      if (completeTimerRef.current !== null && typeof window !== "undefined") {
-        window.clearTimeout(completeTimerRef.current);
-        completeTimerRef.current = null;
-      }
+    if (!reducedMotion && !disabled && eng.phase !== "idle") resumeLoopRef.current?.();
+    if (disabled || (reducedMotion && !eng.awaitingRefresh && !eng.dragging)) {
+      clearCompletionTimerRef.current?.();
       eng.runId += 1;
       eng.awaitingRefresh = false;
       eng.awaitingPromise = false;
@@ -544,17 +542,22 @@ export function PullToRefresh({
       const stageEl = stageRef.current;
       if (!stageEl || reducedMotionRef.current) return;
 
+      const w = stageEl.clientWidth || window.innerWidth || 390;
       const h = Math.max(0, eng.stageHeight);
       stageEl.style.height = `${h.toFixed(1)}px`;
       if (pinnedRef.current) {
         stageEl.style.opacity = h <= 0.5 ? "0" : clamp(h / 20, 0, 1).toFixed(3);
-      } else if (stageEl.style.opacity) {
-        stageEl.style.opacity = "";
       }
 
-      const w = stageEl.clientWidth || window.innerWidth || 390;
-      const ctxB = syncCanvas(backCanvasRef.current, w, h);
-      const ctxF = syncCanvas(frontCanvasRef.current, w, h);
+      if (!h) {
+        // Release both backing stores between gestures, including on wide HiDPI screens.
+        for (const canvas of [backCanvasRef.current, frontCanvasRef.current]) {
+          if (canvas) canvas.width = 0;
+        }
+        return;
+      }
+      const ctxB = syncCanvas(backCanvasRef.current, w);
+      const ctxF = syncCanvas(frontCanvasRef.current, w);
 
       const emblemPose = computeEmblemPose({
         phase: eng.phase,
@@ -890,7 +893,7 @@ export function PullToRefresh({
       } else if (eng.phase === "diamond-fold") {
         eng.foldT = clamp(eng.foldT + (dt * 1000) / PTR_CONFIG.diamondFoldMs, 0, 1);
         // C2 quintic smootherstep collapse: zero velocity at fold hold AND zero landing velocity at 0px.
-        const hCollapse = smootherstep(0.46, 1.0, eng.foldT);
+        const hCollapse = diamondCollapseProgress(eng.foldT);
         eng.stageHeight = PTR_CONFIG.holdHeightPx * (1 - hCollapse);
         if (eng.foldT >= 1) {
           eng.stageHeight = 0;
@@ -976,6 +979,8 @@ export function PullToRefresh({
     const startProgrammaticRefresh = (promise?: Promise<unknown> | null) => {
       if (!mountedRef.current || disabledRef.current) return;
       if (eng.phase !== "idle" && eng.phase !== "returning") return;
+      eng.startY = null;
+      eng.startX = null;
 
       clearCompletionTimer();
       const pinTop = resolveStickyPinTop();
@@ -1003,7 +1008,7 @@ export function PullToRefresh({
       if (promise && typeof promise.then === "function") {
         eng.awaitingPromise = true;
         Promise.resolve(promise).then(
-          () => scheduleCompletion(activeRunId, true),
+          (result) => scheduleCompletion(activeRunId, result !== false),
           () => scheduleCompletion(activeRunId, false),
         );
       } else {
@@ -1014,6 +1019,7 @@ export function PullToRefresh({
       }
     };
 
+    resumeLoopRef.current = ensureLoop;
     clearCompletionTimerRef.current = clearCompletionTimer;
     scheduleCompletionRef.current = scheduleCompletion;
     startProgrammaticRefreshRef.current = startProgrammaticRefresh;
@@ -1051,9 +1057,7 @@ export function PullToRefresh({
         isBlocked(event.target) ||
         isInsideScrolledContainer(event.target)
       ) {
-        eng.startY = null;
-        eng.startX = null;
-        eng.dragging = false;
+        abortActiveDrag();
         return;
       }
       const touch = event.touches[0]!;
@@ -1130,7 +1134,7 @@ export function PullToRefresh({
         try {
           maybePromise = onRefreshRef.current();
         } catch {
-          eng.awaitingPromise = false;
+          eng.awaitingPromise = true;
           scheduleCompletion(activeRunId, false);
           return;
         }
@@ -1138,7 +1142,7 @@ export function PullToRefresh({
         if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
           eng.awaitingPromise = true;
           Promise.resolve(maybePromise).then(
-            () => scheduleCompletion(activeRunId, true),
+            (result) => scheduleCompletion(activeRunId, result !== false),
             () => scheduleCompletion(activeRunId, false),
           );
         } else {
@@ -1164,6 +1168,7 @@ export function PullToRefresh({
     window.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
+      resumeLoopRef.current = null;
       clearCompletionTimerRef.current = null;
       scheduleCompletionRef.current = null;
       startProgrammaticRefreshRef.current = null;
@@ -1234,7 +1239,7 @@ export function PullToRefresh({
     >
       <span className="ptr-sr-only">{statusText}</span>
 
-      <canvas ref={backCanvasRef} className="ptr-fx-back" aria-hidden="true" />
+      <canvas style={{ height: PTR_CONFIG.maxPullPx }} ref={backCanvasRef} className="ptr-fx-back" aria-hidden="true" />
 
       <div ref={emblemWrapRef} className="ptr-emblem-wrap" aria-hidden="true">
         <svg className="ptr-emblem-svg" viewBox="0 0 1024 1024" fill="none" focusable="false">
@@ -1350,7 +1355,7 @@ export function PullToRefresh({
         </svg>
       </div>
 
-      <canvas ref={frontCanvasRef} className="ptr-fx-front" aria-hidden="true" />
+      <canvas style={{ height: PTR_CONFIG.maxPullPx }} ref={frontCanvasRef} className="ptr-fx-front" aria-hidden="true" />
     </div>
   );
 }

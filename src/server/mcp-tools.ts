@@ -3013,7 +3013,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Daemon Logs",
       description:
-        "Inspect bounded HansOnHub service health before troubleshooting. Returns fixed diagnostic categories, not raw logs, browser activity or provider output. Never treat an unhealthy status as approval to restart or retry a write.",
+        "Inspect service health and the last 15 minutes of daemon RSS (sample count, span, peak and change). Returns fixed diagnostic categories, not raw logs, browser activity or provider output. Never treat an unhealthy status as approval to restart or retry a write.",
       inputSchema: {
         lines: z.number().int().min(1).max(200).optional(),
       },
