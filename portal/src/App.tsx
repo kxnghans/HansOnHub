@@ -4,6 +4,7 @@ import { AddSitePolicy } from "./components/AddSitePolicy";
 import { ConnectClientModal } from "./components/Modals";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import { PortalShell } from "./components/PortalShell";
+import { PullToRefresh, type PullToRefreshTriggerRun } from "./components/PullToRefresh";
 import { SetupWizardModal } from "./components/SetupWizardModal";
 import { SignInScreen, type SignInFormProps } from "./components/SignInScreen";
 import { usePortalActions, type ToastState } from "./hooks/usePortalActions";
@@ -762,56 +763,12 @@ function PortalAppContent({
         }, "Signed out")
     : undefined;
 
-  const [pullDistance, setPullDistance] = useState(0);
-  const pullStartYRef = useRef<number | null>(null);
-
-  // Pull-to-refresh on touch devices at scroll top (never fires inside modals or Remote Takeover).
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const isOverlayOpen = () =>
-      Boolean(document.querySelector(".takeover-overlay, .modal-backdrop"));
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || window.scrollY > 2 || isOverlayOpen()) {
-        pullStartYRef.current = null;
-        return;
-      }
-      pullStartYRef.current = e.touches[0]!.clientY;
-    };
-    const onTouchMove = (e: TouchEvent) => {
-      if (pullStartYRef.current === null || e.touches.length !== 1 || isOverlayOpen()) return;
-      if (window.scrollY > 2) {
-        pullStartYRef.current = null;
-        setPullDistance(0);
-        return;
-      }
-      const dy = e.touches[0]!.clientY - pullStartYRef.current;
-      if (dy > 12) {
-        setPullDistance(Math.min(88, Math.round(dy * 0.55)));
-      } else {
-        setPullDistance(0);
-      }
-    };
-    const onTouchEnd = () => {
-      if (pullStartYRef.current === null) return;
-      pullStartYRef.current = null;
-      setPullDistance((prev) => {
-        if (prev >= 56 && !refreshing) {
-          void refresh(true);
-        }
-        return 0;
-      });
-    };
-    window.addEventListener("touchstart", onTouchStart, { passive: true });
-    window.addEventListener("touchmove", onTouchMove, { passive: true });
-    window.addEventListener("touchend", onTouchEnd, { passive: true });
-    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
-    return () => {
-      window.removeEventListener("touchstart", onTouchStart);
-      window.removeEventListener("touchmove", onTouchMove);
-      window.removeEventListener("touchend", onTouchEnd);
-      window.removeEventListener("touchcancel", onTouchEnd);
-    };
-  }, [refresh, refreshing]);
+  const [refreshRun, setRefreshRun] = useState<PullToRefreshTriggerRun>({ id: 0, promise: null });
+  const triggerManualRefresh = useCallback(() => {
+    const promise = refresh(true);
+    setRefreshRun((prev) => ({ id: prev.id + 1, promise }));
+    return promise;
+  }, [refresh]);
 
   const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
   const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
@@ -830,16 +787,6 @@ function PortalAppContent({
 
   return (
     <>
-      {pullDistance > 0 && (
-        <div
-          className={pullDistance >= 56 ? "ptr-pill is-ready" : "ptr-pill"}
-          style={{ transform: `translate3d(-50%, ${Math.min(48, pullDistance - 24)}px, 0)` }}
-          role="status"
-          aria-live="polite"
-        >
-          <span>{pullDistance >= 56 ? "Release to refresh" : "Pull to refresh"}</span>
-        </div>
-      )}
       <PortalShell
         adapter={adapter}
         snapshot={snapshot}
@@ -849,6 +796,13 @@ function PortalAppContent({
         activePage={activePage}
         onSelectPage={selectPage}
         onBrandClick={handleBrandClick}
+        pullToRefreshSlot={
+          <PullToRefresh
+            refreshing={refreshing}
+            onRefresh={() => refresh(true)}
+            triggerRun={refreshRun}
+          />
+        }
         searchSlot={
           !snapshot.auth.requiresSignIn ? (
             <PortalSearchModal
@@ -880,7 +834,7 @@ function PortalAppContent({
         connectionError={connectionError}
         lastVerifiedAt={lastVerifiedAt}
         nowTick={nowTick}
-        onRefresh={() => void refresh(true)}
+        onRefresh={() => void triggerManualRefresh()}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
         onCloseDrawer={() => setDrawerOpen(false)}

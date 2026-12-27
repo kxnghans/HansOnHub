@@ -37,6 +37,7 @@ const INLINE_SVG_SOURCES = [
   "packages/ui/src/icons.tsx",
   // Existing artwork, import illustrations, charts and progress bars.
   "portal/src/components/BrandMark.tsx",
+  "portal/src/components/PullToRefresh.tsx",
   "portal/src/components/ImportPasswordsModal.tsx",
   "portal/src/components/UsageAnalyticsBoard.tsx",
   "portal/src/views/DataPrivacyView.tsx",

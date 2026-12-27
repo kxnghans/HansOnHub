@@ -371,6 +371,8 @@ describe("Live Agent Visual Overlay helpers & screenshot hiding", () => {
     await showAgentVisualAction(inspectPageEval, { type: "click", label: "Clicking element", x: 40, y: 50 });
     expect(capturedSource).not.toContain("Symbol.for");
     expect(capturedSource).not.toContain("globalThis");
+    expect(capturedSource).not.toContain('createElement("style")');
+    expect(capturedSource).not.toContain("cssText");
     expect(capturedSource).toContain('attachShadow({ mode: "closed" })');
 
     expect(

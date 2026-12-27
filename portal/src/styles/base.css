@@ -4,6 +4,60 @@
  * Zero raw color literals: every color references canonical CSS custom properties from tokens.css.
  */
 
+/* Sculpted 3D HansOnHub mark material palette derived strictly from canonical tokens.css variables. */
+:root {
+  --hh-mark-teal-hi: color-mix(in srgb, var(--accent) 68%, var(--ink));
+  --hh-mark-teal-mid: var(--accent);
+  --hh-mark-teal-lo: color-mix(in srgb, var(--accent) 56%, var(--bg));
+  --hh-mark-teal-bevel: color-mix(in srgb, var(--accent) 34%, var(--bg));
+  --hh-mark-metal-hi: var(--ink);
+  --hh-mark-metal-mid: color-mix(in srgb, var(--ink) 80%, var(--bg));
+  --hh-mark-metal-lo: color-mix(in srgb, var(--ink) 54%, var(--bg));
+  --hh-mark-metal-bevel: color-mix(in srgb, var(--ink) 32%, var(--bg));
+  --hh-mark-globe-hi: color-mix(in srgb, var(--accent) 62%, var(--ink));
+  --hh-mark-globe-mid: color-mix(in srgb, var(--accent) 82%, var(--bg));
+  --hh-mark-globe-lo: color-mix(in srgb, var(--accent) 32%, var(--bg));
+  --hh-mark-globe-core: color-mix(in srgb, var(--accent) 44%, var(--bg));
+  --hh-mark-globe-groove: color-mix(in srgb, var(--bg) 82%, var(--accent));
+  --hh-mark-specular: var(--ink);
+}
+
+:root[data-theme="light"] {
+  --hh-mark-teal-hi: color-mix(in srgb, var(--accent) 72%, var(--bg));
+  --hh-mark-teal-mid: var(--accent);
+  --hh-mark-teal-lo: color-mix(in srgb, var(--accent) 64%, var(--ink));
+  --hh-mark-teal-bevel: color-mix(in srgb, var(--accent) 44%, var(--ink));
+  --hh-mark-metal-hi: color-mix(in srgb, var(--ink) 70%, var(--bg));
+  --hh-mark-metal-mid: color-mix(in srgb, var(--ink) 90%, var(--bg));
+  --hh-mark-metal-lo: var(--ink);
+  --hh-mark-metal-bevel: var(--ink);
+  --hh-mark-globe-hi: color-mix(in srgb, var(--ink) 64%, var(--bg));
+  --hh-mark-globe-mid: color-mix(in srgb, var(--ink) 88%, var(--bg));
+  --hh-mark-globe-lo: var(--ink);
+  --hh-mark-globe-core: color-mix(in srgb, var(--ink) 54%, var(--bg));
+  --hh-mark-globe-groove: color-mix(in srgb, var(--ink) 92%, var(--bg));
+  --hh-mark-specular: var(--bg);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --hh-mark-teal-hi: color-mix(in srgb, var(--accent) 72%, var(--bg));
+    --hh-mark-teal-mid: var(--accent);
+    --hh-mark-teal-lo: color-mix(in srgb, var(--accent) 64%, var(--ink));
+    --hh-mark-teal-bevel: color-mix(in srgb, var(--accent) 44%, var(--ink));
+    --hh-mark-metal-hi: color-mix(in srgb, var(--ink) 70%, var(--bg));
+    --hh-mark-metal-mid: color-mix(in srgb, var(--ink) 90%, var(--bg));
+    --hh-mark-metal-lo: var(--ink);
+    --hh-mark-metal-bevel: var(--ink);
+    --hh-mark-globe-hi: color-mix(in srgb, var(--ink) 64%, var(--bg));
+    --hh-mark-globe-mid: color-mix(in srgb, var(--ink) 88%, var(--bg));
+    --hh-mark-globe-lo: var(--ink);
+    --hh-mark-globe-core: color-mix(in srgb, var(--ink) 54%, var(--bg));
+    --hh-mark-globe-groove: color-mix(in srgb, var(--ink) 92%, var(--bg));
+    --hh-mark-specular: var(--bg);
+  }
+}
+
 *,
 *::before,
 *::after {

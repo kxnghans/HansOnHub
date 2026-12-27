@@ -306,12 +306,23 @@ export async function showAgentVisualAction(
       const stale = document.getElementById(p.hostId);
       if (stale) stale.remove();
 
+      // Use CSSOM properties + Web Animations API (zero <style> tags or cssText)
+      // so pages enforcing strict `style-src 'self'` CSP log zero console violations.
       const host = document.createElement("div");
       host.id = p.hostId;
       host.setAttribute(p.attr, "1");
       host.setAttribute("aria-hidden", "true");
-      host.style.cssText =
-        "position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;user-select:none;contain:layout style;overflow:hidden;";
+      Object.assign(host.style, {
+        position: "fixed",
+        inset: "0",
+        width: "100vw",
+        height: "100vh",
+        pointerEvents: "none",
+        zIndex: "2147483647",
+        userSelect: "none",
+        contain: "layout style",
+        overflow: "hidden",
+      });
 
       const shadow = host.attachShadow({ mode: "closed" });
       const hasCoords = p.x !== null && p.y !== null;
@@ -321,127 +332,37 @@ export async function showAgentVisualAction(
       const endX = isDrag ? p.toX! : (p.x ?? -40);
       const endY = isDrag ? p.toY! : (p.y ?? -40);
 
-      const style = document.createElement("style");
-      style.textContent = `
-        *, *::before, *::after { box-sizing: border-box; pointer-events: none; }
-        .hh-cursor {
-          position: fixed;
-          top: 0;
-          left: 0;
-          width: 24px;
-          height: 24px;
-          margin: -2px 0 0 -2px;
-          will-change: transform, opacity;
-          filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.38));
-          animation: hh-cursor-life 2400ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      const animateSafe = (
+        el: Element,
+        keyframes: Keyframe[],
+        options: KeyframeAnimationOptions,
+      ) => {
+        if (typeof el.animate === "function") {
+          el.animate(keyframes, options);
         }
-        @keyframes hh-cursor-life {
-          0% { opacity: 0.95; transform: translate3d(${startX}px, ${startY}px, 0); }
-          ${isDrag ? `12% { opacity: 1; transform: translate3d(${p.x}px, ${p.y}px, 0); } 36% { opacity: 1; transform: translate3d(${endX}px, ${endY}px, 0); }` : `14% { opacity: 1; transform: translate3d(${endX}px, ${endY}px, 0); }`}
-          86% { opacity: 1; transform: translate3d(${endX}px, ${endY}px, 0); }
-          100% { opacity: 0; transform: translate3d(${endX}px, ${endY}px, 0); }
-        }
-        .hh-ripple {
-          position: fixed;
-          width: 14px;
-          height: 14px;
-          margin: -7px 0 0 -7px;
-          border-radius: 999px;
-          border: 2px solid #10b981;
-          background: rgba(16, 185, 129, 0.16);
-          opacity: 0;
-          animation: hh-ripple-out 540ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-        }
-        .hh-ripple.right {
-          border-color: #f59e0b;
-          background: rgba(245, 158, 11, 0.16);
-        }
-        .hh-ripple.ring-2 { animation-delay: 110ms; }
-        @keyframes hh-ripple-out {
-          0% { opacity: 0.92; transform: scale(0.4); }
-          100% { opacity: 0; transform: scale(3.1); }
-        }
-        .hh-highlight {
-          position: fixed;
-          border-radius: 7px;
-          border: 1.5px solid rgba(16, 185, 129, 0.85);
-          background: rgba(16, 185, 129, 0.08);
-          box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.14);
-          animation: hh-fade-short 760ms ease forwards;
-        }
-        .hh-highlight.blind {
-          border-color: rgba(245, 158, 11, 0.88);
-          background: rgba(245, 158, 11, 0.08);
-          box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.14);
-        }
-        @keyframes hh-fade-short {
-          0% { opacity: 0; }
-          15% { opacity: 1; }
-          75% { opacity: 1; }
-          100% { opacity: 0; }
-        }
-        .hh-beam {
-          position: fixed;
-          inset: 0;
-          width: 100%;
-          height: 100%;
-          animation: hh-fade-short 920ms ease forwards;
-        }
-        .hh-pill {
-          position: fixed;
-          left: 50%;
-          bottom: 18px;
-          display: inline-flex;
-          align-items: center;
-          gap: 8px;
-          max-width: min(86vw, 360px);
-          padding: 7px 13px;
-          border-radius: 999px;
-          background: rgba(14, 16, 20, 0.88);
-          color: #f4f5f7;
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-          backdrop-filter: blur(10px);
-          -webkit-backdrop-filter: blur(10px);
-          font: 500 12px/1.2 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-          letter-spacing: -0.01em;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          animation: hh-pill-life 2400ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-        }
-        @keyframes hh-pill-life {
-          0% { opacity: 0; transform: translate3d(-50%, 8px, 0); }
-          10% { opacity: 1; transform: translate3d(-50%, 0, 0); }
-          88% { opacity: 1; transform: translate3d(-50%, 0, 0); }
-          100% { opacity: 0; transform: translate3d(-50%, 4px, 0); }
-        }
-        .hh-dot {
-          width: 7px;
-          height: 7px;
-          border-radius: 999px;
-          flex: 0 0 auto;
-          background: #10b981;
-          box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
-        }
-        .hh-dot.blind {
-          background: #f59e0b;
-          box-shadow: 0 0 8px rgba(245, 158, 11, 0.8);
-        }
-        .hh-text {
-          overflow: hidden;
-          text-overflow: ellipsis;
-        }
-      `;
-      shadow.appendChild(style);
+      };
 
       if (p.box) {
         const highlight = document.createElement("div");
         highlight.className = p.blind ? "hh-highlight blind" : "hh-highlight";
-        highlight.style.left = `${Math.max(0, p.box.x - 3)}px`;
-        highlight.style.top = `${Math.max(0, p.box.y - 3)}px`;
-        highlight.style.width = `${p.box.width + 6}px`;
-        highlight.style.height = `${p.box.height + 6}px`;
+        Object.assign(highlight.style, {
+          boxSizing: "border-box",
+          position: "fixed",
+          pointerEvents: "none",
+          left: `${Math.max(0, p.box.x - 3)}px`,
+          top: `${Math.max(0, p.box.y - 3)}px`,
+          width: `${p.box.width + 6}px`,
+          height: `${p.box.height + 6}px`,
+          borderRadius: "7px",
+          border: p.blind ? "1.5px solid rgba(245, 158, 11, 0.88)" : "1.5px solid rgba(16, 185, 129, 0.85)",
+          background: p.blind ? "rgba(245, 158, 11, 0.08)" : "rgba(16, 185, 129, 0.08)",
+          boxShadow: p.blind ? "0 0 0 3px rgba(245, 158, 11, 0.14)" : "0 0 0 3px rgba(16, 185, 129, 0.14)",
+        });
+        animateSafe(
+          highlight,
+          [{ opacity: 0 }, { opacity: 1, offset: 0.15 }, { opacity: 1, offset: 0.75 }, { opacity: 0 }],
+          { duration: 760, easing: "ease", fill: "forwards" },
+        );
         shadow.appendChild(highlight);
       }
 
@@ -449,6 +370,13 @@ export async function showAgentVisualAction(
       if (isDrag) {
         const beamSvg = document.createElementNS(svgNS, "svg");
         beamSvg.setAttribute("class", "hh-beam");
+        Object.assign(beamSvg.style, {
+          position: "fixed",
+          inset: "0",
+          width: "100%",
+          height: "100%",
+          pointerEvents: "none",
+        });
         const beamLine = document.createElementNS(svgNS, "line");
         beamLine.setAttribute("stroke", "#10b981");
         beamLine.setAttribute("stroke-width", "2.2");
@@ -471,6 +399,11 @@ export async function showAgentVisualAction(
         beamEnd.setAttribute("cx", String(p.toX));
         beamEnd.setAttribute("cy", String(p.toY));
         beamSvg.append(beamLine, beamStart, beamEnd);
+        animateSafe(
+          beamSvg,
+          [{ opacity: 0 }, { opacity: 1, offset: 0.15 }, { opacity: 1, offset: 0.75 }, { opacity: 0 }],
+          { duration: 920, easing: "ease", fill: "forwards" },
+        );
         shadow.appendChild(beamSvg);
       }
 
@@ -482,22 +415,55 @@ export async function showAgentVisualAction(
           p.type === "check" ||
           p.type === "uncheck")
       ) {
-        const addRipple = (extraClass = "") => {
+        const addRipple = (delayMs = 0, extraClass = "") => {
           const el = document.createElement("div");
-          el.className = `hh-ripple${p.type === "right_click" ? " right" : ""}${extraClass ? ` ${extraClass}` : ""}`;
-          el.style.left = `${p.x}px`;
-          el.style.top = `${p.y}px`;
+          const isRight = p.type === "right_click";
+          el.className = `hh-ripple${isRight ? " right" : ""}${extraClass ? ` ${extraClass}` : ""}`;
+          Object.assign(el.style, {
+            boxSizing: "border-box",
+            position: "fixed",
+            pointerEvents: "none",
+            left: `${p.x}px`,
+            top: `${p.y}px`,
+            width: "14px",
+            height: "14px",
+            margin: "-7px 0 0 -7px",
+            borderRadius: "999px",
+            border: isRight ? "2px solid #f59e0b" : "2px solid #10b981",
+            background: isRight ? "rgba(245, 158, 11, 0.16)" : "rgba(16, 185, 129, 0.16)",
+            opacity: "0",
+          });
+          animateSafe(
+            el,
+            [
+              { opacity: 0.92, transform: "scale(0.4)" },
+              { opacity: 0, transform: "scale(3.1)" },
+            ],
+            { duration: 540, delay: delayMs, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
+          );
           shadow.appendChild(el);
         };
-        addRipple();
+        addRipple(0);
         if (p.type === "double_click") {
-          addRipple("ring-2");
+          addRipple(110, "ring-2");
         }
       }
 
       if (hasCoords) {
         const cursor = document.createElement("div");
         cursor.className = "hh-cursor";
+        Object.assign(cursor.style, {
+          boxSizing: "border-box",
+          position: "fixed",
+          pointerEvents: "none",
+          top: "0",
+          left: "0",
+          width: "24px",
+          height: "24px",
+          margin: "-2px 0 0 -2px",
+          willChange: "transform, opacity",
+          filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.38))",
+        });
         const cursorSvg = document.createElementNS(svgNS, "svg");
         cursorSvg.setAttribute("viewBox", "0 0 24 24");
         cursorSvg.setAttribute("width", "22");
@@ -515,21 +481,87 @@ export async function showAgentVisualAction(
         accentTip.setAttribute("fill", "#10b981");
         cursorSvg.append(ptr, accentTip);
         cursor.appendChild(cursorSvg);
+        const cursorFrames: Keyframe[] = isDrag
+          ? [
+              { opacity: 0.95, transform: `translate3d(${startX}px, ${startY}px, 0)` },
+              { opacity: 1, transform: `translate3d(${p.x}px, ${p.y}px, 0)`, offset: 0.12 },
+              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.36 },
+              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.86 },
+              { opacity: 0, transform: `translate3d(${endX}px, ${endY}px, 0)` },
+            ]
+          : [
+              { opacity: 0.95, transform: `translate3d(${startX}px, ${startY}px, 0)` },
+              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.14 },
+              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.86 },
+              { opacity: 0, transform: `translate3d(${endX}px, ${endY}px, 0)` },
+            ];
+        animateSafe(cursor, cursorFrames, {
+          duration: 2400,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          fill: "forwards",
+        });
         shadow.appendChild(cursor);
       }
 
       const pill = document.createElement("div");
       pill.className = "hh-pill";
+      Object.assign(pill.style, {
+        boxSizing: "border-box",
+        position: "fixed",
+        pointerEvents: "none",
+        left: "50%",
+        bottom: "18px",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "8px",
+        maxWidth: "min(86vw, 360px)",
+        padding: "7px 13px",
+        borderRadius: "999px",
+        background: "rgba(14, 16, 20, 0.88)",
+        color: "#f4f5f7",
+        border: "1px solid rgba(255, 255, 255, 0.14)",
+        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
+        backdropFilter: "blur(10px)",
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif',
+        fontSize: "12px",
+        fontWeight: "500",
+        lineHeight: "1.2",
+        letterSpacing: "-0.01em",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+      });
       const pillDot = document.createElement("span");
       pillDot.className = p.blind ? "hh-dot blind" : "hh-dot";
+      Object.assign(pillDot.style, {
+        width: "7px",
+        height: "7px",
+        borderRadius: "999px",
+        flex: "0 0 auto",
+        background: p.blind ? "#f59e0b" : "#10b981",
+        boxShadow: p.blind ? "0 0 8px rgba(245, 158, 11, 0.8)" : "0 0 8px rgba(16, 185, 129, 0.8)",
+      });
       const pillText = document.createElement("span");
       pillText.className = "hh-text";
+      Object.assign(pillText.style, {
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+      });
       pillText.textContent = p.label;
       pill.append(pillDot, pillText);
+      animateSafe(
+        pill,
+        [
+          { opacity: 0, transform: "translate3d(-50%, 8px, 0)" },
+          { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.1 },
+          { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.88 },
+          { opacity: 0, transform: "translate3d(-50%, 4px, 0)" },
+        ],
+        { duration: 2400, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+      );
       shadow.appendChild(pill);
 
       rootTarget.appendChild(host);
-      // Detach host cleanly once CSS fade-out finishes without holding any global reference.
       window.setTimeout(() => {
         if (host.isConnected) host.remove();
       }, 2500);

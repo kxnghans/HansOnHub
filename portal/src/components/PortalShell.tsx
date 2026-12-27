@@ -22,6 +22,7 @@ export interface PortalShellProps {
   onSelectPage: (page: PortalPage) => void;
   onBrandClick: () => void;
   searchSlot?: ReactNode;
+  pullToRefreshSlot?: ReactNode;
   pendingCount: number;
   refreshing: boolean;
   connectionError?: string | null;
@@ -50,6 +51,7 @@ export function PortalShell({
   onSelectPage,
   onBrandClick,
   searchSlot,
+  pullToRefreshSlot,
   pendingCount,
   refreshing,
   connectionError,
@@ -107,6 +109,8 @@ export function PortalShell({
         onSignOut={onSignOut}
         busy={busy}
       />
+
+      {pullToRefreshSlot}
 
       <main className="portal-main">
         {connectionError && (
