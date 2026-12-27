@@ -630,11 +630,12 @@ export async function runtimeTryIdleHeadedStepDown(
   }
 
   // Never close a visible window if the human operator opened a manual tab inside it.
-  const hasManualOperatorTab = handle.context.pages().some((page) =>
+  const activeHandle = handle;
+  const hasManualOperatorTab = activeHandle.context.pages().some((page) =>
     !page.isClosed() &&
     host.tabs.getPageOwner(page) === null &&
-    !handle.reattachedOrphanPages?.has(page) &&
-    !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
+    !activeHandle.reattachedOrphanPages?.has(page) &&
+    !(page === activeHandle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
   );
   if (hasManualOperatorTab) {
     return false;
