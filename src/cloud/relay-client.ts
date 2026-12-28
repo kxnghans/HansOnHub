@@ -546,7 +546,7 @@ export class NodeRelayClient {
 
       const closeReason = event.reason ? ` (${event.reason})` : "";
       const nextError =
-        this.lastError ?? this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
+        this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
       this.updateStatus("disconnected", nextError);
       this.scheduleReconnect();
     });
@@ -587,7 +587,7 @@ export class NodeRelayClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer !== null) {
+    if (this.stopped || this.socket !== null || this.reconnectTimer !== null) {
       return;
     }
     const delayMs = Math.min(

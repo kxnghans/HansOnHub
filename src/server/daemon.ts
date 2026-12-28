@@ -478,7 +478,7 @@ export class DaemonServer implements IDaemonServer {
               level: "info",
               event: "relay.connected",
               attempt: relayDisconnects,
-              durationMs: Date.now() - outageStartedAt,
+              durationMs: Math.max(0, Date.now() - outageStartedAt),
             });
             relayDisconnects = 0;
           }

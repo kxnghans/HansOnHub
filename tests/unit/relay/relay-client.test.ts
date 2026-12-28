@@ -37,7 +37,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<v
 
 function startMockRelayServer(
   expectedSecret: string,
-  options?: { shouldReplyPong?: (connectionIndex: number) => boolean; stallFirstUpgrade?: boolean }
+  options?: { shouldReplyPong?: (connectionIndex: number) => boolean; firstUpgrade?: Promise<Response> }
 ): MockRelayHarness {
   const upgradeSecrets: Array<string | null> = [];
   const receivedPings: number[] = [];
@@ -61,8 +61,8 @@ function startMockRelayServer(
       if (providedSecret !== expectedSecret) {
         return new Response("Unauthorized", { status: 401 });
       }
-      if (options?.stallFirstUpgrade && upgradeSecrets.length === 1) {
-        return Bun.sleep(350).then(() => new Response("Late response", { status: 503 }));
+      if (options?.firstUpgrade && upgradeSecrets.length === 1) {
+        return options.firstUpgrade;
       }
       const upgraded = bunServer.upgrade(request, {
         data: { nodeId: match[1] ?? "" },
@@ -284,7 +284,8 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
 
   test("bounds a silent upgrade and ignores its late response after recovery", async () => {
     const relaySecret = "relay_secret_silent_upgrade_928325";
-    const harness = startMockRelayServer(relaySecret, { stallFirstUpgrade: true });
+    const delayed = Promise.withResolvers<Response>();
+    const harness = startMockRelayServer(relaySecret, { firstUpgrade: delayed.promise });
     activeServers.push(harness.server);
     const history: RelayStatusSummary[] = [];
     const client = new NodeRelayClient({
@@ -298,7 +299,8 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     activeClients.push(client);
     client.start();
     await harness.waitForConnections(1);
-    await waitUntil(() => harness.receivedPings.length >= 3);
+    delayed.resolve(new Response("Late response", { status: 503 }));
+    await waitUntil(() => harness.receivedPings.length >= 2);
     expect(history.map(s => s.state)).toEqual(["connecting", "disconnected", "connecting", "connected"]);
     expect(history[1]?.lastError).toBe("Relay connection timed out");
     expect(client.getStatus().lastError).toBeNull();

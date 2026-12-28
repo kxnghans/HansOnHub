@@ -459,8 +459,9 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     (afterAcknowledgement as ServerWebSocket<{ nodeId: string }> | null)?.close(1012, "another relay restart");
     await waitUntil(() => activeSocket !== null && activeSocket !== afterAcknowledgement);
     await waitUntil(() => daemon.getRelayStatus().state === "connected");
-    const relayEvents = fs.readFileSync(path.join(homeDir, "logs", "daemon.log"), "utf8")
+    const readRelayEvents = () => fs.readFileSync(path.join(homeDir, "logs", "daemon.log"), "utf8")
       .split("\n").filter(line => line.includes('"event":"relay.')).map(line => JSON.parse(line));
+    const relayEvents = readRelayEvents();
     expect(relayEvents.map(({ event, attempt }) => [event, attempt])).toEqual([
       ["relay.disconnected", 1], ["relay.connected", 1],
       ["relay.disconnected", 1], ["relay.connected", 1],
@@ -487,6 +488,8 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     });
     expect(revokedCachedCall.status).toBe(401);
     expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
+    await daemon.stop();
+    expect(readRelayEvents()).toEqual(relayEvents);
   });
 });
 
