@@ -52,7 +52,7 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Controls and data
 
-- **Permissions follow the connection and site.** Hub resolves Global → Device → Profile → Site / Client controls. Read and Write start on, while Files and Submit & delete start off. Actions requiring approval wait. Blocked actions never run. Strict Mode requires per-origin allowlisting.
+- **Permissions follow the connection and site.** Hub resolves Global → Device → Profile → Site / Client controls. Read and Write start on, Files and Submit & delete start off, and Secrets & sign-in and Payments default to Ask. Once Files is enabled, transfers up to 5 GiB run automatically while larger files request Portal approval. Actions requiring approval wait, blocked actions never run, and Strict Mode enforces per-origin allowlisting.
 - **The browser runs on the Hub host.** Relay forwards permitted MCP traffic without storing browser payloads. Permitted page results reach the AI client. Paired devices sync limited metadata to the hosted Control Portal. See [data boundaries](docs/architecture.md#data-and-permissions).
 - **You control sign-in.** Bound local vaults can fill credentials without exposing them to agents. Use the Control Portal for human challenges such as a passkey or CAPTCHA. Remote Takeover encrypts typed and pasted input to the browser host.
 - **The tool catalog follows scope.** Discover the connected client's tools. Files and advanced diagnostics depend on profile and client controls. HansOn Cloud and HansOn Teams are waitlist offerings.
@@ -78,6 +78,6 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Status and license
 
-The source package and pinned hosted Portal artifact identify the self-hosted build as `0.1.0-beta.18`. The [beta.18 release tag](https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0-beta.18) identifies the artifact. Verify npm dist-tags, signing and physical-device acceptance separately using the [release handoff](docs/launch-release-handoff.md).
+The latest published release tag is [`v0.1.0-beta.18`](https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0-beta.18) (check `package.json` for the current source version). Verify npm dist-tags, signing and physical-device acceptance separately using the [release handoff](docs/launch-release-handoff.md).
 
 The open-source core (`src/`, `packages/`, `portal/`, `relay/`, `guides/`, `docs/`) is licensed under the [MIT License](LICENSE). The hosted website (`https://hansonhub.dev`), Edge Worker billing handlers, and Supabase migrations live in private `kxnghans/hansonhub-cloud`.

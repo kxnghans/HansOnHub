@@ -130,7 +130,7 @@ export function PortalShell({
             </div>
             <button
               type="button"
-              className="btn btn-sm portal-offline-retry"
+              className="btn-secondary btn-sm portal-offline-retry"
               onClick={onRefresh}
               disabled={refreshing}
             >

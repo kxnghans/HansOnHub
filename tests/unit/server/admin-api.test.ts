@@ -47,6 +47,22 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     }
   });
 
+  it("restricts vault verification and Bitwarden changes to local administrators without echoing secrets", async () => {
+    const post = (route: string, headers: Record<string, string>, body = "{}") =>
+      fetch(baseUrl + "/api/vaults/" + route, { method: "POST", headers, body });
+    for (const route of ["bitwarden", "verify"]) {
+      expect((await post(route, { Origin: baseUrl, "Content-Type": "application/json" })).status).toBe(401);
+      expect((await post(route, adminHeaders({ Origin: "https://example.org" }))).status).toBe(403);
+    }
+    expect((await post("verify", adminHeaders())).status).toBe(200);
+    for (const input of [{ password: "fixture", email: "-invalid@example.org" }, { password: "fixture", prepare: true },
+      { password: "fixture" }]) {
+      const res = await post("bitwarden", adminHeaders(), JSON.stringify(input));
+      expect(res.ok).toBe(false);
+      expect(await res.text()).not.toContain("fixture");
+    }
+  });
+
   it("requires local authenticated admin and a nonprotected profile for vault binding", async () => {
     store.createProfile({ id: "protected", name: "protected", userDataDir: "protected", isProtected: true });
     const endpoint = `${baseUrl}/api/vaults/bindings`;

@@ -1,4 +1,4 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, lazy, Suspense, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../types";
 import { makeProfileKey } from "../utils/workspace";
 import { SiteFavicon } from "./SiteFavicon";
@@ -55,19 +55,49 @@ export function browserMode(profile: PortalProfile) {
   return profile.headless ? "Headless" : "Headed";
 }
 
+function SessionGlint({ profile }: { profile: PortalProfile }) {
+  const { watchHost, streamMode, tabCount } = profile;
+  const previous = useRef({ watchHost, streamMode, tabCount });
+  const arc = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const last = previous.current;
+    previous.current = { watchHost, streamMode, tabCount };
+    const changedSite = watchHost && last.watchHost && watchHost !== last.watchHost;
+    const openedTab = tabCount != null && last.tabCount != null && tabCount > last.tabCount;
+    const startedStream = streamMode && streamMode !== last.streamMode;
+    if (!changedSite && !openedTab && !startedStream) return;
+    if (document.hidden || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const animation = arc.current?.animate?.([
+      { transform: "rotate(35deg)", opacity: 0 },
+      { opacity: 1, offset: 0.32 },
+      { transform: "rotate(305deg)", opacity: 0 },
+    ], { duration: 680, easing: "ease-out" });
+    // A newer snapshot or unmount can cancel the effect before it finishes.
+    void animation?.finished.catch(() => {});
+    return () => animation?.cancel();
+  }, [watchHost, streamMode, tabCount]);
+  return <span className="session-glint" aria-hidden="true" ref={arc} />;
+}
+
 function WatchButton({ session, compact }: { session: Session; compact?: boolean }) {
   const watch = useContext(WatchContext)!;
   const { profile, device, key } = session;
   const kind = profile.local?.browserKind ?? profile.browserKind;
   const mode = browserMode(profile);
-  const label = `Watch ${profile.name} live · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${profile.watchHost ? " · " + profile.watchHost : ""}`;
+  const controlled = profile.streamMode === "control";
+  const host = controlled ? undefined : profile.watchHost;
+  const action = controlled ? `${profile.name} · Take Over in progress` : `Watch ${profile.name} live`;
+  const label = `${action} · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${host ? " · " + host : ""}`;
   return (
-    <button type="button" aria-haspopup="dialog" aria-label={label} title={label}
+    <button type="button" aria-haspopup={controlled ? undefined : "dialog"} aria-label={label} title={label}
+      aria-disabled={controlled || undefined}
       className={compact ? "icon-btn session-icon" : "btn-watch-live"}
-      onClick={() => watch.open(key)}>
+      onClick={controlled ? undefined : () => watch.open(key)}>
+      {compact && <SessionGlint profile={profile} />}
       {compact ? <PortalIcon name="globe" size={20} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
-      {compact && profile.watchHost && (
-        <SiteFavicon key={profile.watchHost} originOrHost={profile.watchHost} mode={watch.mode}
+      {controlled && <span className="session-control" aria-hidden="true"><PortalIcon name="hand" size={11} /></span>}
+      {compact && host && (
+        <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
           size={13} className="session-site" fallback="none" />
       )}
       {!compact && "Watch live"}
@@ -77,7 +107,7 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
 
 export function SessionIcons() {
   const watch = useContext(WatchContext);
-  const sessions = watch?.sessions.filter(s => s.profile.streamMode !== "control");
+  const sessions = watch?.sessions;
   if (!sessions?.length) return null;
   return (
     <div className="session-icons" role="group" aria-label="Active browser sessions">

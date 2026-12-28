@@ -35,7 +35,7 @@ test("session actions respect device identity, viewer access, and revocation", (
   const work = { id: "work", name: "Work", nodeId: "one", healthStatus: "unknown", browserRunning: true, browserKind: "chrome" };
   snapshot.profiles = [work, { ...work, nodeId: "two" }, { ...work, nodeId: "three" },
     { ...work, id: "private", isProtected: true }, { ...work, id: "offline", browserRunning: false },
-    { ...work, id: "busy", streamMode: "control" },
+    { ...work, id: "busy", streamMode: "control", watchHost: "mail.yahoo.com" },
     { ...work, id: "foreign", local: { unmanaged: true, consoleErrors: 0, networkErrors: 0 } }];
   let calls = 0;
   const render = (offline = false, mode = "cloud") => act(async () => root.render(
@@ -45,7 +45,14 @@ test("session actions respect device identity, viewer access, and revocation", (
   ));
   const buttons = () => win.document.querySelectorAll("button.session-icon");
   await render();
-  expect(Array.from(buttons(), b => b.title)).toEqual(["Watch Work live · Chrome on Mac", "Watch Work live · Chrome on Laptop"]);
+  expect(Array.from(buttons(), b => b.title)).toEqual([
+    "Watch Work live · Chrome on Mac", "Watch Work live · Chrome on Laptop",
+    "Work · Take Over in progress · Chrome on Mac",
+  ]);
+  expect(buttons()[2]?.getAttribute("aria-disabled")).toBe("true");
+  expect(buttons()[2]?.querySelector(".session-site")).toBeNull();
+  await act(async () => buttons()[2]!.click());
+  expect(win.document.querySelector(".toast-bar, [role=dialog]")).toBeNull();
   snapshot.profiles[0] = { ...work, watchHost: "mail.yahoo.com", headless: true };
   snapshot.profiles[1] = { ...work, nodeId: "two", headless: false, watchHost: "private.local" };
   await render();
@@ -78,10 +85,41 @@ test("session actions respect device identity, viewer access, and revocation", (
   await render(true);
   expect(buttons()).toHaveLength(0);
   await render();
-  expect(buttons()).toHaveLength(2);
+  expect(buttons()).toHaveLength(3);
   expect(win.document.querySelector('[role="dialog"]')).toBeNull();
   await act(async () => root.render(h(SessionIcons)));
   expect(buttons()).toHaveLength(0);
+}));
+
+test("glints only on observed activity, never on ordinary refresh or reduced motion", () => withPortal(async (win, root) => {
+  const snapshot = createInitialSnapshot("local");
+  snapshot.nodes = [{ id: "mac", name: "Mac", status: "online", platform: "macos", transport: "local",
+    daemonVersion: "test", lastSeenAt: null }];
+  const profile = { id: "one", name: "One", nodeId: "mac", healthStatus: "unknown", browserRunning: true };
+  const render = (watchHost: string | undefined, tabCount: number, streamMode: "watch" | null = null) => {
+    snapshot.profiles = [{ ...profile, watchHost, tabCount, streamMode }];
+    return act(async () => root.render(
+      h(LiveSessions, { snapshot, adapter: { mode: "cloud", takeover: async () => ({}) }, refresh() {} }, h(SessionIcons))
+    ));
+  };
+  await render("example.com", 1);
+  const button = win.document.querySelector("button.session-icon")!;
+  let glints = 0;
+  let reduce = false;
+  Object.defineProperty(win, "matchMedia", { value: () => ({ matches: reduce }) });
+  Object.defineProperty(button.querySelector(".session-glint"), "animate", { value: () => { glints++; } });
+  await render("example.com", 1);
+  expect(glints).toBe(0);
+  await render("mail.yahoo.com", 1);
+  await render("mail.yahoo.com", 2);
+  await render("mail.yahoo.com", 2, "watch");
+  expect(glints).toBe(3);
+  await render(undefined, 1);
+  await render("mail.yahoo.com", 1);
+  reduce = true;
+  await render("example.com", 2);
+  expect(glints).toBe(3);
+  expect(win.document.querySelector("button.session-icon")).toBe(button);
 }));
 
 test("refresh handles interruption, failure, motion changes, sticky positioning and backing-store cleanup", () =>

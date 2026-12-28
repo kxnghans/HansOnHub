@@ -316,6 +316,24 @@ export class DaemonServer implements IDaemonServer {
     return this.boundPort;
   }
 
+  private updatingBitwarden = false;
+
+  private async connectBitwarden(input: { email?: string; password: string }, current: () => boolean) {
+    if (this.updatingBitwarden) throw new Error("Bitwarden setup is already running.");
+    this.updatingBitwarden = true;
+    try {
+      const backend = this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env);
+      await unlockBitwarden(this.homeDir, backend, input, current);
+    } finally {
+      this.updatingBitwarden = false;
+    }
+  }
+
+  private async refreshVaultHealth(): Promise<void> {
+    await this.vaultHealth?.refreshAfterChange();
+    this.cloudSyncCoordinator?.nudgeSync(0);
+  }
+
   /** Return a secret-free relay status summary for diagnostics and /api/status. */
   public getRelayStatus(): RelayStatusSummary {
     return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
@@ -525,8 +543,7 @@ export class DaemonServer implements IDaemonServer {
                   if (operation.action === "unlock_bitwarden") {
                     const eligible = () => current() && !checkFresh() && !this.store.getSettings().paused &&
                       !this.store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
-                    await unlockBitwarden(this.homeDir, this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env),
-                      operation.input.password, eligible);
+                    await this.connectBitwarden(operation.input, eligible);
                   } else if (operation.action === "connect") {
                     configureInfisicalApiProvider(this.homeDir, operation.input, this.keychainBackend);
                   } else {
@@ -549,7 +566,7 @@ export class DaemonServer implements IDaemonServer {
                     }, undefined, requireProfile, login ? async (binding, eligible) =>
                       await this.browser.verifyVaultLogin?.(login.clientId, profileId, binding, eligible) ?? false : undefined);
                   }
-                  void this.vaultHealth?.refresh().catch(() => undefined);
+                  void this.refreshVaultHealth();
                   this.store.appendAudit({
                     action: "relay.vault.setup",
                     decision: "allow",
@@ -1089,6 +1106,8 @@ export class DaemonServer implements IDaemonServer {
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
       vaultSetupEnrollment,
+      refreshVaultHealth: () => this.refreshVaultHealth(),
+      bitwardenSession: (input, current) => this.connectBitwarden(input, current),
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getPaymentHealth: () => this.vaultHealth?.paymentSnapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),

@@ -1955,7 +1955,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : "needs_setup";
 
     const nodesWithHealth = nodes
-      .map((n, idx) => ({ node: n, online: portalNodes[idx]?.status === "online" }))
+      .map((n, idx) => ({ node: n, device: portalNodes[idx], online: portalNodes[idx]?.status === "online" }))
       .filter(({ node }) => node.vault_health && typeof node.vault_health === "object")
       .sort((a, b) => Number(b.online) - Number(a.online));
 
@@ -1985,7 +1985,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     >();
 
-    for (const { node, online } of nodesWithHealth) {
+    for (const { node, device, online } of nodesWithHealth) {
       const rawVaultHealth = node.vault_health as Record<string, unknown>;
       if (Array.isArray(rawVaultHealth.detected_vaults)) {
         for (const entry of rawVaultHealth.detected_vaults) {
@@ -1995,35 +1995,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           const state = normalizeHealthState(rec.state);
           const configured = rec.configured === true;
           const mappedCount = typeof rec.mappedCount === "number" ? rec.mappedCount : undefined;
+          // Never use another device's cached success for an offline or locked vault.
+          if (!online || !device) continue;
+          const issue = device.issues?.find(item => item.id === id);
+          const effective: typeof state = issue ? (issue.reason === "locked" ? "locked" : "needs_setup") : state;
+          const row = {
+            id, label: healthLabelMap[id] ?? id, installed: state !== "not_installed",
+            state: effective, configured, ...(mappedCount !== undefined ? { mappedCount } : {}),
+          };
+          (device.vaults ??= []).push(row);
           const prev = mergedVaults.get(id);
-          if (!prev) {
-            mergedVaults.set(id, {
-              id,
-              label: healthLabelMap[id] ?? id,
-              installed: state !== "not_installed",
-              state,
-              configured,
-              ...(mappedCount !== undefined ? { mappedCount } : {}),
-              online,
-            });
-          } else {
-            const betterState =
-              vaultStateRank[state] > vaultStateRank[prev.state] ||
-              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
-            const nextState = betterState ? state : prev.state;
-            const nextMapped =
-              mappedCount !== undefined && prev.mappedCount !== undefined
-                ? Math.max(prev.mappedCount, mappedCount)
-                : (mappedCount ?? prev.mappedCount);
-            mergedVaults.set(id, {
-              id,
-              label: prev.label,
-              installed: nextState !== "not_installed",
-              state: nextState,
-              configured: prev.configured || configured,
-              ...(nextMapped !== undefined ? { mappedCount: nextMapped } : {}),
-              online: prev.online || online,
-            });
+          if (!prev || vaultStateRank[effective] > vaultStateRank[prev.state]) {
+            mergedVaults.set(id, { ...row, online });
           }
         }
       }

@@ -26,4 +26,4 @@ Internal design, architecture, security, and release docs for contributors. End-
 - [Tag-triggered release workflow](../.github/workflows/release.yml)
 - [Relay deploy workflow](../.github/workflows/deploy-relay.yml)
 
-The hosted website (`https://hansonhub.dev`, Astro 5 SSG on Cloudflare Workers Static Assets), hosted Control Portal (`/portal/`, `/portal/oauth`, `/portal/pair`), billing and telemetry handlers, and Supabase control-plane migrations (`0001` through `0027`) live in private `kxnghans/hansonhub-cloud`.
+The hosted website (`https://hansonhub.dev`, Astro 5 SSG on Cloudflare Workers Static Assets), hosted Control Portal (`/portal/`, `/portal/oauth`, `/portal/pair`), billing and telemetry handlers, and Supabase control-plane migrations live in private `kxnghans/hansonhub-cloud`.

@@ -91,7 +91,7 @@ export function InfisicalApiForm({
 
   return (
     <form className="vault-custom-form" onSubmit={(e) => void submit(e)}>
-      <strong>{setupMode === "cli" && !sealedRemote ? "Local Infisical CLI Scope" : "Direct Local-Daemon Infisical API"}</strong>
+      <strong>{setupMode === "cli" && !sealedRemote ? "Infisical CLI scope" : "Infisical Direct API"}</strong>
       <p className="card-sub">
         {sealedRemote
           ? "Encrypted for the paired device before sending. Stored in its OS Keychain."

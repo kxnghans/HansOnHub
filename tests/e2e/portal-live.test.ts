@@ -41,9 +41,28 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       };
       await viewer.request.get(base + "?token=" + encodeURIComponent(adminToken));
       await viewer.goto(base);
-      const icon = viewer.locator(".session-icon").first();
+      const panel = viewer.locator(".workspace-notifications");
+      const toggle = panel.getByRole("button", { name: /^Notifications/ });
+      const icon = panel.locator(".session-icon").first();
       await icon.waitFor();
       expect(await icon.getAttribute("aria-label")).toContain("Watch Studio live");
+      const list = panel.locator(".disclosure-body");
+      for (const width of [320, 390]) {
+        await viewer.setViewportSize({ width, height: 844 });
+        if (await list.isVisible()) await toggle.tap();
+        expect(await toggle.getAttribute("aria-expanded")).toBe("false");
+        expect(await icon.isVisible()).toBe(true);
+        expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await toggle.tap();
+        expect(await list.isVisible()).toBe(true);
+        expect(await panel.evaluate(el => {
+          const box = (selector: string) => el.querySelector(selector)!.getBoundingClientRect();
+          return box(".notif-header").bottom <= box(".session-icons").top &&
+            box(".session-icons").bottom <= box(".disclosure-body").top;
+        })).toBe(true);
+        await toggle.tap();
+        expect(await list.isVisible()).toBe(false);
+      }
       await evidence("sessions-mobile-dark");
       await icon.tap();
       const image = viewer.locator(".takeover-overlay img[alt^='Remote browser view']");
@@ -129,7 +148,7 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       for (const [route, title] of Object.entries(headings)) {
         await viewer.goto(base + "#/" + route);
         await viewer.getByRole("heading", { name: title, exact: true }).waitFor();
-        await icon.waitFor();
+        await viewer.locator(".session-icon").first().waitFor();
         await viewer.locator(".page-refresh-btn").click();
         await viewer.locator(".ptr-stage.is-reduced.is-active").waitFor();
         await viewer.waitForFunction(() => !document.querySelector(".ptr-stage.is-active"));

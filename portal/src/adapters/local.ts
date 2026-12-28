@@ -197,6 +197,14 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async verifyVaultHealth() {
+    await localFetch("/api/vaults/verify", { method: "POST", body: "{}" });
+  }
+
+  public async connectBitwarden(input: { prepare: true } | { email?: string; password: string }) {
+    await localFetch("/api/vaults/bitwarden", { method: "POST", body: JSON.stringify(input), redirect: "error" });
+  }
+
   public async createVaultSetupTicket(purpose: VaultSetupPurpose): Promise<unknown> {
     return localFetch("/api/vaults/setup-ticket", { method: "POST", body: JSON.stringify({ purpose }) });
   }

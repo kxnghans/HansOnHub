@@ -10,7 +10,7 @@ import { browserMode, SessionIcons, WatchLive } from "../components/LiveSessions
 import { Recovery } from "../components/Recovery";
 import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
 import type { Navigate } from "../types";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   buildCommandAgentPrompt,
   LAUNCH_COMMAND,
@@ -648,6 +648,7 @@ export function WorkspaceView({
     }
   };
   const hasClearableNotifications = clearableRecoveries.length > 0 || confirmedResolved;
+  const notificationListId = useId();
   const [notificationsOpen, setNotificationsOpen] = useState(
     visibleRecoveries.length > 0 || notificationIds.length > 0 || Boolean(target.takeover),
   );
@@ -780,12 +781,10 @@ export function WorkspaceView({
   const lane = env === "qa" ? "Beta" : "Stable";
   const notifications = (
     <div className="panel-card workspace-notifications">
-      <SessionIcons />
-      {status.notificationSyncWarning && <p className="inline-notice is-warn" role="status">{status.notificationSyncWarning}</p>}
-      <details className="disclosure-card" open={notificationsOpen} onToggle={(e) => setNotificationsOpen(e.currentTarget.open)}>
-
-        <summary className="disclosure-summary is-compact">
-          <div className="disclosure-title-inline">
+      <div className="notif-header">
+        <button type="button" className="notif-toggle" aria-expanded={notificationsOpen}
+          aria-controls={notificationListId} onClick={() => setNotificationsOpen(open => !open)}>
+          <span className="disclosure-title-inline">
             <strong>Notifications</strong>
             <span
               className={
@@ -803,59 +802,55 @@ export function WorkspaceView({
                 {liveRecoveries.length} active
               </span>
             )}
-          </div>
-          <div className="notif-header-right">
-            {onToggleBrowserAlerts && browserAlertsPermission !== "unsupported" && (
-              <button
-                type="button"
-                className={
-                  browserAlertsEnabled
-                    ? "notif-alert-toggle is-on"
-                    : browserAlertsPermission === "denied"
-                      ? "notif-alert-toggle is-blocked"
-                      : "notif-alert-toggle"
-                }
-                aria-pressed={browserAlertsEnabled}
-                aria-label={browserAlertsEnabled ? "Disable browser alerts" : "Enable browser alerts"}
-                title={
-                  browserAlertsEnabled
-                    ? "Desktop & chime alerts active"
-                    : browserAlertsPermission === "denied"
-                      ? "Notifications blocked in browser settings"
-                      : "Enable instant browser & chime alerts"
-                }
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onToggleBrowserAlerts();
-                }}
-              >
-                <PortalIcon name={browserAlertsEnabled ? "bell" : "bellOff"} size={12} />
-                <span>
-                  {browserAlertsEnabled
-                    ? "Alerts on"
-                    : browserAlertsPermission === "denied"
-                      ? "Alerts blocked"
-                      : "Browser alerts"}
-                </span>
-              </button>
-            )}
-            {hasClearableNotifications && (
-              <button
-                type="button"
-                className="btn-ghost btn-sm notif-clear-all"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  clearAllNotifications();
-                }}
-              >
-                Clear all
-              </button>
-            )}
-            <PortalIcon name="chevronDown" size={15} className="disclosure-caret" />
-          </div>
-        </summary>
+          </span>
+          <PortalIcon name="chevronDown" size={15} className="disclosure-caret" />
+        </button>
+        <div className="notif-header-right">
+          {onToggleBrowserAlerts && browserAlertsPermission !== "unsupported" && (
+            <button
+              type="button"
+              className={
+                browserAlertsEnabled
+                  ? "notif-alert-toggle is-on"
+                  : browserAlertsPermission === "denied"
+                    ? "notif-alert-toggle is-blocked"
+                    : "notif-alert-toggle"
+              }
+              aria-pressed={browserAlertsEnabled}
+              aria-label={browserAlertsEnabled ? "Disable browser alerts" : "Enable browser alerts"}
+              title={
+                browserAlertsEnabled
+                  ? "Desktop & chime alerts active"
+                  : browserAlertsPermission === "denied"
+                    ? "Notifications blocked in browser settings"
+                    : "Enable instant browser & chime alerts"
+              }
+              onClick={onToggleBrowserAlerts}
+            >
+              <PortalIcon name={browserAlertsEnabled ? "bell" : "bellOff"} size={12} />
+              <span>
+                {browserAlertsEnabled
+                  ? "Alerts on"
+                  : browserAlertsPermission === "denied"
+                    ? "Alerts blocked"
+                    : "Browser alerts"}
+              </span>
+            </button>
+          )}
+          {hasClearableNotifications && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm notif-clear-all"
+              onClick={clearAllNotifications}
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+      </div>
+      <SessionIcons />
+      {status.notificationSyncWarning && <p className="inline-notice is-warn" role="status">{status.notificationSyncWarning}</p>}
+      <div id={notificationListId} hidden={!notificationsOpen}>
         <div className="disclosure-body">
           {status.runtimeWarning && <p className="inline-notice is-warn" role="status">{status.runtimeWarning}</p>}
           {vaultPluginError && (
@@ -1100,7 +1095,7 @@ export function WorkspaceView({
             );
           })}
         </div>
-      </details>
+      </div>
     </div>
   );
 
@@ -1209,7 +1204,7 @@ export function WorkspaceView({
 
             {mode === "cloud" ? (
               cmdVariant === "prompt" ? (
-                <div className="launch-cmd-box portal-swap-in">
+                <div className="code-well mcp-prompt-well launch-prompt-well portal-swap-in">
                   <AgentPromptPreview
                     lead="Help me pair the intended device with HansOnHub:"
                     steps={[
@@ -1227,18 +1222,18 @@ export function WorkspaceView({
                       },
                     ]}
                   />
-                  <div className="launch-cmd-actions">
+                  <div className="code-well-actions launch-prompt-actions">
+                    <button type="button" className="btn-secondary btn-sm" onClick={onOpenConnectClient}>
+                      <PortalIcon name="terminal" size={14} />
+                      <span>Connect AI client</span>
+                    </button>
                     <button
                       type="button"
-                      className="btn-primary"
+                      className="btn-primary btn-sm copy-corner"
                       onClick={() => onCopyCommand(activeLaunchPrompt, "HansOnHub launch agent prompt")}
                     >
                       <PortalIcon name="copy" size={14} />
                       <span>Copy prompt</span>
-                    </button>
-                    <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
-                      <PortalIcon name="terminal" size={14} />
-                      <span>Connect AI client</span>
                     </button>
                   </div>
                 </div>
@@ -1253,7 +1248,7 @@ export function WorkspaceView({
                   <div className="launch-cmd-actions">
                     <CommandSetupActions command={activeLaunchCmd} label="HansOnHub launch"
                       action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
-                    <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
+                    <button type="button" className="btn-secondary btn-sm" onClick={onOpenConnectClient}>
                       <PortalIcon name="terminal" size={14} />
                       <span>Connect AI client</span>
                     </button>

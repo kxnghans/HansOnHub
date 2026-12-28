@@ -112,18 +112,52 @@ test("Bitwarden unlock is purpose-bound, one-use and stores only a verified sess
       expect(envelope.sealed).not.toContain(password);
       const result = await enroll.receive(envelope, (operation, current) => {
         if (operation.action !== "unlock_bitwarden") throw new Error();
-        return unlockBitwarden(home, keychain, operation.input.password, current, execute);
+        return unlockBitwarden(home, keychain, operation.input, current, execute);
       });
       expect(result?.complete).toBe(purpose === "connect" ? undefined : true);
       expect(await enroll.receive(envelope, () => { throw new Error("replayed"); })).toBeNull();
     }
     expect(writes).toEqual(["bitwardenSession", session]);
-    await expect(unlockBitwarden(home, { ...keychain, kind: "file_0600_fallback" }, password, () => true, execute)).rejects.toThrow();
+    await expect(unlockBitwarden(home, { ...keychain, kind: "file_0600_fallback" }, { password }, () => true, execute)).rejects.toThrow();
     let current = true;
-    await expect(unlockBitwarden(home, keychain, password, () => current, async () => {
+    await expect(unlockBitwarden(home, keychain, { password }, () => current, async () => {
       current = false;
       return '{"status":"locked"}';
     })).rejects.toThrow();
     expect(writes).toHaveLength(2);
   } finally { fs.rmSync(home, { force: true, recursive: true }); }
+});
+
+test("local Bitwarden sign-in verifies a session before saving and reuses it without resending a password", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-sign-in-"));
+  try {
+    const source = buildVaultPresetProvider("bitwarden", path.join(home, "bw"));
+    fs.writeFileSync(path.join(home, "credential-providers.json"), JSON.stringify({ providers: { bitwarden: source }, logins: [] }));
+    const input = { email: "operator@example.org", password: "synthetic-password" };
+    const session = "a".repeat(44);
+    let stored: string | null = null;
+    let logins = 0;
+    let valid = false;
+    const keychain = { kind: "macos_keychain" as const, getSecret: () => stored, deleteSecret: () => false,
+      setSecret: (key: string, value: string) => { expect(key).toBe("bitwardenSession"); stored = value; } };
+    const execute = async (_exe: string, args: string[], env: Record<string, string>) => {
+      expect(args).not.toContain(input.password);
+      if (args[0] === "login") {
+        logins++;
+        expect(args).toEqual(["login", input.email, "--passwordenv", "BW_PASSWORD", "--raw", "--nointeraction"]);
+        expect(env.BW_PASSWORD).toBe(input.password);
+        return session;
+      }
+      expect(args).toEqual(["status"]);
+      expect(env.BW_PASSWORD).toBeUndefined();
+      return JSON.stringify({ status: valid && env.BW_SESSION === session ? "unlocked" : "unauthenticated" });
+    };
+    await expect(unlockBitwarden(home, keychain, input, () => true, execute)).rejects.toThrow();
+    expect(stored).toBeNull();
+    valid = true;
+    await unlockBitwarden(home, keychain, input, () => true, execute);
+    expect(stored).toBe(session);
+    await unlockBitwarden(home, keychain, { password: input.password }, () => true, execute);
+    expect(logins).toBe(2);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

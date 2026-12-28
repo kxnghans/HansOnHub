@@ -1102,7 +1102,37 @@ summary:focus-visible {
 
 .session-site:has(.is-loading) { visibility: hidden; }
 
-.session-icon::after {
+.session-glint {
+  position: absolute;
+  inset: 2px;
+  border: 2px solid transparent;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-glint { display: none; }
+}
+
+.session-icon[aria-disabled="true"] { cursor: default; }
+
+.session-control {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  background: var(--surface-elevated);
+  color: var(--warm);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.session-icon:not([aria-disabled="true"])::after {
   content: "";
   position: absolute;
   right: 16%;
