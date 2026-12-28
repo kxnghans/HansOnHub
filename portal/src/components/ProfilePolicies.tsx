@@ -34,7 +34,7 @@ import { ClientBadge } from "./ClientBadge";
 
 export interface SiteCustomizePayload {
   row: SiteRow;
-  kind: "capabilities" | "client" | "scope" | "revoke-agent";
+  kind: "capabilities" | "client" | "scope" | "revoke-agent" | "remove";
   capabilityPatch?: Record<string, PermissionTier | null>;
   clientId?: string;
   clientEnabled?: boolean;
@@ -218,7 +218,14 @@ export function ProfilePolicies({
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
 
   const formatSiteSummary = (row: SiteRow): string => {
-    const parts = row.interactMode === "approve" ? ["Reads auto · writes ask"] : [];
+    const parts: string[] = [];
+    if (row.interactMode === "approve") {
+      const readOn = isCapabilityEnabled(CAPABILITY_GROUPS[0]!, row.actionRules, row.interactMode);
+      const writeOn = isCapabilityEnabled(CAPABILITY_GROUPS[1]!, row.actionRules, row.interactMode);
+      if (readOn && writeOn) parts.push("Reads auto · writes ask");
+      else if (readOn) parts.push("Reads auto");
+      else if (writeOn) parts.push("Writes ask");
+    }
     if (row.interactMode !== "deny" && row.actionRules) {
       const blockedCaps = CAPABILITY_GROUPS.filter(
         (g) => !isCapabilityEnabled(g, row.actionRules, row.interactMode)
@@ -425,7 +432,7 @@ export function ProfilePolicies({
               ? { label: "Expired", tone: "danger" }
               : row.grantedBy === "agent"
                 ? { label: "Agent-added", tone: "warn" }
-                : row.hasCustomRules
+                : row.hasCustomRules && row.interactMode !== "deny"
                   ? { label: "Custom", tone: "warn" }
                   : authBadgeLabel(row.authState, profile.isProtected);
             const saveState = rowSaveStates[`site:${row.key}`];
@@ -550,10 +557,12 @@ export function ProfilePolicies({
                       </div>
                     </div>
 
-                    <div className="line-row">
-                      <span>Submit &amp; delete</span>
+                    <div className="customize-submit-row">
+                      <span className="customize-submit-label">Submit &amp; delete</span>
                       <SegmentedControl
+                        className="tier-control"
                         ariaLabel="Submit and delete actions"
+                        role="radiogroup"
                         size="sm"
                         equalWidth
                         disabled={row.interactMode === "deny" || saveState === "saving"}
@@ -607,39 +616,55 @@ export function ProfilePolicies({
                       </div>
                     )}
 
-                    {(wildcardCandidate || unwrappedOrigin) && (
+                    {(wildcardCandidate || unwrappedOrigin || row.policies.length > 0) && (
                       <div className="customize-scope-bar">
-                        <span className="customize-heading">Domain scope</span>
-                        {wildcardCandidate ? (
-                          <button
-                            type="button"
-                            className="btn-secondary btn-sm"
-                            onClick={() =>
-                              onCustomizeSite({
-                                row,
-                                kind: "scope",
-                                targetOrigin: wildcardCandidate,
-                              })
-                            }
-                          >
-                            <span>Expand to {formatSiteDisplayHost(wildcardCandidate)}</span>
-                          </button>
-                        ) : (
-                          unwrappedOrigin && (
+                        <div className="row-actions">
+                          {wildcardCandidate ? (
                             <button
                               type="button"
                               className="btn-secondary btn-sm"
+                              disabled={saveState === "saving"}
                               onClick={() =>
                                 onCustomizeSite({
                                   row,
                                   kind: "scope",
-                                  targetOrigin: unwrappedOrigin,
+                                  targetOrigin: wildcardCandidate,
                                 })
                               }
                             >
-                              <span>Narrow to {formatHost(unwrappedOrigin)}</span>
+                              <span>Expand to {formatSiteDisplayHost(wildcardCandidate)}</span>
                             </button>
-                          )
+                          ) : (
+                            unwrappedOrigin && (
+                              <button
+                                type="button"
+                                className="btn-secondary btn-sm"
+                                disabled={saveState === "saving"}
+                                onClick={() =>
+                                  onCustomizeSite({
+                                    row,
+                                    kind: "scope",
+                                    targetOrigin: unwrappedOrigin,
+                                  })
+                                }
+                              >
+                                <span>Narrow to {formatHost(unwrappedOrigin)}</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                        {row.policies.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm is-danger"
+                            disabled={saveState === "saving"}
+                            onClick={() => {
+                              setExpandedSiteKey(null);
+                              onCustomizeSite({ row, kind: "remove" });
+                            }}
+                          >
+                            Remove site
+                          </button>
                         )}
                       </div>
                     )}

@@ -61,8 +61,12 @@ export function PageHeading({
         </div>
         {subtitle && <p className="page-sub">{subtitle}</p>}
       </div>
-      {showSessions && <SessionIcons />}
-      {children}
+      {(showSessions || children) && (
+        <div className="page-head-actions">
+          {showSessions && <SessionIcons />}
+          {children}
+        </div>
+      )}
     </div>
   );
 }

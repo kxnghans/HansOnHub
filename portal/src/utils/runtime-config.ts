@@ -91,6 +91,10 @@ export function getFallbackRuntimeConfig(env: CloudEnvKey): RuntimeCloudConfig {
   };
 }
 
+export function portalHome(env: CloudEnvKey): string {
+  return `${FALLBACK_CONFIGS[env].portalOrigin}/portal/`;
+}
+
 function normalizeEnvName(raw: unknown): CloudEnvKey | null {
   if (typeof raw !== "string") return null;
   const val = raw.trim().toLowerCase();

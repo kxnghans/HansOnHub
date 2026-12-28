@@ -61,9 +61,8 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ### User guides (`guides/`)
 
-- [User guide](guides/README.md): setup, permissions, profiles, vaults, and data boundaries
+- [User guide](guides/README.md): setup, off-the-grid Guest Mode, permissions, profiles, vaults, and data boundaries
 - [Connect a remote AI client](guides/remote-client-setup.md): Claude Code, Cursor, T3 Code, Codex, Executor, and OAuth 2.1
-- [T3 Code setup](guides/t3-code-setup.md): local HTTP and remote Relay setup
 - [Background daemon setup](guides/background-daemon.md): startup at sign-in, recovery, and uninstall
 - [Hybrid VPS + Tailscale Exit Node](guides/hybrid-vps-tailscale.md): run 24/7 on a VPS using your home IP
 

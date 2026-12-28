@@ -89,6 +89,9 @@ function writeCachedWaitlist(
 interface StoredSession {
   access_token: string;
   refresh_token?: string;
+  expires_at?: number;
+  expires_in?: number;
+  token_type?: string;
   user?: {
     id?: string;
     email?: string;
@@ -150,6 +153,9 @@ function toStoredSession(session: Session | null): StoredSession | null {
   return {
     access_token: session.access_token,
     refresh_token: session.refresh_token || undefined,
+    ...(typeof session.expires_at === "number" ? { expires_at: session.expires_at } : {}),
+    ...(typeof session.expires_in === "number" ? { expires_in: session.expires_in } : {}),
+    ...(typeof session.token_type === "string" ? { token_type: session.token_type } : {}),
     user: session.user
       ? {
           id: session.user.id,
@@ -531,6 +537,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
   private accountHubColumnsUnsupported = false;
   private profileStreamColumnsUnsupported = false;
+  private billingUnavailableUntil = 0;
 
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
@@ -852,6 +859,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
+  private explicitEnvOverride = false;
   private runtimeConfig: RuntimeCloudConfig = getFallbackRuntimeConfig(this.env);
   private runtimeConfigLoaded = false;
   private supabaseClients = new Map<string, SupabaseClient>();
@@ -882,11 +890,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       top_origins?: Array<{ origin?: string; calls?: number }>;
     } | null;
     subRaw: PortalSubscriptionInfo | null;
+    authUser?: StoredSession["user"];
   } | null = null;
-  // Cache non-pending history reads across fast background polls (30s TTL; bypassed on force refresh).
+  // Cache non-pending history and observed profile domains across fast background polls (30s TTL; bypassed on force refresh).
   private historyCache: {
     gen: number;
     fetchedAt: number;
+    profileDomainsRaw: Array<Record<string, unknown>>;
     reviewedApprovalsRaw: Array<Record<string, unknown>>;
     reviewedProposalsRaw: Array<Record<string, unknown>>;
     reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
@@ -920,7 +930,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       auth: {
         flowType: "pkce",
         persistSession: true,
-        autoRefreshToken: true,
+        // CloudSupabaseAdapter owns single-flight token refresh with sessionGeneration fencing;
+        // disabling GoTrue's background ticker avoids refresh-token races and stale storage removal.
+        autoRefreshToken: false,
         detectSessionInUrl: shouldDetectUrl,
         storageKey: `${SESSION_PREFIX}${env}`,
         storage: createSessionStorageAdapter(),
@@ -940,11 +952,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const loaded = await loadRuntimeConfig({ hostname });
     this.runtimeConfigLoaded = true;
     if (loaded.source === "runtime") {
-      // Runtime /config.json is authoritative and prevents any cross-env drift.
+      // Runtime /config.json is authoritative unless local dev explicitly switched environments.
       if (loaded.env !== this.env && isProductionHostname(hostname)) {
         this.env = loaded.env;
         this.session = loadStoredSession(this.env);
-      } else if (loaded.env === this.env || !isProductionHostname(hostname)) {
+      } else if (!this.explicitEnvOverride && (loaded.env === this.env || !isProductionHostname(hostname))) {
         this.env = loaded.env;
         this.session = loadStoredSession(this.env);
       }
@@ -1084,6 +1096,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (hasSwitch) {
       this.sessionGeneration += 1;
       this.refreshPromises.clear();
+      this.slowCache = null;
+      this.historyCache = null;
       this.accountTelemetryEnabled = null;
       this.session = null;
       saveStoredSession(this.env, null);
@@ -1093,6 +1107,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       if (this.session && currentEmail !== requestedAccount.toLowerCase()) {
         this.sessionGeneration += 1;
         this.refreshPromises.clear();
+        this.slowCache = null;
+        this.historyCache = null;
         this.accountTelemetryEnabled = null;
         this.session = null;
         saveStoredSession(this.env, null);
@@ -1179,6 +1195,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         const merged: StoredSession = {
           access_token: refreshed.access_token,
           refresh_token: refreshed.refresh_token ?? refreshToken,
+          ...(typeof refreshed.expires_at === "number" ? { expires_at: refreshed.expires_at } : {}),
+          ...(typeof refreshed.expires_in === "number" ? { expires_in: refreshed.expires_in } : {}),
+          ...(typeof refreshed.token_type === "string" ? { token_type: refreshed.token_type } : {}),
           user: refreshed.user ?? this.session?.user,
         };
         this.session = merged;
@@ -1207,12 +1226,27 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   ): Promise<T> {
     const env = this.env;
     const gen = this.sessionGeneration;
-    const session = overrideSession ?? this.session;
+    let session = overrideSession ?? this.session;
     if (!session?.access_token) {
       throw new Error("Sign in required.");
     }
+    if (
+      !hasRetried &&
+      typeof session.expires_at === "number" &&
+      session.expires_at * 1000 - Date.now() < 30_000 &&
+      session.refresh_token
+    ) {
+      const refreshed = await this.refreshSessionOnce(env, gen, session.refresh_token);
+      if (this.sessionGeneration !== gen) {
+        throw new StaleSessionError();
+      }
+      if (refreshed?.access_token) {
+        session = refreshed;
+      }
+    }
     const cfg = this.cfg(env);
     const res = await fetch(`${cfg.url}${path}`, {
+      signal: AbortSignal.timeout(10_000),
       ...init,
       headers: {
         apikey: cfg.publishableKey,
@@ -1280,6 +1314,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     try {
       const cfg = this.cfg(env);
       const res = await fetch(`${cfg.url}/auth/v1/settings`, {
+        signal: AbortSignal.timeout(8_000),
         headers: { apikey: cfg.publishableKey },
       });
       if (!res.ok) return { googleEnabled: false, githubEnabled: false };
@@ -1297,7 +1332,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.sessionGeneration += 1;
     this.refreshPromises.clear();
     this.takeoverE2eeKeys.clear();
+    this.slowCache = null;
+    this.historyCache = null;
     this.accountTelemetryEnabled = null;
+    this.explicitEnvOverride = true;
     this.env = env;
     this.runtimeConfig = getFallbackRuntimeConfig(env);
     this.runtimeConfigLoaded = false;
@@ -1368,6 +1406,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.takeoverE2eeKeys.clear();
     this.accountTelemetryEnabled = null;
     this.prefillEmail = null;
+    this.slowCache = null;
+    this.historyCache = null;
     this.session = null;
     saveStoredSession(env, null);
     try {
@@ -1477,6 +1517,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
     const nowIsoEncoded = encodeURIComponent(new Date().toISOString());
 
+    // Resolve parallel reads before checking session generation. Only a successful
+    // empty inventory can clear previously verified pairings in the query cache.
+    let inventoryUnavailable = false;
+    const failedInventory = (): Array<Record<string, unknown>> => {
+      inventoryUnavailable = true;
+      return [];
+    };
     const failedNotificationSources: string[] = [];
     const recordNotificationFailure = (label: string) => {
       if (!failedNotificationSources.includes(label)) {
@@ -1503,7 +1550,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       waitlistRaw,
       analyticsRaw,
     ] = await Promise.all([
-      this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
+      reuseSlow && this.slowCache!.authUser !== undefined
+        ? Promise.resolve(this.slowCache!.authUser)
+        : this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
       (this.accountHubColumnsUnsupported
         ? Promise.reject(new Error("hub_controls_cached_unsupported"))
         : this.supa<Array<Record<string, unknown>>>(
@@ -1525,7 +1574,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           ).catch(() =>
             this.supa<Array<Record<string, unknown>>>(
               "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
-            ).catch(() => [])
+            ).catch(failedInventory)
           )
         )
       ),
@@ -1542,7 +1591,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
-        ).catch(() => [])
+        ).catch(failedInventory)
       ),
       (this.profileStreamColumnsUnsupported
         ? Promise.reject(new Error("profile_stream_cached_unsupported"))
@@ -1573,14 +1622,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
-        ).catch(() => [])
+        ).catch(failedInventory)
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
-      ).catch(() => []),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.profileDomainsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
+          ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
-      ).catch(() => []),
+      ).catch(failedInventory),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at&order=updated_at.desc&limit=500"
       ).catch(() =>
@@ -1589,7 +1640,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() =>
           this.supa<Array<Record<string, unknown>>>(
             "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500"
-          ).catch(() => [])
+          ).catch(failedInventory)
         )
       ),
       // Query unexpired pending rows separately so newer reviewed history never crowds them out.
@@ -1693,15 +1744,35 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       return this.signedOutSnapshot(env, providers);
     }
 
+    if (inventoryUnavailable || ![accounts, nodes, profiles, clients, policies].every(Array.isArray)) {
+      throw new Error("Could not refresh devices, profiles or clients.");
+    }
+
     // Read the freshest JWT AFTER parallel this.supa() calls so a rotated token is always used.
     const freshToken = this.session.access_token;
+    const skipBillingDuringBackoff = Date.now() < this.billingUnavailableUntil;
     const subRaw = reuseSlow
       ? this.slowCache!.subRaw
-      : await fetch("/api/billing/subscription", {
-          headers: { Authorization: `Bearer ${freshToken}` },
-        })
-          .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
-          .catch(() => null);
+      : skipBillingDuringBackoff
+        ? null
+        : await fetch("/api/billing/subscription", {
+            signal: AbortSignal.timeout(8_000),
+            headers: { Authorization: `Bearer ${freshToken}` },
+          })
+            .then((r) => {
+              if (r.ok) {
+                this.billingUnavailableUntil = 0;
+                return r.json() as Promise<PortalSubscriptionInfo>;
+              }
+              if (r.status === 503 || r.status === 404) {
+                this.billingUnavailableUntil = Date.now() + 5 * 60_000;
+              }
+              return null;
+            })
+            .catch(() => {
+              this.billingUnavailableUntil = Date.now() + 60_000;
+              return null;
+            });
 
     if (!reuseSlow && this.sessionGeneration === gen) {
       this.slowCache = {
@@ -1711,6 +1782,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         waitlistRaw,
         analyticsRaw,
         subRaw,
+        authUser,
       };
     }
 
@@ -1718,6 +1790,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       this.historyCache = {
         gen,
         fetchedAt: Date.now(),
+        profileDomainsRaw: profileDomains,
         reviewedApprovalsRaw,
         reviewedProposalsRaw,
         reviewedSettingProposalsRaw,
@@ -1744,7 +1817,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : null;
     const account = accountRow ?? {};
     const now = Date.now();
-    const portalNodes: import("../types").PortalNode[] = nodes.map((n) => {
+    const pairedNodes = nodes.filter(n => n.status !== "revoked");
+    const pairedIds = new Set(pairedNodes.map(n => String(n.id)));
+    const revokedIds = new Set(nodes.filter(n => n.status === "revoked").map(n => String(n.id)));
+    const keepForActiveNode = (nodeId: unknown): boolean =>
+      typeof nodeId !== "string" || !revokedIds.has(nodeId);
+    const portalNodes: import("../types").PortalNode[] = pairedNodes.map((n) => {
       const nodeId = String(n.id);
       const version = String(n.daemon_version || "");
       this.nodeVersions.set(nodeId, version);
@@ -1861,7 +1939,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const liveChallengesByNode = await Promise.all(
       onlineNodes.map(async (node) => {
         const fetchNodeChallenges = async (token: string) =>
-          fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`, {
+          fetch(`${this.cfg(env).relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`, {
+            signal: AbortSignal.timeout(8_000),
             method: "GET",
             headers: { Authorization: `Bearer ${token}` },
           });
@@ -1876,6 +1955,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             }
           }
           if (!res.ok) {
+            node.liveStatusUnavailable = true;
             recordNotificationFailure("live challenges");
             return [] as PortalLiveChallenge[];
           }
@@ -1886,7 +1966,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
             challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
           } | null;
-          if (!Array.isArray(data?.challenges)) recordNotificationFailure("live challenges");
+          if (!Array.isArray(data?.challenges)) {
+            node.liveStatusUnavailable = true;
+            recordNotificationFailure("live challenges");
+          }
           if (Array.isArray(data?.vaultStates)) {
             node.vaultStates = data.vaultStates.flatMap(row =>
               vaultIds.includes(row?.id) && vaultStates.includes(row.state) ? [{ id: row.id, state: row.state }] : []
@@ -1925,11 +2008,14 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             ? data.challenges.map((ch) => ({ ...ch, nodeId: node.id }))
             : [];
         } catch {
+          node.liveStatusUnavailable = true;
           recordNotificationFailure("live challenges");
           return [] as PortalLiveChallenge[];
         }
       }),
     );
+    if (this.sessionGeneration !== gen) throw new StaleSessionError();
+    if (!this.session?.access_token) return this.signedOutSnapshot(env, providers);
     const liveChallenges = liveChallengesByNode.flat();
     const notificationSyncWarning =
       failedNotificationSources.length === 0
@@ -1960,7 +2046,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ? raw
         : "needs_setup";
 
-    const nodesWithHealth = nodes
+    const nodesWithHealth = pairedNodes
       .map((n, idx) => ({ node: n, device: portalNodes[idx], online: portalNodes[idx]?.status === "online" }))
       .filter(({ node }) => node.vault_health && typeof node.vault_health === "object")
       .sort((a, b) => Number(b.online) - Number(a.online));
@@ -1974,6 +2060,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         state: "not_installed" | "needs_setup" | "locked" | "ready";
         configured: boolean;
         mappedCount?: number;
+        custom?: boolean;
         online: boolean;
       }
     >();
@@ -2001,13 +2088,20 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           const state = normalizeHealthState(rec.state);
           const configured = rec.configured === true;
           const mappedCount = typeof rec.mappedCount === "number" ? rec.mappedCount : undefined;
+          const custom = rec.custom === true || (!Object.hasOwn(healthLabelMap, id) && id !== "stripe_link");
+          const label =
+            typeof rec.label === "string" && rec.label.trim()
+              ? rec.label.trim()
+              : (healthLabelMap[id] ?? id);
           // Never use another device's cached success for an offline or locked vault.
           if (!online || !device) continue;
           const issue = device.issues?.find(item => item.id === id);
           const effective: typeof state = issue ? (issue.reason === "locked" ? "locked" : "needs_setup") : state;
           const row = {
-            id, label: healthLabelMap[id] ?? id, installed: state !== "not_installed",
-            state: effective, configured, ...(mappedCount !== undefined ? { mappedCount } : {}),
+            id, label, installed: state !== "not_installed",
+            state: effective, configured,
+            ...(mappedCount !== undefined ? { mappedCount } : {}),
+            ...(custom ? { custom: true } : {}),
           };
           (device.vaults ??= []).push(row);
           const prev = mergedVaults.get(id);
@@ -2069,6 +2163,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             state: entry.state,
             configured: entry.configured,
             ...(entry.mappedCount !== undefined ? { mappedCount: entry.mappedCount } : {}),
+            ...(entry.custom ? { custom: true } : {}),
           }))
         : undefined;
     const detectedPayments =
@@ -2089,7 +2184,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: `${this.cfg().relayUrl}/mcp`,
+        endpoint: `${this.cfg(env).relayUrl}/mcp`,
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
         planTier,
@@ -2172,7 +2267,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })(),
       usageAnalytics,
       nodes: portalNodes,
-      profiles: profiles.map((p) => {
+      profiles: profiles.filter(p => pairedIds.has(String(p.node_id))).map((p) => {
         const nodeId = String(p.node_id);
         const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
         const healthStatus = String(p.health_status || "unknown");
@@ -2202,20 +2297,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
         };
       }),
-      profileDomains: profileDomains.map((d) => ({
+      profileDomains: profileDomains
+        .filter((d) => keepForActiveNode(d.node_id))
+        .map((d) => ({
         nodeId: String(d.node_id),
         profileId: String(d.profile_id),
         origin: String(d.origin),
         authState: (d.auth_state as DomainAuthState) || "unknown",
         lastSeenAt: typeof d.last_seen_at === "string" ? d.last_seen_at : null,
       })),
-      clients: clients.map((c) => ({
+      clients: clients.filter(c => pairedIds.has(String(c.node_id))).map((c) => ({
         id: String(c.client_id),
         nodeId: String(c.node_id),
         name: String(c.name || c.client_id),
         revokedAt: typeof c.revoked_at === "string" ? c.revoked_at : null,
       })),
-      policies: policies.map((p) => ({
+      policies: policies
+        .filter((p) => keepForActiveNode(p.node_id))
+        .map((p) => ({
         id: String(p.id),
         nodeId: String(p.node_id),
         clientId: String(p.client_id),
@@ -2228,7 +2327,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         expiresAt: typeof p.expires_at === "string" ? p.expires_at : null,
         revokedAt: typeof p.revoked_at === "string" ? p.revoked_at : null,
       })),
-      approvals: approvals.map((a) => ({
+      approvals: approvals
+        .filter((a) => keepForActiveNode(a.node_id))
+        .map((a) => ({
         id: String(a.id),
         nodeId: String(a.node_id),
         clientId: String(a.client_id),
@@ -2243,7 +2344,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })),
       challenges: liveChallenges,
       vaultPluginProposals,
-      proposals: proposals.map((pr) => ({
+      proposals: proposals
+        .filter((pr) => keepForActiveNode(pr.node_id))
+        .map((pr) => ({
         id: String(pr.id),
         nodeId: String(pr.node_id),
         clientId: String(pr.client_id),
@@ -2260,7 +2363,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         createdAt: typeof pr.created_at === "string" ? pr.created_at : null,
         expiresAt: String(pr.expires_at),
       })),
-      settingProposals: settingProposals.map((sp) => ({
+      settingProposals: settingProposals
+        .filter((sp) => keepForActiveNode(sp.node_id))
+        .map((sp) => ({
         id: String(sp.id),
         nodeId: typeof sp.node_id === "string" ? sp.node_id : null,
         clientId: String(sp.client_id),
@@ -2272,7 +2377,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         createdAt: typeof sp.created_at === "string" ? sp.created_at : null,
         expiresAt: String(sp.expires_at),
       })),
-      blockedOrigins: blocked.map((b) => ({
+      blockedOrigins: blocked
+        .filter((b) => keepForActiveNode(b.node_id))
+        .map((b) => ({
         nodeId: String(b.node_id),
         clientId: String(b.client_id),
         profileId: String(b.profile_id),
@@ -2351,6 +2458,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (this.session?.user?.email) {
       rememberAccountDirectory(this.session.user.email, cleanUser, "Personal Workspace");
     }
+    this.slowCache = null;
   }
 
   public async updatePassword(newPassword: string): Promise<void> {
@@ -2362,6 +2470,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (error) {
       throw new Error(error.message || "Could not update password.");
     }
+    this.slowCache = null;
   }
 
   public async joinWaitlist(planTier: "cloud" | "team", note?: string): Promise<void> {
@@ -2376,6 +2485,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     writeCachedWaitlist(email, planTier, "join");
+    this.slowCache = null;
     this.emitEvent("site_waitlist_submitted", { plan_tier: planTier });
   }
 
@@ -2386,6 +2496,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       body: JSON.stringify({ p_plan_tier: planTier }),
     }).catch(() => undefined);
     writeCachedWaitlist(email, planTier, "leave");
+    this.slowCache = null;
   }
 
   public async revokeClient(clientId: string, nodeId?: string): Promise<void> {

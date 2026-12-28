@@ -10,6 +10,9 @@ export function locationOf(transport: string) {
     case "cloudflared":
     case "ngrok":
     case "custom":
+    case "custom_tunnel":
+    case "tunnel":
+    case "lan":
       return "Local";
     case "relay":
     case "hanson relay":

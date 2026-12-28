@@ -13,8 +13,7 @@ import type { Navigate } from "../types";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   buildCommandAgentPrompt,
-  LAUNCH_COMMAND,
-  QUICK_START_COMMAND,
+  loginCommand,
   SAMPLE_PREVIEW_SITES,
 } from "../data/catalog";
 import type {
@@ -65,6 +64,7 @@ import { jsonEqual } from "../utils/snapshot-diff";
 import { PortalIcon } from "../components/Icons";
 import { SiteFavicon } from "../components/SiteFavicon";
 import { ScopedControls } from "../components/ScopedControls";
+import { OtherPortalLink } from "../components/OtherPortalLink";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
 import { SegmentedControl, type SegmentedOption } from "../components/SegmentedControl";
@@ -93,6 +93,7 @@ interface WorkspaceViewProps {
   blockedOrigins: PortalBlockedOrigin[];
   audit: PortalAuditEvent[];
   busy: boolean;
+  readOnly?: boolean;
   selectedProfileKey: string;
   onSelectProfileKey: (key: string) => void;
   activeTab: "pending" | "reviewed";
@@ -243,6 +244,7 @@ export function WorkspaceView({
   blockedOrigins,
   audit,
   busy,
+  readOnly = false,
   selectedProfileKey,
   onSelectProfileKey,
   nowTick,
@@ -680,7 +682,7 @@ export function WorkspaceView({
   const step3Done = policies.some((p) => !p.revokedAt) || profileDomains.length > 0;
   const step4Done = clients.some((c) => !c.revokedAt);
   const completedSteps = [step1Done, step2Done, step3Done, step4Done].filter(Boolean).length;
-  const activeLaunchCmd = cmdVariant === "npx" ? QUICK_START_COMMAND : LAUNCH_COMMAND;
+  const activeLaunchCmd = mode === "cloud" ? loginCommand(env, cmdVariant === "npx") : "hansonhub up";
   const activeLaunchPrompt = buildCommandAgentPrompt(
     "Help me pair the intended device with HansOnHub.",
     activeLaunchCmd,
@@ -841,6 +843,7 @@ export function WorkspaceView({
             <button
               type="button"
               className="btn-ghost btn-sm notif-clear-all"
+              disabled={readOnly}
               onClick={clearAllNotifications}
             >
               Clear all
@@ -851,7 +854,7 @@ export function WorkspaceView({
       <SessionIcons />
       {status.notificationSyncWarning && <p className="inline-notice is-warn" role="status">{status.notificationSyncWarning}</p>}
       <div id={notificationListId} hidden={!notificationsOpen}>
-        <div className="disclosure-body">
+        <fieldset disabled={readOnly} className="workspace-guard disclosure-body">
           {status.runtimeWarning && <p className="inline-notice is-warn" role="status">{status.runtimeWarning}</p>}
           {vaultPluginError && (
             <p className="inline-notice is-danger" role="alert">
@@ -963,10 +966,12 @@ export function WorkspaceView({
           })}
           {!status.notificationSyncWarning && notificationIds.length === 0 && visibleRecoveries.length === 0 && (
             <div className="notif-empty-state">
-              <PortalIcon name="check" size={14} className="good-icon" />
+              {(mode === "local" || nodes.some(n => n.status === "online")) && <PortalIcon name="check" size={14} className="good-icon" />}
               <span>{mode === "local" ? "You’re all caught up."
-                : nodes.length ? `No pending notifications on ${lane}.`
-                : `No devices paired with ${lane}. Already paired? Check ${env === "qa" ? "Stable" : "Beta"}.`}</span>
+                : !nodes.length ? `No devices paired with ${lane}.`
+                : status.paused || nodes.every(n => n.status === "paused") ? "Resume devices to receive live alerts."
+                : nodes.some(n => n.status === "online") ? `No pending notifications on ${lane}.`
+                : "No pending requests. Live alerts resume when a device reconnects."}</span>
             </div>
           )}
           <div className="pending-list" role="list">
@@ -1094,7 +1099,7 @@ export function WorkspaceView({
               />
             );
           })}
-        </div>
+        </fieldset>
       </div>
     </div>
   );
@@ -1154,15 +1159,30 @@ export function WorkspaceView({
     </details>
   );
 
+  if (mode === "cloud" && !profiles.length && nodes.some(node => node.status !== "revoked")) {
+    return (
+      <div className="page-stack">
+        <PageHeading title="Workspace &amp; Policies" showSessions={false} />
+        {notifications}
+        <OperatorPassCard {...{ mode, env, account, status, nodes, clients, navigate }} onEditAccount={onOpenAccount} />
+        <section className="panel-card">
+          <p className="card-sub">No browser profiles have synced with {lane} yet.</p>
+          <button className="link-action" onClick={() => navigate("account", "devices")}>View devices</button>
+        </section>
+      </div>
+    );
+  }
+
   if (profiles.length === 0) {
     return (
       <div className="page-stack">
         <PageHeading title="Workspace &amp; Policies" showSessions={false} />
         {notifications}
-        {blockedSuggestions}
+        {blockedSuggestions && <fieldset className="workspace-guard" disabled={readOnly}>{blockedSuggestions}</fieldset>}
 
         <section className="profiles-launch-stage" aria-label="Operator pass and local launch">
           <OperatorPassCard
+            env={env}
             mode={mode}
             account={account}
             status={status}
@@ -1180,7 +1200,7 @@ export function WorkspaceView({
                 </h2>
                 <p className="card-sub">
                   {mode === "cloud"
-                    ? `Pair a device with ${lane} to sync profiles. Cookies stay on the device.`
+                    ? <>Pair a device with {lane} to sync profiles. Pairing replaces the current connection. <OtherPortalLink env={env} /></>
                     : "Create or load a local browser profile to manage domain permissions."}
                 </p>
               </div>
@@ -1210,7 +1230,7 @@ export function WorkspaceView({
                     steps={[
                       {
                         title: "Verify target",
-                        body: "Confirm the intended device and prerequisites first.",
+                        body: "Confirm the device and check its existing pairing. Ask before switching accounts or environments.",
                       },
                       {
                         title: "Run command",
@@ -1218,7 +1238,7 @@ export function WorkspaceView({
                       },
                       {
                         title: "Guardrails",
-                        body: "Explain and ask approval before changing network or device permissions, and never ask for raw credentials or tokens.",
+                        body: "Ask before changing permissions. Keep credentials and tokens out of chat.",
                       },
                     ]}
                   />
@@ -1391,6 +1411,7 @@ export function WorkspaceView({
         More than one device has this profile. Open the exact device and profile from Account &amp; Devices.
       </p>}
       <OperatorPassCard
+        env={env}
         mode={mode}
         account={account}
         status={status}
@@ -1411,17 +1432,17 @@ export function WorkspaceView({
             if (next.profile) onSelectProfileKey(makeProfileKey(next.node, next.profile));
           }}
         />
-        <div className="hub-controls-body">
+        <fieldset className="workspace-guard hub-controls-body" disabled={readOnly}>
           <ScopedControls
+            readOnly={readOnly}
             {...{ adapter, nodes, profiles, clients, policies, status, selection }}
             onStrictModeChange={setStrictMode}
             refresh={onRefresh}
           />
-        </div>
-
+        </fieldset>
       </section>
 
-      <section id="policies" tabIndex={-1} className="panel-card" aria-label="Policies">
+      <fieldset id="policies" tabIndex={-1} disabled={readOnly} className="panel-card" aria-label="Policies">
         <div className="line-row">
           <h2 className="card-title">
             Site Policies{" "}
@@ -1532,7 +1553,7 @@ export function WorkspaceView({
         })}
         </div>
         {blockedSuggestions}
-      </section>
+      </fieldset>
       {/* Workspace-wide disclosures outside individual devices */}
       <div className="workspace-disclosures">
         <details className="panel-card disclosure-card" open>
@@ -1586,6 +1607,32 @@ export function WorkspaceView({
                         ? row.action === "mcp.sign_in" ? "Signed in"
                           : row.action === "mcp.insert_secret" ? "Secret filled" : "Allowed"
                         : row.decision);
+                    const formatAuditAction = (action: string): string => {
+                      const map: Record<string, string> = {
+                        "admin.profile.create": "Created profile",
+                        "admin.profile.attach": "Attached profile",
+                        "admin.profile.update": "Updated profile",
+                        "admin.profile.delete": "Deleted profile",
+                        "admin.client.create": "Created client",
+                        "admin.client.rotate": "Rotated client token",
+                        "admin.client.revoke": "Revoked client",
+                        "admin.policy.grant": "Added site policy",
+                        "admin.policy.revoke": "Removed site policy",
+                        "cloud.policy.grant": "Synced site policy",
+                        "cloud.policy.revoke": "Removed site policy",
+                        "admin.nodes.pause": "Updated pause state",
+                        "admin.auth.bootstrap": "Guest console opened",
+                        "admin.auth.session": "Guest console session",
+                        "admin.peer.upsert": "Saved peer device",
+                        "admin.peer.remove": "Removed peer device",
+                        "daemon.recovered": "Daemon started",
+                        "daemon.watchdog.restart": "Memory recycle",
+                        "cloud.pairing.auto_rotate": "Rotated pairing key",
+                      };
+                      if (map[action]) return map[action];
+                      const clean = action.replace(/^(admin|cloud|mcp|relay)\./, "").replace(/[._]+/g, " ").trim();
+                      return clean ? clean[0]!.toUpperCase() + clean.slice(1) : "Local event";
+                    };
                     return (
                       <div key={row.id} className="audit-row">
                         {row.clientId ? (
@@ -1596,7 +1643,7 @@ export function WorkspaceView({
                             className="audit-client-icon"
                           />
                         ) : (
-                          <span className="audit-client-icon" aria-label="No client recorded">
+                          <span className="audit-client-icon" aria-label="System or operator event">
                             <PortalIcon name="layers" size={15} />
                           </span>
                         )}
@@ -1614,11 +1661,13 @@ export function WorkspaceView({
                             <span className="mono-truncate">{formatHost(row.origin)} ›</span>
                           </button>
                         ) : (
-                          <span className="audit-origin audit-origin-with-icon" title={row.origin || undefined}>
+                          <span className="audit-origin audit-origin-with-icon" title={row.origin || row.action}>
                             {row.origin && (
                               <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
                             )}
-                            <span className="mono-truncate">{row.origin ? formatHost(row.origin) : "local"}</span>
+                            <span className="mono-truncate">
+                              {row.origin ? formatHost(row.origin) : formatAuditAction(row.action)}
+                            </span>
                           </span>
                         )}
                         <span className={("badge " + badgeTone).trim()}>{label}</span>

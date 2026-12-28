@@ -289,7 +289,13 @@ export class ClientTabManager {
 
   public requireOwnedTab(profileId: string, clientId: string, tabId: string): OwnedClientTab {
     const tab = this.tabsById.get(tabId);
-    if (!tab || tab.profileId !== profileId || tab.clientId !== clientId || tab.page.isClosed()) {
+    if (!tab || tab.page.isClosed()) {
+      throw new HansonError(
+        "TAB_OWNERSHIP_VIOLATION",
+        "Requested tab is no longer open (closed or retired). Call manage_tabs(action: 'list') to inspect active tabs, or navigate(action: 'goto') to open a fresh tab.",
+      );
+    }
+    if (tab.profileId !== profileId || tab.clientId !== clientId) {
       throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
     }
     this.assertTabOwnership(tab.page, profileId, clientId);
@@ -306,7 +312,7 @@ export class ClientTabManager {
     profileId: string,
     clientId: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string; taskPrefixOverride?: string },
   ): Promise<OwnedClientTab> {
     if (this.ownedTabs(profileId, clientId).length >= MAX_TABS_PER_CLIENT_PROFILE) {
       throw new HansonError("VALIDATION_ERROR", "Close one of your tabs before opening another.");
@@ -601,7 +607,7 @@ export class ClientTabManager {
     clientId: string,
     key: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string; taskPrefixOverride?: string },
   ): Promise<OwnedClientTab> {
     const coordinator = this.getOrCreateCoordinator(profileId, context, options?.externalBrowser === true);
     await coordinator.ensureInstalled();
@@ -623,8 +629,11 @@ export class ClientTabManager {
       await interceptor.closeAgentPages().catch(() => {});
       throw new HansonError("BROWSER_UNAVAILABLE", "Could not resolve CDP target ID for new agent tab.");
     }
+    const tabId = options?.taskPrefixOverride
+      ? `${options.taskPrefixOverride}${newTabId(clientId, profileId)}`
+      : newTabId(clientId, profileId, options?.taskId);
     return this.bindOwnedPage({
-      tabId: newTabId(clientId, profileId, options?.taskId),
+      tabId,
       targetId,
       profileId,
       clientId,

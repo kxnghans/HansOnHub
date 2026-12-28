@@ -25,9 +25,12 @@ import {
   getKeychainSecurityPosture,
   isSecretConfigKey,
   mergeConfigIntoEnv,
+  peerAdminTokenKey,
   readLocalConfig,
+  removeLocalPeerNode,
   resolveKeychainBackend,
   summarizeConfig,
+  upsertLocalPeerNode,
   validateConfigValue,
   writeLocalConfig,
   type LocalConfig,
@@ -1539,6 +1542,107 @@ export async function runCliCommand(
                 ? `Removed "${parsed.key}" from ${getConfigPath(homeDir)}`
                 : `"${parsed.key}" was not configured in ${getConfigPath(homeDir)}`
           );
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case "peer": {
+      const platform = context.platform ?? process.platform;
+      const backend = resolveKeychainBackend(homeDir, env, platform);
+      const { invalidatePeerProbeCache, probeLocalPeerNodes } = await import("../server/peer-probe.ts");
+
+      switch (parsed.subcommand) {
+        case "list": {
+          const peers = await probeLocalPeerNodes(homeDir, {
+            force: true,
+            fetchImpl: context.fetchImpl,
+            keychain: backend,
+          });
+          if (parsed.json) {
+            writeOut(formatJson({ peers }));
+          } else if (peers.length === 0) {
+            writeOut(
+              'No off-the-grid peer devices saved. Add one with: hansonhub peer add "Office PC" --url https://host.tailnet.ts.net'
+            );
+          } else {
+            const lines = ["Off-the-Grid Peer Devices:"];
+            for (const p of peers) {
+              const ver = p.version ? ` v${p.version}` : "";
+              const vaults = p.vaultStates?.length
+                ? ` · vaults: ${p.vaultStates.filter((v) => v.state === "ready").map((v) => v.id).join(", ") || "none ready"}`
+                : "";
+              const seen = p.lastSeenAt ? ` · last seen ${p.lastSeenAt}` : "";
+              lines.push(`  - ${p.name} (${p.id}): ${p.status} [${p.transport}${ver}] ${p.url}${vaults}${seen}`);
+            }
+            writeOut(lines.join("\n"));
+          }
+          return 0;
+        }
+
+        case "add": {
+          const parsedUrl = new URL(parsed.url);
+          const inferredTransport =
+            parsed.transport ??
+            (parsedUrl.hostname.toLowerCase().endsWith(".ts.net")
+              ? "tailscale"
+              : parsedUrl.protocol === "http:"
+                ? "lan"
+                : "tunnel");
+          const { peer } = upsertLocalPeerNode(homeDir, {
+            ...(parsed.id ? { id: parsed.id } : {}),
+            name: parsed.name,
+            url: parsed.url,
+            transport: inferredTransport,
+          });
+          if (parsed.token) {
+            backend.setSecret(peerAdminTokenKey(peer.id), parsed.token);
+          }
+          invalidatePeerProbeCache(homeDir);
+          const probed = await probeLocalPeerNodes(homeDir, {
+            force: true,
+            fetchImpl: context.fetchImpl,
+            keychain: backend,
+          });
+          const live = probed.find((item) => item.id === peer.id);
+          if (parsed.json) {
+            writeOut(
+              formatJson({
+                peer: live ?? peer,
+                tokenStored: Boolean(parsed.token || live?.hasAdminToken),
+                configPath: getConfigPath(homeDir),
+              })
+            );
+          } else {
+            const statusText = live ? live.status : "saved";
+            writeOut(
+              `Saved peer "${peer.name}" (${peer.id}) -> ${peer.url} [${peer.transport}, ${statusText}]${
+                parsed.token ? ` (admin token stored in ${backend.kind})` : ""
+              }`
+            );
+          }
+          return 0;
+        }
+
+        case "remove": {
+          const removed = removeLocalPeerNode(homeDir, parsed.peerId);
+          let tokenRemoved = false;
+          try {
+            tokenRemoved = backend.deleteSecret(peerAdminTokenKey(parsed.peerId));
+          } catch {
+            // Best-effort keychain cleanup.
+          }
+          invalidatePeerProbeCache(homeDir);
+          if (parsed.json) {
+            writeOut(formatJson({ id: parsed.peerId, removed, tokenRemoved }));
+          } else {
+            writeOut(
+              removed
+                ? `Removed peer "${parsed.peerId}" from ${getConfigPath(homeDir)}.`
+                : `Peer "${parsed.peerId}" was not found.`
+            );
+          }
           return 0;
         }
       }

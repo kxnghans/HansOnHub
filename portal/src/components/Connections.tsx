@@ -3,6 +3,7 @@ import type { Navigate, PortalClient, PortalNode, PortalProfile, PortalUpdateSum
 import { clientOverrideIsSet, type ClientOverrideKey, clientOverridesFor, deviceOverrides, deviceStatus, locationOf } from "../utils/access";
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
+import { StatusDot } from "./StatusDot";
 import { OverrideBadge } from "./OverrideBadge";
 import { WatchLive } from "./LiveSessions";
 import { BrowserIdentityIcon, OsIdentityIcon, PortalIcon, resolveOsIdentity } from "./Icons";
@@ -21,6 +22,7 @@ type Props = {
   paused: boolean;
   update?: PortalUpdateSummary | null;
   onRevokeClient: (id: string, node?: string) => Promise<void>;
+  onRemovePeer?: (peerId: string) => Promise<void>;
 };
 
 const CONTROL_VALUES: Record<string, string> = {
@@ -50,8 +52,23 @@ const CLIENT_SETTING_OPTIONS = {
 
 function platformLabel(platform: string): string {
   if (platform.toLowerCase() === "local") return "Local";
+  if (platform.toLowerCase() === "unknown") return "Peer device";
   const resolved = resolveOsIdentity(platform);
   return resolved.id === "unknown" ? platform : resolved.label;
+}
+
+function transportBadgeLabel(transport: string): string | null {
+  switch (transport.trim().toLowerCase()) {
+    case "tailscale":
+      return "Tailscale";
+    case "tunnel":
+    case "custom_tunnel":
+      return "Tunnel";
+    case "lan":
+      return "LAN";
+    default:
+      return null;
+  }
 }
 
 export function Connections(props: Props) {
@@ -69,6 +86,7 @@ function Connection({
   paused,
   update,
   onRevokeClient,
+  onRemovePeer,
 }: Props & { node: PortalNode }) {
   const { states, failed, feedback, reset, setClientOverride, canEditClient } = actions;
   const [review, setReview] = useState<{ client: PortalClient; key: ClientOverrideKey; enabled: boolean; revision: number } | null>(null);
@@ -130,9 +148,10 @@ function Connection({
         : deviceRows;
     const prefix = node.id + ":" + (client?.id ?? "device") + ":";
     const active = feedback?.id.startsWith(prefix);
-    const status = deviceStatus(node, paused);
+    const status = deviceStatus(node, node.isPeer ? false : paused);
     const clientState = controls && client ? controls.clients?.[client.id] : undefined;
     const versionDisplay = node.daemonVersion || "Not reported";
+    const transportTag = !client ? transportBadgeLabel(node.transport) : null;
 
     return (
       <details key={prefix} className="connection account-connection">
@@ -148,20 +167,32 @@ function Connection({
             <strong>{client?.name ?? node.name}</strong>
             <small className="connection-caption">
               <span>{client ? node.name : platformLabel(node.platform)}</span>
-              <span className="connection-sep" aria-hidden="true">·</span>
-              <OverrideBadge count={controls ? rows.length : undefined} />
+              {transportTag && (
+                <>
+                  <span className="connection-sep" aria-hidden="true">·</span>
+                  <span>{transportTag}</span>
+                </>
+              )}
+              {controls && rows.length > 0 && <>
+                <span className="connection-sep" aria-hidden="true">·</span>
+                <OverrideBadge count={rows.length} />
+              </>}
             </small>
           </div>
           {client ? (
             clientState?.disabled ? <span className="badge is-warn">Paused</span>
               : clientState?.write === false ? <span className="badge is-muted">Write off</span> : null
           ) : (
-            <span className={status === "Online" ? "badge is-good" : status === "Paused" ? "badge is-warn" : "badge is-muted"}>
-              {status}
-            </span>
+            <StatusDot active={status === "Online"} label={status} exception={status === "Paused"} />
           )}
           <PortalIcon name="chevronDown" />
         </summary>
+        {!client && node.lastSeenAt && Number.isFinite(Date.parse(node.lastSeenAt)) && (
+          <div className="line-row">
+            <span>Last seen</span>
+            <time dateTime={node.lastSeenAt}>{new Date(node.lastSeenAt).toLocaleString()}</time>
+          </div>
+        )}
         {!client && (
           <div className="line-row">
             <span>Version</span>
@@ -172,6 +203,25 @@ function Connection({
               </span>
             )}
           </div>
+        )}
+        {!client && node.isPeer && node.peerUrl && (
+          <div className="line-row">
+            <span>Endpoint</span>
+            <code className="mono-truncate">{node.peerUrl}</code>
+          </div>
+        )}
+        {!client && node.isPeer && (
+          <div className="line-row">
+            <span>Profiles &amp; clients</span>
+            <span>
+              {typeof node.profilesCount === "number" || typeof node.clientsCount === "number"
+                ? `${node.profilesCount ?? 0} ${(node.profilesCount ?? 0) === 1 ? "profile" : "profiles"} · ${node.clientsCount ?? 0} ${(node.clientsCount ?? 0) === 1 ? "client" : "clients"}`
+                : "Health check only"}
+            </span>
+          </div>
+        )}
+        {!client && node.isPeer && !node.hasAdminToken && (
+          <small>Save this device&apos;s admin token to view live vaults, profiles, and client counts.</small>
         )}
         {!client && node.loginService && (
           <div className="line-row"><span>Startup at login</span>
@@ -236,41 +286,45 @@ function Connection({
             </PortalModal>
           );
         })()}
-        <div className="line-row">
-          <strong>{client ? "Client" : "Device"} overrides</strong>
-          <button
-            type="button"
-            className="btn-secondary btn-sm"
-            disabled={!rows.length || busy || !!feedback}
-            onClick={() => void reset(node.id, client)}
-          >
-            {active ? (feedback?.saved ? "Saved ✓" : "Saving…") : "Reset all"}
-          </button>
-        </div>
-        {error && <p className="inline-notice is-danger" role="alert">{error}</p>}
-        {!rows.length && <small>{controls ? "Inheriting" : "No controls synced"}</small>}
-        {rows.map((r) => (
-          <div className="line-row" key={r.key}>
-            <span className="override-row-label">
-              <span className="override-row-dot" aria-hidden="true" />
-              <span>{r.label}</span>
-              <span className="badge is-warn">{r.value}</span>
-            </span>
-            <button
-              type="button"
-              className="link-action"
-              aria-label={r.parent ? `Reset ${r.label} to ${r.parent}` : `Clear ${r.label} override`}
-              disabled={busy || !!feedback}
-              onClick={() => void reset(node.id, client, r.key)}
-            >
-              {feedback?.id === prefix + r.key ? "Saving…" : r.parent ? `Reset to ${r.parent}` : "Clear override"}
-            </button>
-          </div>
-        ))}
-        {state?.applied !== undefined && state.applied !== state.revision && (
-          <small className="amber">Pending sync</small>
+        {!node.isPeer && (
+          <>
+            <div className="line-row">
+              <strong>{client ? "Client" : "Device"} overrides</strong>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={!rows.length || busy || !!feedback}
+                onClick={() => void reset(node.id, client)}
+              >
+                {active ? (feedback?.saved ? "Saved ✓" : "Saving…") : "Reset all"}
+              </button>
+            </div>
+            {error && <p className="inline-notice is-danger" role="alert">{error}</p>}
+            {!rows.length && <small>{controls ? "Inheriting" : "No controls synced"}</small>}
+            {rows.map((r) => (
+              <div className="line-row" key={r.key}>
+                <span className="override-row-label">
+                  <span className="override-row-dot" aria-hidden="true" />
+                  <span>{r.label}</span>
+                  <span className="badge is-warn">{r.value}</span>
+                </span>
+                <button
+                  type="button"
+                  className="link-action"
+                  aria-label={r.parent ? `Reset ${r.label} to ${r.parent}` : `Clear ${r.label} override`}
+                  disabled={busy || !!feedback}
+                  onClick={() => void reset(node.id, client, r.key)}
+                >
+                  {feedback?.id === prefix + r.key ? "Saving…" : r.parent ? `Reset to ${r.parent}` : "Clear override"}
+                </button>
+              </div>
+            ))}
+            {state?.applied !== undefined && state.applied !== state.revision && (
+              <small className="amber">Pending sync</small>
+            )}
+          </>
         )}
-        {!client && (
+        {!client && !node.isPeer && (
           <>
             <div className="line-row">
               Browser profiles · {owned.length}
@@ -304,7 +358,7 @@ function Connection({
           </>
         )}
         <div className="line-row">
-          {!client && (
+          {!client && !node.isPeer && (
             <button
               type="button"
               className="link-action"
@@ -313,10 +367,30 @@ function Connection({
               Edit in Workspace ›
             </button>
           )}
-          {client && (
+          {!client && node.isPeer && node.peerUrl && (
+            <a
+              className="link-action"
+              href={node.peerUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open Guest Console ↗
+            </a>
+          )}
+          {!client && node.isPeer && onRemovePeer && (
             <button
               type="button"
               className="btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void onRemovePeer(node.id)}
+            >
+              Remove device
+            </button>
+          )}
+          {client && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm is-danger"
               disabled={busy}
               onClick={() => void onRevokeClient(client.id, node.id)}
             >

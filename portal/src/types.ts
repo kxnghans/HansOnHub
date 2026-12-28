@@ -143,6 +143,7 @@ export interface PortalUsageAnalytics {
 }
 
 export interface PortalNode {
+  liveStatusUnavailable?: boolean;
   vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
   vaults?: PortalDetectedVault[];
   issues?: import("@hansonhub/contracts/provider-issues").ProviderIssue[];
@@ -155,6 +156,13 @@ export interface PortalNode {
   transport: string;
   lastSeenAt: string | null;
   keepAwake?: boolean;
+  /** True when this device is an off-the-grid peer monitored by the local daemon. */
+  isPeer?: boolean;
+  /** Reachable local, Tailscale, or custom tunnel URL for an off-the-grid peer. */
+  peerUrl?: string;
+  profilesCount?: number;
+  clientsCount?: number;
+  hasAdminToken?: boolean;
 }
 
 export interface PortalProfile {
@@ -690,6 +698,13 @@ export interface PortalAdapter {
   renameProfile?(id:string, name:string): Promise<void>;
   deleteProfile?(id:string): Promise<void>;
   createProfile?(name: string): Promise<void>;
+  addLocalPeer?(input: {
+    name: string;
+    url: string;
+    transport?: "tailscale" | "tunnel" | "lan";
+    adminToken?: string;
+  }): Promise<void>;
+  removeLocalPeer?(peerId: string): Promise<void>;
   createClient?(name: string): Promise<{ token?: string }>;
   revokeClient(clientId: string, nodeId?: string): Promise<void>;
   addReviewedSite(input: ReviewedSite): Promise<void>;

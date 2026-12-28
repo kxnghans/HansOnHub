@@ -38,7 +38,6 @@ interface UsageBillingViewProps {
   }) => Promise<PortalSubscriptionInfo | undefined>;
   onJoinWaitlist?: (tier: "cloud" | "team") => Promise<void>;
   onLeaveWaitlist?: (tier: "cloud" | "team") => Promise<void>;
-  onCopyCommand: (command: string, label: string) => void;
   onOpenWorkspace: () => void;
 }
 
@@ -69,7 +68,6 @@ export function UsageBillingView({
   onManageSubscription,
   onJoinWaitlist,
   onLeaveWaitlist,
-  onCopyCommand,
   onOpenWorkspace,
 }: UsageBillingViewProps) {
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -116,7 +114,18 @@ export function UsageBillingView({
       </svg>
     </div>
   ) : (
-    <div className="line-row"><strong>{callsUsed.toLocaleString()} relay calls this month</strong><small>No monthly quota reported</small></div>
+    <div className="plan-hero-quota-row">
+      <strong>{callsUsed.toLocaleString()} relay calls this month</strong>
+      <small>
+        {status.planTier === "relay" ||
+        status.planTier === "pro" ||
+        status.planTier === "cloud" ||
+        status.planTier === "team" ||
+        status.planTier === "teams"
+          ? "No monthly cap · 240 req/min fair use"
+          : "No monthly quota reported"}
+      </small>
+    </div>
   );
 
   const waitlistByTier = new Map(waitlist.map((entry) => [entry.planTier, entry]));
@@ -239,7 +248,6 @@ export function UsageBillingView({
         mode={mode}
         nodes={nodes}
         clients={clients}
-        onCopyCommand={onCopyCommand}
         onOpenWorkspace={onOpenWorkspace}
       />
 

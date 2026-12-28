@@ -160,9 +160,7 @@ summary:focus-visible {
   z-index: 40;
   height: var(--header-h);
   flex-shrink: 0;
-  background: var(--header-bg);
-  backdrop-filter: blur(var(--glass-blur, 14px));
-  -webkit-backdrop-filter: blur(var(--glass-blur, 14px));
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
 
@@ -342,6 +340,14 @@ summary:focus-visible {
   transform: scale(0.95);
 }
 
+.connection-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  min-height: 16px;
+}
+
 .status-dot {
   display: inline-block;
   width: 7px;
@@ -455,11 +461,21 @@ summary:focus-visible {
 .page-stack > .page-head--sticky {
   position: sticky;
   top: var(--header-h);
-  z-index: 3;
+  z-index: 15;
   gap: var(--s-2) var(--s-4);
   background: var(--bg);
-  padding-block: var(--s-1);
+  padding-block: 8px;
+  margin-inline: -4px;
+  padding-inline: 4px;
   animation: none;
+}
+
+.page-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-left: auto;
 }
 
 .page-head-copy {
@@ -791,6 +807,7 @@ summary:focus-visible {
     var(--well-shadow),
     inset 0 -1px 0 color-mix(in srgb, var(--specular-border) 55%, transparent);
   max-width: 100%;
+  overflow: hidden;
   isolation: isolate;
 }
 
@@ -825,6 +842,7 @@ summary:focus-visible {
   align-self: flex-start;
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 

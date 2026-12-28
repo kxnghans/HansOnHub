@@ -993,6 +993,12 @@ export async function transitionProfileMode(params: {
       );
 
       const shutdown = await params.shutdown();
+      if (!shutdown.exited) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          `Unable to stop browser for profile "${snapshot.profileId}" before mode transition.`,
+        );
+      }
       const runtime = await params.launch(params.toHeadless);
       const nextContext = params.getContext();
       const restored = nextContext

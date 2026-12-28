@@ -200,6 +200,19 @@ describe("hansonhub config and OS Keychain store", () => {
       /newline/i
     );
     expect(calls).toHaveLength(1);
+
+    // Explicitly isolated HANSONHUB_HOME namespaces the macOS Keychain service so Beta never clobbers Stable.
+    const betaBackend = resolveKeychainBackend(
+      homeDir,
+      { HANSONHUB_HOME: homeDir },
+      "darwin",
+      mockSpawn
+    );
+    betaBackend.setSecret("relaySecret", "beta_tok_123");
+    expect(calls).toHaveLength(2);
+    expect(String(calls[1]?.input)).toMatch(
+      /^add-generic-password -U -s "hansonhub:[a-f0-9]{12}" -a "relaySecret" -w "beta_tok_123"\n$/
+    );
   });
 });
 

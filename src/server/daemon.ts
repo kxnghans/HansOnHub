@@ -46,6 +46,7 @@ import {
   mergeConfigIntoEnv,
   parseAllowedHostsList,
   parseApprovalWebhookUrl,
+  readLocalConfig,
   resolveKeychainBackend,
   type KeychainBackend,
 } from "../core/index.ts";
@@ -77,7 +78,7 @@ import type { UpdateCheckResult } from "../cli/update.ts";
 export const DAEMON_VERSION: string = packageJson.version;
 export const DEFAULT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-export type DaemonStopReason = "operator" | "watchdog";
+export type DaemonStopReason = "operator" | "watchdog" | "signal";
 
 export interface DaemonServerOptions {
   homeDir: string;
@@ -210,6 +211,8 @@ export class DaemonServer implements IDaemonServer {
   private static readonly PASSIVE_POLLING_GET_PATHS = new Set([
     "/api/health",
     "/api/status",
+    "/api/snapshot",
+    "/api/peers",
     "/api/events",
     "/api/challenges",
     "/api/approvals",
@@ -1067,7 +1070,7 @@ export class DaemonServer implements IDaemonServer {
                         : 400;
               return { status, ok: false, error: { code, message } };
             }
-          }),
+          }, { countsAsActivity: frame.action !== "challenges_list" }),
       });
       this.relayClient.start();
     }
@@ -1077,8 +1080,10 @@ export class DaemonServer implements IDaemonServer {
 
     if (this.cloudSyncCredentials) {
       // Opt-in control-plane metadata sync, blocked companion sync, & remote policy/approval reconciliation.
+      const configuredNodeName = readLocalConfig(this.homeDir).nodeName;
       this.cloudSyncCoordinator = new CloudSyncCoordinator({
         config: this.cloudSyncCredentials.config,
+        ...(configuredNodeName ? { nodeName: configuredNodeName } : {}),
         isRelayConnected: () => !this.relayConfig || this.getRelayStatus().state === "connected",
         accessToken: this.cloudSyncCredentials.accessToken,
         store: this.store,
@@ -1249,7 +1254,7 @@ export class DaemonServer implements IDaemonServer {
       return this.stoppingPromise;
     }
 
-    const preserveTabs = options?.reason === "watchdog";
+    const preserveTabs = options?.reason === "watchdog" || options?.reason === "signal";
 
     this.stoppingPromise = (async () => {
       try {

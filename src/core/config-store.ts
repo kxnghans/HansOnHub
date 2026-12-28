@@ -1,10 +1,14 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { CloudEnvNameSchema, SupabaseAnonKeySchema, SupabaseUrlSchema } from "../contracts/cloud";
+import { resolveHansonHome } from "../contracts/paths";
 import { RelayNodeIdSchema, RelayOriginSchema, RelaySecretSchema } from "../contracts/relay";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
+import type { LocalPeerNodeConfig } from "../contracts/types";
 
 /**
  * Local operator configuration (`config.json`) + OS Keychain secret adapter.
@@ -129,7 +133,68 @@ export const ApprovalWebhookUrlSchema = z
     }
   });
 
+/**
+ * Validate an off-the-grid peer daemon URL (`https://...` anywhere, or `http://` strictly on loopback).
+ * Rejects embedded credentials, query strings, and fragments.
+ */
+export function parsePeerNodeUrl(input: string): string {
+  const trimmed = input.trim();
+  if (trimmed.length === 0 || trimmed.length > 512) {
+    throw new HansonError("VALIDATION_ERROR", "Peer URL must be between 1 and 512 characters");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Invalid peer URL format (use https://host.tailnet.ts.net)");
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Peer URL must not contain credentials, query parameters, or fragments"
+    );
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  if (!isHttps && !isLoopbackHttp) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Peer URL must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
+    );
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export const LocalPeerNodeSchema = z.object({
+  id: SafeIdentifierSchema,
+  name: z.string().trim().min(1).max(80),
+  url: z.string().trim().min(1).max(512).transform((raw, ctx) => {
+    try {
+      return parsePeerNodeUrl(raw);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "Invalid peer URL",
+      });
+      return z.NEVER;
+    }
+  }),
+  transport: z.enum(["tailscale", "tunnel", "lan"]).default("tailscale"),
+  lastSeenAt: z.string().datetime().optional(),
+  lastPlatform: z.string().trim().max(32).optional(),
+  lastVersion: z.string().trim().max(40).optional(),
+  lastProfilesCount: z.number().int().min(0).max(500).optional(),
+  lastClientsCount: z.number().int().min(0).max(500).optional(),
+  lastVaultStates: z
+    .array(z.object({ id: z.string().trim().min(1).max(40), state: z.string().trim().min(1).max(40) }))
+    .max(16)
+    .optional(),
+});
+
 export const LOCAL_CONFIG_KEYS = [
+  "nodeName",
   "relayUrl",
   "relayNodeId",
   "supabaseUrl",
@@ -149,7 +214,13 @@ export type VaultSecretKey =
   | "infisicalClientId"
   | "infisicalClientSecret"
   | "bitwardenSession";
-export type KeychainSecretKey = SecretConfigKey | VaultSecretKey;
+export type PeerSecretKey = `peerAdminToken:${string}`;
+export type KeychainSecretKey = SecretConfigKey | VaultSecretKey | PeerSecretKey;
+
+export function peerAdminTokenKey(peerId: string): PeerSecretKey {
+  const safeId = SafeIdentifierSchema.parse(peerId);
+  return `peerAdminToken:${safeId}`;
+}
 
 export const ALL_CONFIG_KEYS = [...LOCAL_CONFIG_KEYS, ...SECRET_CONFIG_KEYS] as const;
 export type AllConfigKey = LocalConfigKey | SecretConfigKey;
@@ -162,6 +233,7 @@ export type KeychainBackendKind =
 
 export const LocalConfigSchema = z
   .object({
+    nodeName: z.string().trim().min(1).max(80).optional(),
     relayUrl: RelayOriginSchema.optional(),
     relayNodeId: RelayNodeIdSchema.optional(),
     supabaseUrl: SupabaseUrlSchema.optional(),
@@ -171,6 +243,7 @@ export const LocalConfigSchema = z
     paceMinIntervalMs: z.number().int().min(0).max(10_000).optional(),
     approvalWebhookUrl: ApprovalWebhookUrlSchema.optional(),
     allowedHosts: AllowedHostsSchema.optional(),
+    peerNodes: z.array(LocalPeerNodeSchema).max(16).optional(),
   })
   .strict();
 
@@ -288,6 +361,11 @@ export function validateConfigValue(key: AllConfigKey, rawValue: string): string
   }
 
   switch (key) {
+    case "nodeName":
+      if (trimmed.length > 80) {
+        throw new HansonError("VALIDATION_ERROR", "nodeName must be 80 characters or fewer");
+      }
+      return trimmed;
     case "relayUrl":
       return RelayOriginSchema.parse(trimmed);
     case "relayNodeId":
@@ -359,6 +437,112 @@ export function writeLocalConfig(homeDir: string, config: LocalConfig): void {
     mode: 0o600,
   });
   fs.renameSync(tempPath, configPath);
+}
+
+/** List persisted off-the-grid peer nodes from `HANSONHUB_HOME/config.json`. */
+export function listLocalPeerNodes(homeDir: string): LocalPeerNodeConfig[] {
+  return readLocalConfig(homeDir).peerNodes ?? [];
+}
+
+/** Derive a safe, deterministic identifier for an off-the-grid peer node. */
+export function derivePeerNodeId(name: string, url: string): string {
+  const fromName = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  if (fromName.length > 0 && SafeIdentifierSchema.safeParse(fromName).success) {
+    return fromName;
+  }
+  try {
+    const hostSlug = new URL(url).hostname
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40);
+    if (hostSlug.length > 0 && SafeIdentifierSchema.safeParse(hostSlug).success) {
+      return hostSlug;
+    }
+  } catch {
+    // Fall through to deterministic default.
+  }
+  return `peer-${Date.now().toString(36)}`;
+}
+
+/** Upsert a persistent off-the-grid peer node in `HANSONHUB_HOME/config.json`. */
+export function upsertLocalPeerNode(
+  homeDir: string,
+  input: Omit<LocalPeerNodeConfig, "id"> & { id?: string }
+): { peer: LocalPeerNodeConfig; peers: LocalPeerNodeConfig[] } {
+  const normalizedUrl = parsePeerNodeUrl(input.url);
+  const id = input.id ? SafeIdentifierSchema.parse(input.id) : derivePeerNodeId(input.name, normalizedUrl);
+  const validated = LocalPeerNodeSchema.parse({
+    ...input,
+    id,
+    url: normalizedUrl,
+  });
+  const config = readLocalConfig(homeDir);
+  const existing = config.peerNodes ?? [];
+  const prev = existing.find((entry) => entry.id === validated.id);
+  const merged: LocalPeerNodeConfig = {
+    ...(prev ?? {}),
+    ...validated,
+  };
+  const next = prev
+    ? existing.map((entry) => (entry.id === validated.id ? merged : entry))
+    : [...existing, merged];
+  if (next.length > 16) {
+    throw new HansonError("VALIDATION_ERROR", "At most 16 off-the-grid peer devices are supported");
+  }
+  writeLocalConfig(homeDir, { ...config, peerNodes: next });
+  return { peer: merged, peers: next };
+}
+
+/** Remove an off-the-grid peer node from `HANSONHUB_HOME/config.json`. */
+export function removeLocalPeerNode(homeDir: string, peerId: string): boolean {
+  const safeId = SafeIdentifierSchema.parse(peerId);
+  const config = readLocalConfig(homeDir);
+  const existing = config.peerNodes ?? [];
+  const next = existing.filter((entry) => entry.id !== safeId);
+  if (next.length === existing.length) {
+    return false;
+  }
+  if (next.length === 0) {
+    const { peerNodes: _removed, ...rest } = config;
+    writeLocalConfig(homeDir, rest);
+  } else {
+    writeLocalConfig(homeDir, { ...config, peerNodes: next });
+  }
+  return true;
+}
+
+/** Persist latest non-secret peer probe metadata so offline peers retain last-seen details across restarts. */
+export function updateLocalPeerNodeSnapshot(
+  homeDir: string,
+  peerId: string,
+  patch: Partial<
+    Pick<
+      LocalPeerNodeConfig,
+      "lastSeenAt" | "lastPlatform" | "lastVersion" | "lastProfilesCount" | "lastClientsCount" | "lastVaultStates"
+    >
+  >
+): void {
+  const config = readLocalConfig(homeDir);
+  const existing = config.peerNodes;
+  if (!existing || existing.length === 0) return;
+  let changed = false;
+  const next = existing.map((entry) => {
+    if (entry.id !== peerId) return entry;
+    const updated: LocalPeerNodeConfig = { ...entry, ...patch };
+    if (JSON.stringify(updated) !== JSON.stringify(entry)) {
+      changed = true;
+    }
+    return updated;
+  });
+  if (changed) {
+    writeLocalConfig(homeDir, { ...config, peerNodes: next });
+  }
 }
 
 /** Strict 0600 file-based secret fallback (used in tests and headless Linux without D-Bus). */
@@ -465,20 +649,58 @@ function quoteMacOsSecurityArg(value: string): string {
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
+/**
+ * Derive the OS keychain service name for a given `homeDir`.
+ * Keeps the legacy `"hansonhub"` service for the default `HANSONHUB_HOME` (100% backward compatible),
+ * while automatically namespacing explicitly isolated `HANSONHUB_HOME` instances (such as a side-by-side
+ * Beta daemon) so they never overwrite Stable credentials in macOS Keychain or Linux `secret-tool`.
+ */
+export function resolveKeychainServiceName(
+  homeDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const explicitHome = (env.HANSONHUB_HOME ?? "").trim();
+  if (!explicitHome) {
+    return KEYCHAIN_SERVICE;
+  }
+  const resolved = path.resolve(homeDir);
+  const defaultHome =
+    platform === process.platform
+      ? path.resolve(resolveHansonHome({ ...env, HANSONHUB_HOME: undefined }))
+      : platform === "darwin"
+        ? path.resolve(os.homedir(), "Library", "Application Support", "HansOnHub")
+        : platform === "win32"
+          ? path.resolve(env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "HansOnHub")
+          : path.resolve(env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share"), "hansonhub");
+  if (resolved === defaultHome) {
+    return KEYCHAIN_SERVICE;
+  }
+  const suffix = crypto.createHash("sha256").update(resolved).digest("hex").slice(0, 12);
+  return `${KEYCHAIN_SERVICE}:${suffix}`;
+}
+
 /** Build the `security -i` stdin line so macOS Keychain writes never expose secrets in argv (`ps`). */
-export function buildMacOsKeychainSetCommand(key: KeychainSecretKey, value: string): string {
-  return `add-generic-password -U -s ${quoteMacOsSecurityArg(KEYCHAIN_SERVICE)} -a ${quoteMacOsSecurityArg(key)} -w ${quoteMacOsSecurityArg(value)}\n`;
+export function buildMacOsKeychainSetCommand(
+  key: KeychainSecretKey,
+  value: string,
+  service: string = KEYCHAIN_SERVICE
+): string {
+  return `add-generic-password -U -s ${quoteMacOsSecurityArg(service)} -a ${quoteMacOsSecurityArg(key)} -w ${quoteMacOsSecurityArg(value)}\n`;
 }
 
 /** macOS Keychain backend using the native `security` CLI (`-i` stdin for secret writes). */
-function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainBackend {
+function createMacOsKeychain(
+  spawnImpl: typeof spawnSync = spawnSync,
+  service: string = KEYCHAIN_SERVICE
+): KeychainBackend {
   return {
     kind: "macos_keychain",
     degradedPlaintextFallback: false,
     getSecret(key) {
       const res = spawnImpl(
         "security",
-        ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", key, "-w"],
+        ["find-generic-password", "-s", service, "-a", key, "-w"],
         { encoding: "utf8", timeout: 5000 }
       );
       if (res.status !== 0) {
@@ -488,7 +710,7 @@ function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainB
       return value.length > 0 ? value : null;
     },
     setSecret(key, value) {
-      const commandLine = buildMacOsKeychainSetCommand(key, value);
+      const commandLine = buildMacOsKeychainSetCommand(key, value, service);
       const res = spawnImpl("security", ["-i"], {
         input: commandLine,
         encoding: "utf8",
@@ -501,7 +723,7 @@ function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainB
     deleteSecret(key) {
       const res = spawnImpl(
         "security",
-        ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", key],
+        ["delete-generic-password", "-s", service, "-a", key],
         { encoding: "utf8", timeout: 5000 }
       );
       return res.status === 0;
@@ -510,14 +732,14 @@ function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainB
 }
 
 /** Linux libsecret (`secret-tool`) backend when desktop keyring D-Bus is active. */
-function createLinuxSecretToolKeychain(): KeychainBackend {
+function createLinuxSecretToolKeychain(service: string = KEYCHAIN_SERVICE): KeychainBackend {
   return {
     kind: "linux_secret_tool",
     degradedPlaintextFallback: false,
     getSecret(key) {
       const res = spawnSync(
         "secret-tool",
-        ["lookup", "service", KEYCHAIN_SERVICE, "key", key],
+        ["lookup", "service", service, "key", key],
         { encoding: "utf8", timeout: 5000 }
       );
       if (res.status !== 0) {
@@ -529,7 +751,7 @@ function createLinuxSecretToolKeychain(): KeychainBackend {
     setSecret(key, value) {
       const res = spawnSync(
         "secret-tool",
-        ["store", `--label=HansOnHub ${key}`, "service", KEYCHAIN_SERVICE, "key", key],
+        ["store", `--label=HansOnHub ${key}`, "service", service, "key", key],
         { input: value, encoding: "utf8", timeout: 5000 }
       );
       if (res.status !== 0) {
@@ -539,7 +761,7 @@ function createLinuxSecretToolKeychain(): KeychainBackend {
     deleteSecret(key) {
       const res = spawnSync(
         "secret-tool",
-        ["clear", "service", KEYCHAIN_SERVICE, "key", key],
+        ["clear", "service", service, "key", key],
         { encoding: "utf8", timeout: 5000 }
       );
       return res.status === 0;
@@ -568,14 +790,15 @@ export function resolveKeychainBackend(
   if (env.HANSONHUB_KEYCHAIN_MODE === "file") {
     return createFileFallbackKeychain(homeDir);
   }
+  const service = resolveKeychainServiceName(homeDir, env, platform);
   if (platform === "darwin") {
-    return createMacOsKeychain(spawnImpl);
+    return createMacOsKeychain(spawnImpl, service);
   }
   if (platform === "win32") {
     return createWindowsDpapiKeychain(homeDir);
   }
   if (platform === "linux" && isSecretToolAvailable(env)) {
-    return createLinuxSecretToolKeychain();
+    return createLinuxSecretToolKeychain(service);
   }
   return createFileFallbackKeychain(homeDir);
 }

@@ -85,12 +85,14 @@ export function describeBrowserInternalPage(hint: BrowserInternalPageHint): stri
  */
 export function restartBlockerHint<T extends { isClosed(): boolean; url(): string }>(
   pages: readonly T[],
-  ownedPage: T | undefined,
+  ownedPage: T | ReadonlySet<T> | undefined,
   startupPage: T | undefined
 ): BrowserInternalPageHint | "operator_tab_or_popup" | null {
+  const isOwned = (page: T): boolean =>
+    ownedPage instanceof Set ? ownedPage.has(page) : page === ownedPage;
   let startupHint: BrowserInternalPageHint | null = null;
   for (const page of pages) {
-    if (page.isClosed() || page === ownedPage) continue;
+    if (page.isClosed() || isOwned(page)) continue;
     if (page !== startupPage) return "operator_tab_or_popup";
     const url = page.url();
     if (url === "about:blank" || /^chrome:\/\/newtab\/?(?:[?#].*)?$/.test(url)) continue;

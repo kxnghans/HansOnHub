@@ -833,7 +833,7 @@ export async function runtimeSignInWithVault(
       }
       const currentPostSignInOrigin = host.policy.normalizeOrigin(finalPage.url());
       if (
-        result.status !== "signed_in" &&
+        result.status !== "signed_in" && result.status !== "verification_required" &&
         currentPostSignInOrigin &&
         (currentPostSignInOrigin === matchedBinding.origin ||
           (currentPostSignInOrigin.startsWith("https://") &&

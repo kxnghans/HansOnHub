@@ -30,6 +30,7 @@ type Props = Pick<
   "nodes" | "profiles" | "policies" | "clients" | "status"
 > & {
   selection: Scope;
+  readOnly?: boolean;
   adapter: PortalAdapter;
   onStrictModeChange?: (strictMode: boolean) => void;
   refresh: () => void;
@@ -80,6 +81,7 @@ function derivePreset(current: PermissionBundle, forcedCustom: boolean): Permiss
 
 export function ScopedControls({
   selection,
+  readOnly = false,
   adapter,
   nodes,
   profiles,
@@ -699,10 +701,10 @@ export function ScopedControls({
         )}
       </div>
 
-      <section className="hub-permissions-block hub-agent-actions" aria-label="Agent Actions">
+      <section className="hub-permissions-block hub-agent-actions" aria-labelledby="hub-agent-actions-heading">
         <div className="hub-permissions-head">
           <div className="hub-permissions-copy">
-            <strong>Agent Actions</strong>
+            <h3 id="hub-agent-actions-heading" className="text-[14px] font-semibold m-0">Agent Actions</h3>
           </div>
           <div className="hub-permissions-controls">
             <SegmentedControl
@@ -976,7 +978,7 @@ export function ScopedControls({
       )}
       {draft && impactOpen && (
         <ControlImpact
-          {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy }}
+          {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy, readOnly }}
           scopeLabel={
             scope === "hub"
               ? "Global"

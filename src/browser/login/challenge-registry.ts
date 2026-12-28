@@ -1,42 +1,149 @@
 import crypto from "node:crypto";
 import type { VaultAccountDescriptor } from "../../contracts";
 
+const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
+const MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS = 3;
+
+interface SignInAttemptEntry {
+  attempts: number;
+  inFlight: boolean;
+  lastAttemptAt: number;
+  rejected?: "invalid_credentials" | "rate_limited";
+  pageId?: string;
+  watching?: boolean;
+}
+
 /**
- * 1-try circuit breaker per sign-in wall (`profileId::origin`).
- * Prevents automated retry loops or account lockouts after a failed sign-in attempt.
+ * Agent-driven sign-in attempt guard per `(profileId, origin)`.
+ * Serializes concurrent in-flight fills, blocks immediately after explicit IdP credential/rate-limit
+ * rejections, and caps runaway retry loops (max 3 submissions in 5 min) without hair-trigger 1-try
+ * locks that break normal 2FA, SSO, or multi-step flows.
  */
 export class SignInCircuitBreaker {
-  private readonly tripped = new Set<string>();
+  private readonly entries = new Map<string, SignInAttemptEntry>();
 
   private key(profileId: string, origin: string): string {
     return `${profileId}::${origin}`;
   }
 
-  public isTripped(profileId: string, origin: string): boolean {
-    return this.tripped.has(this.key(profileId, origin));
+  private pruneExpired(now = Date.now()): void {
+    for (const [k, entry] of this.entries.entries()) {
+      if (!entry.inFlight && now - entry.lastAttemptAt > SIGN_IN_ATTEMPT_TTL_MS) {
+        this.entries.delete(k);
+      }
+    }
   }
 
-  /** Atomically reserve the single automated attempt for `(profileId, origin)`. */
-  public tryReserve(profileId: string, origin: string): boolean {
+  private getLiveEntry(profileId: string, origin: string, now = Date.now()): SignInAttemptEntry | undefined {
     const k = this.key(profileId, origin);
-    if (this.tripped.has(k)) return false;
-    this.tripped.add(k);
+    const entry = this.entries.get(k);
+    if (!entry) return undefined;
+    if (!entry.inFlight && now - entry.lastAttemptAt > SIGN_IN_ATTEMPT_TTL_MS) {
+      this.entries.delete(k);
+      return undefined;
+    }
+    return entry;
+  }
+
+  public isTripped(profileId: string, origin: string): boolean {
+    const entry = this.getLiveEntry(profileId, origin);
+    if (!entry) return false;
+    return (
+      entry.inFlight ||
+      Boolean(entry.rejected) ||
+      entry.attempts >= MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS
+    );
+  }
+
+  public getRejectionReason(profileId: string, origin: string): "invalid_credentials" | "rate_limited" | null {
+    return this.getLiveEntry(profileId, origin)?.rejected ?? null;
+  }
+
+  public getAttemptCount(profileId: string, origin: string): number {
+    return this.getLiveEntry(profileId, origin)?.attempts ?? 0;
+  }
+
+  /** Atomically reserve an in-flight sign-in attempt for `(profileId, origin)`. */
+  public tryReserve(profileId: string, origin: string, pageId?: string): boolean {
+    const now = Date.now();
+    this.pruneExpired(now);
+    const k = this.key(profileId, origin);
+    const existing = this.entries.get(k);
+    if (existing) {
+      if (
+        existing.inFlight ||
+        existing.rejected ||
+        existing.attempts >= MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS
+      ) {
+        return false;
+      }
+      existing.inFlight = true;
+      existing.attempts += 1;
+      existing.lastAttemptAt = now;
+      if (pageId) existing.pageId = pageId;
+      return true;
+    }
+    this.entries.set(k, {
+      attempts: 1,
+      inFlight: true,
+      lastAttemptAt: now,
+      ...(pageId ? { pageId } : {}),
+    });
     return true;
   }
 
-  public recordFailure(profileId: string, origin: string): void {
-    this.tripped.add(this.key(profileId, origin));
+  /** Release the in-flight concurrency lock after an attempt finishes (optionally refunding an unsubmitted attempt). */
+  public releaseInFlight(profileId: string, origin: string, options?: { refundAttempt?: boolean }): void {
+    const k = this.key(profileId, origin);
+    const entry = this.entries.get(k);
+    if (!entry) return;
+    entry.inFlight = false;
+    if (options?.refundAttempt) {
+      entry.attempts = Math.max(0, entry.attempts - 1);
+      if (entry.attempts === 0 && !entry.rejected) {
+        this.entries.delete(k);
+      }
+    }
+  }
+
+  /** Record an explicit IdP credential or rate-limit rejection (hard-blocks further retries until reset). */
+  public recordFailure(
+    profileId: string,
+    origin: string,
+    reason: "invalid_credentials" | "rate_limited" = "invalid_credentials",
+  ): void {
+    const now = Date.now();
+    const k = this.key(profileId, origin);
+    const existing = this.entries.get(k);
+    this.entries.set(k, {
+      attempts: Math.max(1, existing?.attempts ?? 1),
+      inFlight: false,
+      lastAttemptAt: now,
+      rejected: reason,
+    });
+  }
+
+  /** Verification can appear after the initial sign-in response. Only the page
+   * that owns this reservation can retire it. An explicit rejection has no page owner. */
+  public watchVerification(profileId: string, origin: string, pageId: string, onClose: (release: () => void) => void): void {
+    const key = this.key(profileId, origin);
+    const attempt = this.entries.get(key);
+    if (!attempt || attempt.rejected || attempt.pageId !== pageId || attempt.watching) return;
+    attempt.watching = true;
+    onClose(() => {
+      if (this.entries.get(key) === attempt) this.entries.delete(key);
+    });
   }
 
   public reset(profileId: string, origin?: string): void {
     if (origin) {
-      this.tripped.delete(this.key(profileId, origin));
+      this.entries.delete(this.key(profileId, origin));
       return;
     }
     const prefix = `${profileId}::`;
-    for (const k of [...this.tripped]) {
+    for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) {
-        this.tripped.delete(k);
+        this.entries.delete(k);
       }
     }
   }

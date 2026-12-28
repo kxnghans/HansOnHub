@@ -161,28 +161,6 @@ export function BurgerMenu({
             </section>
           )}
 
-          <section className="burger-section">
-            <div className="burger-section-label">HansOnHub Site</div>
-            <div className="burger-list">
-              {SITE_NAV_LINKS.map((link) => {
-                const href = mode === "local" ? `https://hansonhub.dev${link.href}` : link.href;
-                return (
-                  <a
-                    key={link.href}
-                    className="burger-item"
-                    href={href}
-                    target={mode === "local" ? "_blank" : undefined}
-                    rel={mode === "local" ? "noreferrer" : undefined}
-                    onClick={onClose}
-                  >
-                    <span className="burger-item-label">{link.label}</span>
-                    <PortalIcon name="chevronRight" size={14} className="muted-icon" />
-                  </a>
-                );
-              })}
-            </div>
-          </section>
-
           {!requiresSignIn && (
             <section className="burger-section">
               <div className="burger-section-label">Portal Actions</div>
@@ -263,6 +241,28 @@ export function BurgerMenu({
               </div>
             </section>
           )}
+
+          <section className="burger-section">
+            <div className="burger-section-label">HansOnHub Site</div>
+            <div className="burger-list">
+              {SITE_NAV_LINKS.map((link) => {
+                const href = mode === "local" ? `https://hansonhub.dev${link.href}` : link.href;
+                return (
+                  <a
+                    key={link.href}
+                    className="burger-item"
+                    href={href}
+                    target={mode === "local" ? "_blank" : undefined}
+                    rel={mode === "local" ? "noreferrer" : undefined}
+                    onClick={onClose}
+                  >
+                    <span className="burger-item-label">{link.label}</span>
+                    <PortalIcon name="chevronRight" size={14} className="muted-icon" />
+                  </a>
+                );
+              })}
+            </div>
+          </section>
         </div>
 
         <div className="burger-footer">

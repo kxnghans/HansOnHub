@@ -262,8 +262,9 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
     expect(result.error_code).toBe("VAULT_SECRET_NOT_FOUND");
     expect(result.summary).toContain("BROWSER_APPLE_HANSONCREATION");
     expect(result.next_action).toContain("hansonhub vault bind");
-    // 1-try circuit breaker still trips to prevent hammering a misconfigured vault binding.
-    expect(breaker.isTripped("mac", "https://appstoreconnect.apple.com")).toBe(true);
+    // Pre-submit missing vault reads refund the attempt and do not lock out subsequent agent-driven retries (Principle #9).
+    expect(breaker.isTripped("mac", "https://appstoreconnect.apple.com")).toBe(false);
+    expect(breaker.getAttemptCount("mac", "https://appstoreconnect.apple.com")).toBe(0);
   });
 
   it("preserves explicit profile scopes, derives scoped IDs, exports >200 rows, and isolates synced bindings (HH-52/HH-59)", async () => {

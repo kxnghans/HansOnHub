@@ -757,7 +757,7 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
     return Array.from(this.runtimes.keys());
   }
 
-  public async detachAll(): Promise<void> {
+  public async detachAll(_options?: { preserveTabs?: boolean }): Promise<void> {
     this.detachAllCalls += 1;
   }
 

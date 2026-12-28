@@ -251,7 +251,9 @@ export function usePortalActions({
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          if (payload.kind === "revoke-agent") {
+          if (payload.kind === "remove") {
+            await Promise.all(row.policies.map((p) => adapter.revokePolicy(p.id)));
+          } else if (payload.kind === "revoke-agent") {
             await Promise.all(
               row.policies.filter((p) => p.grantedBy === "agent").map((p) => adapter.revokePolicy(p.id))
             );

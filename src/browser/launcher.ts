@@ -934,14 +934,27 @@ export class ProfileBrowserLauncher {
         args.push("--disable-stack-profiler", "--do-not-de-elevate");
       }
 
+      // Keep cookie/credential encryption backend symmetric across BOTH headed and headless launches
+      // so persistent cookies survive headless <-> headed mode transitions. Interactive macOS/Linux
+      // desktop browsers use the real OS keychain in both modes; CI, unsigned macOS Chromium, and
+      // displayless Linux use mock/basic storage symmetrically so headless never stalls on a GUI prompt.
+      const useMockKeychain =
+        process.env.HANSONHUB_USE_MOCK_KEYCHAIN === "1" ||
+        process.env.CI === "true" ||
+        (process.platform === "darwin" && browserInfo.kind === "chromium") ||
+        (process.platform === "linux" && displayless);
+
+      if (process.platform === "darwin" && useMockKeychain) {
+        args.push("--use-mock-keychain", "--password-store=basic");
+      } else if (process.platform === "linux" && useMockKeychain) {
+        args.push("--password-store=basic");
+      }
+
       if (headless) {
         args.push("--headless=new", "--disable-gpu");
-        if (process.platform === "darwin") {
-          // Avoid macOS Keychain GUI prompts stalling headless browser sessions.
-          args.push("--use-mock-keychain", "--password-store=basic");
-        } else if (process.platform === "linux") {
-          // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
-          args.push("--disable-dev-shm-usage", "--password-store=basic");
+        if (process.platform === "linux") {
+          // Avoid /dev/shm exhaustion on headless Linux hosts/CI.
+          args.push("--disable-dev-shm-usage");
         }
       }
 
@@ -1311,6 +1324,15 @@ export class ProfileBrowserLauncher {
    * Explicitly terminate the Chromium process owned by `profileId` and delete `.runtime.json`.
    */
   public async stopProfileBrowser(profileId: string): Promise<boolean> {
+    const result = await this.stopProfileBrowserDetailed(profileId);
+    return result.exited;
+  }
+
+  /**
+   * Explicitly terminate the Chromium process owned by `profileId` and return the true
+   * `GracefulShutdownResult` (including whether CDP `Browser.close` disk flush completed).
+   */
+  public async stopProfileBrowserDetailed(profileId: string): Promise<GracefulShutdownResult> {
     const safeId = assertSafeProfileId(profileId);
 
     // Let any in-flight launch or attach settle first so it cannot publish a runtime record
@@ -1332,19 +1354,23 @@ export class ProfileBrowserLauncher {
     ) {
       const wasAttached = Boolean(cached);
       await this.detachProfile(safeId);
-      return wasAttached;
+      return { exited: wasAttached, method: "skipped_unowned", flushCompleted: false };
     }
     this.handles.delete(safeId);
 
-    let stopped = false;
+    let shutdownResult: GracefulShutdownResult = {
+      exited: false,
+      method: persisted ? "skipped_unowned" : "already_dead",
+      flushCompleted: !persisted,
+    };
     // Only a PID whose CDP endpoint answered with our exact browser GUID is known to be ours.
     let cdpStatus: OwnedCdpProbeResult["status"] = "unreachable";
 
     // Attempt graceful shutdown over CDP first so Chromium flushes cookies/storage cleanly.
-    // Do not mark `stopped = true` until process exit is actually observed below.
+    // Do not mark `exited = true` until process exit is actually observed below.
     if (cached && cached.browser.isConnected() && persisted) {
       cdpStatus = "owned";
-      const result: GracefulShutdownResult = await gracefulShutdownBrowser({
+      shutdownResult = await gracefulShutdownBrowser({
         profileId: safeId,
         pid: persisted.pid,
         cdpPort: persisted.cdpPort,
@@ -1355,12 +1381,11 @@ export class ProfileBrowserLauncher {
         probeOwnedCdp: async (state, timeoutMs) =>
           (await probeOwnedCdpEndpoint({ ...persisted, ...state }, timeoutMs)) !== null,
       });
-      stopped = result.exited;
     } else if (persisted) {
       const probe = await probeOwnedCdpStatus(persisted, 800);
       cdpStatus = probe.status;
       if (probe.status === "owned") {
-        const result: GracefulShutdownResult = await gracefulShutdownBrowser({
+        shutdownResult = await gracefulShutdownBrowser({
           profileId: safeId,
           pid: persisted.pid,
           cdpPort: persisted.cdpPort,
@@ -1370,14 +1395,13 @@ export class ProfileBrowserLauncher {
           probeOwnedCdp: async (state, timeoutMs) =>
             (await probeOwnedCdpEndpoint({ ...persisted, ...state }, timeoutMs)) !== null,
         });
-        stopped = result.exited;
       }
     }
 
     // Keep `.runtime.json` if CDP was transiently unreachable while the PID is still alive so we
     // don't lose track of a live browser; remove it once stopped, dead, or replaced on that port.
     const safeToRemoveRuntime =
-      stopped ||
+      shutdownResult.exited ||
       !persisted ||
       cdpStatus === "different_browser" ||
       !isProcessAlive(persisted.pid);
@@ -1396,7 +1420,7 @@ export class ProfileBrowserLauncher {
       );
     }
 
-    return stopped;
+    return shutdownResult;
   }
 
   public async cleanupStaleLocks(): Promise<{
@@ -1413,7 +1437,12 @@ export class ProfileBrowserLauncher {
   public async transitionProfileMode(
     profileId: string,
     targetHeadless: boolean,
-    options?: { activePage?: Page | null; pendingTask?: PendingTaskState | null; launchOptions?: LaunchProfileOptions }
+    options?: {
+      activePage?: Page | null;
+      pendingTask?: PendingTaskState | null;
+      launchOptions?: LaunchProfileOptions;
+      profileDirOverride?: string;
+    }
   ): Promise<ModeTransitionResult> {
     const safeId = assertSafeProfileId(profileId);
     const current = this.getAttachedHandle(safeId)?.state ?? readRuntimeState(safeId, this.homeDir);
@@ -1427,16 +1456,14 @@ export class ProfileBrowserLauncher {
       getContext: () => this.getAttachedHandle(safeId)?.context ?? null,
       activePage: options?.activePage,
       pendingTask: options?.pendingTask,
-      shutdown: async () => {
-        const exited = await this.stopProfileBrowser(safeId);
-        return {
-          exited,
-          method: exited ? "cdp" : "already_dead",
-          flushCompleted: exited,
-        };
-      },
+      shutdown: () => this.stopProfileBrowserDetailed(safeId),
       launch: (headless) =>
-        this.launchProfileInternal(safeId, this.currentGeneration(safeId), { ...options?.launchOptions, headless }),
+        this.launchProfileInternal(
+          safeId,
+          this.currentGeneration(safeId),
+          { ...options?.launchOptions, headless },
+          options?.profileDirOverride,
+        ),
     });
   }
 

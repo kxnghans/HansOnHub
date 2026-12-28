@@ -1,5 +1,7 @@
 import { providerActions } from "@hansonhub/contracts/provider-issues";
-import { Badge, Button, Card, Input } from "@hansonhub/ui";
+import { StatusDot } from "../components/StatusDot";
+import { OtherPortalLink } from "../components/OtherPortalLink";
+import { Button, Card, Input } from "@hansonhub/ui";
 import { PageHeading } from "../components/PageHeading";
 import { BitwardenSetup } from "../components/BitwardenSetup";
 import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
@@ -9,8 +11,9 @@ import { LocalProfiles } from "../components/LocalProfiles";
 import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
 import { useEffect, useState } from "react";
-import { LAUNCH_COMMAND } from "../data/catalog";
+import { loginCommand } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PortalAccountInfo,
   PortalClient,
   PortalMode,
@@ -38,6 +41,7 @@ interface AccountViewProps {
   profiles: PortalProfile[];
   navigate: Navigate;
   mode: PortalMode;
+  env?: CloudEnvKey;
   account: PortalAccountInfo;
   status: PortalStatusSummary;
   nodes: PortalNode[];
@@ -169,9 +173,7 @@ function paymentStatusBadge(
   if (!entry.enabled) {
     return { label: "Disabled", tone: "is-muted" };
   }
-  if (entry.id === "stripe_link") {
-    return { label: "Ready", tone: "is-good" };
-  }
+  if (!detected) return { label: "Not checked", tone: "is-muted" };
   if (detected?.state === "ready") {
     const label =
       typeof detected.cardCount === "number"
@@ -217,6 +219,7 @@ export function AccountView({
   profiles,
   navigate,
   mode,
+  env = "prod",
   account,
   status,
   nodes,
@@ -286,7 +289,16 @@ export function AccountView({
   const [verifyingVault, setVerifyingVault] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importTargetVaultId, setImportTargetVaultId] = useState<string>("bitwarden");
+  const [peerFormOpen, setPeerFormOpen] = useState(false);
+  const [peerName, setPeerName] = useState("");
+  const [peerUrl, setPeerUrl] = useState("");
+  const [peerTransport, setPeerTransport] = useState<"tailscale" | "tunnel" | "lan">("tailscale");
+  const [peerAdminToken, setPeerAdminToken] = useState("");
+  const [peerError, setPeerError] = useState<string | null>(null);
+  const [savingPeer, setSavingPeer] = useState(false);
   const actions = useRestoreAction(adapter, nodes);
+  const peerNodes = nodes.filter((node) => node.isPeer);
+  const localNode = nodes.find((node) => node.id === "local-node") ?? nodes.find((node) => !node.isPeer);
 
   const openImportPasswords = (vaultId = "bitwarden") => {
     setImportTargetVaultId(vaultId);
@@ -294,8 +306,14 @@ export function AccountView({
   };
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
-  const customState = (row: typeof customDetectedVaults[number]) => vaultPresentation(
-    Boolean(localNodeId && controlStates[localNodeId]), !vaults.some(v => v.id === row.id && !v.enabled), row);
+  const customState = (row: typeof customDetectedVaults[number]) =>
+    mode === "cloud"
+      ? hostedVault(nodes, row.id)
+      : vaultPresentation(
+          Boolean(localNodeId && controlStates[localNodeId]),
+          !vaults.some((v) => v.id === row.id && !v.enabled),
+          row,
+        );
   const customPaymentHealth = status.detectedPayments?.find((entry) => entry.id === "custom");
 
   const loadVaultKeys = (force = false) => {
@@ -304,9 +322,9 @@ export function AccountView({
     void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
   };
 
-  // Device-side provider verification is only reported by the local adapter.
-  // Do not apply unverified provider changes to every hosted device.
-  const localNodeId = mode === "local" && nodes.length === 1 ? nodes[0]?.id : undefined;
+  // Device-side provider verification is only reported for the local node.
+  // Keep local vault/payment edits scoped to local-node even when off-the-grid peers are tracked.
+  const localNodeId = mode === "local" ? localNode?.id : undefined;
   useEffect(() => {
     let active = true;
     setControlStates({});
@@ -403,6 +421,48 @@ export function AccountView({
       setVerifyingVault(false);
     }
   };
+
+  const handleSavePeer = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!adapter.addLocalPeer) return;
+    setPeerError(null);
+    const trimmedName = peerName.trim();
+    const trimmedUrl = peerUrl.trim();
+    if (!trimmedName || !trimmedUrl) {
+      setPeerError("Enter both a device name and a local, Tailscale, or tunnel URL.");
+      return;
+    }
+    setSavingPeer(true);
+    try {
+      await adapter.addLocalPeer({
+        name: trimmedName,
+        url: trimmedUrl,
+        transport: peerTransport,
+        ...(peerAdminToken.trim() ? { adminToken: peerAdminToken.trim() } : {}),
+      });
+      setPeerName("");
+      setPeerUrl("");
+      setPeerAdminToken("");
+      setPeerFormOpen(false);
+      await refresh();
+    } catch (err) {
+      setPeerError(err instanceof Error ? err.message : "Could not save peer device.");
+    } finally {
+      setSavingPeer(false);
+    }
+  };
+
+  const handleRemovePeer = adapter.removeLocalPeer
+    ? async (peerId: string) => {
+        setPeerError(null);
+        try {
+          await adapter.removeLocalPeer?.(peerId);
+          await refresh();
+        } catch (err) {
+          setPeerError(err instanceof Error ? err.message : "Could not remove peer device.");
+        }
+      }
+    : undefined;
 
   useEffect(() => {
     setDisplayName(account.displayName);
@@ -522,7 +582,13 @@ export function AccountView({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={busy || savingProfile || !onSaveProfile}
+                disabled={
+                  busy ||
+                  savingProfile ||
+                  !onSaveProfile ||
+                  (displayName.trim() === account.displayName &&
+                    username.trim().replace(/^@+/, "") === account.username)
+                }
               >
                 {savingProfile ? "Saving..." : "Save changes"}
               </Button>
@@ -565,9 +631,8 @@ export function AccountView({
                   </span>
                   <span>Google</span>
                 </div>
-                <Badge tone={account.providers.includes("google") ? "good" : "neutral"} className="border-0">
-                  {account.providers.includes("google") ? "Connected" : "OAuth sign-in"}
-                </Badge>
+                <StatusDot active={account.providers.includes("google")}
+                  label={account.providers.includes("google") ? "Google connected" : "Google not linked"} />
               </div>
 
               <div className="provider-row">
@@ -577,9 +642,8 @@ export function AccountView({
                   </span>
                   <span>GitHub</span>
                 </div>
-                <Badge tone={account.providers.includes("github") ? "good" : "neutral"} className="border-0">
-                  {account.providers.includes("github") ? "Connected" : "OAuth sign-in"}
-                </Badge>
+                <StatusDot active={account.providers.includes("github")}
+                  label={account.providers.includes("github") ? "GitHub connected" : "GitHub not linked"} />
               </div>
 
               <div className="provider-row provider-row-password">
@@ -589,7 +653,7 @@ export function AccountView({
                   </span>
                   <span>Password</span>
                   {account.hasPassword && (
-                    <Badge tone="good" className="border-0">Enabled</Badge>
+                    <StatusDot active label="Password enabled" />
                   )}
                 </div>
                 {!passwordOpen && (
@@ -643,7 +707,7 @@ export function AccountView({
             )}
             {onSignOut && (
               <div className="session-footer-line">
-                <button type="button" className="link-action" disabled={busy} onClick={onSignOut}>Sign out</button>
+                <button type="button" className="link-action is-danger" disabled={busy} onClick={onSignOut}>Sign out</button>
               </div>
             )}
         </Card>
@@ -652,7 +716,9 @@ export function AccountView({
         <div className="card-head-inline vault-section-head">
           <div>
             <h2 className="card-title">Vaults</h2>
-            <p className="card-sub">Vaults connect per device. Signing in with Google doesn’t connect Google Password Manager.</p>
+            <p className="card-sub">{mode === "cloud" && !nodes.length
+              ? <>Pair a device with {env === "qa" ? "Beta" : "Stable"} to check its vaults. <OtherPortalLink env={env} /></>
+              : "Vaults connect per device. Google sign-in doesn’t connect Google Password Manager."}</p>
           </div>
           <button
             type="button"
@@ -663,6 +729,9 @@ export function AccountView({
             <span>Import logins</span>
           </button>
         </div>
+        {nodes.some(node => node.liveStatusUnavailable) && (
+          <p className="card-sub" role="status">Some vault checks are delayed. Retrying…</p>
+        )}
         <div className="vault-legend" aria-label="Supported vault item types">
           {(["passwords", "secrets", "payments"] as const).map((cap) => {
             const meta = VAULT_CAPABILITY_META[cap];
@@ -704,7 +773,8 @@ export function AccountView({
                       </div>
                     </div>
                     <div className="vault-actions">
-                      <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>
+                      <StatusDot active={paymentBadge.tone === "is-good"} label={paymentBadge.label}
+                        exception={paymentBadge.label === "Locked" || paymentBadge.label === "Disabled"} />
                       <button
                         type="button"
                         className="btn-secondary btn-sm"
@@ -724,6 +794,13 @@ export function AccountView({
                         <li>Uses your browser&apos;s built-in saved wallet handoff on checkout pages.</li>
                         <li>Governed by your <strong>Payments</strong> control (Block / Ask / Allow) and never clicks Pay.</li>
                       </ol>
+                      {paymentBadge.label === "Not checked" && (
+                        <small>
+                          {mode === "cloud" && !nodes.length
+                            ? "Pair a device to check saved card status."
+                            : "Checks automatically when a paired device is online."}
+                        </small>
+                      )}
                       {mode === "local" && localNodeId && (
                         <div className="row-actions">
                           <button
@@ -746,7 +823,7 @@ export function AccountView({
             const targetDevice = mode === "cloud" && vaultProvider === vault.id ? focusedDevice : undefined;
             const detectedEntry = (targetDevice ? targetDevice.vaults : status.detectedVaults)?.find(entry => entry.id === vault.id);
             const deviceVerified = Boolean(localNodeId && controlStates[localNodeId]);
-            const { state, connected, action, badge } = mode === "cloud"
+            const { state, connected, exception, action, badge } = mode === "cloud"
               ? hostedVault(targetDevice ? [targetDevice] : nodes, vault.id)
               : vaultPresentation(deviceVerified, vault.enabled, detectedEntry);
             const recMeta = VAULT_PROVIDER_RECOMMENDATIONS[vault.id];
@@ -772,11 +849,6 @@ export function AccountView({
                     <div className="vault-copy">
                       <div className="vault-title-line">
                         <strong>{vault.name}</strong>
-                        {recMeta?.featured && (
-                          <span className="vault-star-badge" title="Popular choice for website logins & cards" aria-label="Popular choice">
-                            <PortalIcon name="star" size={10} />
-                          </span>
-                        )}
                         <VaultCapabilityIcons
                           capabilities={vault.capabilities}
                           paymentsDisabled={paymentEntry ? !paymentEntry.enabled : false}
@@ -786,7 +858,8 @@ export function AccountView({
                     </div>
                   </div>
                   <div className="vault-actions">
-                    <span className={connected ? "badge is-good" : "badge is-muted"}>{badge}</span>
+                    <StatusDot active={connected} label={badge}
+                      exception={exception} />
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
@@ -808,7 +881,8 @@ export function AccountView({
                   <div className="vault-custom-form vault-copy">
                     {mode === "cloud" ? <>
                       {nodes.map(node => <small key={node.id}>{node.name} · {deviceVault(node, vault.id).badge}</small>)}
-                      {state === "offline" ? <small>Check again when the device is online.</small>
+                      {!nodes.length ? <small>Pair the browser device below.</small>
+                        : state === "offline" ? <small>Check again when the device is online.</small>
                         : state === "disabled" ? <small>Enable access in the device’s Guest Console.</small>
                         : bitwarden || vault.id === "infisical" ? <>
                           {!connected && <small>Open <strong>Guest Console → Vaults</strong> on the browser device.
@@ -835,6 +909,14 @@ export function AccountView({
                       : <small>{detectedEntry?.setupHint || `Unlock ${vault.name} on this device, then select Verify now.`}</small>}
                     {connected && <small>{status.paused ? "MCP is paused. Resume the device to use this vault."
                       : "MCP access depends on the client, profile and site. Check access before signing in."}</small>}
+                    {mode === "local" && peerNodes.length > 0 && (
+                      <>
+                        {localNode && <small>{localNode.name} (this device) · {badge}</small>}
+                        {peerNodes.map((peer) => (
+                          <small key={peer.id}>{peer.name} · {deviceVault(peer, vault.id).badge}</small>
+                        ))}
+                      </>
+                    )}
                     <div className="row-actions vault-detail-actions">
                       {connected && !status.paused && (
                         <button type="button" className="btn-secondary btn-sm" onClick={() => {
@@ -890,10 +972,18 @@ export function AccountView({
                       <div className="vault-sub-row">
                         <div className="vault-copy">
                           <strong>Card fills</strong>
-                          <small>Follows Payments control (Block / Ask / Allow) · never clicks Pay</small>
+                          <small>
+                            Follows Payments control (Block / Ask / Allow) · never clicks Pay
+                            {paymentBadge.label === "Not checked"
+                              ? mode === "cloud" && !nodes.length
+                                ? " · Pair a device to check cards."
+                                : " · Checks when a device is online."
+                              : ""}
+                          </small>
                         </div>
                         <div className="vault-actions">
-                          <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>
+                          <StatusDot active={paymentBadge.tone === "is-good"} label={paymentBadge.label}
+                        exception={paymentBadge.label === "Locked" || paymentBadge.label === "Disabled"} />
                           {mode === "local" && localNodeId && (
                             <button
                               type="button"
@@ -933,47 +1023,24 @@ export function AccountView({
             );
           })}
         </div>
-        {mode === "local" && <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes} profiles={profiles} />}
+        {mode === "local" && <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes.filter((n) => !n.isPeer)} profiles={profiles} />}
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
             if (e.currentTarget.open) loadVaultKeys(true);
           }}
         >
-          <summary className="vault-row">
-            <span className="vault-identity">
-              <span className="icon-bay" aria-hidden="true"><PortalIcon name="terminal" size={16} /></span>
-              <span className="vault-copy">
-                <span className="vault-title-line">
-                  <strong>Custom vault</strong>
-                  <VaultCapabilityIcons capabilities={["passwords", "secrets", "payments"]} />
-                </span>
-                <small>
-                  {customDetectedVaults.length > 0
-                    ? `${customDetectedVaults.map((v) => v.label).join(", ")} configured`
-                    : "CLI or local MCP"}
-                </small>
-              </span>
-            </span>
-            <div className="vault-actions">
-              {customDetectedVaults.length > 0 && (
-                <span className={customDetectedVaults.some(v => customState(v).connected) ? "badge is-good" : "badge is-warn"}>
-                  {customDetectedVaults.some(v => customState(v).connected)
-                    ? `${customDetectedVaults.filter(v => customState(v).connected).length} connected`
-                    : "Needs setup"}
-                </span>
-              )}
-              <PortalIcon name="chevronDown" className="disclosure-caret" />
-            </div>
+          <summary className="link-action">
+            {customDetectedVaults.length ? `Custom vaults (${customDetectedVaults.length})` : "Set up a custom vault"}
+            <PortalIcon name="chevronDown" className="disclosure-caret" />
           </summary>
           {customPaymentHealth && (
             <div className="vault-sub-row">
               <div className="vault-copy"><strong>Custom card fills</strong></div>
-              <span className={customPaymentHealth.state === "ready" ? "badge is-good" : "badge is-warn"}>
-                {customPaymentHealth.state === "ready" && customPaymentHealth.cardCount !== undefined
-                  ? `Configured (${customPaymentHealth.cardCount} ${customPaymentHealth.cardCount === 1 ? "card" : "cards"})`
-                  : "Needs setup"}
-              </span>
+              <StatusDot active={customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified"}
+                label={customPaymentHealth.state === "locked" ? "Locked"
+                  : customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified" ? "Ready" : "Not verified"}
+                exception={customPaymentHealth.state === "locked"} />
             </div>
           )}
           {mode === "local" && localNodeId && payments.filter((entry) => entry.custom).map((entry) => (
@@ -1004,9 +1071,7 @@ export function AccountView({
                       <small>Local credential broker</small>
                     </div>
                   </div>
-                  <span className={customState(cv).connected ? "badge is-good" : "badge is-muted"}>
-                    {customState(cv).badge}
-                  </span>
+                  <StatusDot active={customState(cv).connected} label={customState(cv).badge} exception={customState(cv).exception} />
                 </div>
               ))}
             </div>
@@ -1032,8 +1097,8 @@ export function AccountView({
             </div>
           )}
           <p className="card-sub">
-            Custom CLI or local MCP bridges (logins, secrets, or virtual cards) are configured on the device.
-            The Portal cannot register executables or credentials. Never paste passwords, tokens, or card numbers here.
+            Install a CLI or local MCP adapter on the browser device. Your agent can propose an installed adapter for approval in Notifications.
+            Keep credentials on the device.
           </p>
         </details>
       </section>
@@ -1041,25 +1106,127 @@ export function AccountView({
       <section className="panel-card" id="devices" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Devices</h2>
-          {onOpenSetupWizard && (
+          {mode === "local" && adapter.addLocalPeer ? (
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              aria-expanded={peerFormOpen}
+              onClick={() => {
+                setPeerError(null);
+                setPeerFormOpen((prev) => !prev);
+              }}
+            >
+              <PortalIcon name="plus" size={14} /> Add device
+            </button>
+          ) : onOpenSetupWizard ? (
             <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
               <PortalIcon name="plus" size={14} /> Pair device
             </button>
-          )}
+          ) : null}
         </div>
+        {peerError && (
+          <p className="inline-notice is-danger" role="alert">
+            {peerError}
+          </p>
+        )}
+        {mode === "local" && peerFormOpen && adapter.addLocalPeer && (
+          <form className="vault-custom-form" onSubmit={(e) => void handleSavePeer(e)}>
+            <p className="card-sub">
+              Monitor another local, Tailscale, or tunnel HansOnHub device off the grid without signing in.
+            </p>
+            <div className="field-row-2">
+              <label className="field-group">
+                <span className="field-label">Device name</span>
+                <Input
+                  required
+                  maxLength={80}
+                  placeholder="Office PC"
+                  value={peerName}
+                  onChange={(e) => setPeerName(e.target.value)}
+                />
+              </label>
+              <label className="field-group">
+                <span className="field-label">Connection</span>
+                <select
+                  className="select-input"
+                  value={peerTransport}
+                  onChange={(e) => setPeerTransport(e.target.value as "tailscale" | "tunnel" | "lan")}
+                >
+                  <option value="tailscale">Tailscale</option>
+                  <option value="tunnel">Custom tunnel</option>
+                  <option value="lan">Local / LAN</option>
+                </select>
+              </label>
+            </div>
+            <label className="field-group">
+              <span className="field-label">Device URL</span>
+              <Input
+                required
+                type="url"
+                placeholder="https://office-pc.tailnet.ts.net"
+                value={peerUrl}
+                onChange={(e) => setPeerUrl(e.target.value)}
+              />
+            </label>
+            <label className="field-group">
+              <span className="field-label">Admin token (optional — stored in OS Keychain for live vaults &amp; counts)</span>
+              <Input
+                type="password"
+                autoComplete="off"
+                placeholder="Leave blank for health check only"
+                value={peerAdminToken}
+                onChange={(e) => setPeerAdminToken(e.target.value)}
+              />
+            </label>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={savingPeer}
+                onClick={() => {
+                  setPeerFormOpen(false);
+                  setPeerError(null);
+                  setPeerAdminToken("");
+                }}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-primary btn-sm" disabled={busy || savingPeer}>
+                {savingPeer ? "Saving…" : "Save device"}
+              </button>
+            </div>
+            <div className="readonly-well">
+              <code className="mono-truncate">hansonhub peer add &quot;Office PC&quot; --url https://office-pc.tailnet.ts.net</code>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() =>
+                  onCopy('hansonhub peer add "Office PC" --url https://office-pc.tailnet.ts.net', "Add peer command")
+                }
+              >
+                <PortalIcon name="copy" size={13} />
+                <span>Copy</span>
+              </button>
+            </div>
+          </form>
+        )}
         <Connections
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
           clients={activeClients}
           paused={status.paused}
           update={status.update}
+          onRemovePeer={handleRemovePeer}
         />
         {adapter.discoverProfiles && <LocalProfiles {...{adapter, profiles, refresh}} />}
-        {!nodes.length && (
-          <div className="cmd-well">
-            <code>{LAUNCH_COMMAND}</code>
-            <CommandSetupActions command={LAUNCH_COMMAND} label="HansOnHub launch"
-              action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
-          </div>
+        {mode === "cloud" && !nodes.length && (
+          <>
+            <p className="card-sub">Pairing with {env === "qa" ? "Beta" : "Stable"} replaces the device’s current connection. <OtherPortalLink env={env} /></p>
+            <div className="cmd-well">
+              <code>{loginCommand(env)}</code>
+              <CommandSetupActions command={loginCommand(env)} label="HansOnHub launch"
+                action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
+            </div>
+          </>
         )}
       </section>
       <section className="panel-card" id="clients" tabIndex={-1}>
@@ -1080,7 +1247,7 @@ export function AccountView({
             <PortalIcon name="copy" size={14} /> Copy
           </button>
         </div>
-        {activeClients.length === 0 && <p className="card-sub">No clients connected yet.</p>}
+        {activeClients.length === 0 && <p className="card-sub">No clients registered yet.</p>}
         <Connections
           clientSection
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}

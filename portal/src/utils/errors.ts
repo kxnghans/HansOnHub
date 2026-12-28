@@ -48,6 +48,10 @@ export function formatPortalError(err: unknown): string {
     return "Your session expired. Please sign in again.";
   }
 
+  if (msg.includes("could not refresh")) {
+    return "Could not refresh devices, profiles, or clients.";
+  }
+
   if (
     msg.includes("failed to fetch") ||
     msg.includes("networkerror") ||

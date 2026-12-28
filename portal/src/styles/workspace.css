@@ -1015,7 +1015,7 @@
 .privacy-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
+  align-items: stretch;
   gap: 16px;
 }
 
@@ -1215,6 +1215,59 @@
   justify-content: space-between;
   padding-top: 10px;
   border-top: 1px solid var(--line);
+}
+
+.customize-submit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.customize-submit-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.plan-hero-quota-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+}
+
+.plan-hero-quota-row small {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.privacy-ledger .line-row {
+  gap: 12px;
+}
+
+.btn-ghost.is-danger,
+.link-action.is-danger {
+  color: var(--danger);
+}
+
+.guest-mode-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--well-bg);
+}
+
+.guest-cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 /* ==========================================================================
@@ -1426,8 +1479,8 @@
   position: relative;
   width: 100%;
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, currentColor 7%, currentColor 93%, transparent 100%);
-  mask-image: linear-gradient(90deg, transparent 0%, currentColor 7%, currentColor 93%, transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, black 8%, black 92%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, black 8%, black 92%, transparent 100%);
 }
 
 .mcp-clients-track {
@@ -1958,7 +2011,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr);
   gap: 24px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .auth-split-grid.is-single {
@@ -3275,7 +3328,7 @@ body:has(.modal-backdrop) {
 .plan-quota small { color: var(--ink-muted); }
 
 /* Account & Devices and CLI setup surfaces (prompt/copy styles live in prompts.css) */
-.vault-custom-disclosure > summary { cursor: pointer; list-style: none; }
+.vault-custom-disclosure > summary { display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; list-style: none; }
 .vault-custom-disclosure > summary::-webkit-details-marker { display: none; }
 .vault-custom-disclosure[open] .disclosure-caret { transform: rotate(180deg); }
 .vault-custom-disclosure > .card-sub { margin: 8px 12px 0; }
@@ -4439,4 +4492,18 @@ body:has(.modal-backdrop) {
   .details-disclosure-chevron, .disclosure-caret {
     transition: none;
   }
+}
+
+fieldset.workspace-guard,
+fieldset#policies {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+fieldset.workspace-guard {
+  border: 0;
+}
+
+fieldset.workspace-guard:not(.disclosure-body) {
+  padding: 0;
 }

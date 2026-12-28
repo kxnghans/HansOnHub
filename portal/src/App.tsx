@@ -1,3 +1,4 @@
+import { portalHome } from "./utils/runtime-config";
 import { providerLabels } from "@hansonhub/contracts/provider-issues";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -359,7 +360,7 @@ function PortalAppContent({
     if (!hasLegacyCliPairingQuery(window.location.search, window.location.hash)) return;
     clearLegacyCliPairingQuery();
     showToast({
-      message: "Loopback pairing is retired. Update the CLI, run `hansonhub login`, and approve at /portal/pair.",
+      message: "Update the CLI and use the pairing command in Devices.",
       tone: "info",
     });
   }, [adapter.mode, showToast]);
@@ -389,10 +390,7 @@ function PortalAppContent({
     }
     if (seen) return;
 
-    const needsSetup =
-      snapshot.nodes.length === 0 ||
-      snapshot.profiles.length === 0 ||
-      !snapshot.account.displayName.trim();
+    const needsSetup = snapshot.nodes.length === 0 && activePage === "workspace";
     if (needsSetup) setSetupWizardOpen(true);
     else markSetupWizardSeen(accountId);
   }, [
@@ -772,9 +770,9 @@ function PortalAppContent({
 
   const handleSwitchEnv = adapter.switchEnv
     ? (envKey: CloudEnvKey) => {
-        adapter.switchEnv?.(envKey);
-        resetIdentityUiState();
-        void refresh(true);
+        if (envKey === snapshot.auth.env) return;
+        // Each portal owns its own auth storage, CSP and runtime config.
+        window.location.assign(portalHome(envKey));
       }
     : undefined;
 
@@ -805,6 +803,7 @@ function PortalAppContent({
     onPasswordChange: setPasswordInput,
     onSubmit: handlePasswordSignIn,
     onSwitchEnv: handleSwitchEnv,
+    onCopy: actions.handleCopy,
   };
 
   return (
@@ -868,7 +867,7 @@ function PortalAppContent({
         busy={actions.busy || Boolean(connectionError)}
         toast={toast}
       >
-        {loading ? (
+        {loading || (!lastVerifiedAt && connectionError) ? (
           <section className="loading-stage" aria-label="Loading control portal">
             <div className="skeleton-bar is-title" />
             <div className="skeleton-card" />
@@ -936,6 +935,7 @@ function PortalAppContent({
                 blockedOrigins={snapshot.blockedOrigins}
                 audit={snapshot.audit}
                 busy={actions.busy || Boolean(connectionError)}
+                readOnly={Boolean(connectionError)}
                 selectedProfileKey={selectedProfileKey}
                 onSelectProfileKey={handleSelectProfileKey}
                 activeTab={workspaceTab}
@@ -1061,7 +1061,6 @@ function PortalAppContent({
                         }, "Removed from waitlist")
                     : undefined
                 }
-                onCopyCommand={actions.handleCopy}
                 onOpenWorkspace={() => selectPage("workspace")}
               />
             )}
@@ -1089,6 +1088,7 @@ function PortalAppContent({
 
             {activePage === "account" && (
               <LazyAccountView
+                env={snapshot.auth.env}
                 vaultProvider={target.section?.startsWith("vault-detail-") ? target.section.slice(13) : undefined}
                 vaultDevice={target.device}
                 refresh={async () => {
@@ -1135,6 +1135,7 @@ function PortalAppContent({
 
       {addSite !== null && (
         <AddSitePolicy
+          readOnly={Boolean(connectionError)}
           snapshot={snapshot}
           initial={addSite.key}
           review={addSite.site && addSite.client ? { site: addSite.site, client: addSite.client } : undefined}

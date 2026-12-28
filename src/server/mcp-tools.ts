@@ -24,7 +24,7 @@ import {
   listVaultAccountsAsync,
   type VaultFolderBindingSuggestion,
 } from "../browser/credential-provider";
-import { MCP_RECOVERY_INSTRUCTIONS } from "../contracts/mcp-guidance";
+import { MCP_RECOVERY_INSTRUCTIONS, SIGN_IN_REMINDER } from "../contracts/mcp-guidance";
 import {
   agentAuthResponse,
   activeChallengeSteps,
@@ -542,7 +542,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       return {
         recommended_next_steps: [
           "A security verification or CAPTCHA challenge is blocking this page. Do not treat it as authenticated or attempt to bypass it.",
-          "If the profile is headless and Hub Controls permit it for the sole holder, try restart_profile(mode: 'headed') once; otherwise hand off immediately to the operator.",
+          headless === true
+            ? "This profile is currently headless: if sole holder and Hub Controls permit, try restart_profile(mode: 'headed') once before handing off; never restart an active OTP/2FA tab."
+            : "This profile is already visible/headed — do not call restart_profile in a loop; hand off directly to the operator.",
           ...(capabilities.supportsTakeover ? ["Use takeoverUrl to hand the verification to the operator."] : []),
         ],
       };
@@ -2258,7 +2260,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       {
         title: "Manage Browser Tabs",
         description:
-          "List, open, switch, or close this client's tabs within one approved profile (owned tabs persist across daemon restarts). Tabs in one profile share cookies and storage. Use separate authorized profiles for different identities. Pass the same opaque taskId to open, list and close exact task tabs. Pass activate: false on action='open' to open a background parallel tab without switching your active tab. On unprotected managed profiles, list may also surface idle unownedTabs (e.g. leftover tabs); ask the user in chat to confirm before closing an unowned tab with confirmUnowned=true. Other active MCP clients' tabs and Protected/external browser operator tabs are never returned or touched.",
+          "List, open, switch, or close this client's tabs within one approved profile (owned tabs persist across daemon restarts, up to 8/profile). Tabs in one profile share cookies and storage. Pass activate: false on action='open' for background parallel tabs, focus: true on action='switch' to bring a visible tab forward safely, and expectedOrigin on action='close' to guard against mid-flight navigation. On unprotected managed profiles, list also surfaces idle unownedTabs; if the user explicitly asked to close an exact idle unowned tab, pass confirmUnowned: true (otherwise confirm in chat first). Other active MCP clients' tabs and Protected/external operator tabs are never exposed or touched.",
         inputSchema: ManageTabsInputSchema.shape,
       },
       async (args) => {
@@ -2288,10 +2290,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               }
               const idleUnownedCount = listed.unownedTabs?.filter((t) => t.idle).length ?? 0;
               const activeUnownedCount = (listed.unownedTabs?.length ?? 0) - idleUnownedCount;
+              const sysMode = store.controls
+                ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }).systemManagement
+                : "ask";
               const nextSteps: string[] = [];
-              if (idleUnownedCount > 0) {
+              if (idleUnownedCount > 0 && sysMode !== "block") {
                 nextSteps.push(
-                  `Found ${idleUnownedCount} idle unowned tab${idleUnownedCount === 1 ? "" : "s"} on this profile (not owned by another active client). Confirm with the user in chat before calling manage_tabs(action: 'close', tabId: 'unowned:...', confirmUnowned: true).`,
+                  sysMode === "allow"
+                    ? `Found ${idleUnownedCount} idle unowned tab${idleUnownedCount === 1 ? "" : "s"} on this profile. Close directly with manage_tabs(action: 'close', tabId: 'unowned:...') if requested by the user.`
+                    : `Found ${idleUnownedCount} idle unowned tab${idleUnownedCount === 1 ? "" : "s"} on this profile. If the user already asked to close this exact tab, proceed with manage_tabs(action: 'close', tabId: 'unowned:...', confirmUnowned: true); otherwise confirm in chat first.`,
                 );
               }
               if (activeUnownedCount > 0) {
@@ -2319,11 +2326,17 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               break;
             }
             case "switch":
-              result = await browser.switchTab!(clientId, profile.id, args.tabId!);
+              result = await browser.switchTab!(
+                clientId,
+                profile.id,
+                args.tabId!,
+                args.focus !== undefined ? { focus: args.focus } : undefined,
+              );
               break;
             case "close":
               result = await browser.closeTab!(clientId, profile.id, args.tabId!, {
                 confirmUnowned: args.confirmUnowned,
+                expectedOrigin: args.expectedOrigin,
               });
               if (prefix) result = { closed: true, tabId: args.tabId };
               break;
@@ -2349,7 +2362,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Restart Profile Browser",
       description:
-        "Restart, stop, or switch visibility only when this client is the sole active holder and Hub Controls permit it. Inspect blockers first. Do not repeatedly restart or assume chat confirmation authorizes taking another client’s tab; send those cases to the operator.",
+        "Restart, stop, or switch visibility (headed/headless) for ONE managed profile when this client is the sole active holder and Hub Controls allow it. Leaves other profiles untouched, gracefully flushes cookies to disk (persistent cookies survive headed <-> headless switches), and restores safe owned tabs. Never restart mid-OTP/CAPTCHA or steal another client's tab; re-verify auth with read_page after switching. If Portal approval is required, re-run the exact same mode call after approval (no approvalId parameter).",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
@@ -2718,11 +2731,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const currentHeadless = (await browser.getProfileRuntimeStatus?.(profile.id).catch(() => null))?.runtime?.headless ?? null;
         const guided = agentAuthResponse(result, nodeCapabilities(true).supportsOtp, { headless: currentHeadless });
+        if (result.status === "verification_required") {
+          const { takeover_url: _url, takeoverUrl: _alias, ...progress } = guided;
+          return jsonTextResult({ ...progress, authStage: "method_selector", agentGuidance: SIGN_IN_REMINDER });
+        }
         const resolvedTakeoverUrl = result.takeoverHandoffId || (guided.takeover_url && cloudEnabled())
           ? observedTakeoverUrl(profile.id, result.takeoverHandoffId)
           : guided.takeover_url;
         return jsonTextResult({
           ...guided,
+          ...(result.status === "blocked" ? { agentGuidance: SIGN_IN_REMINDER } : {}),
           ...(result.status === "blocked" || result.status === "signed_in" ? {} : scopedVaultRecovery(profile.id, origin)),
           takeover_url: resolvedTakeoverUrl,
           takeoverUrl: resolvedTakeoverUrl,

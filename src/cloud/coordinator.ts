@@ -419,15 +419,32 @@ export class CloudSyncCoordinator {
       const partialErrors: string[] = this.rotationPersistError ? [this.rotationPersistError] : [];
       let anyPullFailed = false;
 
+      // Snapshot local pending queues BEFORE launching parallel cloud pulls so idle cycles
+      // skip decision RPCs that cannot match any pending local request (saving up to 18 RPCs/min/node).
+      const pendingApprovalsBefore = this.store.listApprovals({ status: "pending" });
+      const pendingPolicyProposalsBefore =
+        this.store.listPolicyChangeRequests?.({ status: "pending" }) ?? [];
+      const pendingSettingProposalsBefore =
+        this.store.listSettingChangeRequests?.({ status: "pending" }) ?? [];
+      const hasPendingApprovals = pendingApprovalsBefore.length > 0;
+      const hasPendingPolicyProposals = pendingPolicyProposalsBefore.length > 0;
+      const hasPendingSettingProposals = pendingSettingProposalsBefore.length > 0;
+
       // Run independent control-plane read pulls concurrently while applying results in
       // the exact deterministic order below.
       const pullToken = this.accessToken;
       const pullNodeId = this.config.nodeId;
       const pullResults = await Promise.allSettled([
-        this.client.pullApprovalDecisions(pullToken, pullNodeId),
+        hasPendingApprovals
+          ? this.client.pullApprovalDecisions(pullToken, pullNodeId)
+          : Promise.resolve([]),
         this.client.pullRemotePolicies(pullToken, pullNodeId),
-        this.client.pullPolicyProposalDecisions(pullToken, pullNodeId),
-        this.client.pullSettingProposalDecisions(pullToken, pullNodeId),
+        hasPendingPolicyProposals
+          ? this.client.pullPolicyProposalDecisions(pullToken, pullNodeId)
+          : Promise.resolve([]),
+        hasPendingSettingProposals
+          ? this.client.pullSettingProposalDecisions(pullToken, pullNodeId)
+          : Promise.resolve([]),
         this.client.pullRemoteProfileControls(pullToken, pullNodeId),
         this.client.pullCloudClients(pullToken, pullNodeId),
         this.client.pullPolicyCascadeRules(pullToken, pullNodeId),
@@ -932,6 +949,16 @@ export class CloudSyncCoordinator {
           // Preserve existing local synced cache untouched on transient/HTTP failures.
           partialErrors.push(scrubSyncError(pullRes.error, secrets));
         }
+      }
+
+      if (
+        (!hasPendingApprovals && this.store.listApprovals({ status: "pending" }).length > 0) ||
+        (!hasPendingPolicyProposals &&
+          (this.store.listPolicyChangeRequests?.({ status: "pending" }).length ?? 0) > 0) ||
+        (!hasPendingSettingProposals &&
+          (this.store.listSettingChangeRequests?.({ status: "pending" }).length ?? 0) > 0)
+      ) {
+        this.pendingNudge = true;
       }
 
       this.appliedDecisionsCount += applied;
