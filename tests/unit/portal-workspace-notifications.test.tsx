@@ -210,8 +210,8 @@ describe("Portal policy notifications", () => {
           },
         ],
         profiles: [
-          { id: "shared", nodeId: "node-a", name: "Shared A", healthStatus: "authenticated" },
-          { id: "shared", nodeId: "node-b", name: "Shared B", healthStatus: "authenticated" },
+          { id: "shared", nodeId: "node-a", name: "Shared A", healthStatus: "authenticated", browserRunning: true, headless: false, tabCount: 4 },
+          { id: "shared", nodeId: "node-b", name: "Shared B", healthStatus: "authenticated", browserRunning: true, headless: true, tabCount: 1 },
         ],
         profileDomains: [],
         clients: [{ id: "cli-1", nodeId: "node-a", name: "Executor", revokedAt: null }],
@@ -292,6 +292,8 @@ describe("Portal policy notifications", () => {
     }));
     expect(empty).toContain("Pair a device with Beta to sync profiles.");
     expect(empty).toContain("No devices paired with Beta. Already paired? Check Stable.");
+    expect(html).toContain("Headed · 4 tabs");
+    expect(html).toContain("Headless · 1 tab");
     expect(html).toContain("Use local vault adapter adapter-");
     expect(html).toContain("example.net");
     expect(html).toContain("example.org");

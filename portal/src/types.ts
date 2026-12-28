@@ -162,6 +162,8 @@ export interface PortalProfile {
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
   browserRunning?: boolean;
   watchHost?: string;
+  headless?: boolean;
+  tabCount?: number;
   browserKind?: string;
   streamMode?: TakeoverMode | null;
   updatedAt?: string | null;

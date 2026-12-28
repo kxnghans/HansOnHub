@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createDisabledRelayStatus, type IBrowserRuntime } from "../../../src/contracts";
+import { createDisabledRelayStatus, HansonError, type IBrowserRuntime } from "../../../src/contracts";
 import { PolicyEvaluator } from "../../../src/core/policy";
 import { createMcpServerForClient, type McpToolsOptions } from "../../../src/server/mcp-tools";
 import { FakeBrowserRuntime, FakeStateStore } from "./fakes";
@@ -184,7 +184,7 @@ describe("Step 3: MCP P1 polish", () => {
     }
   });
 
-  test("paired recovery routes a disconnected vault and a legacy takeover to the right device", async () => {
+  test("paired recovery routes a disconnected vault and profile review to the right device", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-recovery-"));
     const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2",
       getVaultHealth: () => [{ id: "bitwarden", label: "Bitwarden", installed: true, configured: true,
@@ -203,8 +203,36 @@ describe("Step 3: MCP P1 polish", () => {
         expect(new URL(payload.portalUrl).origin).toBe("https://beta.hansonhub.dev");
         expect(new URL(payload.portalUrl).searchParams.get("focus")).toBe("vault:node-2:bitwarden");
         expect(payload.vaultRecovery[0].reason).toBe("runtime_error");
-        if (name === "session_status") expect(new URL(payload.takeoverUrl).searchParams.get("focus")).toBe("takeover:node-2::work");
+        if (name === "session_status") expect(new URL(payload.takeoverUrl).searchParams.get("focus")).toBe("profile:node-2::work");
       }
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("restart blockers point to profile review and approval links target the challenge", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mode-"));
+    let blocked = true;
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2", browserOverrides: {
+      restartProfileForClient: async () => {
+        if (blocked) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Tabs in use", {
+          blockingTabCount: 1, blockingTabs: [{ category: "another_client" }],
+        });
+        throw new HansonError("APPROVAL_REQUIRED", "Review", { challengeId: "change-mode" });
+      },
+    } });
+    try {
+      const restart = async () => JSON.parse(firstText(await ctx.client.callTool({
+        name: "restart_profile", arguments: { profileId: "work", mode: "headed" },
+      })));
+      const conflict = await restart();
+      expect(conflict.details.blockingTabs).toEqual([{ category: "another_client" }]);
+      expect(conflict.retry).toBe(false);
+      expect(conflict.takeoverUrl).toBeUndefined();
+      expect(new URL(conflict.portalUrl).searchParams.get("focus")).toBe("profile:node-2::work");
+      blocked = false;
+      expect(new URL((await restart()).portalUrl).searchParams.get("focus")).toBe("challenge:change-mode");
     } finally {
       await ctx.close();
       fs.rmSync(homeDir, { recursive: true, force: true });

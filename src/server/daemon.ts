@@ -617,8 +617,8 @@ export class DaemonServer implements IDaemonServer {
                 scope => allowedVaultPluginScope(this.store, this.policy, scope));
               // Live operator metadata travels with the existing authenticated poll, never in stored history.
               const watchHosts = this.store.listProfiles().flatMap(profile => {
-                const host = this.browser.getWatchHost?.(profile.id);
-                return host ? [{ profileId: profile.id, host }] : [];
+                const live = this.browser.getWatchStatus?.(profile.id);
+                return live ? [{ profileId: profile.id, ...live }] : [];
               });
               const controls = this.store.controls?.read().controls;
               const issues = providerIssues(this.vaultHealth?.snapshot() ?? [], controls?.vaults,

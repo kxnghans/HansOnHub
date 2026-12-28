@@ -2,7 +2,7 @@ import { createContext, lazy, Suspense, useContext, useEffect, useState, type Re
 import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../types";
 import { makeProfileKey } from "../utils/workspace";
 import { SiteFavicon } from "./SiteFavicon";
-import { BrowserIdentityIcon, resolveBrowserIdentity } from "./Icons";
+import { BrowserIdentityIcon, PortalIcon, resolveBrowserIdentity } from "./Icons";
 
 const Studio = lazy(() => import("./Recovery").then(({ Recovery }) => ({ default: Recovery })));
 
@@ -50,16 +50,22 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
   );
 }
 
+export function browserMode(profile: PortalProfile) {
+  if (!profile.browserRunning || typeof profile.headless !== "boolean") return null;
+  return profile.headless ? "Headless" : "Headed";
+}
+
 function WatchButton({ session, compact }: { session: Session; compact?: boolean }) {
   const watch = useContext(WatchContext)!;
   const { profile, device, key } = session;
   const kind = profile.local?.browserKind ?? profile.browserKind;
-  const label = `Watch ${profile.name} live · ${resolveBrowserIdentity(kind).label} on ${device}${profile.watchHost ? " · " + profile.watchHost : ""}`;
+  const mode = browserMode(profile);
+  const label = `Watch ${profile.name} live · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${profile.watchHost ? " · " + profile.watchHost : ""}`;
   return (
     <button type="button" aria-haspopup="dialog" aria-label={label} title={label}
       className={compact ? "icon-btn session-icon" : "btn-watch-live"}
       onClick={() => watch.open(key)}>
-      <BrowserIdentityIcon browserKind={kind} size={compact ? 18 : 16} decorative />
+      {compact ? <PortalIcon name="globe" size={20} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
       {compact && profile.watchHost && (
         <SiteFavicon key={profile.watchHost} originOrHost={profile.watchHost} mode={watch.mode}
           size={13} className="session-site" />

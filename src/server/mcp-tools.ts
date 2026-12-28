@@ -255,7 +255,8 @@ function handleToolErrorImpl(params: {
       {
         code: err.code,
         ...(err.code === "UNKNOWN_OUTCOME" ? {retry:false,resumeUrl:params.portalUrl} : {}),
-        ...(err.code === "TAB_OWNERSHIP_VIOLATION" && params.portalUrl ? { takeoverUrl: params.portalUrl } : {}),
+        ...(err.code === "TAB_OWNERSHIP_VIOLATION" && params.portalUrl
+          ? { portalUrl: params.portalUrl, retry: false } : {}),
         ...(detailReasonCode ? { reasonCode: detailReasonCode } : {}),
         message: err.message,
         ...(nextSteps ? { recommended_next_steps: nextSteps } : {}),
@@ -337,7 +338,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   };
   const reviewNodeId = () => cloudEnabled()
     ? options.pairedNodeId ?? getDiagnosticsContext?.().nodeId : "local-node";
-  const portalUrl = (kind: "vault" | "proposal" | "approval" | "site" | "takeover" | "controls" | "add-site" | "background", id?: string | null) => {
+  const portalUrl = (kind: "profile" | "challenge" | "vault" | "proposal" | "approval" | "site" | "takeover" | "controls" | "add-site" | "background", id?: string | null) => {
     const base = cloudEnabled() ? hostedPortal()
       : (dashboardBaseUrl ?? "http://127.0.0.1:" + HANSON_DEFAULT_PORT).replace(/\/+$/, "");
     if (kind === "takeover" && id && !id.startsWith("[") && !id.includes("::") && cloudEnabled()) {
@@ -365,9 +366,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   const observedTakeoverUrl = (profileId: string, handoffId?: string) => {
     const nodeId = reviewNodeId();
-    return portalUrl("takeover", handoffId && nodeId
-      ? JSON.stringify([nodeId, profileId, handoffId])
-      : profileId);
+    if (!nodeId) return hostedPortal() + "/";
+    return handoffId
+      ? portalUrl("takeover", JSON.stringify([nodeId, profileId, handoffId]))
+      : portalUrl("profile", nodeId + "::" + profileId);
   };
 
   const resolveProposalUrl = (kind: "policy" | "setting", proposalId: string): string => {
@@ -1721,7 +1723,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         return handleToolError({
           err,
-          portalUrl: approvalLink ?? portalUrl("takeover",args.profileId),
+          portalUrl: approvalLink ?? observedTakeoverUrl(args.profileId),
           store,
           clientId,
           profileId: args.profileId,
@@ -2343,7 +2345,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       } catch (err) {
         return handleToolError({
           err,
-          portalUrl: targetProfile ? observedTakeoverUrl(targetProfile) : undefined,
+          portalUrl: isHansonError(err) && err.code === "APPROVAL_REQUIRED" && typeof err.details?.challengeId === "string"
+            ? portalUrl("challenge", err.details.challengeId)
+            : targetProfile ? observedTakeoverUrl(targetProfile) : undefined,
           store,
           clientId,
           profileId: targetProfile || null,

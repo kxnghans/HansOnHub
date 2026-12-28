@@ -6,7 +6,7 @@ import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
 import { ReadReceipt } from "../components/ReadReceipt";
-import { SessionIcons, WatchLive } from "../components/LiveSessions";
+import { browserMode, SessionIcons, WatchLive } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
 import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
 import type { Navigate } from "../types";
@@ -355,7 +355,7 @@ export function WorkspaceView({
     if (target.device) setSelection({ level: "node", node: target.device, profile: "" });
   }, [target.device]);
   useLayoutEffect(() => {
-    if (highlightId?.startsWith("site:") && activeProfile)
+    if ((highlightId?.startsWith("site:") || highlightId?.startsWith("profile:")) && activeProfile)
       setSelection({ level: "profile", node: activeProfile.nodeId ?? "", profile: activeProfile.id });
   }, [highlightId, activeProfileKey]);
   const scopedProfiles = useMemo(
@@ -1468,6 +1468,7 @@ export function WorkspaceView({
           const pKey = makeProfileKey(profile.nodeId, profile.id);
           const profileSites = siteRowsByProfileKey.get(pKey) ?? [];
           const ownerNode = profile.nodeId ? nodeById.get(profile.nodeId) : undefined;
+          const liveMode = browserMode(profile);
           const statusTone =
             profile.browserRunning
               ? "is-good"
@@ -1490,12 +1491,23 @@ export function WorkspaceView({
                       Protected
                     </span>
                   )}
+                  {liveMode && (
+                    <span className="badge is-muted">
+                      {liveMode}{profile.tabCount !== undefined && ` · ${profile.tabCount} ${profile.tabCount === 1 ? "tab" : "tabs"}`}
+                    </span>
+                  )}
                   {profile.streamMode === "watch" && (
                     <span className="badge is-good">Live</span>
                   )}
                 </div>
                 <WatchLive profile={profile} />
               </div>
+              {selection.level === "profile" && profile.browserRunning && !profile.isProtected && (
+                <p className="card-sub">
+                  {profile.watchHost && `Active site: ${profile.watchHost}. `}
+                  Restarting affects every tab. Use a separate profile to run another mode.
+                </p>
+              )}
               {!profile.isProtected && (
                 <ProfilePolicies
                   adapter={adapter}

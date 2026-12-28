@@ -712,6 +712,11 @@ export function backgroundReview(snapshot: Pick<PortalSnapshot, "blockedOrigins"
 
 // Reuse search targets so links cannot select a different device with the same profile ID.
 export function resolvePortalFocus(snapshot: PortalSnapshot, focusId: string): WorkspaceJumpTarget | null {
+  if (focusId.startsWith("profile:")) {
+    const profileKey = focusId.slice("profile:".length);
+    const match = snapshot.profiles.find(p => makeProfileKey(p.nodeId, p.id) === profileKey);
+    return match ? { tab: "reviewed", profileKey, focusId } : null;
+  }
   if (focusId.startsWith("background:")) return backgroundReview(snapshot, focusId.slice("background:".length));
   if (focusId.startsWith("site:")) {
     const key = focusId.slice(5);

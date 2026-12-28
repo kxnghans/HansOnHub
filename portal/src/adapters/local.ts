@@ -323,6 +323,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
           streamMode?: PortalProfile["streamMode"];
           browserRunning?: boolean;
           watchHost?: string;
+          headless?: boolean | null;
+          tabCount?: number;
           autoLaunch?: boolean;
           stagingEnabled?: boolean;
         }>;
@@ -370,6 +372,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
         consoleErrors:p.consoleErrors ?? 0, networkErrors:p.networkErrors ?? 0},
       recovery:p.recovery,
       watchHost: p.watchHost,
+      headless: !p.unmanaged && !p.isProtected && (p.running || p.browserRunning) ? p.headless ?? undefined : undefined,
+      tabCount: p.tabCount,
       browserRunning: Boolean(p.running || p.browserRunning),
       streamMode: p.streamMode ?? null,
       healthStatus: p.recovery?.paused ? "waiting_for_login" : p.running || p.browserRunning ? "authenticated" : "browser_stopped",

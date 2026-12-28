@@ -606,14 +606,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return undefined;
   }
 
-  /** Only disclose the host of the active agent page, never an unrelated browser tab. */
-  public getWatchHost(id: string): string | undefined {
+  /** Read the attached process without launching it. Never expose another tab's title or URL. */
+  public getWatchStatus(id: string) {
     const profile = this.store?.getProfile(id);
-    if (!profile || profile.unmanaged || profile.isProtected || this.store?.getPaused() || this.getTakeoverStreamMode(id) === "control") return;
-    const page = this.tabs.getMostRecentActivePage(id);
-    if (!page || page.context() !== this.launcher.getAttachedHandle(id)?.context) return;
-    const origin = this.policy.normalizeOrigin(page.url());
-    return origin ? new URL(origin).hostname : undefined;
+    if (!profile || profile.unmanaged || profile.isProtected || this.store?.getPaused()) return;
+    const handle = this.launcher.getAttachedHandle(id);
+    if (!handle) return;
+    const page = this.getTakeoverStreamMode(id) === "control" ? null : this.tabs.getMostRecentActivePage(id);
+    const origin = page && page.context() === handle.context ? this.policy.normalizeOrigin(page.url()) : null;
+    return {
+      headless: handle.state.headless,
+      tabCount: handle.context.pages().length,
+      host: origin ? new URL(origin).hostname : undefined,
+    };
   }
 
   public getAttachedBrowserKind(id: string) {

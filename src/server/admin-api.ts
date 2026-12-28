@@ -567,6 +567,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const enriched = await Promise.all(
           profiles.map(async (profile) => {
             const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
+            const live = runtimeStatus.running ? browser.getWatchStatus?.(profile.id) : undefined;
             return {
               ...profile,
               ...browser.localErrors?.(profile.id),
@@ -584,7 +585,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
                     cachedLoginSite(profile.id, p.origin, vaults, controlsRev),
                 )?.origin,
               browserRunning: runtimeStatus.running,
-              watchHost: runtimeStatus.running ? browser.getWatchHost?.(profile.id) : undefined,
+              watchHost: live?.host,
+              tabCount: live?.tabCount,
               attached: runtimeStatus.attached,
               cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
               headless: runtimeStatus.runtime?.headless ?? null,

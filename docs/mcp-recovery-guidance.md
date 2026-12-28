@@ -8,7 +8,11 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 ## Review a live session
 
-In Workspace, the browser icons above Notifications open Watch on the selected device and profile. A site badge identifies the active agent host when available. The local console uses a globe. Watch follows the current agent page. To resume one specific sign-in tab, use the handoff card instead.
+In Workspace, select a globe at the top of Notifications to watch that browser. A site badge identifies the active agent host when available. The local console uses a globe. Watch follows the current agent page. To resume one specific sign-in tab, use the handoff card instead.
+
+The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
+
+If another session prevents a restart, review `details.blockingTabs` and share `portalUrl` with the operator. The link selects the matching profile without taking control. An approval links to its own card. Never close another session to change modes.
 
 The badge counts requests that need action. Watching a session adds nothing to that count. A warning means the live feed is incomplete. For a locked or disconnected provider, share the device-specific `portalUrl` from `list_vault_accounts`, `session_status` or `sign_in`. Only the operator should enter a setup code or password. See [vault recovery](vault-bridge.md#vault-setup-custody).
 

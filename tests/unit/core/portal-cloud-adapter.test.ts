@@ -176,6 +176,10 @@ describe("CloudSupabaseAdapter", () => {
         { node_id: "live", profile_id: "work", health_status: "authenticated" },
         { node_id: "live", profile_id: "stopped", browser_running: false, stream_mode: "control" },
       ]);
+      if (url.includes("/challenges")) return jsonRes({ challenges: [], watchHosts: [
+        { profileId: "work", headless: false, tabCount: 4, host: "example.org" },
+        { profileId: "stopped", headless: true, tabCount: 1 },
+      ] });
       if (url.includes("/node_policies?")) return jsonRes([
         { ...site, id: "operator", client_id: "editor", granted_by: "operator" },
         { ...site, id: "added", granted_by: "agent" },
@@ -189,7 +193,11 @@ describe("CloudSupabaseAdapter", () => {
     expect(snapshot.nodes.map((node) => node.status)).toEqual(["online", "offline", "offline", "offline"]);
     expect(snapshot.status.connected).toBe(true);
     expect(snapshot.profiles[0]).toMatchObject({ browserRunning: false, streamMode: null });
-    expect(snapshot.profiles[1]?.browserRunning).toBe(true);
+    expect(snapshot.profiles[0]?.headless).toBeUndefined();
+    expect(snapshot.profiles[1]).toMatchObject({ browserRunning: true, headless: false, tabCount: 4, watchHost: "example.org" });
+    expect(snapshot.profiles[2]?.headless).toBeUndefined();
+    expect(resolvePortalFocus(snapshot, "profile:live::work")?.profileKey).toBe("live::work");
+    expect(resolvePortalFocus(snapshot, "profile:missing::work")).toBeNull();
     expect(snapshot.profiles[2]).toMatchObject({ browserRunning: false, streamMode: null });
     expect(snapshot.hubControls).toMatchObject({ agentAutoApprove: true, agentAutoApproveExpiresAt: expiry });
     const rows = buildProfileSiteRows(snapshot.profiles[1]!, [], snapshot.policies);

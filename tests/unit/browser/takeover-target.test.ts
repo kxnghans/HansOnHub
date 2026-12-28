@@ -83,7 +83,7 @@ test("exact auth handoff streams the observed owned tab without navigation or cl
       profiles: [{ id: "work", name: "Work", nodeId, healthStatus: "unknown", isProtected }],
       challenges: runtime.listAuthChallenges().map(entry => ({ ...entry, nodeId: "mac" }) as PortalLiveChallenge),
     });
-    expect(runtime.getWatchHost("work")).toBe("login.example.test");
+    expect(runtime.getWatchStatus("work")).toEqual({ host: "login.example.test", headless: false, tabCount: 2 });
     const pending = notifications();
     expect(pending.actionableIds).toEqual(["challenge:" + handoffId]);
     expect(pending.challenges[0]).toMatchObject({ kind: "takeover_handoff", origin, profileId: "work" });

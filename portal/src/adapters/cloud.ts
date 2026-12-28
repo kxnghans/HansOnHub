@@ -27,6 +27,7 @@ import type {
   PortalLiveChallenge,
   PortalVaultPluginProposal,
   PortalSettingKey,
+  PortalProfile,
   PortalSnapshot,
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
@@ -1855,7 +1856,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
     const onlineNodes = portalNodes.filter((node) => node.status === "online");
     const vaultPluginProposals: PortalVaultPluginProposal[] = [];
-    const watchHosts = new Map<string, Map<string, string>>();
+    type WatchStatus = Pick<PortalProfile, "watchHost" | "headless" | "tabCount">;
+    const watchHosts = new Map<string, Map<string, WatchStatus>>();
     const liveChallengesByNode = await Promise.all(
       onlineNodes.map(async (node) => {
         const fetchNodeChallenges = async (token: string) =>
@@ -1880,7 +1882,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           const data = safeJsonParse(await res.text()) as {
             issues?: ProviderIssue[];
             loginService?: import("../types").PortalNode["loginService"];
-            watchHosts?: { profileId: string; host: string }[];
+            watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
             challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
           } | null;
           if (!Array.isArray(data?.challenges)) recordNotificationFailure("live challenges");
@@ -1893,10 +1895,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             node.loginService = data.loginService;
           }
           if (Array.isArray(data?.watchHosts)) {
-            const hosts = new Map<string, string>();
+            const hosts = new Map<string, WatchStatus>();
             for (const entry of data.watchHosts) {
-              if (typeof entry?.profileId === "string" && typeof entry.host === "string" &&
-                  /^[a-zA-Z0-9.-]{1,253}$/.test(entry.host)) hosts.set(entry.profileId, entry.host);
+              if (typeof entry?.profileId !== "string") continue;
+              hosts.set(entry.profileId, {
+                watchHost: typeof entry.host === "string" && /^[a-zA-Z0-9.-]{1,253}$/.test(entry.host) ? entry.host : undefined,
+                headless: typeof entry.headless === "boolean" ? entry.headless : undefined,
+                tabCount: typeof entry.tabCount === "number" && Number.isSafeInteger(entry.tabCount) && entry.tabCount >= 0
+                  ? entry.tabCount : undefined,
+              });
             }
             watchHosts.set(node.id, hosts);
           }
@@ -2192,7 +2199,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           name: String(p.display_name || p.profile_id),
           healthStatus,
           browserRunning,
-          watchHost: watchHosts.get(nodeId)?.get(String(p.profile_id)),
+          ...(browserRunning && !p.is_protected ? watchHosts.get(nodeId)?.get(String(p.profile_id)) : {}),
           browserKind: typeof p.browser_kind === "string" ? p.browser_kind : undefined,
           streamMode,
           updatedAt:
