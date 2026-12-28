@@ -355,7 +355,10 @@ function getSecretsDir(homeDir: string): string {
 }
 
 function getSecretFilePath(homeDir: string, key: KeychainSecretKey, ext: string): string {
-  return path.join(getSecretsDir(homeDir), `${key}.${ext}`);
+  // Replace `:` (illegal on Windows NTFS filenames, where `:` denotes Alternate Data Streams)
+  // with `.` (disallowed in SafeIdentifierSchema, so injective) while keeping legacy keys untouched.
+  const safeFileStem = key.replaceAll(":", ".").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return path.join(getSecretsDir(homeDir), `${safeFileStem}.${ext}`);
 }
 
 /** Validate a single config value before persisting it to `config.json` or Keychain. */

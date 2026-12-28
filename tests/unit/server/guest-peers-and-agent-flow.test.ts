@@ -153,6 +153,10 @@ describe("Off-the-grid peer fleet probing, persistence, Admin API, and CLI", () 
       transport: "tailscale",
     });
     keychain.setSecret(peerAdminTokenKey(peer.id, peer.url), "peer_secret_token_12345");
+    // Ensure Windows NTFS-safe filenames (no `:` characters in secrets/ filenames).
+    const secretFiles = fs.readdirSync(path.join(homeDir, "secrets"));
+    expect(secretFiles.length).toBeGreaterThan(0);
+    expect(secretFiles.every((name) => !name.includes(":"))).toBe(true);
 
     let seenHeaderToken = "";
     const onlineFetch = (async (input: string | URL | Request, init?: RequestInit) => {
