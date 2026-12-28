@@ -151,6 +151,114 @@ describe("CloudSupabaseAdapter", () => {
     globalThis.fetch = originalFetch;
   });
 
+  test("keeps session across reload on non-localhost beta dev host and preserves custom vaults", async () => {
+    const envWin = installMockWindow({ hostname: "dev-mac.tailnet.ts.net" });
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    setMockFetch(async (url) => {
+      if (url.endsWith("/config.json")) {
+        return jsonRes({
+          env: "beta",
+          supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+          supabasePublishableKey: "sb_publishable_test",
+          relayUrl: "https://dev-mac.tailnet.ts.net",
+          portalOrigin: "https://dev-mac.tailnet.ts.net",
+        });
+      }
+      if (url.includes("/auth/v1/token")) {
+        return jsonRes({
+          access_token: "tok_beta_persisted",
+          refresh_token: "rt_beta_persisted",
+          expires_at: futureExp,
+          expires_in: 3600,
+          token_type: "bearer",
+          user: { id: "usr_beta", email: "hansoncreation@gmail.com" },
+        });
+      }
+      if (url.includes("/auth/v1/user")) {
+        return jsonRes({ id: "usr_beta", email: "hansoncreation@gmail.com" });
+      }
+      if (url.includes("/nodes?")) {
+        return jsonRes([
+          {
+            id: "mac-studio",
+            status: "online",
+            last_seen_at: new Date().toISOString(),
+            vault_health: {
+              detected_vaults: [
+                { id: "corp-vault", label: "Corp Vault", state: "ready", configured: true, custom: true },
+              ],
+            },
+          },
+        ]);
+      }
+      if (url.includes("/challenges")) return jsonRes({ challenges: [] });
+      return jsonRes([]);
+    });
+
+    const adapter1 = new CloudSupabaseAdapter();
+    await adapter1.signInWithPassword("hansoncreation@gmail.com", "correct-horse-battery");
+    const savedRaw = envWin.sessionStorage.getItem("hansonhub.portal.session.qa");
+    expect(savedRaw).not.toBeNull();
+    const saved = JSON.parse(savedRaw!);
+    expect(saved.expires_at).toBe(futureExp);
+    expect(saved.token_type).toBe("bearer");
+
+    // Simulate full page reload on the same dev Tailscale host (fresh adapter instance).
+    const adapter2 = new CloudSupabaseAdapter();
+    const snap = await adapter2.loadSnapshot();
+    expect(snap.auth.requiresSignIn).toBe(false);
+    expect(snap.auth.env).toBe("qa");
+    expect(snap.account.email).toBe("hansoncreation@gmail.com");
+    expect(snap.status.detectedVaults).toEqual([
+      expect.objectContaining({ id: "corp-vault", label: "Corp Vault", custom: true, state: "ready" }),
+    ]);
+  });
+
+  test("keeps registrations across a daemon crash and rejects incomplete refreshes", async () => {
+    installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
+    let broken = "";
+    let age = 0;
+    setMockFetch(async url => {
+      if (broken && url.includes(broken)) return jsonRes({ message: "temporarily unavailable" }, 503);
+      if (url.includes("/nodes?")) return jsonRes([{ id: "desktop", status: "online",
+        last_seen_at: new Date(Date.now() - age).toISOString() }]);
+      if (url.includes("/node_clients?")) return jsonRes([{ node_id: "desktop", client_id: "editor" }]);
+      if (url.includes("/challenges")) return jsonRes({ challenges: [], vaultStates: [{ id: "bitwarden", state: "ready" }] });
+      return jsonRes([]);
+    });
+    const adapter = new CloudSupabaseAdapter();
+    const first = await adapter.loadSnapshot();
+    expect(first.nodes[0]?.status).toBe("online");
+    for (broken of ["/nodes?", "/node_clients?", "/node_profiles?", "/node_policies?", "/operator_accounts?"]) {
+      await expect(adapter.loadSnapshot()).rejects.toThrow("Could not refresh devices");
+    }
+    broken = "";
+    age = 90_000;
+    const offline = await new CloudSupabaseAdapter().loadSnapshot();
+    expect(offline.nodes[0]).toMatchObject({ id: "desktop", status: "offline" });
+    expect(offline.nodes[0]?.vaultStates).toBeUndefined();
+    expect(offline.clients[0]).toMatchObject({ id: "editor", nodeId: "desktop" });
+    age = 0;
+    const recovered = await adapter.loadSnapshot();
+    expect(recovered.nodes[0]?.status).toBe("online");
+    expect(recovered.nodes[0]?.vaultStates).toEqual(first.nodes[0]?.vaultStates);
+    expect(recovered.clients).toEqual(first.clients);
+  });
+
+  test("discards stale live challenges if the account changes during a refresh", async () => {
+    installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
+    const adapter = new CloudSupabaseAdapter();
+    setMockFetch(async url => {
+      if (url.includes("/nodes?")) return jsonRes([{ id: "desktop", status: "online", last_seen_at: new Date().toISOString() }]);
+      if (url.includes("/challenges")) {
+        adapter.switchEnv("qa");
+        return jsonRes({ challenges: [] });
+      }
+      return jsonRes([]);
+    });
+    await expect(adapter.loadSnapshot()).rejects.toMatchObject({ name: "StaleSessionError" });
+  });
+
   test("keeps vault readiness with the owning device and ignores offline successes", async () => {
     installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
     const node = (id: string, status: string, state: string, mappedCount: number) => ({
@@ -935,5 +1043,65 @@ describe("CloudSupabaseAdapter", () => {
     expect(challengeUrls.at(-1)).toBe(`${devOrigin}/_dev-relay/prod/nodes/node-offline-ws/challenges`);
     expect(prodSnap.challenges).toEqual([]);
     expect(prodSnap.status.notificationSyncWarning).toBe("Live alerts temporarily unavailable — retrying.");
+  });
+
+  test("excludes orphaned policies, approvals, proposals, and domains belonging to revoked nodes", async () => {
+    installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession({ access_token: "prod_tok" })),
+      },
+    });
+    const now = new Date().toISOString();
+    const future = new Date(Date.now() + 60_000).toISOString();
+    setMockFetch(async (url) => {
+      if (url.includes("/nodes?")) {
+        return jsonRes([
+          { id: "node-live", name: "Mac", status: "online", last_seen_at: now },
+          { id: "node-revoked", name: "Old PC", status: "revoked", last_seen_at: now },
+        ]);
+      }
+      if (url.includes("/node_policies?")) {
+        return jsonRes([
+          { id: "pol-live", node_id: "node-live", client_id: "c1", profile_id: "p1", origin: "https://example.com", interact_mode: "allow" },
+          { id: "pol-orphan", node_id: "node-revoked", client_id: "c2", profile_id: "p2", origin: "https://old.example.com", interact_mode: "allow" },
+        ]);
+      }
+      if (url.includes("/approval_requests?") && url.includes("status=eq.pending")) {
+        return jsonRes([
+          { id: "ap-live", node_id: "node-live", client_id: "c1", profile_id: "p1", origin: "https://example.com", action_type: "click", target_summary: "OK", status: "pending", expires_at: future },
+          { id: "ap-orphan", node_id: "node-revoked", client_id: "c2", profile_id: "p2", origin: "https://old.example.com", action_type: "click", target_summary: "Old", status: "pending", expires_at: future },
+        ]);
+      }
+      if (url.includes("/challenges")) return jsonRes({ challenges: [] });
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const snap = await adapter.loadSnapshot();
+    expect(snap.nodes.map((n) => n.id)).toEqual(["node-live"]);
+    expect(snap.policies.map((p) => p.id)).toEqual(["pol-live"]);
+    expect(snap.approvals.map((a) => a.id)).toEqual(["ap-live"]);
+  });
+
+  test("backs off /api/billing/subscription after a 503 response even across forced refreshes", async () => {
+    installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession({ access_token: "prod_tok" })),
+      },
+    });
+    let billingFetches = 0;
+    setMockFetch(async (url) => {
+      if (url.includes("/api/billing/subscription")) {
+        billingFetches += 1;
+        return jsonRes({ error: "Unavailable" }, 503);
+      }
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    await adapter.loadSnapshot({ force: true });
+    await adapter.loadSnapshot({ force: true });
+    await adapter.loadSnapshot({ force: true });
+    expect(billingFetches).toBe(1);
   });
 });

@@ -692,6 +692,25 @@ export const ManageTabsInputSchema = z.object({
   tabId: z.string().trim().min(1).max(128).optional(),
   confirmUnowned: z.boolean().optional(),
   activate: z.boolean().optional(),
+  focus: z.boolean().describe("On action='switch', optionally bring the tab to the front in a visible browser when the operator is not active in another tab.").optional(),
+  expectedOrigin: z
+    .string()
+    .trim()
+    .url()
+    .max(320)
+    .refine(
+      (value) => {
+        try {
+          const protocol = new URL(value).protocol;
+          return protocol === "http:" || protocol === "https:";
+        } catch {
+          return false;
+        }
+      },
+      { message: "expectedOrigin must use http:// or https://" },
+    )
+    .describe("Optional origin guard on action='close' to prevent closing a tab that navigated elsewhere.")
+    .optional(),
 });
 
 export const ReadPageInputSchema = z.object({

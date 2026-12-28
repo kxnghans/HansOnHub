@@ -21,6 +21,13 @@
   border-color: var(--line-strong);
 }
 
+.code-well.mcp-syntax-well pre {
+  white-space: pre;
+  overflow-x: auto;
+  font-size: 12px;
+  padding-bottom: 4px;
+}
+
 /* Human-readable numbered agent prompt preview (desktop/mobile, light/dark) */
 
 .prompt-human-view {

@@ -19,10 +19,28 @@ const states = {
   saved: ["Configured", "Details"],
 } as const;
 
+const VAULT_EXCEPTION_STATES = new Set<string>([
+  "disabled",
+  "locked",
+  "signed_out",
+  "runtime_error",
+  "unavailable",
+]);
+
+export function isVaultException(state: string): boolean {
+  return VAULT_EXCEPTION_STATES.has(state);
+}
+
 function present(state: keyof typeof states, id?: string) {
   const [badge, action] = states[state];
   const connected = state === "ready";
-  return { state, connected, badge, action: state === "locked" && id === "infisical" ? "Review access" : action };
+  return {
+    state,
+    connected,
+    exception: isVaultException(state),
+    badge,
+    action: state === "locked" && id === "infisical" ? "Review access" : action,
+  };
 }
 
 export function vaultPresentation(verifiedDevice: boolean, enabled: boolean, provider?: PortalDetectedVault) {
@@ -49,11 +67,28 @@ export function deviceVault(node: PortalNode, id: string) {
 }
 
 export function hostedVault(nodes: PortalNode[], id: string) {
-  const results = nodes.map(node => deviceVault(node, id));
+  const activeNodes = nodes.filter(node => node.status !== "revoked");
+  const results = activeNodes.map(node => ({ node, view: deviceVault(node, id) }));
   if (!results.length) return present("unknown");
-  if (results.every(row => row.state === results[0]!.state)) return results[0]!;
-  const count = results.filter(row => row.connected).length;
-  return { state: "mixed", connected: count > 0, badge: count ? `${count} of ${results.length} connected` : "Varies by device", action: "Manage" };
+  if (results.every(row => row.view.state === results[0]!.view.state)) return results[0]!.view;
+  const count = results.filter(row => row.view.connected).length;
+  const onlineFaults = results.filter(row => row.node.status === "online" && row.view.exception);
+  if (onlineFaults.length > 0) {
+    return {
+      state: "mixed",
+      connected: count > 0,
+      exception: true,
+      badge: count ? `${count} of ${activeNodes.length} connected` : (onlineFaults.length === 1 ? onlineFaults[0]!.view.badge : "Needs attention"),
+      action: "Manage",
+    };
+  }
+  return {
+    state: "mixed",
+    connected: count > 0,
+    exception: false,
+    badge: count ? `${count} of ${activeNodes.length} connected` : "Varies by device",
+    action: "Manage",
+  };
 }
 
 /** A click changes exactly one provider, without materializing display defaults. */

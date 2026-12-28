@@ -325,7 +325,7 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
         NavigateInputSchema.parse({ profileId: "work", url: "https://a.example.com" }).tabId,
       ).toBeUndefined();
       expect(MCP_RECOVERY_INSTRUCTIONS).toContain("tabId");
-      expect(MCP_RECOVERY_INSTRUCTIONS).toContain("1–10 items");
+      expect(MCP_RECOVERY_INSTRUCTIONS).toContain("up to 8 owned tabs/profile");
     });
 
     it("targets explicit tabId without mutating active tab pointer and enforces caller ownership", async () => {

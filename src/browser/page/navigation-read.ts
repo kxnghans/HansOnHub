@@ -679,7 +679,7 @@ export async function navigatePage(params: {
       authStatus: auth.status,
       ...auth.advisory,
       ...(navChallengeDetected ? { challengeDetected: true } : {}),
-      ...(auth.advisory ? { untrustedContentNotice: UNTRUSTED_CONTENT_NOTICE } : {}),
+      untrustedContentNotice: UNTRUSTED_CONTENT_NOTICE,
     };
   } finally {
     endAction?.();

@@ -4,6 +4,7 @@ import { Badge, Button, Card } from "@hansonhub/ui";
 import type { PortalMode, PortalSnapshot } from "../types";
 import { PortalIcon } from "../components/Icons";
 import { SegmentedControl } from "../components/SegmentedControl";
+import { getActiveHubClients } from "../utils/workspace";
 
 interface DataPrivacyViewProps {
   mode: PortalMode;
@@ -108,11 +109,17 @@ export function DataPrivacyView({
   const [format, setFormat] = useState<"json" | "csv">("json");
   const telemetryOn = snapshot.status.telemetryEnabled;
 
+  const activeNodeCount = new Set(
+    snapshot.nodes.filter((n) => n.status !== "revoked").map((n) => n.id),
+  ).size;
+  const activeClientCount = new Set(
+    getActiveHubClients(snapshot.clients).map((c) => `${c.nodeId ?? ""}::${c.id}`),
+  ).size;
   const stats: ReadonlyArray<{ label: string; value: number; art: StatArtworkKind }> = [
-    { label: "Paired Devices", value: snapshot.nodes.length, art: "nodes" },
+    { label: mode === "local" ? "Devices" : "Paired Devices", value: activeNodeCount, art: "nodes" },
     { label: "Browser Profiles", value: snapshot.profiles.length, art: "profiles" },
     { label: "Site Policies", value: snapshot.policies.filter((p) => !p.revokedAt).length, art: "policies" },
-    { label: "Clients", value: snapshot.clients.filter((c) => !c.revokedAt).length, art: "cascade" },
+    { label: "Clients", value: activeClientCount, art: "cascade" },
     { label: "Audit Rows", value: snapshot.audit.length, art: "audit" },
   ];
 
@@ -203,16 +210,20 @@ export function DataPrivacyView({
 
         <Card className="gap-3.5 min-w-0">
           <div className="export-row">
-            <h2 className="card-title">Export your data</h2>
+            <div>
+              <h2 className="card-title">Export your data</h2>
+              <p className="card-sub">Download stored workspace metadata as JSON or CSV.</p>
+            </div>
             <div className="export-controls">
               <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
               <Button
                 variant="primary"
-                aria-label={"Download " + format}
+                aria-label={"Download " + format.toUpperCase()}
                 disabled={busy}
                 onClick={() => onExportData(format)}
               >
-                <PortalIcon name="download" />
+                <PortalIcon name="download" size={14} />
+                <span>Download</span>
               </Button>
             </div>
           </div>

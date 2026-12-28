@@ -230,8 +230,29 @@ async function detectAuthWallOnTarget(
       const isVisible = (el: Element | null): el is HTMLElement => {
         if (!(el instanceof HTMLElement)) return false;
         if (!el.getClientRects().length) return false;
-        const style = getComputedStyle(el);
-        return style.visibility !== "hidden" && style.display !== "none";
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) return false;
+        let cur: Element | null = el;
+        while (cur && cur instanceof HTMLElement) {
+          if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+          const style = getComputedStyle(cur);
+          if (
+            style.visibility === "hidden" ||
+            style.display === "none" ||
+            Number(style.opacity || "1") <= 0.01
+          ) {
+            return false;
+          }
+          if (
+            cur !== el &&
+            (style.overflow === "hidden" || style.overflowY === "hidden" || style.overflow === "clip")
+          ) {
+            const cRect = cur.getBoundingClientRect();
+            if (cRect.height <= 1 || cRect.width <= 1) return false;
+          }
+          cur = cur.parentElement;
+        }
+        return true;
       };
 
       if (document.location.origin !== origin) {

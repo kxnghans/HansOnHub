@@ -489,14 +489,19 @@ export interface IBrowserRuntime {
     url: string,
     options?: OpenTabOptions,
   ): Promise<OpenTabResult>;
-  switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
-    tabId: string; origin: string; active: true;
+  switchTab?(
+    clientId: string,
+    profileId: string,
+    tabId: string,
+    options?: { focus?: boolean }
+  ): Promise<{
+    tabId: string; origin: string; active: true; focused?: boolean;
   }>;
   closeTab?(
     clientId: string,
     profileId: string,
     tabId: string,
-    options?: { confirmUnowned?: boolean }
+    options?: { confirmUnowned?: boolean; expectedOrigin?: string }
   ): Promise<{
     closed: true;
     activeTabId: string | null;
@@ -513,6 +518,11 @@ export interface IBrowserRuntime {
     headless: boolean | null;
     restarted: boolean;
     message: string;
+    flushCompleted?: boolean;
+    restoredTabCount?: number;
+    skippedTabCount?: number;
+    failedTabCount?: number;
+    tabIdMap?: Record<string, string>;
   }>;
   /** Lazy on-demand screenshot captured ONLY when operator taps Review on a pending Ask approval. */
   captureApprovalReviewScreenshot?(

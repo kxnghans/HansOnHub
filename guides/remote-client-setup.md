@@ -1,11 +1,14 @@
 # Connect a remote AI client to HansOnHub
 
-Pair the browser host with HansOn Relay once. If the intended device is already paired and online, continue to client consent. On a fresh device, use the CLI on the host that owns your browser profiles:
+Check the environment on your Portal account card first. [Stable](https://hansonhub.dev/portal/) and [Beta](https://beta.hansonhub.dev/portal/) have separate device and client lists, even with the same email. An offline device stays paired. Start HansOnHub on that device to reconnect it.
+
+On a new browser host, copy the command from **Account & Devices → Devices** and follow the prompts to start the daemon. Pairing again replaces the host’s existing connection. The default command below pairs with Stable, even when you install the beta CLI.
 
 ```bash
 npx @hansonhub/cli@beta login
-npx @hansonhub/cli@beta up
 ```
+
+For Beta, use `npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev` and connect your client to `https://beta-relay.hansonhub.dev/mcp`.
 
 Pairing uses an RFC 8628 device code (use `hansonhub pair` for headless setup). The node stores a revocable pairing token in the OS credential store and rotates it near expiration. The daemon opens an outbound Relay WebSocket and syncs limited status, policy, and approval metadata.
 

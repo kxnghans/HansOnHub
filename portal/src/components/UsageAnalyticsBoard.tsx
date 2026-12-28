@@ -1,6 +1,4 @@
-import { CommandSetupActions } from "./CommandSetupActions";
 import { useMemo, useState } from "react";
-import { LAUNCH_COMMAND } from "../data/catalog";
 import type {
   PortalAuditEvent,
   PortalClient,
@@ -22,7 +20,6 @@ interface UsageAnalyticsBoardProps {
   mode: PortalMode;
   nodes?: PortalNode[];
   clients: PortalClient[];
-  onCopyCommand: (command: string, label: string) => void;
   onOpenWorkspace: () => void;
 }
 
@@ -82,26 +79,31 @@ export function UsageAnalyticsBoard({
   mode,
   nodes = [],
   clients,
-  onCopyCommand,
   onOpenWorkspace,
 }: UsageAnalyticsBoardProps) {
-  const [selectedDay, setSelectedDay] = useState<number | null>(null);
+  const [hoveredDay, setHoveredDay] = useState<number | null>(null);
+  const [pinnedDay, setPinnedDay] = useState<number | null>(null);
   const [windowDays, setWindowDays] = useState<WindowSlice>(14);
   const [outcome, setOutcome] = useState<OutcomeSlice>("all");
   const [clientFilter, setClientFilter] = useState<string>("all");
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
+  const displayClientName = (id: string, fallback?: string): string => {
+    if (!id || id.toLowerCase() === "unknown") return "Local & Operator";
+    return fallback || id;
+  };
+
   const clientOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const c of clients) {
-      if (c.id) map.set(c.id, c.name || c.id);
+      if (c.id) map.set(c.id, displayClientName(c.id, c.name));
     }
     for (const tc of analytics.topClients) {
-      if (tc.clientId && !map.has(tc.clientId)) map.set(tc.clientId, tc.clientId);
+      if (tc.clientId && !map.has(tc.clientId)) map.set(tc.clientId, displayClientName(tc.clientId));
     }
     for (const ev of audit) {
-      if (ev.clientId && !map.has(ev.clientId)) map.set(ev.clientId, ev.clientId);
+      if (ev.clientId && !map.has(ev.clientId)) map.set(ev.clientId, displayClientName(ev.clientId));
     }
     return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
   }, [clients, analytics.topClients, audit]);
@@ -216,7 +218,8 @@ export function UsageAnalyticsBoard({
 
   const deltaTone = !hasHistogramData ? "muted" : pctDelta !== null && pctDelta < 0 ? "muted" : "good";
 
-  const activeBucket = selectedDay !== null ? (daily[selectedDay] ?? null) : null;
+  const activeDayIndex = pinnedDay ?? hoveredDay;
+  const activeBucket = activeDayIndex !== null ? (daily[activeDayIndex] ?? null) : null;
   const projectedMonthly = Math.round((currTotal / Math.max(1, daily.length)) * 30);
 
   const { autoReads, approvedWrites, blocked } = slicedData.decisions;
@@ -255,7 +258,8 @@ export function UsageAnalyticsBoard({
     setOutcome("all");
     setClientFilter("all");
     setDeviceFilter("all");
-    setSelectedDay(null);
+    setPinnedDay(null);
+    setHoveredDay(null);
   };
 
   const clientLabelMap = useMemo(
@@ -274,7 +278,7 @@ export function UsageAnalyticsBoard({
         value={outcome}
         onChange={(next) => {
           setOutcome(next);
-          setSelectedDay(null);
+          setPinnedDay(null);
         }}
         ariaLabel="Filter by policy outcome"
         role="radiogroup"
@@ -290,7 +294,7 @@ export function UsageAnalyticsBoard({
             value={clientFilter}
             onChange={(e) => {
               setClientFilter(e.target.value);
-              setSelectedDay(null);
+              setPinnedDay(null);
             }}
           >
             <option value="all">All clients</option>
@@ -312,7 +316,7 @@ export function UsageAnalyticsBoard({
             value={deviceFilter}
             onChange={(e) => {
               setDeviceFilter(e.target.value);
-              setSelectedDay(null);
+              setPinnedDay(null);
             }}
           >
             <option value="all">All devices</option>
@@ -354,7 +358,7 @@ export function UsageAnalyticsBoard({
             value={String(windowDays) as "7" | "14"}
             onChange={(next) => {
               setWindowDays(next === "7" ? 7 : 14);
-              setSelectedDay(null);
+              setPinnedDay(null);
             }}
             ariaLabel="Time window"
             role="radiogroup"
@@ -399,9 +403,9 @@ export function UsageAnalyticsBoard({
         <article className="panel-card chart-card">
           <div className="chart-head">
             <div>
-              <h3 className="card-title">Daily Relay Activity</h3>
+              <h3 className="card-title">Daily Activity</h3>
               <p className="card-sub">
-                Last {daily.length} days paired against the previous {daily.length} days
+                Workspace &amp; relay events — last {daily.length} days vs previous {daily.length} days
               </p>
             </div>
             <div className="chart-legend-wrap">
@@ -446,7 +450,7 @@ export function UsageAnalyticsBoard({
                   daily.length <= 7
                     ? idx === 0 || idx === 3 || idx === daily.length - 1
                     : idx === 0 || idx === 4 || idx === 9 || idx === daily.length - 1;
-                const isSelected = selectedDay === idx;
+                const isSelected = activeDayIndex === idx;
 
                 if (!hasHistogramData) {
                   const ghostH = GHOST_HEIGHTS[idx % GHOST_HEIGHTS.length] ?? 24;
@@ -494,11 +498,18 @@ export function UsageAnalyticsBoard({
                     tabIndex={0}
                     role="button"
                     aria-label={`${formatShortDay(bucket.date)}: ${bucket.currentCalls} calls vs ${bucket.prevCalls} previous cycle`}
-                    onMouseEnter={() => setSelectedDay(idx)}
-                    onMouseLeave={() => setSelectedDay(null)}
-                    onFocus={() => setSelectedDay(idx)}
-                    onBlur={() => setSelectedDay(null)}
-                    onClick={() => setSelectedDay((prev) => (prev === idx ? null : idx))}
+                    aria-pressed={pinnedDay === idx}
+                    onMouseEnter={() => setHoveredDay(idx)}
+                    onMouseLeave={() => setHoveredDay((prev) => (prev === idx ? null : prev))}
+                    onFocus={() => setHoveredDay(idx)}
+                    onBlur={() => setHoveredDay((prev) => (prev === idx ? null : prev))}
+                    onClick={() => setPinnedDay((prev) => (prev === idx ? null : idx))}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setPinnedDay((prev) => (prev === idx ? null : idx));
+                      }
+                    }}
                   >
                     <rect
                       x={groupX + 1}
@@ -566,14 +577,6 @@ export function UsageAnalyticsBoard({
                     </button>
                   ) : (
                     <>
-                      {mode === "cloud" && (
-                        <CommandSetupActions
-                          command={LAUNCH_COMMAND}
-                          label="HansOnHub launch"
-                          action="Help me pair the intended device with HansOnHub."
-                          onCopy={onCopyCommand}
-                        />
-                      )}
                       <button type="button" className="btn-ghost btn-sm" onClick={onOpenWorkspace}>
                         <span>Open Workspace</span>
                       </button>
@@ -741,7 +744,7 @@ export function UsageAnalyticsBoard({
               </div>
               <div className="analytics-mini-list">
                 {slicedData.topClients.map((entry) => {
-                  const label = clientLabelMap.get(entry.clientId) ?? entry.clientId;
+                  const label = clientLabelMap.get(entry.clientId) ?? displayClientName(entry.clientId);
                   const pct = Math.max(8, Math.round((entry.calls / maxClientCalls) * 100));
                   const isActive = clientFilter === entry.clientId;
                   return (

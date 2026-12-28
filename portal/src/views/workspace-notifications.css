@@ -33,7 +33,7 @@
 
 .notif-toggle[aria-expanded="true"] .disclosure-caret { transform: rotate(180deg); }
 .notif-toggle:hover .disclosure-caret { color: var(--ink); }
-.workspace-notifications > .inline-notice { margin: 0 16px 14px; }
+.workspace-notifications > .inline-notice { width: auto; margin: 0 16px 14px; }
 
 @media (prefers-reduced-motion: no-preference) {
   .workspace-notifications > :not([hidden]) > .disclosure-body {

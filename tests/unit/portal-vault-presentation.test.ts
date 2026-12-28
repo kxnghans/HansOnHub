@@ -24,7 +24,17 @@ describe("Portal provider connection states", () => {
     const desktop = { status: "online", vaultStates } as PortalNode;
     const laptop = { ...desktop, vaultStates: liveVaultStates(rows, [{ id: "infisical", enabled: false }]) };
     expect(deviceVault(laptop, "infisical").badge).toBe("Access off");
-    expect(hostedVault([desktop, laptop], "infisical").badge).toBe("1 of 2 connected");
+    expect(hostedVault([desktop, laptop], "infisical")).toMatchObject({ badge: "1 of 2 connected", exception: true });
+    expect(hostedVault([desktop, { ...desktop, status: "offline" }], "infisical")).toMatchObject({
+      badge: "1 of 2 connected",
+      connected: true,
+      exception: false,
+    });
+    expect(hostedVault([desktop, { ...desktop, status: "revoked" }], "infisical")).toMatchObject({
+      badge: "Connected",
+      connected: true,
+      exception: false,
+    });
     expect(hostedVault([{ ...desktop, status: "offline" }], "infisical").badge).toBe("Offline");
     expect(deviceVault({ ...desktop, vaultStates: undefined, vaults: [{ ...provider, configured: true, state: "ready" }] },
       "infisical")).toMatchObject({ connected: false, badge: "Configured", action: "Details" });

@@ -10,12 +10,14 @@ import { ScopePicker, Binary, globalScope, type Scope } from "./ScopePicker";
 
 export function AddSitePolicy({
   snapshot,
+  readOnly = false,
   initial,
   review,
   onClose,
   save,
 }: {
   snapshot: PortalSnapshot;
+  readOnly?: boolean;
   initial: string;
   review?: { site: string; client: string };
   onClose: () => void;
@@ -38,7 +40,7 @@ export function AddSitePolicy({
   const { targets: candidates, unknownProtection, protectedCount, offline } = reviewSite(snapshot, scope, origin ?? "");
   const targets = review ? candidates.filter((t) => t.clientId === review.client) : candidates;
   const profileCount = new Set(targets.map((t) => t.nodeId + "::" + t.profileId)).size;
-  const canSave = !!origin && targets.length > 0 && !busy;
+  const canSave = !!origin && targets.length > 0 && !busy && !readOnly;
 
   const submit = async () => {
     if (!canSave || !origin) return;

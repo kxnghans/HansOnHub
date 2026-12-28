@@ -27,8 +27,20 @@ import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } f
 import type { LocalNotificationEventBus, LocalNotificationEventKind } from "./event-bus";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import {
+  listLocalPeerNodes,
+  parseAllowedHostsList,
+  parsePeerNodeUrl,
+  peerAdminTokenKey,
+  readLocalConfig,
+  removeLocalPeerNode,
+  resolveKeychainBackend,
+  upsertLocalPeerNode,
+} from "../core/config-store";
+import { invalidatePeerProbeCache, PEER_PROBE_HEADER, probeLocalPeerNodes } from "./peer-probe";
 import {
   ApplyCompanionPresetInputSchema,
   AttachProfileInputSchema,
@@ -76,7 +88,7 @@ import {
   buildClearedAdminSessionCookie,
   constantTimeTokenEquals,
   errorResponse,
-  isAllowedExactOriginHeader,
+  isAllowedAdminOriginHeader,
   isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
   jsonResponse,
@@ -110,6 +122,13 @@ const PrivacySettingsUpdateInputSchema = z
   );
 const PolicyProposalDecisionInputSchema = z.object({
   grantedTier: z.enum(["auto", "ask", "block"]).optional(),
+});
+const UpsertLocalPeerInputSchema = z.object({
+  id: SafeIdentifierSchema.optional(),
+  name: z.string().trim().min(1).max(80),
+  url: z.string().trim().min(1).max(512),
+  transport: z.enum(["tailscale", "tunnel", "lan"]).optional(),
+  adminToken: z.string().trim().min(8).max(512).optional(),
 });
 
 export interface AdminApiOptions {
@@ -198,6 +217,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/vaults/setup-ticket",
   "POST /api/vaults/infisical-api",
   "POST /api/vaults/infisical-cli",
+  "POST /api/peers",
 ]);
 
 /**
@@ -360,12 +380,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      // Guard all mutating requests against cross-origin and cross-port loopback CSRF.
+      // Guard all mutating requests against cross-origin and cross-port loopback CSRF,
+      // while permitting exact-origin HTTPS mutations from explicitly allowlisted remote hosts
+      // (such as Tailscale Serve or a configured custom tunnel).
       if (method !== "GET" && method !== "HEAD") {
-        const expectedHost = request.headers.get("host")?.trim();
-        const expectedOrigin = expectedHost
-          ? `http://${expectedHost}`
-          : formatLoopbackUrl(getHost(), getPort());
+        const expectedHost = request.headers.get("host")?.trim() ?? null;
+        const fallbackLoopbackOrigin = formatLoopbackUrl(getHost(), getPort());
+        const allowedHostsRaw = readLocalConfig(homeDir).allowedHosts;
+        const extraAllowedHosts = allowedHostsRaw
+          ? new Set(parseAllowedHostsList(allowedHostsRaw))
+          : undefined;
         const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
         const hasValidHeaderToken =
           headerToken.length > 0 && constantTimeTokenEquals(headerToken, getAdminToken());
@@ -373,9 +397,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         if (
           !isAllowedSecFetchSiteHeader(request.headers.get("sec-fetch-site")) ||
-          !isAllowedExactOriginHeader(
+          !isAllowedAdminOriginHeader(
             request.headers.get("origin"),
-            expectedOrigin,
+            expectedHost,
+            fallbackLoopbackOrigin,
+            extraAllowedHosts,
             requireExactOrigin
           )
         ) {
@@ -464,11 +490,54 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return eventBus.createEventStreamResponse(request.signal);
       }
 
-      // --- Daemon Status & Onboarding ---
-      if (pathname === "/api/status" && method === "GET") {
-        const [browserDiscovery, activeProfileIds] = await Promise.all([
+      // Shared builders for /api/status, /api/profiles, and aggregate /api/snapshot
+      // so Local Portal reads complete in 1 loopback call with a single profile runtime pass.
+      const buildEnrichedProfiles = async () => {
+        const profiles = store.listProfiles();
+        const controlsSnapshot = store.controls?.read();
+        const vaults = controlsSnapshot?.controls.vaults;
+        const controlsRev = controlsSnapshot?.revision ?? 0;
+        return Promise.all(
+          profiles.map(async (profile) => {
+            const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
+            const live = runtimeStatus.running ? browser.getWatchStatus?.(profile.id) : undefined;
+            return {
+              ...profile,
+              ...browser.localErrors?.(profile.id),
+              browserKind: runtimeStatus.runtime?.browserKind ?? profile.browserKind,
+              fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
+                runtimeStatus.runtime?.browserKind === "playwright-chromium",
+              recovery: store.recovery?.state(profile.id),
+              streamMode: browser.getTakeoverStreamMode?.(profile.id) ?? null,
+              loginOrigin: store
+                .listPolicies({ profileId: profile.id, activeOnly: true })
+                .find(
+                  (p) =>
+                    p.readAllowed &&
+                    p.actionRules?.read !== "block" &&
+                    cachedLoginSite(profile.id, p.origin, vaults, controlsRev),
+                )?.origin,
+              browserRunning: runtimeStatus.running,
+              watchHost: live?.host,
+              tabCount: live?.tabCount,
+              attached: runtimeStatus.attached,
+              cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
+              headless: runtimeStatus.runtime?.headless ?? null,
+            };
+          })
+        );
+      };
+
+      const buildStatusPayload = async (opts?: {
+        skipPeers?: boolean;
+        precomputedActiveProfileIds?: string[];
+      }) => {
+        const [browserDiscovery, activeProfileIds, peers] = await Promise.all([
           browser.discoverBrowser(),
-          browser.listActiveProfileIds(),
+          opts?.precomputedActiveProfileIds !== undefined
+            ? Promise.resolve(opts.precomputedActiveProfileIds)
+            : browser.listActiveProfileIds(),
+          opts?.skipPeers ? Promise.resolve([]) : probeLocalPeerNodes(homeDir).catch(() => []),
         ]);
 
         const profiles = store.listProfiles();
@@ -482,6 +551,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         );
         const host = getHost();
         const port = getPort();
+        const localConfig = readLocalConfig(homeDir);
+        const allowedHosts = localConfig.allowedHosts
+          ? parseAllowedHostsList(localConfig.allowedHosts)
+          : [];
+        const transport: DaemonStatusResponse["transport"] = allowedHosts.some((h) => h.endsWith(".ts.net"))
+          ? "tailscale"
+          : allowedHosts.length > 0
+            ? "custom_tunnel"
+            : "local";
+        const nodeName = localConfig.nodeName || localConfig.relayNodeId || os.hostname();
 
         const settings = store.getSettings();
         const keepAwake = store.getKeepAwake();
@@ -494,6 +573,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           pid: process.pid,
           host,
           port,
+          nodeName,
+          platform: process.platform,
+          transport,
+          allowedHosts,
           startedAt,
           uptimeSeconds,
           rssBytes: process.memoryUsage().rss,
@@ -518,12 +601,139 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           detectedVaults,
           detectedPayments,
+          peers,
           issues: providerIssues(detectedVaults, providerControls?.vaults, detectedPayments, providerControls?.payments),
           update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),
         };
+        return status;
+      };
 
+      // --- Aggregate Local Portal Snapshot (1 loopback call, single runtime probe pass) ---
+      if (pathname === "/api/snapshot" && method === "GET") {
+        const enrichedProfiles = await buildEnrichedProfiles();
+        const activeProfileIds = enrichedProfiles
+          .filter((p) => p.browserRunning)
+          .map((p) => p.id);
+        const status = await buildStatusPayload({ precomputedActiveProfileIds: activeProfileIds });
+        const settings = store.getSettings();
+        return jsonResponse({
+          status,
+          hubControls: {
+            agentAutoApprove: settings.agentAutoApprove ?? false,
+            agentAutoApproveExpiresAt: settings.agentAutoApproveExpiresAt ?? null,
+            headlessMode: settings.headlessMode !== false,
+          },
+          profiles: enrichedProfiles,
+          clients: store.listClients(),
+          policies: store.listPolicies({ activeOnly: false }),
+          approvals: store.listApprovals({}),
+          challenges: browser.listAuthChallenges?.() ?? [],
+          proposals: store.listPolicyChangeRequests?.() ?? [],
+          settingProposals: store.listSettingChangeRequests?.() ?? [],
+          blockedOrigins: browser.listBlockedOrigins?.({ includeTrackers: true }) ?? [],
+          auditLogs: store.listAudit(100),
+          vaultPluginProposals: listVaultPluginProposals(homeDir,
+            (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope)),
+        });
+      }
+
+      // --- Daemon Status & Onboarding ---
+      if (pathname === "/api/status" && method === "GET") {
+        const skipPeers =
+          url.searchParams.get("includePeers") === "0" ||
+          request.headers.get(PEER_PROBE_HEADER) === "1";
+        const status = await buildStatusPayload({ skipPeers });
         return jsonResponse(status);
+      }
+
+      // --- Off-the-Grid Peer Nodes (Local / Tailscale / Tunnel Fleet) ---
+      if (pathname === "/api/peers" && method === "GET") {
+        const force = url.searchParams.get("force") === "1";
+        const peers = await probeLocalPeerNodes(homeDir, { force });
+        return jsonResponse({ peers });
+      }
+
+      if (pathname === "/api/peers" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(UpsertLocalPeerInputSchema, rawBody);
+        const cleanUrl = parsePeerNodeUrl(parsed.url);
+        const inferredTransport =
+          parsed.transport ??
+          (new URL(cleanUrl).hostname.toLowerCase().endsWith(".ts.net")
+            ? "tailscale"
+            : new URL(cleanUrl).protocol === "http:"
+              ? "lan"
+              : "tunnel");
+        const keychain = resolveKeychainBackend(homeDir);
+        const existingPeers = listLocalPeerNodes(homeDir);
+        const existingForId = parsed.id ? existingPeers.find((entry) => entry.id === parsed.id) : undefined;
+        if (existingForId && existingForId.url !== cleanUrl && !parsed.adminToken) {
+          const hadCredential = Boolean(
+            keychain.getSecret(peerAdminTokenKey(existingForId.id, existingForId.url)) ??
+              keychain.getSecret(peerAdminTokenKey(existingForId.id))
+          );
+          if (hadCredential) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              "Peer URL changed; provide a new adminToken for the replacement endpoint or remove and re-add the peer."
+            );
+          }
+        }
+        const { peer, urlChanged, previousUrl } = upsertLocalPeerNode(homeDir, {
+          ...(parsed.id ? { id: parsed.id } : {}),
+          name: parsed.name,
+          url: cleanUrl,
+          transport: inferredTransport,
+        });
+        if (urlChanged && previousUrl) {
+          try {
+            keychain.deleteSecret(peerAdminTokenKey(peer.id, previousUrl));
+            keychain.deleteSecret(peerAdminTokenKey(peer.id));
+          } catch {
+            // Best-effort cleanup of previous endpoint credential.
+          }
+        }
+        if (parsed.adminToken) {
+          keychain.setSecret(peerAdminTokenKey(peer.id, peer.url), parsed.adminToken);
+        }
+        invalidatePeerProbeCache(homeDir);
+        const peers = await probeLocalPeerNodes(homeDir, { force: true });
+        store.appendAudit({
+          action: "admin.peer.upsert",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        eventBus?.publish("status");
+        return jsonResponse({ peer: peers.find((p) => p.id === peer.id) ?? peer, peers }, 201);
+      }
+
+      const peerMatch = /^\/api\/peers\/([^/]+)$/.exec(pathname);
+      if (peerMatch && method === "DELETE") {
+        const peerId = SafeIdentifierSchema.parse(safeDecodePathParam(peerMatch[1], "peerId"));
+        const existingPeer = listLocalPeerNodes(homeDir).find((entry) => entry.id === peerId);
+        const removed = removeLocalPeerNode(homeDir, peerId);
+        if (!removed) {
+          return jsonResponse({ error: { code: "NOT_FOUND", message: "Peer device not found" } }, 404);
+        }
+        try {
+          const keychain = resolveKeychainBackend(homeDir);
+          if (existingPeer) {
+            keychain.deleteSecret(peerAdminTokenKey(peerId, existingPeer.url));
+          }
+          keychain.deleteSecret(peerAdminTokenKey(peerId));
+        } catch {
+          // Best-effort keychain cleanup.
+        }
+        invalidatePeerProbeCache(homeDir);
+        const peers = await probeLocalPeerNodes(homeDir, { force: true });
+        store.appendAudit({
+          action: "admin.peer.remove",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        eventBus?.publish("status");
+        return jsonResponse({ removed: true, id: peerId, peers });
       }
 
       // --- Global Pause All Nodes Kill Switch ---
@@ -565,39 +775,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({profiles:await discoverLocalProfiles()});
       }
       if (pathname === "/api/profiles" && method === "GET") {
-        const profiles = store.listProfiles();
-        const controlsSnapshot = store.controls?.read();
-        const vaults = controlsSnapshot?.controls.vaults;
-        const controlsRev = controlsSnapshot?.revision ?? 0;
-        const enriched = await Promise.all(
-          profiles.map(async (profile) => {
-            const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
-            const live = runtimeStatus.running ? browser.getWatchStatus?.(profile.id) : undefined;
-            return {
-              ...profile,
-              ...browser.localErrors?.(profile.id),
-              browserKind: runtimeStatus.runtime?.browserKind ?? profile.browserKind,
-              fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
-                runtimeStatus.runtime?.browserKind === "playwright-chromium",
-              recovery: store.recovery?.state(profile.id),
-              streamMode: browser.getTakeoverStreamMode?.(profile.id) ?? null,
-              loginOrigin: store
-                .listPolicies({ profileId: profile.id, activeOnly: true })
-                .find(
-                  (p) =>
-                    p.readAllowed &&
-                    p.actionRules?.read !== "block" &&
-                    cachedLoginSite(profile.id, p.origin, vaults, controlsRev),
-                )?.origin,
-              browserRunning: runtimeStatus.running,
-              watchHost: live?.host,
-              tabCount: live?.tabCount,
-              attached: runtimeStatus.attached,
-              cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
-              headless: runtimeStatus.runtime?.headless ?? null,
-            };
-          })
-        );
+        const enriched = await buildEnrichedProfiles();
         return jsonResponse({ profiles: enriched });
       }
 

@@ -55,7 +55,7 @@ export const defaultHeuristicVaultReader: HeuristicVaultReader = {
  * Verifies exact canonical origin before reading or filling any credential,
  * supports combined and 2-step Next -> Password walls, detects blockers (CAPTCHA, Passkey,
  * QR with vetted/unvetted trust label, Push approval, OTP, vault_locked),
- * and enforces the 1-try circuit breaker per sign-in wall.
+ * and enforces the bounded sign-in circuit breaker (concurrency guard, explicit rejection lock, and 3-attempt/5-min runaway cap).
  */
 export async function executeHeuristicSignIn(params: {
   page: Page;
@@ -129,16 +129,32 @@ export async function executeHeuristicSignIn(params: {
     }
   };
 
-  if (circuitBreaker.isTripped(profileId, expectedOrigin)) {
+  const duplicateAttempt = (): AgentAuthBlockerPayload => {
+    const rejection = circuitBreaker.getRejectionReason(profileId, expectedOrigin);
+    const summary =
+      rejection === "rate_limited"
+        ? "Sign-in was paused because the identity provider rate-limited attempts. No credentials were resubmitted."
+        : rejection === "invalid_credentials"
+          ? "Sign-in was paused after an explicit credential rejection from the site. No credentials were resubmitted."
+          : "Sign-in paused after reaching the consecutive retry safety cap for this site and profile. No credentials were resubmitted.";
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
-      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+      summary,
+      next_action:
+        "Inspect the tab with read_page and confirm with the operator before trying again, or hand off via Take Over.",
       takeover_url: takeoverUrl,
     };
-  }
+  };
+  const verificationStep = (): AgentAuthBlockerPayload => ({
+    status: "verification_required",
+    challenge_id: null,
+    origin: expectedOrigin,
+    summary: "The page is asking for a verification method.",
+    next_action: "Inspect this tab with read_page and select the operator’s preferred method. Check for an active challenge before asking for approval.",
+    takeover_url: takeoverUrl,
+  });
 
   let wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
   if (!wall.originMatches) {
@@ -203,6 +219,20 @@ export async function executeHeuristicSignIn(params: {
       isLiveTrustedAuthFrame(page, hostOrigin, activeTarget as Frame, requiredChildOrigin);
   };
   if (!credentialTargetIsLive()) return originChanged();
+
+  const watchVerification = () => {
+    circuitBreaker.watchVerification(profileId, expectedOrigin, pageId, release => {
+      if (page.isClosed?.()) release();
+      else page.once?.("close", release);
+    });
+  };
+
+  // A method menu is a non-secret continuation, even when a submission is reserved.
+  if (wall.isChallengeSelectionPage && !wall.authErrorCode && !wall.hasPassword && !wall.blocker) {
+    watchVerification();
+    return verificationStep();
+  }
+  if (circuitBreaker.isTripped(profileId, expectedOrigin)) return duplicateAttempt();
 
   // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
   if (!isEmbeddedTrustedAuthFrame && !wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
@@ -353,11 +383,32 @@ export async function executeHeuristicSignIn(params: {
         const settled = await detectAuthWallHeuristics(page, nextOrigin).catch(() => null);
         if (
           settled &&
+          (settled.authErrorCode === "invalid_credentials" || settled.authErrorCode === "rate_limited")
+        ) {
+          circuitBreaker.recordFailure(profileId, expectedOrigin, settled.authErrorCode);
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: expectedOrigin,
+            summary:
+              settled.authErrorCode === "invalid_credentials"
+                ? "Identity provider reported invalid email or password."
+                : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+            next_action:
+              "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+            ...(settled.ssoOptions?.length ? { sso_options: settled.ssoOptions } : {}),
+          };
+        }
+        if (
+          settled &&
           settled.originMatches &&
+          !settled.authErrorCode &&
+          !settled.hasHeadlessRejection &&
           !settled.hasPassword &&
           !settled.hasUsername &&
           !settled.hasOtp &&
-          settled.blocker === null
+          !settled.isChallengeSelectionPage && !settled.hasChallengeRoute && settled.blocker === null
         ) {
           circuitBreaker.reset(profileId, expectedOrigin);
           return {
@@ -382,6 +433,27 @@ export async function executeHeuristicSignIn(params: {
         };
       }
     }
+  }
+
+  if (wall.authErrorCode === "invalid_credentials" || wall.authErrorCode === "rate_limited") {
+    circuitBreaker.recordFailure(profileId, expectedOrigin, wall.authErrorCode);
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary:
+        wall.authErrorCode === "invalid_credentials"
+          ? "Identity provider reported invalid email or password."
+          : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+      next_action:
+        "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+      takeover_url: takeoverUrl,
+      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+    };
+  }
+
+  if (wall.isChallengeSelectionPage && !wall.authErrorCode && !wall.hasPassword && !wall.blocker) {
+    return verificationStep();
   }
 
   // Avoid tripping the 1-try circuit breaker when no login input fields or blockers exist on the page.
@@ -520,37 +592,39 @@ export async function executeHeuristicSignIn(params: {
   if (preBlocker) return preBlocker;
 
   if (wall.blocker === "otp_required") {
-    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the 1-try breaker.
+    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the attempt guard.
     if (binding.totpKey && vaultReader.readTotp) {
-      if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
-        return {
-          status: "blocked",
-          challenge_id: null,
-          origin: expectedOrigin,
-          summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
-          next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
-          takeover_url: takeoverUrl,
-        };
-      }
-      if (!credentialTargetIsLive()) return originChanged();
-      const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
-      if (!credentialTargetIsLive()) return originChanged();
-      if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
-        const otpOutcome = await executeHeuristicSubmitOtp({
-          page,
-          expectedOrigin: hostOrigin,
-          credentialOrigin: expectedOrigin,
-          code: vaultCode.trim(),
-          takeoverUrl,
-          challenges,
-          clientId,
-          profileId,
-        });
-        if (otpOutcome.status === "signed_in") {
-          resetSignInBreakers();
+      if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) return duplicateAttempt();
+      try {
+        if (!credentialTargetIsLive()) {
+          circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: true });
+          return originChanged();
+        }
+        const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+        if (!credentialTargetIsLive()) {
+          circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: true });
+          return originChanged();
+        }
+        if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+          const otpOutcome = await executeHeuristicSubmitOtp({
+            page,
+            expectedOrigin: hostOrigin,
+            credentialOrigin: expectedOrigin,
+            code: vaultCode.trim(),
+            takeoverUrl,
+            challenges,
+            clientId,
+            profileId,
+          });
+          if (otpOutcome.status === "signed_in") {
+            resetSignInBreakers();
+            return otpOutcome;
+          }
           return otpOutcome;
         }
-        return otpOutcome;
+        circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: true });
+      } finally {
+        circuitBreaker.releaseInFlight(profileId, expectedOrigin);
       }
     }
     const otpChallenge = challenges.create({
@@ -576,24 +650,26 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  // Atomically reserve the 1-try circuit breaker attempt BEFORE reading or filling so concurrent calls cannot double-fill.
-  if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
-    return {
-      status: "blocked",
-      challenge_id: null,
-      origin: expectedOrigin,
-      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
-      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
-      takeover_url: takeoverUrl,
-    };
-  }
+  // Atomically reserve an in-flight sign-in slot BEFORE reading or filling so concurrent calls cannot double-fill.
+  if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) return duplicateAttempt();
+  let credentialsSubmitted = false;
+  try {
 
-  // Read secret from local vault before typing; classify vault_locked without leaking stderr or burning attempt.
+  const observeVerification = (step: DetectedAuthWall) => {
+    if (step.authErrorCode || step.hasHeadlessRejection || step.hasPassword || step.hasUsername) return false;
+    const picker = step.isChallengeSelectionPage && !step.blocker;
+    if (picker || step.blocker === "push_approval_required" || step.blocker === "otp_required" ||
+        (step.blocker === "qr_required" && !step.qrSuppressed)) {
+      watchVerification();
+    }
+    return picker;
+  };
+
+  // Read secret from local vault before typing; never burn an attempt when local vault lookup fails before submit.
   if (!credentialTargetIsLive()) return originChanged();
   const secretOutcome = await vaultReader.readSecret(binding);
   if (!credentialTargetIsLive()) return originChanged();
   if (secretOutcome.locked) {
-    circuitBreaker.reset(profileId, expectedOrigin);
     return {
       status: "vault_locked",
       challenge_id: null,
@@ -1699,36 +1775,89 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Allow navigation, 2FA challenge render, or login-form dismissal before inspecting postWall.
+  credentialsSubmitted = true;
+  const postSubmitDeadline = Date.now() + 5000;
   const preSubmitUrl = page.url();
   const postChallengeSelector = `${OTP_INPUT_SELECTOR},${SPLIT_OTP_INPUT_SELECTOR},[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]`;
+  const hasPostLocator = typeof activeTarget.locator === "function";
   await Promise.race([
     page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 5000 }).catch(() => undefined),
-    activeTarget
-      .locator(postChallengeSelector)
-      .first()
-      .waitFor({ state: "visible", timeout: 5000 })
-      .catch(() => undefined),
-    activeTarget
-      .locator(passSelector)
-      .first()
-      .waitFor({ state: "hidden", timeout: 5000 })
-      .catch(() => undefined),
-    new Promise((resolve) => setTimeout(resolve, 2500)),
+    ...(hasPostLocator
+      ? [
+          activeTarget
+            .locator(postChallengeSelector)
+            .first()
+            .waitFor({ state: "visible", timeout: 5000 })
+            .catch(() => undefined),
+          activeTarget
+            .locator(passSelector)
+            .first()
+            .waitFor({ state: "hidden", timeout: 5000 })
+            .catch(() => undefined),
+        ]
+      : [new Promise((resolve) => setTimeout(resolve, 150))]),
   ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
-  const postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => null);
+  // If an SPA updated its URL before unmounting the outgoing password form (e.g. Google /challenge/pwd -> /challenge/selection),
+  // wait briefly within the remaining post-submit budget before concluding the form is still visible.
+  let postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => null);
+  if (
+    postWall &&
+    postWall.originMatches &&
+    !postWall.authErrorCode &&
+    !postWall.hasHeadlessRejection &&
+    !postWall.blocker &&
+    (postWall.hasPassword || postWall.hasUsername) &&
+    hasPostLocator
+  ) {
+    const remaining = Math.max(0, postSubmitDeadline - Date.now());
+    const settleWait = Math.min(remaining, page.url() !== preSubmitUrl ? 2000 : 2500);
+    if (settleWait > 100) {
+      await Promise.race([
+        activeTarget
+          .locator(passSelector)
+          .first()
+          .waitFor({ state: "hidden", timeout: settleWait })
+          .catch(() => undefined),
+        activeTarget
+          .locator(postChallengeSelector)
+          .first()
+          .waitFor({ state: "visible", timeout: settleWait })
+          .catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, Math.min(settleWait, 750))),
+      ]);
+      postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => postWall);
+    }
+  }
   if (!postWall) {
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Could not verify post-submit sign-in state; 1-try circuit breaker tripped.",
+      summary: "Could not verify post-submit sign-in state.",
       next_action: "Verify sign-in manually via Take Over.",
       takeover_url: takeoverUrl,
     };
   }
   if (postWall.originMatches) {
+    if (postWall.authErrorCode === "invalid_credentials" || postWall.authErrorCode === "rate_limited") {
+      circuitBreaker.recordFailure(profileId, expectedOrigin, postWall.authErrorCode);
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary:
+          postWall.authErrorCode === "invalid_credentials"
+            ? "Identity provider reported invalid email or password."
+            : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+        next_action:
+          "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+        ...(postWall.ssoOptions?.length ? { sso_options: postWall.ssoOptions } : {}),
+      };
+    }
+    if (observeVerification(postWall)) return verificationStep();
     const postBlocker = buildBlockerOutcome(postWall);
     if (postBlocker) return postBlocker;
     if (postWall.blocker === "otp_required") {
@@ -1784,44 +1913,34 @@ export async function executeHeuristicSignIn(params: {
         origin: expectedOrigin,
         summary:
           postWall.authErrorCode === "identity_verification_failed"
-            ? "Identity provider rejected automated sign-in (identity verification check failed); 1-try circuit breaker tripped."
-            : "Identity provider rejected automated sign-in (headless/browser security check); 1-try circuit breaker tripped.",
+            ? "Identity provider rejected automated sign-in (identity verification check failed)."
+            : "Identity provider rejected automated sign-in (headless/browser security check).",
         next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
         headless_rejected: true,
       };
     }
     if (postWall.hasPassword || postWall.hasUsername) {
-      const errorSummary =
-        postWall.authErrorCode === "invalid_credentials"
-          ? "Identity provider reported invalid email or password; 1-try circuit breaker tripped."
-          : postWall.authErrorCode === "rate_limited"
-            ? "Identity provider rate-limited or temporarily locked sign-in attempts; 1-try circuit breaker tripped."
-            : postWall.ssoOptions?.length
-              ? `Sign-in did not clear the login wall; federated SSO options are available (${postWall.ssoOptions.join(", ")}).`
-              : "Sign-in did not clear the login wall; 1-try circuit breaker tripped.";
+      const errorSummary = postWall.ssoOptions?.length
+        ? `The sign-in form still offers federated SSO (${postWall.ssoOptions.join(", ")}).`
+        : "Credentials were submitted, and the sign-in form is still visible.";
       return {
         status: "blocked",
         challenge_id: null,
         origin: expectedOrigin,
         summary: errorSummary,
         next_action: postWall.ssoOptions?.length
-          ? "If this account uses federated SSO (e.g. Continue with Google/GitHub/Apple), click that SSO button and complete sign-in on the IdP; otherwise use Take Over."
-          : "Complete sign-in manually via Take Over.",
+          ? "If this account uses federated SSO (e.g. Continue with Google/GitHub/Apple), click that SSO button and complete sign-in on the IdP; otherwise inspect the page with read_page."
+          : postWall.authErrorCode
+            ? "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over."
+            : "Inspect this tab with read_page to see whether sign-in completed, moved to verification, or showed an error. Pause and confirm with the operator before retrying.",
         takeover_url: takeoverUrl,
         ...(postWall.ssoOptions?.length ? { sso_options: postWall.ssoOptions } : {}),
       };
     }
-    if (postWall.hasChallengeRoute) {
-      return {
-        status: "blocked",
-        challenge_id: null,
-        origin: expectedOrigin,
-        summary: "Credentials submitted; additional verification method selection is required to finish sign-in.",
-        next_action: "Use read_page to inspect the verification options or complete verification via Take Over.",
-        ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
-        takeover_url: takeoverUrl,
-      };
+    if (postWall.hasChallengeRoute || postWall.isChallengeSelectionPage) {
+      watchVerification();
+      return { ...verificationStep(), summary: "The browser is still on a verification page." };
     }
   } else {
     // Origin changed after submit (e.g. SSO/MFA redirect): verify settled destination has no login/OTP/blocker wall.
@@ -1838,6 +1957,10 @@ export async function executeHeuristicSignIn(params: {
     if (
       !settledWall ||
       !settledWall.originMatches ||
+      settledWall.authErrorCode === "invalid_credentials" ||
+      settledWall.authErrorCode === "rate_limited" ||
+      settledWall.isChallengeSelectionPage ||
+      settledWall.hasChallengeRoute ||
       settledWall.hasPassword ||
       settledWall.hasUsername ||
       settledWall.hasOtp ||
@@ -1845,11 +1968,31 @@ export async function executeHeuristicSignIn(params: {
     ) {
       if (
         settledWall &&
+        (settledWall.authErrorCode === "invalid_credentials" || settledWall.authErrorCode === "rate_limited")
+      ) {
+        circuitBreaker.recordFailure(profileId, expectedOrigin, settledWall.authErrorCode);
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary:
+            settledWall.authErrorCode === "invalid_credentials"
+              ? "Identity provider reported invalid email or password."
+              : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+          next_action:
+            "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+          ...(settledWall.ssoOptions?.length ? { sso_options: settledWall.ssoOptions } : {}),
+        };
+      }
+      if (
+        settledWall &&
         settledOrigin &&
         settledWall.originMatches &&
         settledOrigin.startsWith("https://") &&
         (!canSurfaceOrigin || canSurfaceOrigin(settledOrigin))
       ) {
+        if (observeVerification(settledWall)) return { ...verificationStep(), origin: settledOrigin };
         if (settledWall.blocker === "qr_required") {
           if (settledWall.qrSuppressed) {
             const isUnclassified = settledWall.qrSuppressionReason === "unclassified";
@@ -1950,7 +2093,7 @@ export async function executeHeuristicSignIn(params: {
         status: "blocked",
         challenge_id: null,
         origin: expectedOrigin,
-        summary: "Sign-in redirected to an unverified or still-gated page; 1-try circuit breaker tripped.",
+        summary: "Sign-in redirected to an unverified or still-gated page.",
         next_action: "Complete sign-in manually via Take Over.",
         takeover_url: takeoverUrl,
       };
@@ -1993,5 +2136,8 @@ export async function executeHeuristicSignIn(params: {
     next_action: "Continue browsing on this profile.",
     takeover_url: takeoverUrl,
   };
+  } finally {
+    circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: !credentialsSubmitted });
+  }
 }
 

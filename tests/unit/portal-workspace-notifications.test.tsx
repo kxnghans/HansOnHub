@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
+import { loginCommand } from "../../portal/src/data/catalog";
 import { NotificationAge } from "../../portal/src/components/NotificationAge";
 import { OverrideBadge } from "../../portal/src/components/OverrideBadge";
 import { PolicyRequestActions, proposalApprovalMode } from "../../portal/src/components/PolicyRequestActions";
@@ -287,11 +288,27 @@ describe("Portal policy notifications", () => {
         onRefresh: () => {},
       });
     const html = renderToStaticMarkup(workspace);
+    const stale = renderToStaticMarkup(createElement(WorkspaceView, { ...workspace.props, readOnly: true }));
+    expect(stale).toMatch(/<fieldset[^>]*disabled[^>]*workspace-guard disclosure-body/);
+    expect(stale).toMatch(/<fieldset[^>]*hub-controls-body[^>]*disabled/);
+    expect(stale).toMatch(/<fieldset[^>]*id="policies"[^>]*disabled/);
+    expect(html).not.toMatch(/<fieldset[^>]*disabled/);
     const empty = renderToStaticMarkup(createElement(WorkspaceView, {
       ...workspace.props, nodes: [], profiles: [], clients: [], approvals: [], proposals: [], initialVaultPluginProposals: [],
     }));
     expect(empty).toContain("Pair a device with Beta to sync profiles.");
-    expect(empty).toContain("No devices paired with Beta. Already paired? Check Stable.");
+    expect(empty).toContain("No devices paired with Beta.");
+    expect(empty).toContain('href="https://hansonhub.dev/portal/"');
+    expect(empty).toContain("login --console-url https://beta.hansonhub.dev");
+    expect(loginCommand("qa", true)).toBe("npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev");
+    expect(loginCommand("prod")).toBe("hansonhub login");
+    const paired = renderToStaticMarkup(createElement(WorkspaceView, {
+      ...workspace.props, nodes: [{ id: "node-a", name: "Desktop", status: "offline", transport: "relay", platform: "darwin", daemonVersion: "1", lastSeenAt: null }], profiles: [],
+      clients: [], approvals: [], proposals: [], initialVaultPluginProposals: [],
+    }));
+    expect(paired).toContain("View devices");
+    expect(paired).not.toContain("Pair a device with Beta");
+    expect(paired).not.toContain("Setup progress");
     expect(html).toContain("Headed · 4 tabs");
     expect(html).toContain("Headless · 1 tab");
     expect(html).toContain("Use local vault adapter adapter-");

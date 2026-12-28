@@ -110,16 +110,40 @@ export function usePortalSnapshot(
       setNowTick(Date.now());
       return next;
     },
+    retry: (failureCount, error) => {
+      // Silently absorb a single transient background refresh hiccup (e.g., phone unlock /
+      // tab resume) when we already hold a verified snapshot, so a brief blip never flashes
+      // an error banner. Genuine sustained outages (like 503) still fail cleanly after 1 quick retry.
+      if (error instanceof Error && error.name === "StaleSessionError") return false;
+      if (adapter.mode === "cloud" && browserOffline) return false;
+      if (forceNextRef.current) return false;
+      return failureCount < 1 && snapshotRef.current.status.connected;
+    },
+    retryDelay: 600,
     refetchInterval: (q) => {
-      if (q.state.data?.auth.requiresSignIn) return false;
       // Pause cloud polling while the browser reports offline; local Guest Mode still works over loopback.
       if (adapter.mode === "cloud" && browserOffline) return false;
-      // Back off on fetch errors to avoid polling storms when the hub or cloud is unreachable.
-      if (q.state.status === "error") return 15_000;
+      // Recover quickly on transient outages while still backing off when hidden.
+      if (q.state.status === "error") {
+        if (typeof document !== "undefined" && document.hidden) return 15_000;
+        return 5_000;
+      }
+      if (q.state.data?.auth.requiresSignIn) return false;
       if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
         return 15_000;
       }
-      return 4_000;
+      // Keep crisp 4s polling whenever actionable items or live challenges are pending;
+      // step down to 8s when the workspace is quiet (cuts steady-state Cloud & Local polls in half).
+      const snap = q.state.data;
+      const hasActiveWork = Boolean(
+        snap &&
+        (snap.approvals.some((a) => a.status === "pending") ||
+          snap.proposals.some((p) => p.status === "pending") ||
+          snap.settingProposals.some((p) => p.status === "pending") ||
+          (snap.challenges?.length ?? 0) > 0 ||
+          (snap.vaultPluginProposals?.length ?? 0) > 0)
+      );
+      return hasActiveWork ? 4_000 : 8_000;
     },
     refetchIntervalInBackground: browserAlertsEnabled,
     refetchOnWindowFocus: true,
@@ -150,15 +174,15 @@ export function usePortalSnapshot(
       lastToastedErrorRef.current = null;
       return;
     }
-    // Avoid duplicate retry toasts when the persistent offline banner is already shown in cloud mode.
-    if (adapter.mode === "cloud" && browserOffline) {
+    // Cloud refresh errors already have a persistent banner with the last verified time.
+    if (adapter.mode === "cloud") {
       return;
     }
     if (lastToastedErrorRef.current !== lastFetchError) {
       lastToastedErrorRef.current = lastFetchError;
       onError(lastFetchError);
     }
-  }, [lastFetchError, query.data.auth.requiresSignIn, onError, adapter.mode, browserOffline]);
+  }, [lastFetchError, query.data.auth.requiresSignIn, onError, adapter.mode]);
 
   // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
   useEffect(() => {
@@ -288,14 +312,18 @@ export function usePortalSnapshot(
   }, [queryClient, queryKey]);
 
   const isCloudBrowserOffline = adapter.mode === "cloud" && browserOffline;
+  const isLocalAuthRequired =
+    adapter.mode === "local" && Boolean(lastFetchError && /session cookie required|admin authentication required/i.test(lastFetchError));
   const connectionError = query.data.auth.requiresSignIn
-    ? null
+    ? lastFetchError && "Could not load your workspace. Retrying…"
     : isCloudBrowserOffline
       ? "No internet connection. Showing last verified status — actions are paused until you're back online."
       : lastFetchError
-        ? adapter.mode === "local"
-          ? `Local Hub unreachable (${lastFetchError}). Check that hansonhub is running and retry.`
-          : `Cloud unreachable (${lastFetchError}). Showing last verified status — actions are paused until reconnected.`
+        ? isLocalAuthRequired
+          ? lastFetchError
+          : adapter.mode === "local"
+            ? `Local Hub unreachable (${lastFetchError}). Check that hansonhub is running and retry.`
+            : "Couldn’t refresh the workspace. Showing the last verified status. Actions are paused while we retry."
         : null;
   const lastVerifiedAt = query.dataUpdatedAt > 0 ? query.dataUpdatedAt : null;
 

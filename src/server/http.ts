@@ -184,6 +184,47 @@ export function isAllowedExactOriginHeader(
 }
 
 /**
+ * Validate an admin mutation's Origin header for both local loopback (`http://<loopback>:<port>`)
+ * and explicitly allowlisted remote reverse-proxy hostnames (e.g. Tailscale Serve / tunnel `https://<allowedHost>[:port]`).
+ * Loopback hosts remain strictly HTTP exact-host-and-port; remote allowlisted hosts require HTTPS exact-host-and-port.
+ */
+export function isAllowedAdminOriginHeader(
+  originHeader: string | null,
+  hostHeader: string | null,
+  fallbackLoopbackOrigin: string,
+  extraAllowedHosts: ReadonlySet<string> | undefined,
+  requirePresent: boolean
+): boolean {
+  if (!originHeader) {
+    return !requirePresent;
+  }
+
+  const trimmedHost = hostHeader?.trim() ?? "";
+  if (!trimmedHost) {
+    return isAllowedExactOriginHeader(originHeader, fallbackLoopbackOrigin, requirePresent);
+  }
+
+  if (LOOPBACK_HOST_HEADER_PATTERN.test(trimmedHost)) {
+    return isAllowedExactOriginHeader(originHeader, `http://${trimmedHost}`, requirePresent);
+  }
+
+  if (extraAllowedHosts && extraAllowedHosts.size > 0 && isAllowedLoopbackHostHeader(trimmedHost, extraAllowedHosts)) {
+    try {
+      const expected = new URL(`https://${trimmedHost}`).origin;
+      const parsed = new URL(originHeader.trim());
+      if (parsed.protocol !== "https:") {
+        return false;
+      }
+      return parsed.origin.toLowerCase() === expected.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Reject cross-site or same-site (cross-port) browser fetch metadata headers on admin mutations.
  */
 export function isAllowedSecFetchSiteHeader(secFetchSite: string | null): boolean {

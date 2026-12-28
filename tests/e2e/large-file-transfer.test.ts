@@ -64,6 +64,18 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
   let driveOrigin: string;
   let lastUploadedBytes = 0;
   let lastUploadedSha256 = "";
+  let resolveUploadDone: ((result: { bytes: number; sha256: string }) => void) | null = null;
+  let uploadDonePromise: Promise<{ bytes: number; sha256: string }> = Promise.resolve({
+    bytes: 0,
+    sha256: "",
+  });
+  const resetUploadWaiter = () => {
+    lastUploadedBytes = 0;
+    lastUploadedSha256 = "";
+    uploadDonePromise = new Promise((resolve) => {
+      resolveUploadDone = resolve;
+    });
+  };
 
   beforeAll(async () => {
     process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = "1";
@@ -132,6 +144,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           if (isFinal && uploadHash) {
             lastUploadedSha256 = uploadHash.digest("hex");
             uploadHash = null;
+            resolveUploadDone?.({ bytes: lastUploadedBytes, sha256: lastUploadedSha256 });
           }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ bytes: lastUploadedBytes, sha256: lastUploadedSha256 }));
@@ -240,8 +253,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
         ];
 
         for (const item of transfers) {
-          lastUploadedBytes = 0;
-          lastUploadedSha256 = "";
+          resetUploadWaiter();
           const expectedSha = expectedHashForBytes(item.bytes);
 
           await runtime.navigate(client.id, "media", `${photosOrigin}/`);
@@ -303,14 +315,27 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           expect(up.uploadReceipt?.files[0]?.bytes).toBe(item.bytes);
           expect(JSON.stringify(up).length).toBeLessThan(4096);
 
-          // Wait for Drive page to finish receiving the full resumable upload and verify exact size + SHA-256.
-          const waitDeadline = Date.now() + 120_000;
-          while (Date.now() < waitDeadline && !lastUploadedSha256) {
-            await Bun.sleep(150);
+          // Wait deterministically for the final upload chunk on the server + rendered page receipt (no fixed polling sleep).
+          let uploadTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              uploadDonePromise,
+              new Promise<never>((_, reject) => {
+                uploadTimer = setTimeout(() => reject(new Error("Timed out waiting for chunked upload")), 120_000);
+              }),
+            ]);
+          } finally {
+            if (uploadTimer) clearTimeout(uploadTimer);
           }
           expect(lastUploadedBytes).toBe(item.bytes);
           expect(lastUploadedSha256).toBe(expectedSha);
 
+          await runtime.interact(client.id, "media", {
+            type: "wait",
+            selector: "#upload-result",
+            text: `uploaded:${item.bytes}:${expectedSha}`,
+            timeoutMs: 10_000,
+          });
           const verifiedPage = await runtime.readPage(client.id, "media");
           expect(verifiedPage.text).toContain(`uploaded:${item.bytes}:${expectedSha}`);
 
@@ -355,6 +380,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
                 document.getElementById("iframe-data-dl").click();
               }
             });
+            window.parent.postMessage("iframe-ready", "*");
           </script>
         </body></html>`);
       });
@@ -369,6 +395,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           <a id="main-data" download="main-note.txt" href="data:text/plain,hello-from-main">Main Data</a>
           <button id="trigger-iframe" type="button">Trigger Iframe Data Download</button>
           <iframe id="xframe" src="${iframeOrigin}/frame"></iframe>
+          <div id="harness-ready">booting</div>
           <script>
             function makeBlobUrl(bytes) {
               const arr = new Uint8Array(bytes);
@@ -377,6 +404,11 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
             }
             document.getElementById("blob-2mb").href = makeBlobUrl(${2 * 1024 * 1024});
             document.getElementById("blob-8mb").href = makeBlobUrl(${8 * 1024 * 1024});
+            window.addEventListener("message", (ev) => {
+              if (ev.data === "iframe-ready") {
+                document.getElementById("harness-ready").textContent = "READY";
+              }
+            });
             document.getElementById("trigger-iframe").addEventListener("click", () => {
               document.getElementById("xframe").contentWindow.postMessage("trigger-iframe-dl", "*");
             });
@@ -418,7 +450,12 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
         nativePid = launchedNative.pid;
         trackedPids.add(nativePid);
         await runtime.navigate(client.id, "native", `${nativeSrv.origin}/`);
-        await Bun.sleep(300);
+        await runtime.interact(client.id, "native", {
+          type: "wait",
+          selector: "#harness-ready",
+          text: "READY",
+          timeoutMs: 5_000,
+        });
 
         // 1. Real Chromium native blob: download (2 MiB) succeeds via GUID-correlated telemetry.
         const blobOk = await runtime.interact(client.id, "native", {

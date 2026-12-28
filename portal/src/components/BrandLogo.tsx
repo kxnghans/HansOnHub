@@ -21,7 +21,9 @@ export function BrandLogo({
 }) {
   const [fallbackLevel, setFallbackLevel] = useState<0 | 1 | 2>(0);
 
-  if (mode === "local" || fallbackLevel === 2) {
+  // Private previews can serve either environment. Keep the mark same-origin
+  // before runtime configuration resolves and avoid cross-environment asset requests.
+  if (mode === "local" || fallbackLevel === 2 || (typeof window !== "undefined" && window.location.hostname.endsWith(".ts.net"))) {
     return <BrandMark size={size} />;
   }
 

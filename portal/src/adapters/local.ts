@@ -56,6 +56,13 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const errObj = data?.error as { message?: string; code?: string } | undefined;
+    if (res.status === 401) {
+      throw new LocalFetchError(
+        "Session cookie required. Run `hansonhub up` on this device and open its printed Dashboard bootstrap URL.",
+        res.status,
+        errObj?.code ?? "UNAUTHORIZED"
+      );
+    }
     throw new LocalFetchError(
       errObj?.message || `Local daemon request failed (${res.status})`,
       res.status,
@@ -66,9 +73,17 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export class LocalDaemonAdapter implements PortalAdapter {
-  readControls() { return localFetch<import("../types").ControlState>("/api/controls"); }
-  saveControls(_node:string,state:import("../types").ControlState) {
-    return localFetch("/api/controls",{method:"PUT",body:JSON.stringify(state)});
+  readControls(node?: string) {
+    if (node && node !== "local-node") {
+      return Promise.resolve(null);
+    }
+    return localFetch<import("../types").ControlState>("/api/controls");
+  }
+  saveControls(node: string, state: import("../types").ControlState) {
+    if (node !== "local-node") {
+      return Promise.reject(new Error("Manage peer device controls directly on that device's Guest Console."));
+    }
+    return localFetch("/api/controls", { method: "PUT", body: JSON.stringify(state) });
   }
   async takeover(
     id: string,
@@ -277,91 +292,178 @@ export class LocalDaemonAdapter implements PortalAdapter {
 
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
+  private snapshotRouteUnsupported = false;
 
   public async loadSnapshot(): Promise<PortalSnapshot> {
     const failedSources: string[] = [];
     const recordFailure = (label: string) => {
       if (!failedSources.includes(label)) failedSources.push(label);
     };
-    const [
-      statusRes,
-      agentControls,
-      profilesRes,
-      clientsRes,
-      policiesRes,
-      approvalsRes,
-      challengesRes,
-      proposalsRes,
-      settingProposalsRes,
-      blockedRes,
-      auditRes,
-      vaultPluginProposalsRes,
-    ] = await Promise.all([
-      localFetch<{
+
+    type LocalStatusRes = {
+      version: string;
+      host: string;
+      port: number;
+      nodeName?: string;
+      platform?: string;
+      transport?: string;
+      settings?: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
+      paused?: boolean;
+      keepAwake?: boolean;
+      issues?: ProviderIssue[];
+      detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
+      detectedPayments?: import("../types").PortalDetectedPayment[];
+      peers?: Array<{
+        id: string;
+        name: string;
+        url: string;
+        transport: string;
+        status: string;
+        platform: string;
         version: string;
-        host: string;
-        port: number;
-        settings?: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
-        paused?: boolean;
-        keepAwake?: boolean;
-        issues?: ProviderIssue[];
-        detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
-        detectedPayments?: import("../types").PortalDetectedPayment[];
-        runtimeWarning?: string;
-        update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
-      }>("/api/status"),
-      localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt" | "headlessMode">>(
-        "/api/hub-controls"
-      ),
-      localFetch<{
-        profiles: Array<{
-          id: string;
-          name: string;
-          isProtected?: boolean;
-          browseMode?: string;
-          running?: boolean;
-          groupSubdomains?:boolean;
-          loginOrigin?:string;
-          unmanaged?:boolean;
-          browserKind?:string;
-          fallback?:boolean;
-          consoleErrors?:number;
-          networkErrors?:number;
-          recovery?: PortalProfile["recovery"];
-          streamMode?: PortalProfile["streamMode"];
-          browserRunning?: boolean;
-          watchHost?: string;
-          headless?: boolean | null;
-          tabCount?: number;
-          autoLaunch?: boolean;
-          stagingEnabled?: boolean;
-        }>;
-      }>("/api/profiles"),
-      localFetch<{
-        clients: Array<{ id: string; name: string; tokenPrefix?: string; revokedAt: string | null }>;
-      }>("/api/clients"),
-      localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
-      localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
-      localFetch<{ challenges: PortalLiveChallenge[] }>("/api/challenges").catch(() => {
-        recordFailure("live challenges");
-        return { challenges: [] };
-      }),
-      localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => {
-        recordFailure("policy requests");
-        return { proposals: [] };
-      }),
-      localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => {
-        recordFailure("setting requests");
-        return { proposals: [] };
-      }),
-      localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>(
-        "/api/blocked-origins?includeTrackers=1"
-      ).catch(() => ({ blockedOrigins: [] })),
-      localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
-      localFetch<{ proposals: import("../types").PortalVaultPluginProposal[] }>("/api/vaults/plugin-proposals").catch(
-        () => ({ proposals: [] }),
-      ),
-    ]);
+        lastSeenAt: string | null;
+        hasAdminToken: boolean;
+        profilesCount?: number;
+        clientsCount?: number;
+        vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
+      }>;
+      runtimeWarning?: string;
+      update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
+    };
+    type LocalHubControlsRes = Pick<
+      PortalHubControls,
+      "agentAutoApprove" | "agentAutoApproveExpiresAt" | "headlessMode"
+    >;
+    type LocalProfileRow = {
+      id: string;
+      name: string;
+      isProtected?: boolean;
+      browseMode?: string;
+      running?: boolean;
+      groupSubdomains?: boolean;
+      loginOrigin?: string;
+      unmanaged?: boolean;
+      browserKind?: string;
+      fallback?: boolean;
+      consoleErrors?: number;
+      networkErrors?: number;
+      recovery?: PortalProfile["recovery"];
+      streamMode?: PortalProfile["streamMode"];
+      browserRunning?: boolean;
+      watchHost?: string;
+      headless?: boolean | null;
+      tabCount?: number;
+      autoLaunch?: boolean;
+      stagingEnabled?: boolean;
+    };
+    type LocalClientRow = { id: string; name: string; tokenPrefix?: string; revokedAt: string | null };
+    type LocalSnapshotBundle = {
+      status: LocalStatusRes;
+      hubControls: LocalHubControlsRes;
+      profiles: LocalProfileRow[];
+      clients: LocalClientRow[];
+      policies: PortalOriginPolicy[];
+      approvals: PortalApproval[];
+      challenges?: PortalLiveChallenge[];
+      proposals?: PortalPolicyProposal[];
+      settingProposals?: PortalSettingProposal[];
+      blockedOrigins?: PortalBlockedOrigin[];
+      auditLogs?: PortalAuditEvent[];
+      vaultPluginProposals?: import("../types").PortalVaultPluginProposal[];
+    };
+
+    let statusRes!: LocalStatusRes;
+    let agentControls!: LocalHubControlsRes;
+    let profilesRes!: { profiles: LocalProfileRow[] };
+    let clientsRes!: { clients: LocalClientRow[] };
+    let policiesRes!: { policies: PortalOriginPolicy[] };
+    let approvalsRes!: { approvals: PortalApproval[] };
+    let challengesRes!: { challenges: PortalLiveChallenge[] };
+    let proposalsRes!: { proposals: PortalPolicyProposal[] };
+    let settingProposalsRes!: { proposals: PortalSettingProposal[] };
+    let blockedRes!: { blockedOrigins: PortalBlockedOrigin[] };
+    let auditRes!: { auditLogs: PortalAuditEvent[] };
+    let vaultPluginProposalsRes!: { proposals: import("../types").PortalVaultPluginProposal[] };
+
+    let loadedAggregate = false;
+    if (!this.snapshotRouteUnsupported) {
+      try {
+        const res = await fetch("/api/snapshot", {
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(10_000),
+          headers: { "Content-Type": "application/json" },
+        });
+        if (res.status === 404) {
+          this.snapshotRouteUnsupported = true;
+        } else if (res.ok) {
+          const bundle = (await res.json()) as Partial<LocalSnapshotBundle> | null;
+          if (bundle?.status && Array.isArray(bundle.profiles) && Array.isArray(bundle.clients)) {
+            statusRes = bundle.status;
+            agentControls = bundle.hubControls ?? {
+              agentAutoApprove: false,
+              agentAutoApproveExpiresAt: null,
+              headlessMode: true,
+            };
+            profilesRes = { profiles: bundle.profiles };
+            clientsRes = { clients: bundle.clients };
+            policiesRes = { policies: bundle.policies ?? [] };
+            approvalsRes = { approvals: bundle.approvals ?? [] };
+            challengesRes = { challenges: bundle.challenges ?? [] };
+            proposalsRes = { proposals: bundle.proposals ?? [] };
+            settingProposalsRes = { proposals: bundle.settingProposals ?? [] };
+            blockedRes = { blockedOrigins: bundle.blockedOrigins ?? [] };
+            auditRes = { auditLogs: bundle.auditLogs ?? [] };
+            vaultPluginProposalsRes = { proposals: bundle.vaultPluginProposals ?? [] };
+            loadedAggregate = true;
+          }
+        }
+      } catch {
+        // Fall through to per-endpoint requests (preserves compatibility with legacy daemons and mocks).
+      }
+    }
+
+    if (!loadedAggregate) {
+      [
+        statusRes,
+        agentControls,
+        profilesRes,
+        clientsRes,
+        policiesRes,
+        approvalsRes,
+        challengesRes,
+        proposalsRes,
+        settingProposalsRes,
+        blockedRes,
+        auditRes,
+        vaultPluginProposalsRes,
+      ] = await Promise.all([
+        localFetch<LocalStatusRes>("/api/status"),
+        localFetch<LocalHubControlsRes>("/api/hub-controls"),
+        localFetch<{ profiles: LocalProfileRow[] }>("/api/profiles"),
+        localFetch<{ clients: LocalClientRow[] }>("/api/clients"),
+        localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
+        localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
+        localFetch<{ challenges: PortalLiveChallenge[] }>("/api/challenges").catch(() => {
+          recordFailure("live challenges");
+          return { challenges: [] };
+        }),
+        localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => {
+          recordFailure("policy requests");
+          return { proposals: [] };
+        }),
+        localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => {
+          recordFailure("setting requests");
+          return { proposals: [] };
+        }),
+        localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>(
+          "/api/blocked-origins?includeTrackers=1"
+        ).catch(() => ({ blockedOrigins: [] })),
+        localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
+        localFetch<{ proposals: import("../types").PortalVaultPluginProposal[] }>("/api/vaults/plugin-proposals").catch(
+          () => ({ proposals: [] }),
+        ),
+      ]);
+    }
 
     let guest = {displayName:"Local Guest Operator",username:"localhost"};
     try {
@@ -467,15 +569,32 @@ export class LocalDaemonAdapter implements PortalAdapter {
       nodes: [
         {
           id: "local-node",
-          name: "This device (Guest Mode)",
+          name: statusRes.nodeName || "This device (Guest Mode)",
           issues: statusRes.issues,
-          platform: "local",
+          platform: statusRes.platform || "local",
           daemonVersion: statusRes.version,
           status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",
-          transport: "local",
+          transport: statusRes.transport || "local",
           lastSeenAt: new Date().toISOString(),
           keepAwake,
+          profilesCount: profiles.length,
+          clientsCount: activeClientIds.size,
         },
+        ...(statusRes.peers ?? []).map((peer) => ({
+          id: `peer:${peer.id}`,
+          name: peer.name,
+          platform: peer.platform || "unknown",
+          daemonVersion: peer.version || "",
+          status: peer.status,
+          transport: peer.transport,
+          lastSeenAt: peer.lastSeenAt,
+          isPeer: true,
+          peerUrl: peer.url,
+          profilesCount: peer.profilesCount,
+          clientsCount: peer.clientsCount,
+          hasAdminToken: peer.hasAdminToken,
+          ...(peer.vaultStates ? { vaultStates: peer.vaultStates } : {}),
+        })),
       ],
       profiles,
       profileDomains: [],
@@ -541,6 +660,25 @@ export class LocalDaemonAdapter implements PortalAdapter {
     await localFetch("/api/profiles", {
       method: "POST",
       body: JSON.stringify({ name }),
+    });
+  }
+
+  public async addLocalPeer(input: {
+    name: string;
+    url: string;
+    transport?: "tailscale" | "tunnel" | "lan";
+    adminToken?: string;
+  }): Promise<void> {
+    await localFetch("/api/peers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  public async removeLocalPeer(peerId: string): Promise<void> {
+    const cleanId = peerId.startsWith("peer:") ? peerId.slice(5) : peerId;
+    await localFetch(`/api/peers/${encodeURIComponent(cleanId)}`, {
+      method: "DELETE",
     });
   }
 

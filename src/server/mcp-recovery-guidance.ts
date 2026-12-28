@@ -41,7 +41,7 @@ export function authReadSteps(
 
   const firstStep = canLookUp
     ? needsHeadedIdp
-      ? "This IdP often blocks headless sign-in: switch to visible mode via restart_profile(mode: 'headed') if sole holder, then call list_vault_accounts + sign_in."
+      ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). If this IdP rejects headless sign-in (headless_rejected), switch once with restart_profile(mode: 'headed') if sole holder and retry."
       : hint.hasBoundLogin
         ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). Advance non-secret steps (known email + Next, SSO buttons like Continue with Google/GitHub/Apple, 'Use another account' on account choosers when your account isn't listed, or 'Try another way' / 'Use password' on passkeys & 2FA) without stalling."
         : isHeadlessHostileIdp
@@ -72,6 +72,11 @@ export function authOutcomeGuidance(
   // Filter even runtime internals. The new MCP fields may never include DOM text, account labels, or values.
   const options = VISIBLE_AUTH_OPTIONS.filter(value => outcome.available_auth_options?.includes(value));
   const takeover = "Use takeover_url only if the operator needs to finish sign-in.";
+  if (outcome.status === "verification_required") {
+    return { recommended_next_steps: [
+      "Continue in this tab with read_page and interact. Select the operator’s preferred verification method, then check for an active challenge. Do not resubmit credentials.",
+    ] };
+  }
   if (outcome.status === "captcha_required") {
     return { recommended_next_steps: ["Hand the verification back to the operator via takeover_url."] };
   }
@@ -245,8 +250,13 @@ export function fileTransferSteps(params: {
 export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
   if (reasonCode === "TAB_RECYCLED_IDLE") {
     return [
-      "Your browser cookies and signed-in session are intact; only the previous tab was cleared during idle memory maintenance.",
-      "Call navigate(url) to reopen the site directly — no re-authentication or sign-in is required.",
+      "The profile directory and persistent cookies were retained while the previous tab was cleared during idle memory maintenance.",
+      "Call navigate(url) to reopen the site and verify authentication with read_page.",
+    ];
+  }
+  if (reasonCode === "SYSTEM_MANAGEMENT_ASK_REQUIRED" || reasonCode === "AUTO_LAUNCH_ASK_REQUIRED") {
+    return [
+      "Operator approval was sent to Portal Notifications. Share portalUrl so the operator can tap Approve, then re-run the exact same restart_profile or browser launch call (no approvalId argument is needed).",
     ];
   }
   if (reasonCode === "DELIVERY_UNCONFIRMED") {
@@ -262,7 +272,7 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   }
   if (reasonCode === "UNOWNED_TAB_CONFIRMATION_REQUIRED") {
     return [
-      "Ask the user in chat to confirm closing this idle unowned tab, then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",
+      "If the user already explicitly asked to close this exact tab, retry manage_tabs(action: 'close', tabId, confirmUnowned: true); otherwise confirm in chat first.",
     ];
   }
   if (reasonCode === "DOWNLOAD_TOO_LARGE" || reasonCode === "STAGING_FILE_TOO_LARGE") {

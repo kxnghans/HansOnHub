@@ -792,12 +792,46 @@ export interface DaemonUpdateStatus {
   updateCommand?: string | null;
 }
 
+export type LocalPeerTransport = "tailscale" | "tunnel" | "lan";
+
+export interface LocalPeerNodeConfig {
+  id: string;
+  name: string;
+  url: string;
+  transport: LocalPeerTransport;
+  lastSeenAt?: string;
+  lastPlatform?: string;
+  lastVersion?: string;
+  lastProfilesCount?: number;
+  lastClientsCount?: number;
+  lastVaultStates?: Array<{ id: string; state: string }>;
+}
+
+export interface LocalPeerNodeStatus {
+  id: string;
+  name: string;
+  url: string;
+  transport: LocalPeerTransport;
+  status: "online" | "offline" | "paused";
+  platform: string;
+  version: string;
+  lastSeenAt: string | null;
+  hasAdminToken: boolean;
+  profilesCount?: number;
+  clientsCount?: number;
+  vaultStates?: Array<{ id: string; state: string }>;
+}
+
 export interface DaemonStatusResponse {
   ok: boolean;
   version: string;
   pid: number;
   host: string;
   port: number;
+  nodeName?: string;
+  platform?: string;
+  transport?: "local" | "tailscale" | "custom_tunnel";
+  allowedHosts?: string[];
   startedAt: string;
   uptimeSeconds: number;
   rssBytes: number;
@@ -823,6 +857,7 @@ export interface DaemonStatusResponse {
   issues?: ProviderIssue[];
   detectedVaults?: DetectedVaultSummary[];
   detectedPayments?: DetectedPaymentSummary[];
+  peers?: LocalPeerNodeStatus[];
   update?: DaemonUpdateStatus | null;
 }
 

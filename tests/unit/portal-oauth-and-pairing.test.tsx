@@ -13,6 +13,7 @@ import {
   loadPendingDevicePairCode,
   loadPendingOAuthRequest,
   normalizeDeviceUserCode,
+  parseStrictDeviceUserCode,
   parseOAuthRequestFromParams,
   sanitizePortalReturnPath,
   savePendingAuthReturn,
@@ -360,7 +361,7 @@ describe("PA-02 OAuth 2.1 + PKCE consent & return handoff", () => {
       })
     );
     expect(html).toContain("Authorize MCP Client");
-    expect(html).toContain("S256 verified");
+    expect(html).toContain("S256 PKCE");
     expect(html).toContain("claude-desktop");
     expect(html).toContain("Mac Studio (mac-studio)");
     expect(html).toContain("Approve &amp; authorize");
@@ -416,18 +417,36 @@ describe("PA-03 RFC 8628 DevicePairView & anti-phishing helpers", () => {
   test("normalizes and validates 8-char user codes and distinguishes /pair from PKCE callbacks", () => {
     expect(normalizeDeviceUserCode("abcd1234")).toBe("ABCD-1234");
     expect(normalizeDeviceUserCode("wxyz-9876")).toBe("WXYZ-9876");
+    expect(normalizeDeviceUserCode("INVALID-000")).toBe("INVALID-000");
+    const paddedMalformed = `ABCD1234${" ".repeat(20)}EXTRA`;
+    expect(parseStrictDeviceUserCode(normalizeDeviceUserCode(paddedMalformed))).toBeNull();
+    expect(parseStrictDeviceUserCode("abcd1234")).toBe("ABCD-1234");
+    expect(parseStrictDeviceUserCode("INVALID-000")).toBeNull();
     expect(isValidDeviceUserCode("ABCD-1234")).toBe(true);
     expect(isValidDeviceUserCode("BAD")).toBe(false);
     expect(isDevicePairLocation("/portal/pair", "")).toBe(true);
     expect(isDevicePairLocation("/pair", "?code=ABCD-1234")).toBe(true);
     expect(isDevicePairLocation("/portal/", "?code=ABCD-1234")).toBe(true);
+    expect(isDevicePairLocation("/portal/", "?code=INVALID-000")).toBe(false);
     expect(isDevicePairLocation("/portal/", "?code=550e8400-e29b-41d4-a716-446655440000")).toBe(false);
 
     installMockWindow("/pair", "?code=WXYZ-5678");
+    savePendingDevicePairCode("INVALID-000");
+    expect(loadPendingDevicePairCode()).toBeNull();
     savePendingDevicePairCode("wxyz5678");
     expect(loadPendingDevicePairCode()).toBe("WXYZ-5678");
     clearPendingDevicePairCode();
     expect(loadPendingDevicePairCode()).toBeNull();
+
+    const invalidHtml = renderToStaticMarkup(
+      createElement(DevicePairView, {
+        adapter: makeStubAdapter(),
+        initialCode: "INVALID-000",
+        requiresSignIn: false,
+      })
+    );
+    expect(invalidHtml).toContain("Invalid pairing code");
+    expect(invalidHtml).not.toContain("INVA-LID0");
   });
 
   test("renders DevicePairView with manual code input and Device Pairing badge (no RFC 8628 jargon)", () => {

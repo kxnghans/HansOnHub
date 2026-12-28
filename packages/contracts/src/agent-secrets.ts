@@ -151,6 +151,7 @@ export interface VaultAccountDescriptor {
 
 export const AGENT_AUTH_BLOCKER_STATUSES = [
   "signed_in",
+  "verification_required",
   "secret_inserted",
   "otp_required",
   "multi_account",

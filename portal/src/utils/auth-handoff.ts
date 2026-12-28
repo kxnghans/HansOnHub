@@ -194,11 +194,33 @@ export function buildOAuthRedirectUrl(
 }
 
 const USER_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+const STRICT_RAW_USER_CODE_RE = /^[A-Za-z0-9\s-]+$/;
 
-/** Normalize operator-entered 8-character RFC 8628 user codes into `XXXX-XXXX`. */
+/**
+ * Format operator-entered RFC 8628 user codes into `XXXX-XXXX` while typing,
+ * without silently truncating malformed or overlong pasted codes into a valid-looking code.
+ */
 export function normalizeDeviceUserCode(raw: string): string {
-  const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+  const trimmed = raw.trim().toUpperCase();
+  if (!trimmed) return "";
+  if (!STRICT_RAW_USER_CODE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const cleaned = trimmed.replace(/[^A-Z0-9]/g, "");
+  if (cleaned.length > 8) {
+    return trimmed;
+  }
   if (cleaned.length <= 4) return cleaned;
+  return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
+}
+
+/** Strictly parse a complete 8-character RFC 8628 user code without silently truncating extra characters. */
+export function parseStrictDeviceUserCode(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_RAW_USER_CODE_RE.test(trimmed)) return null;
+  const cleaned = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (cleaned.length !== 8) return null;
   return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
 }
 
@@ -207,8 +229,8 @@ export function isValidDeviceUserCode(raw: string): boolean {
 }
 
 export function savePendingDevicePairCode(code: string): void {
-  const normalized = normalizeDeviceUserCode(code);
-  if (!isValidDeviceUserCode(normalized)) return;
+  const normalized = parseStrictDeviceUserCode(code);
+  if (!normalized) return;
   try {
     window.sessionStorage.setItem(PENDING_PAIR_KEY, normalized);
   } catch {
@@ -220,8 +242,7 @@ export function loadPendingDevicePairCode(): string | null {
   try {
     const raw = window.sessionStorage.getItem(PENDING_PAIR_KEY);
     if (!raw) return null;
-    const normalized = normalizeDeviceUserCode(raw);
-    return isValidDeviceUserCode(normalized) ? normalized : null;
+    return parseStrictDeviceUserCode(raw);
   } catch {
     return null;
   }
@@ -241,5 +262,5 @@ export function isDevicePairLocation(pathname: string, search: string): boolean 
     return true;
   }
   const codeParam = new URLSearchParams(search).get("code");
-  return typeof codeParam === "string" && isValidDeviceUserCode(codeParam);
+  return parseStrictDeviceUserCode(codeParam) !== null;
 }
