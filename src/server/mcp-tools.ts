@@ -359,18 +359,31 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   // An unscoped status read must not disclose provider health. Recheck policy after browser I/O.
   const scopedVaultRecovery = (profileId: string, origin: string | null) => {
-    if (!origin || !policy.evaluateNavigation(clientId, profileId, origin).allowed) return {};
-    const mode = policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin)?.mode;
+    const canonicalOrigin = origin ? safeOriginFromUrl(origin) : null;
+    if (!canonicalOrigin?.startsWith("https://") || !policy.evaluateNavigation(clientId, profileId, canonicalOrigin).allowed) return {};
+    const mode = policy.evaluateAgentSecretsSignIn?.(clientId, profileId, canonicalOrigin)?.mode;
     if (mode === "block" || store.getPaused()) return { vaultAccess: { mode: store.getPaused() ? "paused" : "block" } };
     if (!mode || !homeDir || !options.getVaultHealth) return {};
     return { vaultAccess: { mode, connectedProviders: getVerifiedProviders() }, ...vaultRecovery() };
   };
 
-  const activeTakeoverHandoffId = (profileId: string): string | undefined => {
-    const match = (browser.listAuthChallenges?.() ?? []).find(
-      (item) => item.kind === "takeover_handoff" && item.profileId === profileId && item.clientId === clientId && typeof item.id === "string",
-    );
-    return typeof match?.id === "string" ? match.id : undefined;
+  const activeTakeoverHandoffId = (profileId: string, expectedOrigin?: string | null): string | undefined => {
+    const canonicalExpected = expectedOrigin ? safeOriginFromUrl(expectedOrigin) : null;
+    const challenges = browser.listAuthChallenges?.() ?? [];
+    for (let i = challenges.length - 1; i >= 0; i -= 1) {
+      const item = challenges[i];
+      if (
+        item &&
+        item.kind === "takeover_handoff" &&
+        item.profileId === profileId &&
+        item.clientId === clientId &&
+        typeof item.id === "string" &&
+        (!canonicalExpected || item.origin === canonicalExpected)
+      ) {
+        return item.id;
+      }
+    }
+    return undefined;
   };
 
   const observedTakeoverUrl = (profileId: string, handoffId?: string) => {
@@ -822,7 +835,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         const nodeHealth = summarizeNodeHealth(getDiagnosticsContext?.(), store.listAudit(25));
         const recovery = store.recovery?.state(args.profileId);
         const unknownOutcomeAdvisory = store.recovery?.advisory?.(args.profileId) ?? null;
-        const pausedHandoffId = recovery?.paused ? activeTakeoverHandoffId(args.profileId) : undefined;
+        const pausedHandoffId = recovery?.paused
+          ? activeTakeoverHandoffId(args.profileId, recovery.origin ?? originHint)
+          : undefined;
         const takeoverUrl = pausedHandoffId
           ? observedTakeoverUrl(args.profileId, pausedHandoffId)
           : portalUrl("takeover", args.profileId);
@@ -1399,8 +1414,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         // Operator takeover pause blocks writes; interrupted-write UNKNOWN_OUTCOME is advisory only
         // so agents can inspect live page state and proceed under normal Submit & delete governance.
-        if (store.recovery?.state(args.profileId).paused) {
-          const pausedHandoffId = activeTakeoverHandoffId(args.profileId);
+        const pausedRecovery = store.recovery?.state(args.profileId);
+        if (pausedRecovery?.paused) {
+          const pausedHandoffId = activeTakeoverHandoffId(args.profileId, pausedRecovery.origin);
           throw new HansonError(
             "PROFILE_PAUSED",
             `Profile "${args.profileId}" is paused for operator takeover. Complete sign-in in the Control Portal or run \`hansonhub profile resume ${args.profileId}\`.`,
@@ -1437,7 +1453,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               ? {
                   takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
                   recommended_next_steps: [
-                    "A sign-in popup opened on this tab. Inspect it with read_page(popupIndex: ...) or share takeoverUrl so the operator can sign in directly on that popup.",
+                    "A sign-in popup is open on this tab. Inspect it with read_page(popupIndex: ...) or share takeoverUrl so the operator can sign in directly on that popup.",
                   ],
                 }
               : {};

@@ -133,6 +133,29 @@ describe("local vault health", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  test("verifies KeePassXC executable and database path without prompting for a password", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "hh-keepassxc-health-"));
+    try {
+      const exe = path.join(root, "keepassxc-cli");
+      const db = path.join(root, "vault.kdbx");
+      writeFileSync(exe, "#!/bin/sh\n", { mode: 0o700 });
+      writeFileSync(path.join(root, "credential-providers.json"), JSON.stringify({
+        providers: { keepassxc: { kind: "cli", executable: exe, args: ["show", "-a", "Password", "--quiet", db, "$key"], valuePath: [] } },
+        logins: [],
+      }));
+      const [missingDb] = await verifyVaultHealth(root, [entry("keepassxc")], async () => {
+        throw new Error("should not invoke keepassxc-cli interactively");
+      });
+      expect(missingDb).toMatchObject({ verification: "disconnected", state: "needs_setup", diagnostic: "runtime_error" });
+
+      writeFileSync(db, "synthetic-kdbx");
+      const [presentDb] = await verifyVaultHealth(root, [entry("keepassxc")], async () => {
+        throw new Error("should not invoke keepassxc-cli interactively");
+      });
+      expect(presentDb).toMatchObject({ verification: "unverified", state: "ready", configured: true });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   test("skips verify() when inspect() finds zero installed/configured vault providers", async () => {
     let verifyCalls = 0;
     const monitor = new VaultHealthMonitor(

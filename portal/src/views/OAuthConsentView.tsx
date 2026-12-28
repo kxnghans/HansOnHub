@@ -6,6 +6,7 @@ import { Input } from "@hansonhub/ui/components/Input";
 import { Select } from "@hansonhub/ui/components/Select";
 import { OsIdentityIcon, PortalIcon, resolveOsIdentity } from "../components/Icons";
 import { ClientBadge } from "../components/ClientBadge";
+import { resolveMcpClient } from "../data/catalog";
 import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
 import type { PortalAdapter, PortalNode } from "../types";
 import {
@@ -32,20 +33,8 @@ export interface OAuthConsentViewProps {
 }
 
 function formatClientDisplayName(clientId: string): string {
-  const lower = clientId.toLowerCase();
-  if (lower.includes("claude-code") || lower.includes("claude code")) return "Claude Code";
-  if (lower.includes("claude")) return "Claude Desktop";
-  if (lower.includes("cursor")) return "Cursor IDE";
-  if (lower.includes("t3")) return "T3 Code";
-  if (lower.includes("executor")) return "Executor";
-  if (lower.includes("antigravity")) return "Antigravity";
-  if (lower.includes("muse")) return "Muse";
-  if (lower.includes("vscode") || lower.includes("vs-code")) return "VS Code";
-  if (lower.includes("windsurf")) return "Windsurf";
-  if (lower.includes("gemini")) return "Gemini CLI";
-  if (lower.includes("codex")) return "Codex CLI";
-  if (lower === "demo") return "Local MCP Client";
-  return clientId;
+  if (clientId.trim().toLowerCase() === "demo") return "Local MCP Client";
+  return resolveMcpClient(clientId).displayLabel;
 }
 
 export function OAuthConsentView({

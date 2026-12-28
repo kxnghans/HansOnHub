@@ -89,7 +89,7 @@ In the local Guest Console, open **Account & Devices → Vaults → Bitwarden**.
 
 For Infisical, run `infisical login` locally and save the project, environment and folder in Vaults, or choose Direct API. Google sign-in authenticates your HansOnHub account and grants no vault access.
 
-To set up a paired device remotely
+To set up a paired device remotely:
 1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Unlock Bitwarden**, **Connect Infisical**, or **Bind a site**, and generate a five-minute single-use code.
 2. Open the matching provider under **Vaults** in your signed-in Portal and paste the code there (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
 3. Enrollment is purpose-bound, consumed before any write, and discarded on daemon restart. Infisical accepts only its US and EU Cloud endpoints remotely. Configure custom endpoints locally. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.

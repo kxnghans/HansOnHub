@@ -42,7 +42,6 @@ const CONTROL_PLANE_TOOL_NAMES = new Set([
   "list_profiles",
   "session_status",
   "read_daemon_logs",
-  "manage_tabs",
   "restart_profile",
   "list_vault_accounts",
   "list_payment_methods",
@@ -68,7 +67,7 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
   try {
     const parsed = JSON.parse(new TextDecoder().decode(decodedBody)) as {
       method?: unknown;
-      params?: { name?: unknown };
+      params?: { name?: unknown; arguments?: { action?: unknown } };
     };
     const method = typeof parsed?.method === "string" ? parsed.method : "";
     if (CONTROL_PLANE_RPC_METHODS.has(method)) {
@@ -76,6 +75,13 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
     }
     if (method === "tools/call") {
       const toolName = typeof parsed?.params?.name === "string" ? parsed.params.name : "";
+      if (toolName === "manage_tabs") {
+        const action = typeof parsed?.params?.arguments?.action === "string" ? parsed.params.arguments.action : "";
+        if (action === "list") {
+          return { lane: "control", isMutatingWrite: false };
+        }
+        return { lane: "browser", isMutatingWrite: action === "open" || action === "close" };
+      }
       if (CONTROL_PLANE_TOOL_NAMES.has(toolName)) {
         return { lane: "control", isMutatingWrite: false };
       }

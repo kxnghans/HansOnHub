@@ -13,7 +13,7 @@ export function CommandSetupActions({ command, label, action, onCopy }: Props) {
     <div className="setup-copy-actions" role="group" aria-label={label + " setup actions"}>
       <button
         type="button"
-        className="btn-secondary btn-sm setup-copy-btn"
+        className="btn-secondary btn-sm"
         aria-label={"Copy " + label + " command"}
         onClick={() => onCopy(command, label + " command")}
       >

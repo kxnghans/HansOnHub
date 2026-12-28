@@ -13,6 +13,7 @@ import {
   getOrAttachPageTelemetry,
   type PageTelemetryBuffer,
 } from "./page/page-telemetry";
+import { withBoundedTimeout } from "./page/common";
 
 export type BlockingTabDescriptor = {
   category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
@@ -525,20 +526,9 @@ export class ClientTabManager {
     const activePage = this.getExistingTab(profileId, requestingClientId)?.page;
     const pages = contextPages ?? [...this.tabsById.values()]
       .filter(tab => tab.profileId === profileId).map(tab => tab.page);
-    const probeOpener = async (page: Page): Promise<boolean> => {
-      if (typeof page.opener !== "function") return false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          page.opener().then(Boolean).catch(() => false),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), 1_000);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
+    const probeOpener = (page: Page): Promise<boolean> => {
+      if (typeof page.opener !== "function") return Promise.resolve(false);
+      return withBoundedTimeout(1_000, page.opener().then(Boolean), false);
     };
     const entries = await Promise.all(pages.map(async (page): Promise<BlockingTabDescriptor | null> => {
       if (page.isClosed() || page === activePage || page === startupPage) return null;

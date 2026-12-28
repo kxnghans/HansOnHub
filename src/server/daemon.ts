@@ -566,7 +566,26 @@ export class DaemonServer implements IDaemonServer {
                     }, undefined, requireProfile, login ? async (binding, eligible) =>
                       await this.browser.verifyVaultLogin?.(login.clientId, profileId, binding, eligible) ?? false : undefined);
                   }
-                  void this.refreshVaultHealth();
+                  const refreshBudgetMs = Math.max(
+                    0,
+                    Math.min(4_000, (frameDeadlineMs ?? Date.now() + 4_000) - Date.now() - 500),
+                  );
+                  if (refreshBudgetMs > 0) {
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                      await Promise.race([
+                        this.refreshVaultHealth().catch(() => undefined),
+                        new Promise<void>((resolve) => {
+                          timer = setTimeout(resolve, refreshBudgetMs);
+                          timer.unref?.();
+                        }),
+                      ]);
+                    } finally {
+                      if (timer !== undefined) clearTimeout(timer);
+                    }
+                  } else {
+                    void this.refreshVaultHealth().catch(() => undefined);
+                  }
                   this.store.appendAudit({
                     action: "relay.vault.setup",
                     decision: "allow",

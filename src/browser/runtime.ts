@@ -68,7 +68,7 @@ import {
   type AttachedBrowserHandle,
 } from "./launcher";
 import { hashInteractionTarget } from "./page/interaction-helpers";
-import { isLikelySsoTarget, LOGIN_PATH_PATTERN, resolveTargetPage } from "./page/common";
+import { isLikelySsoTarget, LOGIN_PATH_PATTERN, resolveTargetPage, withBoundedTimeout } from "./page/common";
 import {
   captureLazyReviewScreenshot,
   checkSessionStatus,
@@ -140,21 +140,6 @@ const DEFAULT_OP_QUEUE_TIMEOUT_MS = 20_000;
 const LIST_TABS_TIMEOUT_MS = 10_000;
 const CONTROL_PROBE_TIMEOUT_MS = 1_500;
 const POPUP_CHALLENGE_PROBE_TIMEOUT_MS = 2_000;
-
-async function withBoundedProbe<T>(timeoutMs: number, promise: Promise<T>, fallback: T): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise.catch(() => fallback),
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
 
 function isAuthPopupUrl(origin: string, url: string): boolean {
   if (isLikelySsoTarget(origin, url)) return true;
@@ -467,6 +452,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         return { ...result, ...hint };
       }
     }
+    if (page !== tab.page) return result;
     const popupHandoff = this.rememberAuthPopupHandoff(tab);
     return popupHandoff ? { ...result, takeoverHandoffId: popupHandoff.takeoverHandoffId } : result;
   }
@@ -2176,7 +2162,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             this.emitAgentVisualAction(safeId, page, overlay, telemetry),
         });
         if (res.status === "executed" && res.origin) {
-          const surfaced = await withBoundedProbe(
+          const surfaced = await withBoundedTimeout(
             POPUP_CHALLENGE_PROBE_TIMEOUT_MS,
             this.surfacePageAuthChallenge(clientId, safeId, targetPage, res.origin),
             null,
@@ -2194,7 +2180,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           const authPopup = this.findAuthPopupTarget(tab);
           if (authPopup) {
             const popupChallenge = authPopup.page !== targetPage
-              ? await withBoundedProbe(
+              ? await withBoundedTimeout(
                   POPUP_CHALLENGE_PROBE_TIMEOUT_MS,
                   this.surfacePageAuthChallenge(clientId, safeId, authPopup.page, authPopup.origin),
                   null,
@@ -2635,7 +2621,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
     }
     if (!tracker.isAttachedToPage(page)) {
-      const attached = await withBoundedProbe(CONTROL_PROBE_TIMEOUT_MS, tracker.attachToPage(page), false);
+      const attached = await withBoundedTimeout(CONTROL_PROBE_TIMEOUT_MS, tracker.attachToPage(page), false);
       if (!attached || !tracker.isAttachedToPage(page)) {
         // Fail closed on headed browsers: if activity tracking cannot attach, assume operator may be active.
         return true;
@@ -2645,7 +2631,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return true;
     }
     // Lightweight zero-PII DOM probe bounded to CONTROL_PROBE_TIMEOUT_MS: fail closed (true) if probe throws or hangs on a headed page.
-    return withBoundedProbe(
+    return withBoundedTimeout(
       CONTROL_PROBE_TIMEOUT_MS,
       page.evaluate(() => {
         if (!document.hasFocus()) return false;
@@ -2691,7 +2677,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     const probed = await Promise.all(
       candidates.map(async ({ page, origin }) => {
-        const targetId = await withBoundedProbe(CONTROL_PROBE_TIMEOUT_MS, getPageTargetId(page), null);
+        const targetId = await withBoundedTimeout(CONTROL_PROBE_TIMEOUT_MS, getPageTargetId(page), null);
         if (!targetId) return null;
         const activeNow = await this.isUnownedPageHumanActive(page, handle.state.headless);
         return {

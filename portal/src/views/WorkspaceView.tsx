@@ -1204,7 +1204,7 @@ export function WorkspaceView({
 
             {mode === "cloud" ? (
               cmdVariant === "prompt" ? (
-                <div className="code-well mcp-prompt-well launch-prompt-well portal-swap-in">
+                <div className="code-well mcp-prompt-well portal-swap-in">
                   <AgentPromptPreview
                     lead="Help me pair the intended device with HansOnHub:"
                     steps={[

@@ -831,6 +831,7 @@ export function AccountView({
                       : vault.id === "infisical" ? <small>{state === "project" ? "Choose the project, environment and folder for this device."
                         : detectedEntry?.configured ? detectedEntry.setupHint || "Check the saved connection, then verify again."
                         : <>Run <code>infisical login</code> on this device or choose Direct API.</>}</small>
+                      : vault.id === "keepassxc" && detectedEntry?.configured ? <small>KeePassXC checks its database locally when a bound sign-in runs.</small>
                       : <small>{detectedEntry?.setupHint || `Unlock ${vault.name} on this device, then select Verify now.`}</small>}
                     {connected && <small>{status.paused ? "MCP is paused. Resume the device to use this vault."
                       : "MCP access depends on the client, profile and site. Check access before signing in."}</small>}
@@ -851,7 +852,7 @@ export function AccountView({
                           <span>Import logins</span>
                         </button>
                       )}
-                      {mode === "local" && deviceVerified && vault.enabled && (
+                      {mode === "local" && deviceVerified && vault.enabled && !(vault.id === "keepassxc" && detectedEntry?.configured) && (
                         <button type="button" className="btn-secondary btn-sm" disabled={busy || verifyingVault} onClick={() => void verifyVault()}>
                           {verifyingVault ? "Checking…" : "Verify now"}
                         </button>
@@ -862,7 +863,7 @@ export function AccountView({
                         </button>
                       )}
                     </div>
-                    {connected && vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
+                    {(connected || (vault.id === "keepassxc" && Boolean(detectedEntry?.configured))) && vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
                       <div className="vault-bind-hint">
                         <span className="field-label">Bind &amp; sign in (first login)</span>
                         <div className="readonly-well">

@@ -500,6 +500,21 @@ describe("Dogfood post-mortem daemon resilience fixes", () => {
     expect(controlAborted).toBe(true);
     expect(elapsedMs).toBeLessThan(450);
 
+    // Mutating manage_tabs(open) must stay on the browser lane (higher deadline + UNKNOWN_OUTCOME on timeout).
+    const openStartedAt = Date.now();
+    const openRes = await relay.sendMcp("browser-open-timeout", {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "manage_tabs", arguments: { profileId: "mac", action: "open", url: "https://example.com" } },
+    });
+    const openElapsedMs = Date.now() - openStartedAt;
+    expect(openRes.status).toBe(504);
+    expect(openElapsedMs).toBeGreaterThanOrEqual(450);
+    expect(JSON.parse(Buffer.from(openRes.bodyBase64, "base64").toString("utf8"))).toMatchObject({
+      error: { code: "UNKNOWN_OUTCOME" },
+    });
+
     // Default deadlines must stay well below Executor's ~30s HTTP cutoff.
     const defaults = new NodeRelayClient({
       config: { relayUrl: relay.origin, nodeId: "node-defaults", relaySecret: secret },

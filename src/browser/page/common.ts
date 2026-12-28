@@ -291,13 +291,13 @@ export const MAX_POPUP_SUMMARIES = 5;
 export const MAX_POPUP_INDEX = 16;
 const POPUP_SUMMARY_PROBE_TIMEOUT_MS = 1_500;
 
-async function withPopupProbeTimeout<T>(promise: Promise<T>, fallback: T): Promise<T> {
+export async function withBoundedTimeout<T>(timeoutMs: number, promise: Promise<T>, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise.catch(() => fallback),
       new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), POPUP_SUMMARY_PROBE_TIMEOUT_MS);
+        timer = setTimeout(() => resolve(fallback), timeoutMs);
         timer.unref?.();
       }),
     ]);
@@ -310,8 +310,8 @@ export async function summarizeOpenPopups(tab: OwnedClientTab): Promise<PopupTab
   const initial = tab.interceptor.getAllowedPopups().slice(0, MAX_POPUP_SUMMARIES);
   const titles = await Promise.all(initial.map(async (popup) => {
     const url = popup.url();
-    const rawTitle = await withPopupProbeTimeout(popup.title(), "");
-    const scan = rawTitle ? await withPopupProbeTimeout(scanPageRedactions(popup), null) : null;
+    const rawTitle = await withBoundedTimeout(POPUP_SUMMARY_PROBE_TIMEOUT_MS, popup.title(), "");
+    const scan = rawTitle ? await withBoundedTimeout(POPUP_SUMMARY_PROBE_TIMEOUT_MS, scanPageRedactions(popup), null) : null;
     const title = scan ? redactSensitiveValue(applyPageRedactions(rawTitle.trim(), scan)) : "";
     return { popup, url, title: title.slice(0, 120) };
   }));

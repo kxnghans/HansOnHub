@@ -246,6 +246,21 @@ export async function verifyVaultHealth(
     const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
     const isInfisicalCli = detectPresetForSource(source) === "infisical" && summary.id === "infisical";
     const isOnePassword = detectPresetForSource(source) === "1password" && summary.id === "1password";
+    const isKeePassXc = detectPresetForSource(source) === "keepassxc" && summary.id === "keepassxc";
+    if (isKeePassXc && !source.healthArgs?.length) {
+      const dbArgs = source.args.filter((arg, index, list) =>
+        arg.endsWith(".kdbx") || (index > 0 && list[index - 1] === "-k"));
+      if (!existsSync(source.executable) || dbArgs.some((filePath) => !existsSync(filePath))) {
+        return {
+          ...summary,
+          state: "needs_setup",
+          verification: "disconnected",
+          diagnostic: "runtime_error",
+          setupHint: "Check the configured KeePassXC executable and database path on this device.",
+        };
+      }
+      return { ...summary, verification: "unverified" };
+    }
     const args = isBitwarden
       ? ["status"]
       : isInfisicalCli

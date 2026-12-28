@@ -142,6 +142,9 @@ test("OAuth popup emits exact popup handoff card, Watch Live host, and never sta
     const context = await browser.newContext();
     const fulfillTestRoute = (route: Parameters<Parameters<typeof context.route>[1]>[0]) => {
       const reqUrl = route.request().url();
+      if (reqUrl.startsWith(idpOrigin + "/signin-success")) {
+        return route.fulfill({ contentType: "text/html", body: "<html><head><title>Account</title></head><body><main>Signed in dashboard</main><a href='/logout'>Sign out</a></body></html>" });
+      }
       if (reqUrl.startsWith(idpOrigin)) {
         return route.fulfill({ contentType: "text/html", body: "<html><head><title>Sign in</title></head><body><h1>Choose an account</h1></body></html>" });
       }
@@ -215,6 +218,14 @@ test("OAuth popup emits exact popup handoff card, Watch Live host, and never sta
     await runtime.takeOver("work", true, undefined, { remote: true, handoffId: handoffId! });
     expect(await runtime.getTakeoverTargetId("work")).toBe(await getPageTargetId(popup));
     await runtime.stopTakeoverStream("work");
+    store.recovery.resume("work", null);
+
+    // Reading an already-authenticated popup must clear its handoff without immediately re-minting it.
+    await popup.goto(idpOrigin + "/signin-success", { waitUntil: "domcontentloaded" });
+    const authedPopupRead = await runtime.readPage(client.id, "work", { popupIndex: 0, includeSnapshot: false });
+    expect(authedPopupRead.authStatus).toBe("authenticated");
+    expect(authedPopupRead.takeoverHandoffId).toBeUndefined();
+    expect(runtime.listAuthChallenges().some((item) => item.origin === idpOrigin)).toBe(false);
 
     // Closing the OAuth popup expires the handoff card and returns Watch Live to the parent tab.
     await popup.close();
