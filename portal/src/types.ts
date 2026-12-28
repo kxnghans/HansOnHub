@@ -143,6 +143,8 @@ export interface PortalUsageAnalytics {
 }
 
 export interface PortalNode {
+  vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
+  vaults?: PortalDetectedVault[];
   issues?: import("@hansonhub/contracts/provider-issues").ProviderIssue[];
   loginService?: "installed" | "missing" | "opted_out";
   id: string;
@@ -648,6 +650,8 @@ export interface PortalAdapter {
     payload: ChallengeResponsePayload,
     nodeId?: string,
   ): Promise<void>;
+  verifyVaultHealth?(): Promise<void>;
+  connectBitwarden?(input: { prepare: true } | { email?: string; password: string }): Promise<void>;
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;

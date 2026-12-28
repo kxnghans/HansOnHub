@@ -68,7 +68,7 @@ import {
   type AttachedBrowserHandle,
 } from "./launcher";
 import { hashInteractionTarget } from "./page/interaction-helpers";
-import { resolveTargetPage } from "./page/common";
+import { isLikelySsoTarget, LOGIN_PATH_PATTERN, resolveTargetPage, withBoundedTimeout } from "./page/common";
 import {
   captureLazyReviewScreenshot,
   checkSessionStatus,
@@ -136,7 +136,20 @@ export interface PlaywrightBrowserRuntimeOptions {
   onPendingRequestCreated?: () => void;
 }
 
-const DEFAULT_OP_QUEUE_TIMEOUT_MS = 45_000;
+const DEFAULT_OP_QUEUE_TIMEOUT_MS = 20_000;
+const LIST_TABS_TIMEOUT_MS = 10_000;
+const CONTROL_PROBE_TIMEOUT_MS = 1_500;
+const POPUP_CHALLENGE_PROBE_TIMEOUT_MS = 2_000;
+
+function isAuthPopupUrl(origin: string, url: string): boolean {
+  if (isLikelySsoTarget(origin, url)) return true;
+  try {
+    const parsed = new URL(url);
+    return AUTH_SUBDOMAIN_PATTERN.test(parsed.hostname) || LOGIN_PATH_PATTERN.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Concrete `IBrowserRuntime` orchestrating detached Chromium lifecycle,
@@ -411,9 +424,37 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return takeoverHandoffId ? { takeoverHandoffId } : {};
   }
 
+  private findAuthPopupTarget(tab: OwnedClientTab): { page: Page; url: string; origin: string; popupIndex: number } | null {
+    const popups = tab.interceptor?.getAllowedPopups?.() ?? [];
+    for (let i = popups.length - 1; i >= 0; i -= 1) {
+      const popup = popups[i];
+      if (!popup || popup.isClosed()) continue;
+      const url = popup.url();
+      if (!url.startsWith("https://")) continue;
+      const origin = this.policy.normalizeOrigin(url);
+      if (!origin || !isAuthPopupUrl(origin, url)) continue;
+      return { page: popup, url, origin, popupIndex: i };
+    }
+    return null;
+  }
+
+  private rememberAuthPopupHandoff(tab: OwnedClientTab) {
+    const found = this.findAuthPopupTarget(tab);
+    if (!found) return null;
+    const takeoverHandoffId = this.rememberTakeoverTarget(tab, found.page, found.url);
+    return takeoverHandoffId ? { ...found, takeoverHandoffId } : null;
+  }
+
   private attachTakeoverTarget<T extends NavigateResult | ReadPageResult>(result: T, tab: OwnedClientTab, page: Page = tab.page): T {
-    if (result.authStatus !== "needs_reauth" && !result.activeChallenge) return result;
-    return { ...result, ...this.authTakeoverHint(tab, page, result.url, result.signal_reason) };
+    if (result.authStatus === "needs_reauth" || result.activeChallenge) {
+      const hint = this.authTakeoverHint(tab, page, result.url, result.signal_reason);
+      if (hint.takeoverHandoffId || result.signal_reason === "auth_method_selector") {
+        return { ...result, ...hint };
+      }
+    }
+    if (page !== tab.page) return result;
+    const popupHandoff = this.rememberAuthPopupHandoff(tab);
+    return popupHandoff ? { ...result, takeoverHandoffId: popupHandoff.takeoverHandoffId } : result;
   }
 
   /** Operator session only: turn the exact, still-owned tab into a human takeover without navigating it. */
@@ -2015,18 +2056,31 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       targetOrigin,
       ...(stoppedOperatorMessage ? { stoppedOperatorMessage } : {}),
     });
-    if (!existingTab || !page || !statusResult.activeUrl || !statusResult.activeOrigin) return statusResult;
-    if (statusResult.status === "authenticated" && !page.isClosed() && page.url() === statusResult.activeUrl) {
-      this.clearPassiveAndResetBreakers(safeId, statusResult.activeOrigin, page);
-    } else if (statusResult.status === "needs_reauth") {
-      const activeChallenge = statusResult.challengeDetected && page.url() === statusResult.activeUrl
-        ? await this.surfacePageAuthChallenge(clientId, safeId, page, statusResult.activeOrigin)
-        : null;
-      return {
-        ...statusResult,
-        ...this.authTakeoverHint(existingTab, page, statusResult.activeUrl, statusResult.signal_reason),
-        ...(activeChallenge ? { activeChallenge, operatorMessage: "Verification is pending in the Control Portal." } : {}),
-      };
+    if (!existingTab || !page) return statusResult;
+    if (statusResult.activeUrl && statusResult.activeOrigin) {
+      if (statusResult.status === "authenticated" && !page.isClosed() && page.url() === statusResult.activeUrl) {
+        this.clearPassiveAndResetBreakers(safeId, statusResult.activeOrigin, page);
+      } else if (statusResult.status === "needs_reauth") {
+        const activeChallenge = statusResult.challengeDetected && page.url() === statusResult.activeUrl
+          ? await this.surfacePageAuthChallenge(clientId, safeId, page, statusResult.activeOrigin)
+          : null;
+        const hint = this.authTakeoverHint(existingTab, page, statusResult.activeUrl, statusResult.signal_reason);
+        const fallbackPopup = !hint.takeoverHandoffId && statusResult.signal_reason !== "auth_method_selector"
+          ? this.rememberAuthPopupHandoff(existingTab)
+          : null;
+        return {
+          ...statusResult,
+          ...hint,
+          ...(!hint.takeoverHandoffId && fallbackPopup ? { takeoverHandoffId: fallbackPopup.takeoverHandoffId } : {}),
+          ...(activeChallenge ? { activeChallenge, operatorMessage: "Verification is pending in the Control Portal." } : {}),
+        };
+      }
+    }
+    if (target?.popupIndex === undefined) {
+      const popupHandoff = this.rememberAuthPopupHandoff(existingTab);
+      if (popupHandoff) {
+        return { ...statusResult, takeoverHandoffId: popupHandoff.takeoverHandoffId };
+      }
     }
     return statusResult;
   }
@@ -2108,7 +2162,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             this.emitAgentVisualAction(safeId, page, overlay, telemetry),
         });
         if (res.status === "executed" && res.origin) {
-          const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, targetPage, res.origin);
+          const surfaced = await withBoundedTimeout(
+            POPUP_CHALLENGE_PROBE_TIMEOUT_MS,
+            this.surfacePageAuthChallenge(clientId, safeId, targetPage, res.origin),
+            null,
+          );
           if (surfaced) {
             const handoff = this.rememberTakeoverTarget(tab, targetPage);
             return {
@@ -2118,6 +2176,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
               activeChallenge: surfaced,
               ...(handoff ? { takeoverHandoffId: handoff } : {}),
             };
+          }
+          const authPopup = this.findAuthPopupTarget(tab);
+          if (authPopup) {
+            const popupChallenge = authPopup.page !== targetPage
+              ? await withBoundedTimeout(
+                  POPUP_CHALLENGE_PROBE_TIMEOUT_MS,
+                  this.surfacePageAuthChallenge(clientId, safeId, authPopup.page, authPopup.origin),
+                  null,
+                )
+              : null;
+            const handoff = this.rememberTakeoverTarget(tab, authPopup.page, authPopup.url);
+            if (handoff || popupChallenge) {
+              return {
+                ...res,
+                tabId: tab.tabId,
+                ...(popupChallenge ? { challengeDetected: true, activeChallenge: popupChallenge } : {}),
+                ...(handoff ? { takeoverHandoffId: handoff } : {}),
+              };
+            }
           }
         }
         return { ...res, tabId: tab.tabId };
@@ -2544,7 +2621,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
     }
     if (!tracker.isAttachedToPage(page)) {
-      const attached = await tracker.attachToPage(page).catch(() => false);
+      const attached = await withBoundedTimeout(CONTROL_PROBE_TIMEOUT_MS, tracker.attachToPage(page), false);
       if (!attached || !tracker.isAttachedToPage(page)) {
         // Fail closed on headed browsers: if activity tracking cannot attach, assume operator may be active.
         return true;
@@ -2553,9 +2630,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (tracker.isHumanActive(page)) {
       return true;
     }
-    // Lightweight zero-PII DOM probe: fail closed (true) if probe throws on a headed page.
-    try {
-      return await page.evaluate(() => {
+    // Lightweight zero-PII DOM probe bounded to CONTROL_PROBE_TIMEOUT_MS: fail closed (true) if probe throws or hangs on a headed page.
+    return withBoundedTimeout(
+      CONTROL_PROBE_TIMEOUT_MS,
+      page.evaluate(() => {
         if (!document.hasFocus()) return false;
         const ua = (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation;
         if (ua?.isActive) return true;
@@ -2563,10 +2641,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (!active) return false;
         const tag = active.tagName.toLowerCase();
         return tag === "input" || tag === "textarea" || (active as HTMLElement).isContentEditable === true;
-      });
-    } catch {
-      return true;
-    }
+      }),
+      true,
+    );
   }
 
   private async collectUnownedTabs(
@@ -2583,7 +2660,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return [];
     }
     const takeoverPage = this.takeoverPages.get(profileId) ?? null;
-    const result: Array<{ tabId: string; origin: string | null; idle: boolean; page: Page }> = [];
+    const candidates: Array<{ page: Page; origin: string }> = [];
     for (const page of handle.context.pages()) {
       if (page.isClosed()) continue;
       if (this.tabs.getPageOwner(page) !== null || this.tabs.isQuarantinedPage(page)) continue;
@@ -2596,22 +2673,34 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (!this.canModifyUnownedOrigin(clientId, profileId, rawUrl)) continue;
       const origin = this.policy.normalizeOrigin(rawUrl);
       if (!origin) continue;
-      const targetId = await getPageTargetId(page).catch(() => null);
-      if (!targetId) continue;
-      const activeNow = await this.isUnownedPageHumanActive(page, handle.state.headless);
-      result.push({
-        tabId: `unowned:${targetId}`,
-        origin,
-        idle: !activeNow,
-        page,
-      });
+      candidates.push({ page, origin });
     }
-    return result;
+    const probed = await Promise.all(
+      candidates.map(async ({ page, origin }) => {
+        const targetId = await withBoundedTimeout(CONTROL_PROBE_TIMEOUT_MS, getPageTargetId(page), null);
+        if (!targetId) return null;
+        const activeNow = await this.isUnownedPageHumanActive(page, handle.state.headless);
+        return {
+          tabId: `unowned:${targetId}`,
+          origin,
+          idle: !activeNow,
+          page,
+        };
+      }),
+    );
+    return probed.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
   }
 
   public async listTabs(clientId: string, profileId: string) {
     const safeId = this.canonicalTabProfileId(profileId);
-    return this.enqueueClientOp(safeId, clientId, async () => {
+    // Read-only control-plane listing runs outside `OperationQueue` so a hung browser action
+    // or frozen OAuth popup on this client can never starve `manage_tabs(action: "list")`.
+    return withOperationDeadline(Math.min(this.opQueueTimeoutMs, LIST_TABS_TIMEOUT_MS), async () => {
+      while (this.profileRestarts.has(safeId)) {
+        assertRequestNotAborted("list_tabs");
+        await this.profileRestarts.get(safeId);
+      }
+      assertRequestNotAborted("list_tabs");
       this.assertTabLifecycleAllowed(clientId, safeId, false);
       // Attach and strictly await single-flight persisted-tab reconciliation before listing.
       let handle = this.launcher.getAttachedHandle(safeId);

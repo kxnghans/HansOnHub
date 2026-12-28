@@ -1,3 +1,4 @@
+import { vaultState } from "@hansonhub/contracts/provider-issues";
 import type { AgentAuthBlockerPayload, VisibleAuthOption } from "../contracts/agent-secrets";
 import type { DetectedVaultSummary } from "../contracts/types";
 
@@ -12,7 +13,7 @@ export type VaultHint = {
 const PROVIDER_IDS = ["infisical", "1password", "bitwarden", "keepassxc"] as const;
 
 export function verifiedVaultProviders(summaries: readonly DetectedVaultSummary[]): string[] {
-  const verified = summaries.filter(s => s.configured && s.verification === "verified" && s.state === "ready");
+  const verified = summaries.filter(s => vaultState(s, true) === "ready");
   return [
     ...PROVIDER_IDS.filter(id => verified.some(s => s.id === id && !s.custom)),
     ...(verified.some(s => s.custom) ? ["custom"] : []),

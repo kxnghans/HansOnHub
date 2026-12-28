@@ -5,18 +5,41 @@
 }
 
 .workspace-notifications > .session-icons {
-  margin: 10px 14px 0;
-  max-width: calc(100% - 28px);
+  margin: 0 16px 14px;
+  max-width: calc(100% - 32px);
   align-self: flex-start;
 }
 
-.workspace-notifications > .disclosure-card {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
+.notif-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  padding: 6px 16px;
 }
 
-.workspace-notifications > .inline-notice { margin: 10px 14px 0; }
+.notif-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex: 1;
+  min-height: var(--touch-min);
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
+.notif-toggle[aria-expanded="true"] .disclosure-caret { transform: rotate(180deg); }
+.notif-toggle:hover .disclosure-caret { color: var(--ink); }
+.workspace-notifications > .inline-notice { margin: 0 16px 14px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-notifications > :not([hidden]) > .disclosure-body {
+    animation: portalRevealDown var(--dur-med) var(--ease-silk) both;
+  }
+}
 
 .workspace-notifications .disclosure-body {
   display: grid;
@@ -42,7 +65,8 @@
   margin: 2px 0 0;
 }
 
-.disclosure-summary > .notif-header-right,
+.notif-header-right:empty { display: none; }
+
 .notif-header-right {
   display: inline-flex;
   flex-direction: row;
@@ -472,11 +496,6 @@
 }
 
 @media (max-width: 640px) {
-  .workspace-notifications > .disclosure-summary {
-    gap: var(--s-2);
-    flex-wrap: wrap;
-  }
-
   .workspace-notifications .disclosure-title-inline {
     gap: var(--s-1);
     flex-wrap: wrap;

@@ -184,6 +184,31 @@ describe("Step 3: MCP P1 polish", () => {
     }
   });
 
+  test("session status reports the effective MCP mode and verified providers only for an authorized site", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-vault-access-"));
+    const ctx = await connectTestMcp({ homeDir, getVaultHealth: () => [
+      { id: "infisical", label: "private", installed: true, configured: true, state: "ready", verification: "verified" },
+      { id: "bitwarden", label: "private", installed: true, configured: true, state: "ready", verification: "unverified" },
+    ] });
+    try {
+      const status = async (origin: string) => JSON.parse(firstText(await ctx.client.callTool({
+        name: "session_status", arguments: { profileId: "work", origin },
+      })));
+      const current = await status("https://example.com");
+      expect(current.vaultAccess).toEqual({ mode: "ask", connectedProviders: ["infisical"] });
+      expect(JSON.stringify(current.vaultAccess)).not.toContain("private");
+      ctx.store.upsertPolicy({
+        clientId: ctx.clientId,
+        profileId: "work",
+        origin: "http://plain.example",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      expect((await status("http://plain.example")).vaultAccess).toBeUndefined();
+      expect((await status("https://denied.example")).vaultAccess).toBeUndefined();
+    } finally { await ctx.close(); fs.rmSync(homeDir, { recursive: true, force: true }); }
+  });
+
   test("paired recovery routes a disconnected vault and profile review to the right device", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-recovery-"));
     const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2",
@@ -194,6 +219,7 @@ describe("Step 3: MCP P1 polish", () => {
       const unscoped = JSON.parse(firstText(await ctx.client.callTool({
         name: "session_status", arguments: { profileId: "work" },
       })));
+      expect(unscoped.vaultAccess).toBeUndefined();
       expect(unscoped.vaultRecovery).toBeUndefined();
       expect(unscoped.portalUrl).toBeUndefined();
       for (const name of ["list_vault_accounts", "session_status"]) {
@@ -299,6 +325,88 @@ describe("Step 3: MCP P1 polish", () => {
       });
       expect(res.isError).not.toBe(true);
       expect(seenActions).toEqual([{ type: "press", selector: "", key: "Escape" }]);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("interact emits exact popup takeoverUrl and paused session_status reuses active handoff ID", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-popup-handoff-"));
+    const oldHandoffId = crypto.randomUUID();
+    const handoffId = crypto.randomUUID();
+    let testClientId = "";
+    const ctx = await connectTestMcp({
+      homeDir: tmpHome,
+      pairedNodeId: "mac-studio",
+      browserOverrides: {
+        listAuthChallenges: () => [
+          {
+            id: oldHandoffId,
+            kind: "takeover_handoff",
+            status: "pending",
+            profileId: "work",
+            clientId: testClientId,
+            origin: "https://older.example.com",
+          },
+          {
+            id: handoffId,
+            kind: "takeover_handoff",
+            status: "pending",
+            profileId: "work",
+            clientId: testClientId,
+            origin: "https://accounts.google.com",
+          },
+        ],
+        interact: async () => ({
+          executed: true,
+          status: "executed",
+          url: "https://example.com",
+          origin: "https://example.com",
+          reasonCode: "OK",
+          message: "Clicked sign in",
+          takeoverHandoffId: handoffId,
+          openPopups: [{ index: 0, url: "https://accounts.google.com", origin: "https://accounts.google.com", title: "Sign in" }],
+        }),
+      },
+    });
+    testClientId = ctx.clientId;
+    try {
+      let paused = false;
+      let pausedOrigin = "https://accounts.google.com";
+      (ctx.store as { recovery?: { state: () => { paused: boolean; pending: null; origin: string; pausedAt: string }; advisory: () => null } }).recovery = {
+        state: () => ({ paused, pending: null, origin: pausedOrigin, pausedAt: new Date().toISOString() }),
+        advisory: () => null,
+      };
+      const interactRes = await ctx.client.callTool({
+        name: "interact",
+        arguments: { profileId: "work", type: "click", selector: "#google-login" },
+      });
+      const interactPayload = JSON.parse(firstText(interactRes));
+      expect(interactPayload.takeoverHandoffId).toBe(handoffId);
+      expect(new URL(interactPayload.takeoverUrl).searchParams.get("focus"))
+        .toBe(`takeover:${JSON.stringify(["mac-studio", "work", handoffId])}`);
+
+      paused = true;
+      const pausedRes = await ctx.client.callTool({
+        name: "session_status",
+        arguments: { profileId: "work" },
+      });
+      const pausedPayload = JSON.parse(firstText(pausedRes));
+      expect(pausedPayload.status).toBe("waiting_for_login");
+      expect(pausedPayload.takeoverHandoffId).toBe(handoffId);
+      expect(new URL(pausedPayload.takeoverUrl).searchParams.get("focus"))
+        .toBe(`takeover:${JSON.stringify(["mac-studio", "work", handoffId])}`);
+
+      // When paused on a different origin than any existing handoff, never link to a mismatched tab handoff.
+      pausedOrigin = "https://other-site.example.com";
+      const mismatchRes = await ctx.client.callTool({
+        name: "session_status",
+        arguments: { profileId: "work" },
+      });
+      const mismatchPayload = JSON.parse(firstText(mismatchRes));
+      expect(mismatchPayload.takeoverHandoffId).toBeUndefined();
+      expect(new URL(mismatchPayload.takeoverUrl).searchParams.get("focus")).toBe("takeover:mac-studio::work");
     } finally {
       await ctx.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });

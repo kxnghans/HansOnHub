@@ -8,9 +8,11 @@ import { PortalIcon } from "./Icons";
 import { InfisicalApiForm } from "./InfisicalApiForm";
 
 export function VaultRemoteSetup({
-  adapter, devices, profiles, clients = [], targetNode, targetProvider,
+  adapter, devices, profiles, clients = [], targetNode, targetProvider, onComplete, initiallyOpen,
 }: {
   adapter: PortalAdapter;
+  initiallyOpen?: boolean;
+  onComplete?: () => Promise<void>;
   targetNode?: string;
   targetProvider?: "bitwarden" | "infisical";
   clients?: Array<{ id: string; nodeId?: string; name: string }>;
@@ -65,7 +67,7 @@ export function VaultRemoteSetup({
     { action: "connect"; input: ReturnType<typeof VaultSetupConnectSchema.parse> } |
     { action: "bind"; input: ReturnType<typeof VaultSetupBindingSchema.parse> }
   ) {
-    if (!ticket || (targetNode && ticket.nodeId !== targetNode) || message.action !== ticket.purpose) throw new Error("Verify a new setup code.");
+    if (!ticket || !devices.some(device => device.id === ticket.nodeId) || (targetNode && ticket.nodeId !== targetNode) || message.action !== ticket.purpose) throw new Error("Verify a new setup code.");
     const nonce = newVaultSetupChallenge();
     let confirmation: Record<string, unknown>;
     try {
@@ -81,14 +83,16 @@ export function VaultRemoteSetup({
       throw new Error("Device did not confirm the update.");
     }
     setDidComplete(true);
+    void onComplete?.().catch(() => undefined);
   }
   if (!adapter.createVaultSetupTicket && !adapter.sendVaultSetupEnvelope) return null;
-  return <details open={targetNode ? true : undefined} className="vault-custom-disclosure">
+  return <details open={initiallyOpen || undefined} className="vault-custom-disclosure">
     <summary className="vault-row">
       <span className="vault-identity">
         <span className="icon-bay" aria-hidden="true"><PortalIcon name="smartphone" size={16} /></span>
         <span className="vault-copy">
-          <strong>Set up from another device</strong>
+          <strong>{targetProvider === "bitwarden" ? "Unlock Bitwarden on a paired device"
+            : targetProvider === "infisical" ? "Connect Infisical or bind a site" : "Set up from another device"}</strong>
           <small>One-time encrypted setup code</small>
         </span>
       </span>
@@ -106,7 +110,7 @@ export function VaultRemoteSetup({
       {raw && <textarea className="text-input" aria-label="One-time device setup code" readOnly value={raw} onFocus={e => e.target.select()} />}
     </> : <>
       {!ticket && !didComplete && <form className="vault-custom-form" onSubmit={e => void verify(e)}>
-        <label>Code generated in the target device’s Guest Console
+        <label>In Vaults, choose “Set up from another device”. Paste the five-minute code here.
           <input className="text-input" type="password" autoComplete="off" maxLength={2048} required value={raw} onChange={e => setRaw(e.target.value)} />
         </label>
         <button className="btn-secondary btn-sm" type="submit" disabled={busy}>{busy ? "Verifying…" : "Verify device"}</button>

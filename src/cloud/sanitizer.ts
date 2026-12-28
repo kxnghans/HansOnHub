@@ -269,7 +269,7 @@ export function sanitizeVaultHealthSummaries(
           : "not_installed";
     const candidate: Record<string, unknown> = {
       id: entry.id.trim(),
-      state,
+      state: state === "ready" && entry.verification === "unverified" ? "needs_setup" : state,
       configured: Boolean(entry.configured),
     };
     if (typeof entry.mappedCount === "number" && Number.isFinite(entry.mappedCount)) {

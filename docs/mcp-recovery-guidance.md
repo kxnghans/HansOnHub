@@ -8,13 +8,15 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 ## Review a live session
 
-In Workspace, select a globe at the top of Notifications to watch that browser. A site badge identifies the active agent host when available. The local console uses a globe. Watch follows the current agent page. To resume one specific sign-in tab, use the handoff card instead.
+In Workspace, select a globe under Notifications to watch that browser. The row stays visible when notifications collapse, shows a site favicon for the active agent tab or open popup when available, and flashes a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
 
 The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
 
 If another session prevents a restart, review `details.blockingTabs` and share `portalUrl` with the operator. The link selects the matching profile without taking control. An approval links to its own card. Never close another session to change modes.
 
-The badge counts requests that need action. Watching a session adds nothing to that count. A warning means the live feed is incomplete. For a locked or disconnected provider, share the device-specific `portalUrl` from `list_vault_accounts`, `session_status` or `sign_in`. Only the operator should enter a setup code or password. See [vault recovery](vault-bridge.md#vault-setup-custody).
+Control-plane checks (`manage_tabs(action: "list")`, `session_status`, `list_profiles`, `read_daemon_logs`, `restart_profile`) run on an isolated Relay lane with bounded per-call deadlines well below 30 s, and `manage_tabs(action: "list")` reads tab state without waiting behind an active browser action or hung unowned page probe. Newly spawned OAuth/SSO popups register an exact popup `takeover_handoff` card and emit a tab-specific `takeoverUrl` automatically.
+
+The badge counts requests that need action. Watching a session adds nothing to that count. A warning means the live feed is incomplete. For a locked, unconfigured, or disconnected provider, share the device-specific `portalUrl` from `list_vault_accounts`, `session_status` or `sign_in` (`session_status` reports effective `vaultAccess` only for an authorized origin). Only the operator should enter a setup code or password. See [vault recovery](vault-bridge.md#vault-setup-custody).
 
 ## Recover by response
 

@@ -25,7 +25,8 @@ const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 4;
 const DEFAULT_MAX_IN_FLIGHT_CONTROL_REQUESTS = 4;
-const DEFAULT_MCP_DISPATCH_TIMEOUT_MS = 30_000;
+const DEFAULT_MCP_DISPATCH_TIMEOUT_MS = 22_000;
+const DEFAULT_CONTROL_DISPATCH_TIMEOUT_MS = 12_000;
 const LOCAL_LOOPBACK_MCP_URL = "http://127.0.0.1/mcp";
 const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -41,7 +42,6 @@ const CONTROL_PLANE_TOOL_NAMES = new Set([
   "list_profiles",
   "session_status",
   "read_daemon_logs",
-  "manage_tabs",
   "restart_profile",
   "list_vault_accounts",
   "list_payment_methods",
@@ -67,7 +67,7 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
   try {
     const parsed = JSON.parse(new TextDecoder().decode(decodedBody)) as {
       method?: unknown;
-      params?: { name?: unknown };
+      params?: { name?: unknown; arguments?: { action?: unknown } };
     };
     const method = typeof parsed?.method === "string" ? parsed.method : "";
     if (CONTROL_PLANE_RPC_METHODS.has(method)) {
@@ -75,6 +75,13 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
     }
     if (method === "tools/call") {
       const toolName = typeof parsed?.params?.name === "string" ? parsed.params.name : "";
+      if (toolName === "manage_tabs") {
+        const action = typeof parsed?.params?.arguments?.action === "string" ? parsed.params.arguments.action : "";
+        if (action === "list") {
+          return { lane: "control", isMutatingWrite: false };
+        }
+        return { lane: "browser", isMutatingWrite: action === "open" || action === "close" };
+      }
       if (CONTROL_PLANE_TOOL_NAMES.has(toolName)) {
         return { lane: "control", isMutatingWrite: false };
       }
@@ -117,6 +124,7 @@ export interface NodeRelayClientOptions {
   maxInFlightRequests?: number;
   maxInFlightControlRequests?: number;
   mcpDispatchTimeoutMs?: number;
+  controlDispatchTimeoutMs?: number;
 }
 
 class RelayDispatchTimeoutError extends Error {
@@ -287,6 +295,7 @@ export class NodeRelayClient {
   private readonly maxInFlightRequests: number;
   private readonly maxInFlightControlRequests: number;
   private readonly mcpDispatchTimeoutMs: number;
+  private readonly controlDispatchTimeoutMs: number;
   private readonly wsUrl: string;
   private readonly remoteMcpUrl: string;
   private readonly redactedSecrets: Set<string>;
@@ -342,6 +351,13 @@ export class NodeRelayClient {
     this.mcpDispatchTimeoutMs = Math.max(
       50,
       Math.floor(options.mcpDispatchTimeoutMs ?? DEFAULT_MCP_DISPATCH_TIMEOUT_MS)
+    );
+    this.controlDispatchTimeoutMs = Math.max(
+      50,
+      Math.floor(
+        options.controlDispatchTimeoutMs ??
+          Math.min(this.mcpDispatchTimeoutMs, DEFAULT_CONTROL_DISPATCH_TIMEOUT_MS)
+      )
     );
     this.wsUrl = buildRelayWebSocketUrl(this.config.relayUrl, this.config.nodeId);
     this.remoteMcpUrl = buildRemoteMcpUrl(this.config.relayUrl, this.config.nodeId);
@@ -826,11 +842,12 @@ export class NodeRelayClient {
 
       try {
         const delivered: Array<() => void> = [];
+        const dispatchTimeoutMs = isControlLane ? this.controlDispatchTimeoutMs : this.mcpDispatchTimeoutMs;
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutTimer = setTimeout(() => {
             controller.abort();
             reject(new RelayDispatchTimeoutError());
-          }, this.mcpDispatchTimeoutMs);
+          }, dispatchTimeoutMs);
           timeoutTimer.unref?.();
         });
         const responseData = await Promise.race([

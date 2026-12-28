@@ -1,4 +1,4 @@
-import { providerActions, providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
+import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { DetectedPaymentHealthSummarySchema } from "@hansonhub/contracts";
 import { RELAY_MAX } from "../data/catalog";
@@ -1880,12 +1880,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             return [] as PortalLiveChallenge[];
           }
           const data = safeJsonParse(await res.text()) as {
+            vaultStates?: LiveVault[];
             issues?: ProviderIssue[];
             loginService?: import("../types").PortalNode["loginService"];
             watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
             challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
           } | null;
           if (!Array.isArray(data?.challenges)) recordNotificationFailure("live challenges");
+          if (Array.isArray(data?.vaultStates)) {
+            node.vaultStates = data.vaultStates.flatMap(row =>
+              vaultIds.includes(row?.id) && vaultStates.includes(row.state) ? [{ id: row.id, state: row.state }] : []
+            ).slice(0, vaultIds.length);
+          }
           if (Array.isArray(data?.issues)) {
             node.issues = data.issues.filter(item => typeof item?.id === "string" &&
               Object.hasOwn(providerLabels, item.id) && typeof item.reason === "string" &&
@@ -1955,7 +1961,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : "needs_setup";
 
     const nodesWithHealth = nodes
-      .map((n, idx) => ({ node: n, online: portalNodes[idx]?.status === "online" }))
+      .map((n, idx) => ({ node: n, device: portalNodes[idx], online: portalNodes[idx]?.status === "online" }))
       .filter(({ node }) => node.vault_health && typeof node.vault_health === "object")
       .sort((a, b) => Number(b.online) - Number(a.online));
 
@@ -1985,7 +1991,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     >();
 
-    for (const { node, online } of nodesWithHealth) {
+    for (const { node, device, online } of nodesWithHealth) {
       const rawVaultHealth = node.vault_health as Record<string, unknown>;
       if (Array.isArray(rawVaultHealth.detected_vaults)) {
         for (const entry of rawVaultHealth.detected_vaults) {
@@ -1995,39 +2001,22 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           const state = normalizeHealthState(rec.state);
           const configured = rec.configured === true;
           const mappedCount = typeof rec.mappedCount === "number" ? rec.mappedCount : undefined;
+          // Never use another device's cached success for an offline or locked vault.
+          if (!online || !device) continue;
+          const issue = device.issues?.find(item => item.id === id);
+          const effective: typeof state = issue ? (issue.reason === "locked" ? "locked" : "needs_setup") : state;
+          const row = {
+            id, label: healthLabelMap[id] ?? id, installed: state !== "not_installed",
+            state: effective, configured, ...(mappedCount !== undefined ? { mappedCount } : {}),
+          };
+          (device.vaults ??= []).push(row);
           const prev = mergedVaults.get(id);
-          if (!prev) {
-            mergedVaults.set(id, {
-              id,
-              label: healthLabelMap[id] ?? id,
-              installed: state !== "not_installed",
-              state,
-              configured,
-              ...(mappedCount !== undefined ? { mappedCount } : {}),
-              online,
-            });
-          } else {
-            const betterState =
-              vaultStateRank[state] > vaultStateRank[prev.state] ||
-              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
-            const nextState = betterState ? state : prev.state;
-            const nextMapped =
-              mappedCount !== undefined && prev.mappedCount !== undefined
-                ? Math.max(prev.mappedCount, mappedCount)
-                : (mappedCount ?? prev.mappedCount);
-            mergedVaults.set(id, {
-              id,
-              label: prev.label,
-              installed: nextState !== "not_installed",
-              state: nextState,
-              configured: prev.configured || configured,
-              ...(nextMapped !== undefined ? { mappedCount: nextMapped } : {}),
-              online: prev.online || online,
-            });
+          if (!prev || vaultStateRank[effective] > vaultStateRank[prev.state]) {
+            mergedVaults.set(id, { ...row, online });
           }
         }
       }
-      if (Array.isArray(rawVaultHealth.detected_payments)) {
+      if (online && Array.isArray(rawVaultHealth.detected_payments)) {
         for (const entry of rawVaultHealth.detected_payments) {
           const parsed = DetectedPaymentHealthSummarySchema.safeParse(entry);
           if (!parsed.success) continue;

@@ -11,7 +11,7 @@ This guide documents all four local vault pathways supported in `HANSONHUB_HOME/
 | Infisical CLI | Install and sign in with `infisical`, then set the project, environment, and folder. | Bound sign-in and secret fills, with scoped key discovery. |
 | Infisical Direct API | Configure API credentials in the local Portal and OS credential store. | Bound sign-in and secret fills through the daemon. |
 | 1Password | Install `op` and authorize its local session. | Password and TOTP retrieval for blind fills, scoped item discovery, and supported card fills. |
-| Bitwarden | Install and unlock `bw` locally. | Login and secret fills, TOTP with Premium, and Type 3 card fills. |
+| Bitwarden | Install `bw`, then sign in or unlock in Guest Console → Vaults. | Login and secret fills, TOTP with Premium, and Type 3 card fills. |
 | KeePassXC | Install `keepassxc-cli` and configure and unlock the local database. | Bound password and TOTP fills. |
 | Custom local CLI or stdio MCP | Install and configure the operator-reviewed executable locally. | Only the bridge's configured operations. |
 
@@ -85,12 +85,16 @@ Contract rules enforced by the daemon:
 
 Infisical Direct API credentials are saved only in the target daemon's native OS credential store and never fall back to a plaintext file (use the local CLI on systems without a native keychain).
 
-For remote enrollment from another device:
+In the local Guest Console, open **Account & Devices → Vaults → Bitwarden**. Select **Use installed CLI** if prompted. Sign in with your Bitwarden email and master password, or unlock an existing login. For SSO or two-step login, complete `bw login` in a terminal on that device and select **Verify now**. The daemon reuses the verified session from the native OS keychain. Locking or signing out can invalidate it. Importing logins is separate.
+
+For Infisical, run `infisical login` locally and save the project, environment and folder in Vaults, or choose Direct API. Google sign-in authenticates your HansOnHub account and grants no vault access.
+
+To set up a paired device remotely:
 1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Unlock Bitwarden**, **Connect Infisical**, or **Bind a site**, and generate a five-minute single-use code.
-2. Transfer that code directly to your signed-in HansOnHub Portal (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
+2. Open the matching provider under **Vaults** in your signed-in Portal and paste the code there (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
 3. Enrollment is purpose-bound, consumed before any write, and discarded on daemon restart. Infisical accepts only its US and EU Cloud endpoints remotely. Configure custom endpoints locally. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
 
-Bitwarden unlock requires a signed-in, locked CLI on the paired host and a native OS keychain. The operator enters the password only in the verified setup form. The host passes it to the [Bitwarden CLI](https://bitwarden.com/help/cli/) in the unlock process environment. The daemon checks the resulting session before storing it in the keychain. A missing runtime, disabled provider, expired authorization or failed verification stops the operation. Other vaults still use their own local authentication.
+Remote Bitwarden unlock requires a signed-in, locked CLI on the paired host and a native OS keychain. The operator enters the password only in the verified setup form. The host passes it to the [Bitwarden CLI](https://bitwarden.com/help/cli/) in the unlock process environment. The daemon checks the resulting session before storing it in the keychain. A missing runtime, disabled provider, expired authorization or failed verification stops the operation. Other vaults still use their own local authentication.
 
 ## Remembered Vault Account Choice
 
@@ -143,7 +147,7 @@ HansOnHub does not store credit card numbers or CVVs. Payment providers are mana
 ## Non-Secret Readiness Sync & Apple Passwords Import Onboarding
 
 - **Non-secret `vault_health` sync:** When connected to a control-plane endpoint advertising `notifications_v2` (migration `0028`), the daemon syncs strictly allowlisted readiness metadata (`detected_vaults` and `detected_payments`: `id`, `state`, `configured`, and capped `mappedCount`/`cardCount`) onto `nodes.vault_health`. Passwords, tokens, item UUIDs, executable paths, PANs, and CVVs never leave the host daemon.
-- **Provider-agnostic Apple Passwords import sheet:** The Portal's `#vaults` view includes a guided 6-step import sheet (`ImportPasswordsModal.tsx` / `vault-import.ts`) covering Bitwarden (direct CXP transfer on iOS 18.2+ / macOS), 1Password, KeePassXC, and custom local CLI/MCP vaults (CSV import + delete reminder). HansOnHub has zero password custody at every step and links directly to `hansonhub vault bind --vault <id> --origin <url> --key <KEY> --kind login`.
+- **Provider-agnostic login import sheet:** The Portal's `#vaults` view includes a guided 4-step import sheet (`ImportPasswordsModal.tsx` / `vault-import.ts`) covering Apple Passwords (direct CXP transfer on iOS 18.2+ / macOS), Mac CSV, and Browser / Other CSV into Bitwarden, 1Password, KeePassXC, or custom local CLI/MCP vaults (with a CSV cleanup reminder). HansOnHub has zero password custody at every step and links directly to `hansonhub vault bind --vault <id> --origin <url> --key <KEY> --kind login`.
 
 
 ## Chrome Password Manager boundary

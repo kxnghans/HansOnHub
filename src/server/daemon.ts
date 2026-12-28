@@ -1,5 +1,5 @@
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
-import { providerIssues } from "@hansonhub/contracts/provider-issues";
+import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
 import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
 import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
@@ -316,6 +316,24 @@ export class DaemonServer implements IDaemonServer {
     return this.boundPort;
   }
 
+  private updatingBitwarden = false;
+
+  private async connectBitwarden(input: { email?: string; password: string }, current: () => boolean) {
+    if (this.updatingBitwarden) throw new Error("Bitwarden setup is already running.");
+    this.updatingBitwarden = true;
+    try {
+      const backend = this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env);
+      await unlockBitwarden(this.homeDir, backend, input, current);
+    } finally {
+      this.updatingBitwarden = false;
+    }
+  }
+
+  private async refreshVaultHealth(): Promise<void> {
+    await this.vaultHealth?.refreshAfterChange();
+    this.cloudSyncCoordinator?.nudgeSync(0);
+  }
+
   /** Return a secret-free relay status summary for diagnostics and /api/status. */
   public getRelayStatus(): RelayStatusSummary {
     return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
@@ -525,8 +543,7 @@ export class DaemonServer implements IDaemonServer {
                   if (operation.action === "unlock_bitwarden") {
                     const eligible = () => current() && !checkFresh() && !this.store.getSettings().paused &&
                       !this.store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
-                    await unlockBitwarden(this.homeDir, this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env),
-                      operation.input.password, eligible);
+                    await this.connectBitwarden(operation.input, eligible);
                   } else if (operation.action === "connect") {
                     configureInfisicalApiProvider(this.homeDir, operation.input, this.keychainBackend);
                   } else {
@@ -549,7 +566,26 @@ export class DaemonServer implements IDaemonServer {
                     }, undefined, requireProfile, login ? async (binding, eligible) =>
                       await this.browser.verifyVaultLogin?.(login.clientId, profileId, binding, eligible) ?? false : undefined);
                   }
-                  void this.vaultHealth?.refresh().catch(() => undefined);
+                  const refreshBudgetMs = Math.max(
+                    0,
+                    Math.min(4_000, (frameDeadlineMs ?? Date.now() + 4_000) - Date.now() - 500),
+                  );
+                  if (refreshBudgetMs > 0) {
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                      await Promise.race([
+                        this.refreshVaultHealth().catch(() => undefined),
+                        new Promise<void>((resolve) => {
+                          timer = setTimeout(resolve, refreshBudgetMs);
+                          timer.unref?.();
+                        }),
+                      ]);
+                    } finally {
+                      if (timer !== undefined) clearTimeout(timer);
+                    }
+                  } else {
+                    void this.refreshVaultHealth().catch(() => undefined);
+                  }
                   this.store.appendAudit({
                     action: "relay.vault.setup",
                     decision: "allow",
@@ -614,9 +650,11 @@ export class DaemonServer implements IDaemonServer {
                 return live ? [{ profileId: profile.id, ...live }] : [];
               });
               const controls = this.store.controls?.read().controls;
-              const issues = providerIssues(this.vaultHealth?.snapshot() ?? [], controls?.vaults,
+              const vaults = this.vaultHealth?.snapshot() ?? [];
+              const vaultStates = liveVaultStates(vaults, controls?.vaults);
+              const issues = providerIssues(vaults, controls?.vaults,
                 this.vaultHealth?.paymentSnapshot(), controls?.payments);
-              return { status: 200, ok: true, data: { challenges, vaultPluginProposals, watchHosts, issues, loginService } };
+              return { status: 200, ok: true, data: { challenges, vaultPluginProposals, watchHosts, vaultStates, issues, loginService } };
             }
             if (action === "vault_plugin_decision") {
               const parsed = VaultPluginDecisionSchema.safeParse(payload);
@@ -1089,6 +1127,8 @@ export class DaemonServer implements IDaemonServer {
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
       vaultSetupEnrollment,
+      refreshVaultHealth: () => this.refreshVaultHealth(),
+      bitwardenSession: (input, current) => this.connectBitwarden(input, current),
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getPaymentHealth: () => this.vaultHealth?.paymentSnapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),

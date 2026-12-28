@@ -1,4 +1,4 @@
-import { providerIssues } from "@hansonhub/contracts/provider-issues";
+import { providerIssues, vaultState } from "@hansonhub/contracts/provider-issues";
 import { createHash } from "node:crypto";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -359,9 +359,31 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   // An unscoped status read must not disclose provider health. Recheck policy after browser I/O.
   const scopedVaultRecovery = (profileId: string, origin: string | null) => {
-    if (!origin || !policy.evaluateNavigation(clientId, profileId, origin).allowed ||
-      policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin)?.mode === "block") return {};
-    return vaultRecovery();
+    const canonicalOrigin = origin ? safeOriginFromUrl(origin) : null;
+    if (!canonicalOrigin?.startsWith("https://") || !policy.evaluateNavigation(clientId, profileId, canonicalOrigin).allowed) return {};
+    const mode = policy.evaluateAgentSecretsSignIn?.(clientId, profileId, canonicalOrigin)?.mode;
+    if (mode === "block" || store.getPaused()) return { vaultAccess: { mode: store.getPaused() ? "paused" : "block" } };
+    if (!mode || !homeDir || !options.getVaultHealth) return {};
+    return { vaultAccess: { mode, connectedProviders: getVerifiedProviders() }, ...vaultRecovery() };
+  };
+
+  const activeTakeoverHandoffId = (profileId: string, expectedOrigin?: string | null): string | undefined => {
+    const canonicalExpected = expectedOrigin ? safeOriginFromUrl(expectedOrigin) : null;
+    const challenges = browser.listAuthChallenges?.() ?? [];
+    for (let i = challenges.length - 1; i >= 0; i -= 1) {
+      const item = challenges[i];
+      if (
+        item &&
+        item.kind === "takeover_handoff" &&
+        item.profileId === profileId &&
+        item.clientId === clientId &&
+        typeof item.id === "string" &&
+        (!canonicalExpected || item.origin === canonicalExpected)
+      ) {
+        return item.id;
+      }
+    }
+    return undefined;
   };
 
   const observedTakeoverUrl = (profileId: string, handoffId?: string) => {
@@ -790,7 +812,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Session Status",
       description:
-        "Check a session using profileId and optional origin, tabId, or popupIndex. Supply the exact origin and tab to match an observed sign-in handoff. Use read_page for page-level recovery guidance and read_daemon_logs for node diagnostics.",
+        "Check a session using profileId and optional origin, tabId, or popupIndex. Supply the exact permitted origin to check vaultAccess for this client, and the tab to match a sign-in handoff. Use read_page for page-level recovery guidance and read_daemon_logs for node diagnostics.",
       inputSchema: SessionStatusInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
@@ -813,10 +835,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         const nodeHealth = summarizeNodeHealth(getDiagnosticsContext?.(), store.listAudit(25));
         const recovery = store.recovery?.state(args.profileId);
         const unknownOutcomeAdvisory = store.recovery?.advisory?.(args.profileId) ?? null;
-        const takeoverUrl = portalUrl("takeover",args.profileId);
+        const pausedHandoffId = recovery?.paused
+          ? activeTakeoverHandoffId(args.profileId, recovery.origin ?? originHint)
+          : undefined;
+        const takeoverUrl = pausedHandoffId
+          ? observedTakeoverUrl(args.profileId, pausedHandoffId)
+          : portalUrl("takeover", args.profileId);
         if (recovery?.paused) return jsonTextResult({
           runtimeStateReason: "paused", canRequestAccess:false,
           status:"waiting_for_login", takeoverUrl,
+          ...(pausedHandoffId ? { takeoverHandoffId: pausedHandoffId } : {}),
           resumeUrl:takeoverUrl, retry:false, nodeHealth,
           ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
         });
@@ -838,7 +866,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...status,
-          ...scopedVaultRecovery(args.profileId, auditedOrigin),
+          ...scopedVaultRecovery(args.profileId, originHint ?? auditedOrigin),
           ...await diagnostics(args.profileId, status.status, undefined, status.challengeDetected === true),
           ...(status.activeOrigin && (status.activeChallenge || status.signal_reason === "auth_method_selector")
             ? authReadGuidance(args.profileId, status.activeOrigin, status.status, status.activeChallenge,
@@ -1386,12 +1414,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         // Operator takeover pause blocks writes; interrupted-write UNKNOWN_OUTCOME is advisory only
         // so agents can inspect live page state and proceed under normal Submit & delete governance.
-        if (store.recovery?.state(args.profileId).paused) {
+        const pausedRecovery = store.recovery?.state(args.profileId);
+        if (pausedRecovery?.paused) {
+          const pausedHandoffId = activeTakeoverHandoffId(args.profileId, pausedRecovery.origin);
           throw new HansonError(
             "PROFILE_PAUSED",
             `Profile "${args.profileId}" is paused for operator takeover. Complete sign-in in the Control Portal or run \`hansonhub profile resume ${args.profileId}\`.`,
             {
-              resumeUrl: portalUrl("takeover", args.profileId),
+              resumeUrl: pausedHandoffId
+                ? observedTakeoverUrl(args.profileId, pausedHandoffId)
+                : portalUrl("takeover", args.profileId),
             },
           );
         }
@@ -1417,7 +1449,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
                 ...authReadGuidance(args.profileId, result.origin, "needs_reauth", result.activeChallenge),
                 takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
               }
-            : {};
+            : result.takeoverHandoffId
+              ? {
+                  takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
+                  recommended_next_steps: [
+                    "A sign-in popup is open on this tab. Inspect it with read_page(popupIndex: ...) or share takeoverUrl so the operator can sign in directly on that popup.",
+                  ],
+                }
+              : {};
           const interactProfile = store.getProfile(args.profileId);
           const fileInteractGuidance =
             !result.activeChallenge &&
@@ -2513,6 +2552,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             state: entry.state,
             configured: entry.configured,
             enabled: !disabledVaultIds.has(entry.id.toLowerCase()),
+            connection: vaultState(entry, !disabledVaultIds.has(entry.id.toLowerCase())),
             ...(typeof entry.mappedCount === "number" || discovered > 0 ? { mappedCount: mapped } : {}),
             ...(entry.verification ? { verification: entry.verification } : {}),
           };
@@ -2575,6 +2615,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           guidance.push("No vault items matched the query. Try a different item name or sign in via Take Over.");
         } else if (folderKeys.length > 0) {
           guidance.push("Search by vault item name with query or browse folder items with includeFolderKeys: true.");
+        } else if (providers.some(provider => provider.connection === "ready")) {
+          guidance.push("A vault is connected, but no items matched this site. Check the site binding or use Take Over.");
         } else if (recovery.portalUrl) {
           guidance.push("Share portalUrl with the operator to review the affected vault. Never request credentials in chat.");
         } else if (lockedProviderIds.length > 0) {

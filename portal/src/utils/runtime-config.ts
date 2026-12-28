@@ -46,15 +46,19 @@ function isPrivateLanIpv4(host: string): boolean {
   return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
-export function isLocalDevHostname(hostname: string): boolean {
+export function isLoopbackHostname(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
   return (
     host === "localhost" ||
     host === "127.0.0.1" ||
     host === "::1" ||
-    host === "[::1]" ||
-    isPrivateLanIpv4(host)
+    host === "[::1]"
   );
+}
+
+export function isLocalDevHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return isLoopbackHostname(host) || isPrivateLanIpv4(host);
 }
 
 export function isProductionHostname(hostname: string): boolean {

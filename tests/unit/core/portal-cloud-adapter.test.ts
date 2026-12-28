@@ -151,6 +151,24 @@ describe("CloudSupabaseAdapter", () => {
     globalThis.fetch = originalFetch;
   });
 
+  test("keeps vault readiness with the owning device and ignores offline successes", async () => {
+    installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
+    const node = (id: string, status: string, state: string, mappedCount: number) => ({
+      id, status, last_seen_at: new Date().toISOString(),
+      vault_health: { detected_vaults: [{ id: "bitwarden", state, configured: true, mappedCount }] },
+    });
+    setMockFetch(async url => url.includes("/nodes?") ? jsonRes([
+      node("desktop", "online", "locked", 1), node("laptop", "offline", "ready", 9),
+    ]) : url.includes("/challenges") ? jsonRes({ challenges: [], vaultStates: [
+      { id: "bitwarden", state: "ready", email: "private" }, { id: "other", state: "ready" }, { id: "infisical", state: "invalid" },
+    ] }) : jsonRes([]));
+    const snapshot = await new CloudSupabaseAdapter().loadSnapshot();
+    expect(snapshot.nodes[0]?.vaultStates).toEqual([{ id: "bitwarden", state: "ready" }]);
+    expect(snapshot.nodes[0]?.vaults?.[0]).toMatchObject({ state: "locked", mappedCount: 1 });
+    expect(snapshot.nodes[1]?.vaults).toBeUndefined();
+    expect(snapshot.status.detectedVaults?.[0]).toMatchObject({ state: "locked", mappedCount: 1 });
+  });
+
   test("normalizes presence, grant ownership and deep links against the owning machine", async () => {
     installMockWindow({
       sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) },

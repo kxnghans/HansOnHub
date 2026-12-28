@@ -1,6 +1,7 @@
 import { providerActions } from "@hansonhub/contracts/provider-issues";
 import { Badge, Button, Card, Input } from "@hansonhub/ui";
 import { PageHeading } from "../components/PageHeading";
+import { BitwardenSetup } from "../components/BitwardenSetup";
 import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
@@ -25,7 +26,8 @@ import { ByoTunnelPanel } from "../components/Modals";
 import type { Navigate, PortalProfile, PortalAdapter } from "../types";
 import { Connections } from "../components/Connections";
 import { PlanLockup } from "../components/PlanLockup";
-import { setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
+import { deviceVault, hostedVault, setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
+import { isLoopbackHostname } from "../utils/runtime-config";
 import { getActiveHubClients } from "../utils/workspace";
 
 interface AccountViewProps {
@@ -267,7 +269,9 @@ export function AccountView({
   }, [mode]);
   const focusedDevice = nodes.find(node => node.id === vaultDevice);
   const focusedNodeId = focusedDevice?.id;
-  const remoteProvider = vaultProvider === "infisical" || vaultProvider === "bitwarden" ? vaultProvider : undefined;
+  const onlineDevices = nodes.filter(node => node.status === "online");
+  const localConsole = mode === "local" && typeof window !== "undefined" &&
+    window.location.protocol === "http:" && isLoopbackHostname(window.location.hostname);
   const focusedIssue = focusedDevice?.issues?.find(issue => issue.id === vaultProvider);
   useEffect(() => {
     if (!vaultProvider || !focusedNodeId) return;
@@ -290,6 +294,8 @@ export function AccountView({
   };
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
+  const customState = (row: typeof customDetectedVaults[number]) => vaultPresentation(
+    Boolean(localNodeId && controlStates[localNodeId]), !vaults.some(v => v.id === row.id && !v.enabled), row);
   const customPaymentHealth = status.detectedPayments?.find((entry) => entry.id === "custom");
 
   const loadVaultKeys = (force = false) => {
@@ -389,6 +395,7 @@ export function AccountView({
     setVaultError("");
     setVerifyingVault(true);
     try {
+      await adapter.verifyVaultHealth?.();
       await refresh();
     } catch {
       setVaultError("Couldn't verify the vault. Check the device and try again.");
@@ -645,7 +652,7 @@ export function AccountView({
         <div className="card-head-inline vault-section-head">
           <div>
             <h2 className="card-title">Vaults</h2>
-            <p className="card-sub">Logins, secrets, and payment bridges stay on the device.</p>
+            <p className="card-sub">Vaults connect per device. Signing in with Google doesn’t connect Google Password Manager.</p>
           </div>
           <button
             type="button"
@@ -736,29 +743,14 @@ export function AccountView({
               );
             }
 
-            const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
+            const targetDevice = mode === "cloud" && vaultProvider === vault.id ? focusedDevice : undefined;
+            const detectedEntry = (targetDevice ? targetDevice.vaults : status.detectedVaults)?.find(entry => entry.id === vault.id);
             const deviceVerified = Boolean(localNodeId && controlStates[localNodeId]);
-            const { ready, connected, action: localAction, badge } = vaultPresentation(
-              deviceVerified,
-              vault.enabled,
-              detectedEntry,
-              vault.explicitlyEnabled === true,
-            );
+            const { state, connected, action, badge } = mode === "cloud"
+              ? hostedVault(targetDevice ? [targetDevice] : nodes, vault.id)
+              : vaultPresentation(deviceVerified, vault.enabled, detectedEntry);
             const recMeta = VAULT_PROVIDER_RECOMMENDATIONS[vault.id];
-            const cloudReady = !deviceVerified && detectedEntry?.state === "ready";
-            const action = cloudReady ? "Manage" : localAction;
-            const cloudBadge =
-              !deviceVerified && detectedEntry
-                ? detectedEntry.state === "ready"
-                  ? { label: typeof detectedEntry.mappedCount === "number" && detectedEntry.mappedCount > 0 ? `Ready (${detectedEntry.mappedCount})` : "Ready", good: true }
-                  : detectedEntry.state === "locked"
-                    ? { label: "Locked", good: false }
-                    : detectedEntry.configured
-                      ? { label: "Needs setup", good: false }
-                      : null
-                : null;
-            const displayBadge = focusedIssue?.id === vault.id
-              ? { label: "Needs attention", good: false } : badge ? { label: badge, good: connected } : cloudBadge;
+            const bitwarden = vault.id === "bitwarden";
             const cardCountSuffix =
               paymentEntry?.enabled &&
               detectedPayment?.state === "ready" &&
@@ -794,17 +786,13 @@ export function AccountView({
                     </div>
                   </div>
                   <div className="vault-actions">
-                    {displayBadge && (
-                      <span className={displayBadge.good ? "badge is-good" : "badge is-warn"}>
-                        {displayBadge.label}
-                      </span>
-                    )}
+                    <span className={connected ? "badge is-good" : "badge is-muted"}>{badge}</span>
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
                       aria-expanded={openVault === vault.id}
                       aria-controls={detailId}
-                      aria-label={action + " " + vault.name}
+                      aria-label={action + (action === "Sign in" ? " to " : " ") + vault.name}
                       onClick={() => {
                         const nextOpen = openVault === vault.id ? null : vault.id;
                         setOpenVault(nextOpen);
@@ -818,49 +806,43 @@ export function AccountView({
                     {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
                   </p>}
                   <div className="vault-custom-form vault-copy">
-                    {mode === "cloud" ? (
-                      vault.id === "infisical" ? (
-                        <ol className="vault-setup-steps">
-                          <li>
-                            On your paired machine, open <strong>Guest Console → Account &amp; Devices → Vaults</strong> or run <code>hansonhub vault status</code>.
-                          </li>
-                          <li>
-                            Connect via <strong>Infisical CLI</strong> or <strong>Direct API</strong> (Universal Auth or token) — secrets stay on-device.
-                          </li>
-                          <li>
-                            Or open <strong>Set up from another device</strong> below to link with a one-time encrypted code.
-                          </li>
-                        </ol>
-                      ) : (
-                        <ol className="vault-setup-steps">
-                          <li>
-                            Install and unlock <strong>{vault.name}</strong> on your paired device.
-                          </li>
-                          <li>
-                            Verify readiness in <strong>Guest Console → Vaults</strong> or run <code>hansonhub vault status</code>.
-                          </li>
-                          {canImportApple && (
-                            <li>
-                              Optionally import existing logins from <strong>Apple Passwords</strong> below.
-                            </li>
-                          )}
-                        </ol>
-                      )
-                    ) : (
-                      <ol className="vault-setup-steps">
-                        <li>
-                          {!deviceVerified
-                            ? "Device settings are unavailable — reconnect the local daemon first."
-                            : detectedEntry?.state === "locked"
-                              ? `Unlock ${vault.name} on this device, then tap Verify now.`
-                              : !ready
-                                ? `Sign into ${vault.name} on this device, then tap Verify now.`
-                                : `${vault.name} is verified locally — credentials never leave this device.`}
-                        </li>
-                      </ol>
-                    )}
+                    {mode === "cloud" ? <>
+                      {nodes.map(node => <small key={node.id}>{node.name} · {deviceVault(node, vault.id).badge}</small>)}
+                      {state === "offline" ? <small>Check again when the device is online.</small>
+                        : state === "disabled" ? <small>Enable access in the device’s Guest Console.</small>
+                        : bitwarden || vault.id === "infisical" ? <>
+                          {!connected && <small>Open <strong>Guest Console → Vaults</strong> on the browser device.
+                            {bitwarden ? " Sign in there first. You can unlock a signed-in CLI here."
+                              : state === "project" ? " Choose your project, environment and folder."
+                              : " Use your CLI session there or set up Direct API here."}</small>}
+                          {openVault === vault.id && onlineDevices.length > 0 &&
+                            <VaultRemoteSetup key={JSON.stringify([vaultDevice, vault.id])} clients={activeClients}
+                              adapter={adapter} devices={onlineDevices} profiles={profiles} onComplete={refresh}
+                              initiallyOpen={!connected && state !== "project" && state !== "missing" && state !== "signed_out"}
+                              targetProvider={bitwarden ? "bitwarden" : "infisical"} targetNode={vaultProvider === vault.id ? vaultDevice : undefined} />}
+                        </> : !connected && <small>Review {vault.name} in the browser device’s Guest Console → Vaults.</small>}
+                    </> : !deviceVerified ? <small>Reconnect the local daemon to manage vaults.</small>
+                      : !vault.enabled ? <small>Enable access to use this vault on this device.</small>
+                      : connected ? null
+                      : bitwarden && adapter.connectBitwarden ? localConsole ? (
+                        openVault === vault.id && <BitwardenSetup key={state}
+                          provider={detectedEntry} connect={input => adapter.connectBitwarden!(input)} refresh={refresh} />
+                      ) : <small>Open the Guest Console on localhost to sign in or unlock Bitwarden.</small>
+                      : vault.id === "infisical" ? <small>{state === "project" ? "Choose the project, environment and folder for this device."
+                        : detectedEntry?.configured ? detectedEntry.setupHint || "Check the saved connection, then verify again."
+                        : <>Run <code>infisical login</code> on this device or choose Direct API.</>}</small>
+                      : vault.id === "keepassxc" && detectedEntry?.configured ? <small>KeePassXC checks its database locally when a bound sign-in runs.</small>
+                      : <small>{detectedEntry?.setupHint || `Unlock ${vault.name} on this device, then select Verify now.`}</small>}
+                    {connected && <small>{status.paused ? "MCP is paused. Resume the device to use this vault."
+                      : "MCP access depends on the client, profile and site. Check access before signing in."}</small>}
                     <div className="row-actions vault-detail-actions">
-                      {canImportApple && (
+                      {connected && !status.paused && (
+                        <button type="button" className="btn-secondary btn-sm" onClick={() => {
+                          const prompt = `Check ${vault.name} access for the intended site using HansOnHub MCP. Confirm the device, profile and exact site with me if unclear. Use list_profiles, then session_status with that profile and origin. Report vaultAccess for this client and site, including any approval requirement. If unavailable, share the matching Portal recovery link or say what could not be verified. Do not list accounts, reveal secrets, change settings or sign in.`;
+                          onCopy(prompt, "MCP access check");
+                        }}><PortalIcon name="copy" size={14} />Copy MCP check</button>
+                      )}
+                      {canImportApple && connected && (
                         <button
                           type="button"
                           className="btn-secondary btn-sm"
@@ -870,18 +852,18 @@ export function AccountView({
                           <span>Import logins</span>
                         </button>
                       )}
-                      {mode === "local" && !ready && (
+                      {mode === "local" && deviceVerified && vault.enabled && !(vault.id === "keepassxc" && detectedEntry?.configured) && (
                         <button type="button" className="btn-secondary btn-sm" disabled={busy || verifyingVault} onClick={() => void verifyVault()}>
                           {verifyingVault ? "Checking…" : "Verify now"}
                         </button>
                       )}
-                      {mode === "local" && deviceVerified && (ready || vault.explicitlyEnabled || (vault.enabled && detectedEntry?.configured)) && (
+                      {mode === "local" && deviceVerified && (!vault.enabled || connected || vault.explicitlyEnabled || detectedEntry?.configured) && (
                         <button type="button" className="btn-secondary btn-sm" disabled={busy || savingVaults} onClick={() => void changeVaultAccess(vault.id, !vault.enabled)}>
                           {vault.enabled ? "Disconnect access" : "Enable local access"}
                         </button>
                       )}
                     </div>
-                    {vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
+                    {(connected || (vault.id === "keepassxc" && Boolean(detectedEntry?.configured))) && vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
                       <div className="vault-bind-hint">
                         <span className="field-label">Bind &amp; sign in (first login)</span>
                         <div className="readonly-well">
@@ -926,9 +908,10 @@ export function AccountView({
                         </div>
                       </div>
                     )}
-                    {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
+                    {mode === "local" && deviceVerified && vault.enabled && openVault === vault.id && vault.id === "infisical" && adapter.configureInfisicalApi && (
                       <InfisicalApiForm
                         configure={(input) => adapter.configureInfisicalApi!(input)}
+                        initiallyOpen={!detectedEntry?.configured}
                         configureCli={adapter.configureInfisicalCli}
                         onConfigured={() => {
                           void verifyVault();
@@ -936,7 +919,7 @@ export function AccountView({
                         }}
                       />
                     )}
-                    {mode === "local" && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
+                    {mode === "local" && connected && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
                       <VaultBindingForm
                         keys={vaultKeys}
                         profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
@@ -950,9 +933,7 @@ export function AccountView({
             );
           })}
         </div>
-        <VaultRemoteSetup key={JSON.stringify([vaultDevice, remoteProvider])} clients={activeClients}
-          adapter={adapter} devices={nodes} profiles={profiles}
-          targetProvider={remoteProvider} targetNode={remoteProvider ? vaultDevice : undefined} />
+        {mode === "local" && <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes} profiles={profiles} />}
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
@@ -976,9 +957,9 @@ export function AccountView({
             </span>
             <div className="vault-actions">
               {customDetectedVaults.length > 0 && (
-                <span className={customDetectedVaults.some((v) => v.state === "ready") ? "badge is-good" : "badge is-warn"}>
-                  {customDetectedVaults.some((v) => v.state === "ready")
-                    ? `Ready (${customDetectedVaults.reduce((sum, v) => sum + (v.mappedCount ?? 0), 0)})`
+                <span className={customDetectedVaults.some(v => customState(v).connected) ? "badge is-good" : "badge is-warn"}>
+                  {customDetectedVaults.some(v => customState(v).connected)
+                    ? `${customDetectedVaults.filter(v => customState(v).connected).length} connected`
                     : "Needs setup"}
                 </span>
               )}
@@ -1023,8 +1004,8 @@ export function AccountView({
                       <small>Local credential broker</small>
                     </div>
                   </div>
-                  <span className={cv.state === "ready" ? "badge is-good" : "badge is-warn"}>
-                    {cv.state === "ready" ? `Ready (${cv.mappedCount ?? 0})` : "Needs setup"}
+                  <span className={customState(cv).connected ? "badge is-good" : "badge is-muted"}>
+                    {customState(cv).badge}
                   </span>
                 </div>
               ))}

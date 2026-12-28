@@ -6,3 +6,4 @@
 @import "./styles/workspace.css" layer(components);
 @import "./styles/pull-to-refresh.css" layer(components);
 @import "./styles/layout.css" layer(components);
+@import "./styles/prompts.css" layer(components);

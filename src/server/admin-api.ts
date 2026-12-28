@@ -18,6 +18,7 @@ import {
   bindScopedInfisicalKey,
   configureInfisicalApiProvider,
   configureInfisicalCliScope,
+  ensureVaultProviderConfig,
   inspectPaymentHealth,
   inspectVaultHealth,
   listVaultKeyNamesForPortal,
@@ -126,6 +127,8 @@ export interface AdminApiOptions {
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
   vaultSetupEnrollment?: VaultSetupEnrollment;
+  refreshVaultHealth?: () => Promise<void>;
+  bitwardenSession?: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getVaultHealth?: () => DetectedVaultSummary[];
   getPaymentHealth?: () => DetectedPaymentSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
@@ -189,6 +192,8 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/privacy/settings",
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
+  "POST /api/vaults/verify",
+  "POST /api/vaults/bitwarden",
   "POST /api/vaults/bindings",
   "POST /api/vaults/setup-ticket",
   "POST /api/vaults/infisical-api",
@@ -1573,6 +1578,39 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: "OK",
         });
         return jsonResponse({ ...screenshot, screenshot }, 200);
+      }
+
+      if (method === "POST" && (pathname === "/api/vaults/verify" || pathname === "/api/vaults/bitwarden")) {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host) || !options.refreshVaultHealth) {
+          throw new HansonError("FORBIDDEN", "Use the local Guest Console on the browser device.");
+        }
+        if (pathname === "/api/vaults/bitwarden") {
+          const current = () => !request.signal.aborted && !store.getSettings().paused &&
+            !store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
+          if (!current() || !options.bitwardenSession) throw new HansonError("FORBIDDEN", "Bitwarden access is unavailable.");
+          const input = parseInput(z.union([
+            z.object({ prepare: z.literal(true) }).strict(),
+            z.object({
+              email: z.string().trim().email().max(254).refine(value => !value.startsWith("-")).optional(),
+              password: z.string().min(1).max(2048).refine(value => !value.includes("\0")),
+            }).strict(),
+          ]), await readJsonBody(request));
+          try {
+            if (!current()) throw new Error();
+            if ("prepare" in input) {
+              const result = ensureVaultProviderConfig(homeDir, "bitwarden");
+              if (!result.changed && !inspectVaultHealth(homeDir).some(row => row.id === "bitwarden" && row.configured)) {
+                throw new Error();
+              }
+            } else await options.bitwardenSession(input, current);
+          } catch {
+            throw new HansonError("VALIDATION_ERROR", "Bitwarden did not confirm access. Check the CLI login and device keychain.");
+          }
+          store.appendAudit({ action: "admin.vault.bitwarden", decision: "allow", reasonCode: "OK" });
+        }
+        await options.refreshVaultHealth();
+        return jsonResponse({ checked: true }, 200);
       }
 
       if (pathname === "/api/vaults/setup-ticket" && method === "POST") {

@@ -387,6 +387,29 @@ describe("PA-02 OAuth 2.1 + PKCE consent & return handoff", () => {
     expect(html).toContain("Validation Detail");
     expect(html).toContain("PKCE code_challenge_method must be S256.");
   });
+
+  test("OAuthConsentView does not mislabel opaque client_ids containing short aliases like t3", () => {
+    installMockWindow("/oauth");
+    const searchParams = new URLSearchParams({
+      client_id: "dcr_a9t3xyz",
+      redirect_uri: "http://localhost:8765/callback",
+      scope: "mcp",
+      state: "state_opaque",
+      code_challenge: VALID_CHALLENGE,
+      code_challenge_method: "S256",
+      response_type: "code",
+    });
+    const html = renderToStaticMarkup(
+      createElement(OAuthConsentView, {
+        adapter: makeStubAdapter(),
+        nodes: [],
+        requiresSignIn: false,
+        searchParams,
+      })
+    );
+    expect(html).toContain("dcr_a9t3xyz");
+    expect(html).not.toContain("T3 Code");
+  });
 });
 
 describe("PA-03 RFC 8628 DevicePairView & anti-phishing helpers", () => {

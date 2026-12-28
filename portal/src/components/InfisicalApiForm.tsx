@@ -12,13 +12,15 @@ export function InfisicalApiForm({
   configureCli,
   onConfigured,
   sealedRemote = false,
+  initiallyOpen = false,
 }: {
   configure: NonNullable<PortalAdapter["configureInfisicalApi"]>;
   configureCli?: PortalAdapter["configureInfisicalCli"];
   onConfigured: () => void;
   sealedRemote?: boolean;
+  initiallyOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen || sealedRemote);
   const [setupMode, setSetupMode] = useState<"cli" | "api">(configureCli && !sealedRemote ? "cli" : "api");
   const [authMode, setAuthMode] = useState<"token" | "universal_auth">("universal_auth");
   const [regionPreset, setRegionPreset] = useState<"us" | "eu" | "custom">("us");
@@ -91,7 +93,7 @@ export function InfisicalApiForm({
 
   return (
     <form className="vault-custom-form" onSubmit={(e) => void submit(e)}>
-      <strong>{setupMode === "cli" && !sealedRemote ? "Local Infisical CLI Scope" : "Direct Local-Daemon Infisical API"}</strong>
+      <strong>{setupMode === "cli" && !sealedRemote ? "Infisical CLI scope" : "Infisical Direct API"}</strong>
       <p className="card-sub">
         {sealedRemote
           ? "Encrypted for the paired device before sending. Stored in its OS Keychain."

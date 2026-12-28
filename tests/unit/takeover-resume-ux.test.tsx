@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Window } from "happy-dom";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -723,7 +724,7 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
     expect(offlineHtml).toContain("disabled");
   });
 
-  test("WorkspaceView renders takeover cards strictly inside unified Notifications and hides Clear all when only live takeovers exist", () => {
+  test("WorkspaceView renders takeover cards strictly inside unified Notifications and hides Clear all when only live takeovers exist", async () => {
     const pausedAt = new Date(Date.now() - 180_000).toISOString();
     const adapter = { mode: "cloud", takeover: async () => ({}) } as unknown as PortalAdapter;
     const html = renderToStaticMarkup(
@@ -807,14 +808,18 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
       }),
     );
 
-    const notifStart = html.indexOf("workspace-notifications");
-    const notifEnd = html.indexOf("</details>", notifStart);
-    const signStripIdx = html.indexOf("sign-strip");
-    expect(notifStart).toBeGreaterThan(-1);
-    expect(signStripIdx).toBeGreaterThan(notifStart);
-    expect(signStripIdx).toBeLessThan(notifEnd);
-    // Only one sign-strip rendered (never duplicated outside Notifications).
-    expect(html.indexOf("sign-strip", signStripIdx + 1)).toBe(-1);
+    const win = new Window();
+    try {
+      win.document.body.innerHTML = html;
+      const panel = win.document.querySelector(".workspace-notifications")!;
+      const toggle = panel.querySelector(".notif-toggle")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      const list = win.document.getElementById(toggle.getAttribute("aria-controls")!)!;
+      expect(list.querySelector(".sign-strip")).not.toBeNull();
+      expect(win.document.querySelectorAll(".sign-strip")).toHaveLength(1);
+    } finally {
+      await win.happyDOM.close();
+    }
     // Active badge visible, Clear all hidden because no clearable items exist.
     expect(html).toContain("1 active");
     expect(html).not.toContain("Clear all");

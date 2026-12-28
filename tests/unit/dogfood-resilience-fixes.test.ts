@@ -462,4 +462,79 @@ describe("Dogfood post-mortem daemon resilience fixes", () => {
     expect(resolveExactOriginPage(tab, "https://dashboard.stripe.com")).toBe(parentPage);
     expect(resolveExactOriginPage(tab, "https://evil.example.com")).toBe(parentPage);
   });
+
+  test("P0: control-plane lane enforces a tighter abort timeout than browser writes well under 30s", async () => {
+    const secret = "relay_secret_control_timeout_123456";
+    const relay = startMiniRelay(secret);
+    servers.push(relay.server);
+
+    let controlAborted = false;
+    const client = new NodeRelayClient({
+      config: { relayUrl: relay.origin, nodeId: "node-ctrl-to", relaySecret: secret },
+      mcpDispatchTimeoutMs: 600,
+      controlDispatchTimeoutMs: 120,
+      dispatchLocalMcp: async (req) => {
+        await new Promise<void>((resolve) => {
+          req.signal.addEventListener("abort", () => {
+            controlAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        await Bun.sleep(300);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    clients.push(client);
+    client.start();
+    await relay.waitConnected();
+
+    const startedAt = Date.now();
+    const res = await relay.sendMcp("ctrl-timeout", {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "manage_tabs", arguments: { profileId: "mac", action: "list" } },
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(res.status).toBe(504);
+    expect(controlAborted).toBe(true);
+    expect(elapsedMs).toBeLessThan(450);
+
+    // Mutating manage_tabs(open) must stay on the browser lane (higher deadline + UNKNOWN_OUTCOME on timeout).
+    const openStartedAt = Date.now();
+    const openRes = await relay.sendMcp("browser-open-timeout", {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "manage_tabs", arguments: { profileId: "mac", action: "open", url: "https://example.com" } },
+    });
+    const openElapsedMs = Date.now() - openStartedAt;
+    expect(openRes.status).toBe(504);
+    expect(openElapsedMs).toBeGreaterThanOrEqual(450);
+    expect(JSON.parse(Buffer.from(openRes.bodyBase64, "base64").toString("utf8"))).toMatchObject({
+      error: { code: "UNKNOWN_OUTCOME" },
+    });
+
+    // Default deadlines must stay well below Executor's ~30s HTTP cutoff.
+    const defaults = new NodeRelayClient({
+      config: { relayUrl: relay.origin, nodeId: "node-defaults", relaySecret: secret },
+      dispatchLocalMcp: async () => new Response("ok"),
+    }) as unknown as { mcpDispatchTimeoutMs: number; controlDispatchTimeoutMs: number };
+    expect(defaults.mcpDispatchTimeoutMs).toBeLessThan(25_000);
+    expect(defaults.controlDispatchTimeoutMs).toBeLessThan(defaults.mcpDispatchTimeoutMs);
+  });
+
+  test("P0: describeBlockingTabs bounds stalled page.opener() probes without hanging", async () => {
+    const manager = new ClientTabManager({} as never);
+    const frozenPopup = {
+      isClosed: () => false,
+      url: () => "https://accounts.google.com/o/oauth2/v2/auth",
+      opener: () => new Promise<Page | null>(() => {}),
+    } as unknown as Page;
+
+    const startedAt = Date.now();
+    const blocking = await manager.describeBlockingTabs("mac", "client-a", [frozenPopup]);
+    expect(Date.now() - startedAt).toBeLessThan(2_500);
+    expect(blocking).toEqual([{ category: "operator_tab_or_popup" }]);
+  });
 });
