@@ -20,6 +20,7 @@ import {
 import { redactSensitiveValue } from "../core/redaction";
 
 const DEFAULT_PING_INTERVAL_MS = 25_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 4;
@@ -109,6 +110,7 @@ export interface NodeRelayClientOptions {
   dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   dispatchTakeover?: RelayTakeoverDispatcher;
   onStatusChange?: (status: RelayStatusSummary) => void;
+  connectTimeoutMs?: number;
   pingIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
@@ -279,6 +281,7 @@ export class NodeRelayClient {
   private readonly dispatchTakeover?: RelayTakeoverDispatcher;
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly pingIntervalMs: number;
+  private readonly connectTimeoutMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly maxInFlightRequests: number;
@@ -297,6 +300,7 @@ export class NodeRelayClient {
   private readonly wsConnGen = new WeakMap<WebSocket, number>();
   private currentConnGen = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPingTs: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
@@ -320,6 +324,7 @@ export class NodeRelayClient {
     this.dispatchLocalMcp = options.dispatchLocalMcp;
     this.dispatchTakeover = options.dispatchTakeover;
     this.onStatusChange = options.onStatusChange;
+    this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     this.reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
     this.reconnectMaxMs = Math.max(
@@ -454,6 +459,10 @@ export class NodeRelayClient {
     for (const controller of this.activeDispatches) controller.abort();
     this.activeDispatches.clear();
     this.pendingPingTs = null;
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -492,11 +501,18 @@ export class NodeRelayClient {
     this.wsConnGen.set(ws, this.currentConnGen);
     this.catalogGeneration.set(ws, Symbol("relay-connection"));
     this.socket = ws;
+    // The heartbeat starts only after the upgrade. Bound a silent handshake too.
+    this.connectTimer = setTimeout(() => {
+      this.retireSocket(ws, "Relay connection timed out");
+    }, this.connectTimeoutMs);
+    this.connectTimer.unref?.();
 
     ws.addEventListener("open", () => {
       if (this.stopped || this.socket !== ws) {
         return;
       }
+      if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+      this.connectTimer = null;
       this.reconnectAttempt = 0;
       this.lastConnectedAt = new Date().toISOString();
       this.updateStatus("connected", null);
@@ -518,7 +534,7 @@ export class NodeRelayClient {
         "message" in event && typeof event.message === "string" && event.message.length > 0
           ? event.message
           : "Relay WebSocket error";
-      this.updateStatus("error", this.sanitizeError(eventMessage));
+      this.retireSocket(ws, this.sanitizeError(eventMessage), "error");
     });
 
     ws.addEventListener("close", (event) => {
@@ -530,10 +546,24 @@ export class NodeRelayClient {
 
       const closeReason = event.reason ? ` (${event.reason})` : "";
       const nextError =
-        this.lastError ?? this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
+        this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
       this.updateStatus("disconnected", nextError);
       this.scheduleReconnect();
     });
+  }
+
+  private retireSocket(ws: WebSocket, reason: string, state: "error" | "disconnected" = "disconnected"): void {
+    if (this.stopped || this.socket !== ws) return;
+    // Invalidate the generation before close: late events cannot disturb its replacement.
+    this.socket = null;
+    this.clearTimers();
+    this.updateStatus(state, reason);
+    this.scheduleReconnect();
+    try {
+      ws.close(4000, state === "error" ? "Relay socket error" : reason);
+    } catch {
+      // Retry is already scheduled even if the transport never emits close.
+    }
   }
 
   private startPingLoop(ws: WebSocket): void {
@@ -542,30 +572,22 @@ export class NodeRelayClient {
       clearInterval(this.pingTimer);
     }
     this.pingTimer = setInterval(() => {
-      if (this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      if (this.pendingPingTs !== null) {
-        this.socket = null;
-        this.clearTimers();
-        this.updateStatus("disconnected", "Relay heartbeat timed out");
-        this.scheduleReconnect();
-        try {
-          ws.close(4000, "Relay heartbeat timed out");
-        } catch {
-          // Ignore close errors on stalled sockets.
-        }
+      if (this.stopped || this.socket !== ws) return;
+      if (ws.readyState !== WebSocket.OPEN || this.pendingPingTs !== null) {
+        this.retireSocket(ws, "Relay heartbeat timed out");
         return;
       }
 
       this.pendingPingTs = Date.now();
-      this.safeSend(ws, { type: "ping", ts: this.pendingPingTs });
+      if (!this.safeSend(ws, { type: "ping", ts: this.pendingPingTs })) {
+        this.retireSocket(ws, "Relay heartbeat send failed");
+      }
     }, this.pingIntervalMs);
     this.pingTimer.unref?.();
   }
 
   private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer !== null) {
+    if (this.stopped || this.socket !== null || this.reconnectTimer !== null) {
       return;
     }
     const delayMs = Math.min(

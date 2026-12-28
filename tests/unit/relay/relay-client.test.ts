@@ -37,7 +37,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<v
 
 function startMockRelayServer(
   expectedSecret: string,
-  options?: { shouldReplyPong?: (connectionIndex: number) => boolean }
+  options?: { shouldReplyPong?: (connectionIndex: number) => boolean; firstUpgrade?: Promise<Response> }
 ): MockRelayHarness {
   const upgradeSecrets: Array<string | null> = [];
   const receivedPings: number[] = [];
@@ -60,6 +60,9 @@ function startMockRelayServer(
       upgradeSecrets.push(providedSecret);
       if (providedSecret !== expectedSecret) {
         return new Response("Unauthorized", { status: 401 });
+      }
+      if (options?.firstUpgrade && upgradeSecrets.length === 1) {
+        return options.firstUpgrade;
       }
       const upgraded = bunServer.upgrade(request, {
         data: { nodeId: match[1] ?? "" },
@@ -277,6 +280,31 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     harness.getActiveSocket()!.send(JSON.stringify({ type: "ping", ts: 424242 }));
     await waitUntil(() => harness.receivedPongs.includes(424242));
     await waitUntil(() => harness.receivedPings.length >= 1);
+  });
+
+  test("bounds a silent upgrade and ignores its late response after recovery", async () => {
+    const relaySecret = "relay_secret_silent_upgrade_928325";
+    const delayed = Promise.withResolvers<Response>();
+    const harness = startMockRelayServer(relaySecret, { firstUpgrade: delayed.promise });
+    activeServers.push(harness.server);
+    const history: RelayStatusSummary[] = [];
+    const client = new NodeRelayClient({
+      config: { relayUrl: harness.origin, nodeId: "node-stall", relaySecret },
+      connectTimeoutMs: 150,
+      reconnectBaseMs: 10,
+      pingIntervalMs: 100,
+      dispatchLocalMcp: async () => new Response("ok"),
+      onStatusChange: status => history.push(status),
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    delayed.resolve(new Response("Late response", { status: 503 }));
+    await waitUntil(() => harness.receivedPings.length >= 2);
+    expect(history.map(s => s.state)).toEqual(["connecting", "disconnected", "connecting", "connected"]);
+    expect(history[1]?.lastError).toBe("Relay connection timed out");
+    expect(client.getStatus().lastError).toBeNull();
+    expect(harness.upgradeSecrets).toHaveLength(2);
   });
 
   test("reconnects after server disconnect, frames safe 500 errors, and stops cleanly without reconnecting", async () => {
