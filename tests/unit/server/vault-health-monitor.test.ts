@@ -130,6 +130,14 @@ describe("local vault health", () => {
       const expiredRes = await verifyVaultHealth(root, [entry("infisical")], async () => expiredTable);
       expect(expiredRes[0]?.verification).toBe("locked");
       expect(expiredRes[0]?.state).toBe("locked");
+
+      // Newer Infisical CLI builds append trailing columns (e.g. "-") after the domain URL.
+      const trailingActive = "CURRENT  PROFILE  EMAIL  ORG  STATUS  DOMAIN  NOTES\n*  user@test.dev  user@test.dev  OrgA  active  https://app.infisical.com  -";
+      const [trailingActiveRes] = await verifyVaultHealth(root, [entry("infisical")], async () => trailingActive);
+      expect(trailingActiveRes).toMatchObject({ verification: "verified", state: "ready" });
+      const trailingExpired = "*  active  user@test.dev  OrgB  expired  https://app.infisical.com  -";
+      const [trailingExpiredRes] = await verifyVaultHealth(root, [entry("infisical")], async () => trailingExpired);
+      expect(trailingExpiredRes).toMatchObject({ verification: "locked", state: "locked" });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

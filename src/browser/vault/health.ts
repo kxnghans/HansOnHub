@@ -161,8 +161,9 @@ function parseInfisicalProfileListStatus(stdout: string): VaultProbeResult {
   if (lines.length === 0) return "disconnected";
   const currentLine = lines.find((line) => line.startsWith("*")) ?? (lines.length === 1 ? lines[0] : undefined);
   if (!currentLine) return "disconnected";
-  // Session is the last field before the domain. Names and emails can contain “active”.
-  const status = currentLine.match(/(?:^|\s)(active|expired)(?:\s+https?:\/\/\S+)?$/i)?.[1]?.toLowerCase();
+  // Session precedes the domain column, which newer CLIs may follow with trailing columns (e.g. "-").
+  // Names and emails can contain "active" or "expired", so require whitespace boundaries before the URL or end-of-line.
+  const status = currentLine.match(/(?:^|\s)(active|expired)(?=\s+https?:\/\/\S+(?:\s|$)|\s*$)/i)?.[1]?.toLowerCase();
   if (status === "active") return "verified";
   if (status === "expired") return "locked";
   return "disconnected";
