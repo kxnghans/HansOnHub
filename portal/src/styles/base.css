@@ -1100,7 +1100,7 @@ summary:focus-visible {
   box-shadow: 0 0 0 1px var(--line-strong);
 }
 
-.session-site > * { grid-area: 1 / 1; }
+.session-site:has(.is-loading) { visibility: hidden; }
 
 .session-icon::after {
   content: "";

@@ -214,7 +214,8 @@ describe("Step 3: MCP P1 polish", () => {
   test("restart blockers point to profile review and approval links target the challenge", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mode-"));
     let blocked = true;
-    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2", browserOverrides: {
+    let nudges = 0;
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2", onPendingRequestCreated: () => nudges++, browserOverrides: {
       restartProfileForClient: async () => {
         if (blocked) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Tabs in use", {
           blockingTabCount: 1, blockingTabs: [{ category: "another_client" }],
@@ -231,8 +232,10 @@ describe("Step 3: MCP P1 polish", () => {
       expect(conflict.retry).toBe(false);
       expect(conflict.takeoverUrl).toBeUndefined();
       expect(new URL(conflict.portalUrl).searchParams.get("focus")).toBe("profile:node-2::work");
+      expect(nudges).toBe(0);
       blocked = false;
       expect(new URL((await restart()).portalUrl).searchParams.get("focus")).toBe("challenge:change-mode");
+      expect(nudges).toBe(1);
     } finally {
       await ctx.close();
       fs.rmSync(homeDir, { recursive: true, force: true });

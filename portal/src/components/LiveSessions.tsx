@@ -68,7 +68,7 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       {compact ? <PortalIcon name="globe" size={20} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
       {compact && profile.watchHost && (
         <SiteFavicon key={profile.watchHost} originOrHost={profile.watchHost} mode={watch.mode}
-          size={13} className="session-site" />
+          size={13} className="session-site" fallback="none" />
       )}
       {!compact && "Watch live"}
     </button>

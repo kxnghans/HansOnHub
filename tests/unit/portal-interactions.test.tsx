@@ -38,8 +38,8 @@ test("session actions respect device identity, viewer access, and revocation", (
     { ...work, id: "busy", streamMode: "control" },
     { ...work, id: "foreign", local: { unmanaged: true, consoleErrors: 0, networkErrors: 0 } }];
   let calls = 0;
-  const render = (offline = false) => act(async () => root.render(
-    h(LiveSessions, { snapshot, adapter: { takeover: async () => ({}) }, offline, refresh() {} },
+  const render = (offline = false, mode = "cloud") => act(async () => root.render(
+    h(LiveSessions, { snapshot, adapter: { mode, takeover: async () => ({}) }, offline, refresh() {} },
       h(PageRefreshContext.Provider, { value: { refreshing: snapshot.status.paused, onRefresh: () => calls++ } },
         h(PageHeading, { title: "Workspace" }), h(WatchLive, { profile: { ...work } }))),
   ));
@@ -47,12 +47,20 @@ test("session actions respect device identity, viewer access, and revocation", (
   await render();
   expect(Array.from(buttons(), b => b.title)).toEqual(["Watch Work live · Chrome on Mac", "Watch Work live · Chrome on Laptop"]);
   snapshot.profiles[0] = { ...work, watchHost: "mail.yahoo.com", headless: true };
-  snapshot.profiles[1] = { ...work, nodeId: "two", headless: false };
+  snapshot.profiles[1] = { ...work, nodeId: "two", headless: false, watchHost: "private.local" };
   await render();
   expect(buttons()[0]?.title).toContain("Headless · mail.yahoo.com");
   expect(buttons()[1]?.title).toContain("Headed");
-  expect(buttons()[0]?.querySelector(".session-site")).not.toBeNull();
+  const favicon = buttons()[0]?.querySelector(".session-site img");
+  expect(favicon?.getAttribute("src")).toBe("/api/favicon?host=mail.yahoo.com");
   expect(buttons()[1]?.querySelector(".session-site")).toBeNull();
+  await act(async () => { favicon!.dispatchEvent(new win.Event("error")); });
+  expect(buttons()[0]?.querySelector(".session-site")).toBeNull();
+  snapshot.profiles[0] = { ...work, watchHost: "www.google.com" };
+  await render(false, "local");
+  expect(win.document.querySelector(".session-site")).toBeNull();
+  await render();
+  expect(buttons()[0]?.querySelector(".session-site img")).not.toBeNull();
   expect(win.document.querySelector(".btn-watch-live")?.textContent).toContain("Watch live");
   const refresh = win.document.querySelector<HTMLButtonElement>(".page-refresh-btn")!;
   refresh.click();

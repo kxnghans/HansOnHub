@@ -2343,10 +2343,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
         return jsonTextResult(result);
       } catch (err) {
+        const challengeId = isHansonError(err) && err.code === "APPROVAL_REQUIRED" ? err.details?.challengeId : null;
+        if (typeof challengeId === "string") onPendingRequestCreated?.();
         return handleToolError({
           err,
-          portalUrl: isHansonError(err) && err.code === "APPROVAL_REQUIRED" && typeof err.details?.challengeId === "string"
-            ? portalUrl("challenge", err.details.challengeId)
+          portalUrl: typeof challengeId === "string"
+            ? portalUrl("challenge", challengeId)
             : targetProfile ? observedTakeoverUrl(targetProfile) : undefined,
           store,
           clientId,
