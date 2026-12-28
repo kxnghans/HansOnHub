@@ -455,39 +455,32 @@ export class DaemonServer implements IDaemonServer {
     if (this.relayConfig) {
       // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
       // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
-      let lastRelayState: string | null = null;
       let relayDisconnects = 0;
+      let outageStartedAt = 0;
       const { loginServiceState } = await import("../cli/service");
       const loginService = loginServiceState({ homeDir: this.homeDir, port: this.boundPort });
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: (relayStatus) => {
+          if (!this.relayClient) return; // Intentional daemon shutdown.
           this.cloudSyncCoordinator?.nudgeSync(0);
-          if (relayStatus.state !== lastRelayState) {
-            const prev = lastRelayState;
-            lastRelayState = relayStatus.state;
-            if (relayStatus.state === "disconnected") {
-              relayDisconnects += 1;
-              logDaemonEvent(this.homeDir, {
-                level: "warn",
-                event: "relay.disconnected",
-                attempt: relayDisconnects,
-              });
-            } else if (relayStatus.state === "error") {
-              relayDisconnects += 1;
-              logDaemonEvent(this.homeDir, {
-                level: "error",
-                event: "relay.error",
-                attempt: relayDisconnects,
-              });
-            } else if (relayStatus.state === "connected" && (prev === "disconnected" || prev === "error")) {
-              logDaemonEvent(this.homeDir, {
-                level: "info",
-                event: "relay.connected",
-                attempt: relayDisconnects,
-              });
-              relayDisconnects = 0;
-            }
+          const { state } = relayStatus;
+          if (state === "disconnected" || state === "error") {
+            if (relayDisconnects === 0) outageStartedAt = Date.now();
+            logDaemonEvent(this.homeDir, {
+              level: state === "error" ? "error" : "warn",
+              event: state === "error" ? "relay.error" : "relay.disconnected",
+              attempt: ++relayDisconnects,
+            });
+          } else if (state === "connected" && relayDisconnects > 0) {
+            // Every retry passes through "connecting" before recovery.
+            logDaemonEvent(this.homeDir, {
+              level: "info",
+              event: "relay.connected",
+              attempt: relayDisconnects,
+              durationMs: Date.now() - outageStartedAt,
+            });
+            relayDisconnects = 0;
           }
         },
         dispatchLocalMcp: async (request, relayConnectionGeneration) => {
@@ -1245,8 +1238,9 @@ export class DaemonServer implements IDaemonServer {
         }
 
         if (this.relayClient) {
-          this.relayClient.stop();
+          const relay = this.relayClient;
           this.relayClient = null;
+          relay.stop();
         }
 
         if (this.mcpHandler) {

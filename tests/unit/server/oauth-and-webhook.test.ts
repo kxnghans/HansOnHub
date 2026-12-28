@@ -458,6 +458,14 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const afterAcknowledgement = activeSocket;
     (afterAcknowledgement as ServerWebSocket<{ nodeId: string }> | null)?.close(1012, "another relay restart");
     await waitUntil(() => activeSocket !== null && activeSocket !== afterAcknowledgement);
+    await waitUntil(() => daemon.getRelayStatus().state === "connected");
+    const relayEvents = fs.readFileSync(path.join(homeDir, "logs", "daemon.log"), "utf8")
+      .split("\n").filter(line => line.includes('"event":"relay.')).map(line => JSON.parse(line));
+    expect(relayEvents.map(({ event, attempt }) => [event, attempt])).toEqual([
+      ["relay.disconnected", 1], ["relay.connected", 1],
+      ["relay.disconnected", 1], ["relay.connected", 1],
+    ]);
+    expect(relayEvents[3].durationMs).toBeGreaterThanOrEqual(0);
     const postAckListen = listen(clientId, sessionId!);
     const winner = await Promise.race([postAckListen.then(() => "notification"), Bun.sleep(50).then(() => "waiting")]);
     expect(winner).toBe("waiting");
