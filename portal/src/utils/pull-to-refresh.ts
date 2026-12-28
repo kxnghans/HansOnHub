@@ -399,6 +399,7 @@ export function computeGlobeMeridianPaths(orbitSpin: number, orbitBlend: number)
   left: string;
   right: string;
 } {
+  // The mask and both chamfer rims follow these same two live paths.
   const shift = Math.sin(orbitSpin * 1.1) * 14 * clamp(orbitBlend, 0, 1);
   return {
     left: `M458 396 Q${(436 + shift).toFixed(1)} 512 458 628`,

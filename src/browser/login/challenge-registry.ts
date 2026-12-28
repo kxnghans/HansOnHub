@@ -5,6 +5,7 @@ const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS = 3;
 
 interface SignInAttemptEntry {
+  generation: number;
   attempts: number;
   inFlight: boolean;
   lastAttemptAt: number;
@@ -21,6 +22,7 @@ interface SignInAttemptEntry {
  */
 export class SignInCircuitBreaker {
   private readonly entries = new Map<string, SignInAttemptEntry>();
+  private nextGeneration = 1;
 
   private key(profileId: string, origin: string): string {
     return `${profileId}::${origin}`;
@@ -77,13 +79,17 @@ export class SignInCircuitBreaker {
       ) {
         return false;
       }
-      existing.inFlight = true;
-      existing.attempts += 1;
-      existing.lastAttemptAt = now;
-      if (pageId) existing.pageId = pageId;
+      this.entries.set(k, {
+        generation: this.nextGeneration++,
+        attempts: existing.attempts + 1,
+        inFlight: true,
+        lastAttemptAt: now,
+        ...(pageId ? { pageId } : {}),
+      });
       return true;
     }
     this.entries.set(k, {
+      generation: this.nextGeneration++,
       attempts: 1,
       inFlight: true,
       lastAttemptAt: now,
@@ -116,6 +122,7 @@ export class SignInCircuitBreaker {
     const k = this.key(profileId, origin);
     const existing = this.entries.get(k);
     this.entries.set(k, {
+      generation: this.nextGeneration++,
       attempts: Math.max(1, existing?.attempts ?? 1),
       inFlight: false,
       lastAttemptAt: now,
@@ -123,15 +130,19 @@ export class SignInCircuitBreaker {
     });
   }
 
-  /** Verification can appear after the initial sign-in response. Only the page
-   * that owns this reservation can retire it. An explicit rejection has no page owner. */
+  /** Verification can appear after the initial sign-in response. Only the page and
+   * reservation generation that own this attempt can retire it when idle. */
   public watchVerification(profileId: string, origin: string, pageId: string, onClose: (release: () => void) => void): void {
     const key = this.key(profileId, origin);
     const attempt = this.entries.get(key);
     if (!attempt || attempt.rejected || attempt.pageId !== pageId || attempt.watching) return;
     attempt.watching = true;
+    const expectedGeneration = attempt.generation;
     onClose(() => {
-      if (this.entries.get(key) === attempt) this.entries.delete(key);
+      const current = this.entries.get(key);
+      if (current === attempt && current.generation === expectedGeneration && !current.inFlight) {
+        this.entries.delete(key);
+      }
     });
   }
 

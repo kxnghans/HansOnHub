@@ -9,7 +9,6 @@ import { SignInCardContent, type SignInFormProps } from "../components/SignInScr
 import type { DevicePairingDetails, PortalAdapter } from "../types";
 import {
   clearPendingDevicePairCode,
-  isValidDeviceUserCode,
   loadPendingDevicePairCode,
   normalizeDeviceUserCode,
   parseStrictDeviceUserCode,
@@ -344,7 +343,15 @@ export function DevicePairView({
                     <span className="field-label">Pairing code</span>
                     <Input
                       value={codeInput}
-                      onChange={(e) => setCodeInput(normalizeDeviceUserCode(e.target.value))}
+                      onChange={(e) => {
+                        const next = normalizeDeviceUserCode(e.target.value);
+                        setCodeInput(next);
+                        if (next && !parseStrictDeviceUserCode(next) && next.replace(/[^A-Z0-9]/g, "").length >= 8) {
+                          setError("Enter the 8-character pairing code shown in your terminal (XXXX-XXXX).");
+                        } else if (error) {
+                          setError(null);
+                        }
+                      }}
                       placeholder="XXXX-XXXX"
                       autoComplete="off"
                       spellCheck={false}
@@ -355,7 +362,7 @@ export function DevicePairView({
                   <Button
                     type="submit"
                     variant="secondary"
-                    disabled={loading || deciding || !isValidDeviceUserCode(codeInput)}
+                    disabled={loading || deciding || !parseStrictDeviceUserCode(codeInput)}
                   >
                     {loading ? "Checking..." : "Verify"}
                   </Button>

@@ -97,7 +97,10 @@ body {
   height: 116px;
   display: block;
   overflow: visible;
-  filter: drop-shadow(0 8px 18px color-mix(in srgb, var(--bg) 74%, transparent));
+}
+
+.ptr-stage.is-active .ptr-emblem-svg {
+  filter: drop-shadow(0 3px 6px color-mix(in srgb, var(--hh-mark-cut) 18%, transparent));
 }
 
 .ptr-globe-wrap {

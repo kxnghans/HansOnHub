@@ -1180,7 +1180,25 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           refresh_token: refreshToken,
         });
         if (error || !data.session?.access_token) {
-          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
+          // Only clear stored session on definitive auth rejection (400/401/403 or invalid_grant),
+          // never on transient network drops / wake-from-sleep fetch failures.
+          const errStatus = typeof (error as { status?: unknown } | null)?.status === "number"
+            ? (error as { status: number }).status
+            : null;
+          const errName = typeof (error as { name?: unknown } | null)?.name === "string"
+            ? (error as { name: string }).name
+            : "";
+          const errMsg = typeof error?.message === "string" ? error.message : "";
+          const isTransientNetworkError =
+            errName === "AuthRetryableFetchError" ||
+            errStatus === 0 ||
+            (errStatus !== null && errStatus >= 500) ||
+            /failed to fetch|load failed|network|timed? ?out|abort/i.test(errMsg);
+          if (
+            !isTransientNetworkError &&
+            this.sessionGeneration === gen &&
+            this.session?.refresh_token === refreshToken
+          ) {
             this.session = null;
             this.accountTelemetryEnabled = null;
             saveStoredSession(env, null);
@@ -1245,16 +1263,35 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     }
     const cfg = this.cfg(env);
-    const res = await fetch(`${cfg.url}${path}`, {
-      signal: AbortSignal.timeout(10_000),
-      ...init,
-      headers: {
-        apikey: cfg.publishableKey,
-        Authorization: `Bearer ${session.access_token}`,
-        "Content-Type": "application/json",
-        ...(init?.headers ?? {}),
-      },
-    });
+    const reqMethod = (init?.method ?? "GET").toUpperCase();
+    const fetchOnce = () =>
+      fetch(`${cfg.url}${path}`, {
+        signal: AbortSignal.timeout(10_000),
+        ...init,
+        headers: {
+          apikey: cfg.publishableKey,
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+          ...(init?.headers ?? {}),
+        },
+      });
+    let res: Response;
+    try {
+      res = await fetchOnce();
+    } catch (firstErr) {
+      // On mobile/desktop wake-from-sleep, an idle HTTP/2 socket often drops the first GET with
+      // TypeError ("Load failed" / "Failed to fetch") or AbortError. Retry safe idempotent GETs once
+      // before surfacing an outage banner; never retry mutations or when offline.
+      const online = typeof navigator === "undefined" || navigator.onLine !== false;
+      if (reqMethod !== "GET" || !online || this.sessionGeneration !== gen) {
+        throw firstErr;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (this.sessionGeneration !== gen) {
+        throw new StaleSessionError();
+      }
+      res = await fetchOnce();
+    }
     if (this.sessionGeneration !== gen) {
       throw new StaleSessionError();
     }

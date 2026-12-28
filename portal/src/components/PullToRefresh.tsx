@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
-import { HANSONHUB_SHARD_PATHS } from "../utils/brand-mark-paths";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { BrandMark } from "./BrandMark";
 import { portalHaptic } from "../utils/haptics";
 import {
   PTR_CONFIG,
@@ -111,7 +111,7 @@ function resolveCanvasPalette(): CanvasPalette {
   const computed = window.getComputedStyle(document.documentElement);
 
   const accent = parseCssTokenRgb(
-    computed.getPropertyValue("--accent") ?? "",
+    computed.getPropertyValue("--hh-mark-teal-mid") ?? "",
     isLight ? fallbackLightAccent : fallbackDark,
   );
   const ink = parseCssTokenRgb(
@@ -225,13 +225,11 @@ export function PullToRefresh({
   initialPhase = "idle",
   forceReducedMotion,
 }: PullToRefreshProps) {
-  const uid = useId().replace(/:/g, "");
   const [phase, setPhase] = useState<PullToRefreshPhase>(initialPhase);
   const [pinnedTopPx, setPinnedTopPx] = useState<number | null>(null);
   const [reducedMotion, setReducedMotion] = useState<boolean>(
     () => forceReducedMotion ?? prefersReducedMotion(),
   );
-  const [palette, setPalette] = useState<CanvasPalette>(() => resolveCanvasPalette());
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const backCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -240,8 +238,6 @@ export function PullToRefresh({
   const globeWrapRef = useRef<SVGGElement | null>(null);
   const meridianLRef = useRef<SVGPathElement | null>(null);
   const meridianRRef = useRef<SVGPathElement | null>(null);
-  const meridianLCoreRef = useRef<SVGPathElement | null>(null);
-  const meridianRCoreRef = useRef<SVGPathElement | null>(null);
   const shardRefs = useRef<Array<SVGGElement | null>>([]);
 
   const mountedRef = useRef(true);
@@ -249,7 +245,7 @@ export function PullToRefresh({
   const refreshingRef = useRef(refreshing);
   const onRefreshRef = useRef(onRefresh);
   const reducedMotionRef = useRef(reducedMotion);
-  const paletteRef = useRef(palette);
+  const paletteRef = useRef<CanvasPalette | null>(null);
   const pinnedRef = useRef(false);
   const lastTriggerIdRef = useRef<number>(triggerRun?.id ?? 0);
   const completeTimerRef = useRef<number | null>(null);
@@ -350,9 +346,7 @@ export function PullToRefresh({
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") return;
     const syncPalette = () => {
-      const next = resolveCanvasPalette();
-      paletteRef.current = next;
-      setPalette(prev => prev.isLight === next.isLight ? prev : next);
+      paletteRef.current = resolveCanvasPalette();
     };
     syncPalette();
 
@@ -583,8 +577,6 @@ export function PullToRefresh({
       const meridians = computeGlobeMeridianPaths(eng.orbitSpin, eng.orbitBlend);
       meridianLRef.current?.setAttribute("d", meridians.left);
       meridianRRef.current?.setAttribute("d", meridians.right);
-      meridianLCoreRef.current?.setAttribute("d", meridians.left);
-      meridianRCoreRef.current?.setAttribute("d", meridians.right);
 
       for (let i = 0; i < PTR_SHARDS.length; i += 1) {
         const el = shardRefs.current[i];
@@ -602,7 +594,7 @@ export function PullToRefresh({
 
       if (!ctxB || !ctxF || h < 2) return;
 
-      const { accent, bright, isLight } = paletteRef.current;
+      const { accent, bright, isLight } = paletteRef.current ?? resolveCanvasPalette();
       const cx = w * 0.5;
       const cy = h * 0.45;
       const collapseT = emblemPose.collapseT;
@@ -1201,18 +1193,6 @@ export function PullToRefresh({
           ? "Control Portal updated"
           : "";
 
-  const tealGradId = `hh-ptr-teal-${uid}`;
-  const tealBevelId = `hh-ptr-teal-b-${uid}`;
-  const rimTealId = `hh-ptr-rim-teal-${uid}`;
-  const contrastGradId = `hh-ptr-contrast-${uid}`;
-  const contrastBevelId = `hh-ptr-contrast-b-${uid}`;
-  const rimContrastId = `hh-ptr-rim-contrast-${uid}`;
-  const sheenId = `hh-ptr-sheen-${uid}`;
-  const globeFillId = `hh-ptr-globe-${uid}`;
-  const globeDomeId = `hh-ptr-dome-${uid}`;
-  const globeCoreId = `hh-ptr-core-${uid}`;
-  const globeClipId = `hh-ptr-clip-${uid}`;
-
   if (reducedMotion) {
     return (
       <div
@@ -1242,117 +1222,9 @@ export function PullToRefresh({
       <canvas style={{ height: PTR_CONFIG.maxPullPx }} ref={backCanvasRef} className="ptr-fx-back" aria-hidden="true" />
 
       <div ref={emblemWrapRef} className="ptr-emblem-wrap" aria-hidden="true">
-        <svg className="ptr-emblem-svg" viewBox="0 0 1024 1024" fill="none" focusable="false">
-          <defs>
-            <linearGradient id={tealGradId} x1="8%" y1="4%" x2="92%" y2="96%">
-              <stop offset="0%" stopColor="var(--hh-mark-teal-hi)" />
-              <stop offset="48%" stopColor="var(--hh-mark-teal-mid)" />
-              <stop offset="100%" stopColor="var(--hh-mark-teal-lo)" />
-            </linearGradient>
-            <linearGradient id={tealBevelId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--hh-mark-teal-lo)" />
-              <stop offset="100%" stopColor="var(--hh-mark-teal-bevel)" />
-            </linearGradient>
-            <linearGradient id={rimTealId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--hh-mark-specular)" stopOpacity={palette.isLight ? "0.62" : "0.72"} />
-              <stop offset="42%" stopColor="var(--hh-mark-teal-hi)" stopOpacity="0.28" />
-              <stop offset="100%" stopColor="var(--hh-mark-teal-bevel)" stopOpacity="0.68" />
-            </linearGradient>
-            <linearGradient id={contrastGradId} x1="8%" y1="4%" x2="92%" y2="96%">
-              <stop offset="0%" stopColor="var(--hh-mark-metal-hi)" />
-              <stop offset="52%" stopColor="var(--hh-mark-metal-mid)" />
-              <stop offset="100%" stopColor="var(--hh-mark-metal-lo)" />
-            </linearGradient>
-            <linearGradient id={contrastBevelId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--hh-mark-metal-lo)" />
-              <stop offset="100%" stopColor="var(--hh-mark-metal-bevel)" />
-            </linearGradient>
-            <linearGradient id={rimContrastId} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="var(--hh-mark-specular)" stopOpacity={palette.isLight ? "0.42" : "0.78"} />
-              <stop offset="48%" stopColor="var(--hh-mark-metal-mid)" stopOpacity="0.24" />
-              <stop offset="100%" stopColor="var(--hh-mark-metal-bevel)" stopOpacity="0.72" />
-            </linearGradient>
-            <linearGradient id={sheenId} x1="15%" y1="0%" x2="85%" y2="100%">
-              <stop offset="0%" stopColor="var(--hh-mark-specular)" stopOpacity={palette.isLight ? "0.22" : "0.28"} />
-              <stop offset="34%" stopColor="var(--hh-mark-specular)" stopOpacity="0" />
-              <stop offset="100%" stopColor="var(--bg)" stopOpacity="0.16" />
-            </linearGradient>
-            <radialGradient id={globeFillId} cx="36%" cy="30%" r="72%">
-              <stop offset="0%" stopColor="var(--hh-mark-globe-hi)" />
-              <stop offset="54%" stopColor="var(--hh-mark-globe-mid)" />
-              <stop offset="100%" stopColor="var(--hh-mark-globe-lo)" />
-            </radialGradient>
-            <radialGradient id={globeDomeId} cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stopColor="var(--hh-mark-specular)" stopOpacity={palette.isLight ? "0.34" : "0.48"} />
-              <stop offset="65%" stopColor="var(--hh-mark-specular)" stopOpacity="0.06" />
-              <stop offset="100%" stopColor="var(--hh-mark-specular)" stopOpacity="0" />
-            </radialGradient>
-            <radialGradient id={globeCoreId} cx="46%" cy="42%" r="58%">
-              <stop offset="0%" stopColor="var(--hh-mark-globe-core)" stopOpacity="0.92" />
-              <stop offset="100%" stopColor="var(--hh-mark-globe-lo)" stopOpacity="0.54" />
-            </radialGradient>
-            <clipPath id={globeClipId}>
-              <circle cx="512" cy="512" r="118" />
-            </clipPath>
-          </defs>
-
-          {HANSONHUB_SHARD_PATHS.map((shard, index) => (
-            <g
-              key={index}
-              className="ptr-shard"
-              ref={(el) => {
-                shardRefs.current[index] = el;
-              }}
-            >
-              <path
-                d={shard.d}
-                transform="translate(9 12)"
-                fill={shard.kind === "teal" ? `url(#${tealBevelId})` : `url(#${contrastBevelId})`}
-              />
-              <path
-                d={shard.d}
-                fill={shard.kind === "teal" ? `url(#${tealGradId})` : `url(#${contrastGradId})`}
-                stroke={shard.kind === "teal" ? `url(#${rimTealId})` : `url(#${rimContrastId})`}
-                strokeWidth="6.5"
-                strokeLinejoin="round"
-              />
-              <path d={shard.d} fill={`url(#${sheenId})`} />
-            </g>
-          ))}
-
-          <g ref={globeWrapRef} className="ptr-globe-wrap">
-            <circle cx="512" cy="512" r="106" fill={`url(#${globeCoreId})`} />
-            <g clipPath={`url(#${globeClipId})`}>
-              <circle cx="512" cy="512" r="118" fill={`url(#${globeFillId})`} />
-              <ellipse cx="474" cy="462" rx="52" ry="34" transform="rotate(-28 474 462)" fill={`url(#${globeDomeId})`} />
-              <g stroke="var(--hh-mark-globe-groove)" strokeWidth="14" strokeLinecap="round" fill="none">
-                <line x1="388" y1="512" x2="636" y2="512" />
-                <line x1="512" y1="388" x2="512" y2="636" />
-                <path d="M396 456 Q512 476 628 456" />
-                <path d="M396 568 Q512 548 628 568" />
-                <path ref={meridianLRef} d="M458 396 Q436 512 458 628" />
-                <path ref={meridianRRef} d="M566 396 Q588 512 566 628" />
-              </g>
-              <g stroke="var(--hh-mark-globe-core)" strokeOpacity="0.72" strokeWidth="5.8" strokeLinecap="round" fill="none">
-                <line x1="388" y1="512" x2="636" y2="512" />
-                <line x1="512" y1="388" x2="512" y2="636" />
-                <path d="M396 456 Q512 476 628 456" />
-                <path d="M396 568 Q512 548 628 568" />
-                <path ref={meridianLCoreRef} d="M458 396 Q436 512 458 628" />
-                <path ref={meridianRCoreRef} d="M566 396 Q588 512 566 628" />
-              </g>
-            </g>
-            <circle
-              cx="512"
-              cy="512"
-              r="116.5"
-              fill="none"
-              stroke="var(--hh-mark-specular)"
-              strokeOpacity={palette.isLight ? "0.24" : "0.38"}
-              strokeWidth="3.2"
-            />
-          </g>
-        </svg>
+        <BrandMark size={116} motion={{
+          shards: shardRefs, globe: globeWrapRef, left: meridianLRef, right: meridianRRef,
+        }} />
       </div>
 
       <canvas style={{ height: PTR_CONFIG.maxPullPx }} ref={frontCanvasRef} className="ptr-fx-front" aria-hidden="true" />

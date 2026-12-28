@@ -6,13 +6,19 @@ import { SignInCircuitBreaker } from "../../../src/browser/login/challenge-regis
 import { parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
 import {
+  derivePeerNodeId,
   parsePeerNodeUrl,
   peerAdminTokenKey,
   resolveKeychainBackend,
+  resolveKeychainServiceName,
+  updateLocalPeerNodeSnapshot,
   upsertLocalPeerNode,
+  writeLocalConfig,
 } from "../../../src/core/config-store";
 import { DaemonServer } from "../../../src/server/daemon";
+import { buildAdminSessionCookie, isAllowedAdminOriginHeader } from "../../../src/server/http";
 import { invalidatePeerProbeCache, probeLocalPeerNodes } from "../../../src/server/peer-probe";
+import { ManageTabsInputSchema } from "../../../packages/contracts/src/schemas";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "./fakes";
 
 describe("SignInCircuitBreaker (Principle #9 agent-driven sign-in guard)", () => {
@@ -56,6 +62,24 @@ describe("SignInCircuitBreaker (Principle #9 agent-driven sign-in guard)", () =>
     expect(guard.getAttemptCount("work", "https://app.example.com")).toBe(3);
     expect(guard.isTripped("work", "https://app.example.com")).toBe(true);
     expect(guard.tryReserve("work", "https://app.example.com")).toBe(false);
+  });
+
+  test("stale verification-tab close listener cannot release a newer reservation or in-flight lock", () => {
+    const guard = new SignInCircuitBreaker();
+    const closeListeners: Array<() => void> = [];
+    expect(guard.tryReserve("work", "https://accounts.example.com", "tab-1")).toBe(true);
+    guard.watchVerification("work", "https://accounts.example.com", "tab-1", (release) => {
+      closeListeners.push(release);
+    });
+    guard.releaseInFlight("work", "https://accounts.example.com");
+
+    // Second sign-in attempt starts in-flight.
+    expect(guard.tryReserve("work", "https://accounts.example.com", "tab-2")).toBe(true);
+    // Closing the stale verification tab from attempt 1 must NOT delete attempt 2's in-flight lock.
+    expect(closeListeners).toHaveLength(1);
+    closeListeners[0]!();
+    expect(guard.isTripped("work", "https://accounts.example.com")).toBe(true);
+    expect(guard.tryReserve("work", "https://accounts.example.com", "tab-3")).toBe(false);
   });
 });
 
@@ -128,7 +152,7 @@ describe("Off-the-grid peer fleet probing, persistence, Admin API, and CLI", () 
       url: "https://office-pc.tailnet.ts.net",
       transport: "tailscale",
     });
-    keychain.setSecret(peerAdminTokenKey(peer.id), "peer_secret_token_12345");
+    keychain.setSecret(peerAdminTokenKey(peer.id, peer.url), "peer_secret_token_12345");
 
     let seenHeaderToken = "";
     const onlineFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -244,6 +268,205 @@ describe("Off-the-grid peer fleet probing, persistence, Admin API, and CLI", () 
     } finally {
       await daemon.stop();
     }
+  });
+
+  test("binds peer credentials to endpoint URL, avoids name slug collisions, and blocks stale probe writes", async () => {
+    const idA = derivePeerNodeId("Office PC", "https://office-a.tailnet.ts.net");
+    const idB = derivePeerNodeId("Office-PC", "https://office-b.tailnet.ts.net");
+    expect(idA).not.toBe(idB);
+
+    const keychain = resolveKeychainBackend(homeDir, { ...process.env, HANSONHUB_KEYCHAIN_MODE: "file" });
+    const first = upsertLocalPeerNode(homeDir, {
+      id: "office-peer",
+      name: "Office PC",
+      url: "https://office-a.tailnet.ts.net",
+      transport: "tailscale",
+    });
+    keychain.setSecret(peerAdminTokenKey(first.peer.id, first.peer.url), "secret_for_office_a");
+    updateLocalPeerNodeSnapshot(
+      homeDir,
+      "office-peer",
+      { lastVersion: "0.1.0-beta.20", lastPlatform: "win32" },
+      "https://office-a.tailnet.ts.net",
+    );
+
+    // Changing URL clears cached metadata and prevents reading the old endpoint's token.
+    const replaced = upsertLocalPeerNode(homeDir, {
+      id: "office-peer",
+      name: "Office PC",
+      url: "https://office-b.tailnet.ts.net",
+      transport: "tailscale",
+    });
+    expect(replaced.urlChanged).toBe(true);
+    expect(replaced.peer.lastVersion).toBeUndefined();
+    expect(keychain.getSecret(peerAdminTokenKey(replaced.peer.id, replaced.peer.url))).toBeNull();
+
+    // Stale probe write targeting old URL is rejected.
+    updateLocalPeerNodeSnapshot(
+      homeDir,
+      "office-peer",
+      { lastVersion: "0.1.0-stale" },
+      "https://office-a.tailnet.ts.net",
+    );
+    const afterStale = upsertLocalPeerNode(homeDir, {
+      id: "office-peer",
+      name: "Office PC",
+      url: "https://office-b.tailnet.ts.net",
+      transport: "tailscale",
+    });
+    expect(afterStale.peer.lastVersion).toBeUndefined();
+
+    // Admin API refuses URL change without explicit replacement token when an existing credential is bound.
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser,
+      env: { ...process.env, HANSONHUB_KEYCHAIN_MODE: "file" },
+    });
+    await daemon.start();
+    try {
+      const baseUrl = `http://127.0.0.1:${daemon.port}`;
+      const authHeaders = {
+        "X-HansonHub-Admin-Token": daemon.adminToken,
+        "Content-Type": "application/json",
+      };
+      const addRes = await fetch(`${baseUrl}/api/peers`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          id: "secure-peer",
+          name: "Secure Peer",
+          url: "https://secure-a.tailnet.ts.net",
+          adminToken: "tok_secure_endpoint_a",
+        }),
+      });
+      expect(addRes.status).toBe(201);
+
+      const hijackRes = await fetch(`${baseUrl}/api/peers`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          id: "secure-peer",
+          name: "Secure Peer",
+          url: "https://evil-b.tailnet.ts.net",
+        }),
+      });
+      expect(hijackRes.status).toBe(400);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  test("permits allowlisted HTTPS Guest Console mutations while preserving loopback CSRF and rejecting invalid origins", async () => {
+    const allowed = new Set(["kxbs-macstu.tailbeb795.ts.net"]);
+    expect(
+      isAllowedAdminOriginHeader(
+        "https://kxbs-macstu.tailbeb795.ts.net:8443",
+        "kxbs-macstu.tailbeb795.ts.net:8443",
+        "http://127.0.0.1:4321",
+        allowed,
+        true,
+      ),
+    ).toBe(true);
+    // Reject mismatched port, plain HTTP on remote host, unallowlisted host, and cross-port loopback.
+    expect(
+      isAllowedAdminOriginHeader(
+        "https://kxbs-macstu.tailbeb795.ts.net:8444",
+        "kxbs-macstu.tailbeb795.ts.net:8443",
+        "http://127.0.0.1:4321",
+        allowed,
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedAdminOriginHeader(
+        "http://kxbs-macstu.tailbeb795.ts.net:8443",
+        "kxbs-macstu.tailbeb795.ts.net:8443",
+        "http://127.0.0.1:4321",
+        allowed,
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedAdminOriginHeader(
+        "http://127.0.0.1:9999",
+        "127.0.0.1:4321",
+        "http://127.0.0.1:4321",
+        allowed,
+        true,
+      ),
+    ).toBe(false);
+
+    // End-to-end cookie-authenticated HTTPS mutation against DaemonServer with allowedHosts configured.
+    writeLocalConfig(homeDir, { allowedHosts: "kxbs-macstu.tailbeb795.ts.net" });
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser,
+      env: { ...process.env, HANSONHUB_KEYCHAIN_MODE: "file" },
+    });
+    await daemon.start();
+    try {
+      const sessionRes = await fetch(`http://127.0.0.1:${daemon.port}/api/auth/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: daemon.adminToken }),
+      });
+      expect(sessionRes.status).toBe(200);
+      const setCookie = sessionRes.headers.get("set-cookie") ?? "";
+      const cookiePair = setCookie.split(";")[0] ?? "";
+      expect(cookiePair).toContain("hansonhub_admin=");
+
+      const httpsMutation = await fetch(`http://127.0.0.1:${daemon.port}/api/pause`, {
+        method: "POST",
+        headers: {
+          Host: "kxbs-macstu.tailbeb795.ts.net:8443",
+          Origin: "https://kxbs-macstu.tailbeb795.ts.net:8443",
+          Cookie: cookiePair,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({ paused: false }),
+      });
+      expect(httpsMutation.status).toBe(200);
+    } finally {
+      await daemon.stop();
+    }
+
+    // Programmatic keychain isolation without ambient HANSONHUB_HOME & non-http expectedOrigin schema rejection.
+    const svcA = resolveKeychainServiceName(path.join(os.tmpdir(), "hh-iso-a"), {});
+    const svcB = resolveKeychainServiceName(path.join(os.tmpdir(), "hh-iso-b"), {});
+    expect(svcA).not.toBe("hansonhub");
+    expect(svcB).not.toBe("hansonhub");
+    expect(svcA).not.toBe(svcB);
+
+    expect(
+      ManageTabsInputSchema.safeParse({
+        profileId: "work",
+        action: "close",
+        tabId: "t1",
+        expectedOrigin: "javascript:alert(1)",
+      }).success,
+    ).toBe(false);
+    expect(
+      parseCliArgs(["peer", "add", "Office", "--url", "https://office.tailnet.ts.net", "--token-stdin"]),
+    ).toMatchObject({ command: "peer", subcommand: "add", tokenStdin: true });
+    expect(() =>
+      parseCliArgs(["peer", "add", "Office", "--url", "https://office.tailnet.ts.net", "--token", "12345678", "--token-stdin"]),
+    ).toThrow();
+    void buildAdminSessionCookie;
   });
 
   test("parses and executes `hansonhub peer add|list|remove` cleanly via CLI without echoing secrets", async () => {

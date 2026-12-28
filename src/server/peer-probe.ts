@@ -55,6 +55,7 @@ async function probeSinglePeer(
   peer: LocalPeerNodeConfig,
   adminToken: string | null,
   fetchImpl: typeof fetch,
+  expectedGen: number,
 ): Promise<LocalPeerNodeStatus> {
   const hasAdminToken = Boolean(adminToken);
   const nowIso = new Date().toISOString();
@@ -92,19 +93,27 @@ async function probeSinglePeer(
           const vaultStates = Array.isArray(body.detectedVaults)
             ? liveVaultStates(body.detectedVaults)
             : undefined;
-          const persistKey = `${homeDir}::${peer.id}`;
+          const persistKey = `${homeDir}::${peer.id}::${peer.url}`;
           const lastWrite = lastPersistedByPeer.get(persistKey) ?? 0;
-          if (Date.now() - lastWrite >= SNAPSHOT_PERSIST_MIN_INTERVAL_MS || !peer.lastSeenAt) {
+          if (
+            (cacheGeneration.get(homeDir) ?? 0) === expectedGen &&
+            (Date.now() - lastWrite >= SNAPSHOT_PERSIST_MIN_INTERVAL_MS || !peer.lastSeenAt)
+          ) {
             lastPersistedByPeer.set(persistKey, Date.now());
             try {
-              updateLocalPeerNodeSnapshot(homeDir, peer.id, {
-                lastSeenAt: nowIso,
-                ...(platform ? { lastPlatform: platform } : {}),
-                ...(version ? { lastVersion: version } : {}),
-                ...(profilesCount !== undefined ? { lastProfilesCount: profilesCount } : {}),
-                ...(clientsCount !== undefined ? { lastClientsCount: clientsCount } : {}),
-                ...(vaultStates ? { lastVaultStates: vaultStates } : {}),
-              });
+              updateLocalPeerNodeSnapshot(
+                homeDir,
+                peer.id,
+                {
+                  lastSeenAt: nowIso,
+                  ...(platform ? { lastPlatform: platform } : {}),
+                  ...(version ? { lastVersion: version } : {}),
+                  ...(profilesCount !== undefined ? { lastProfilesCount: profilesCount } : {}),
+                  ...(clientsCount !== undefined ? { lastClientsCount: clientsCount } : {}),
+                  ...(vaultStates ? { lastVaultStates: vaultStates } : {}),
+                },
+                peer.url,
+              );
             } catch {
               // Keep live status non-fatal if config snapshot write fails.
             }
@@ -145,15 +154,23 @@ async function probeSinglePeer(
       } | null;
       if (body && body.ok === true) {
         const version = typeof body.version === "string" ? body.version : (peer.lastVersion ?? "");
-        const persistKey = `${homeDir}::${peer.id}`;
+        const persistKey = `${homeDir}::${peer.id}::${peer.url}`;
         const lastWrite = lastPersistedByPeer.get(persistKey) ?? 0;
-        if (Date.now() - lastWrite >= SNAPSHOT_PERSIST_MIN_INTERVAL_MS || !peer.lastSeenAt) {
+        if (
+          (cacheGeneration.get(homeDir) ?? 0) === expectedGen &&
+          (Date.now() - lastWrite >= SNAPSHOT_PERSIST_MIN_INTERVAL_MS || !peer.lastSeenAt)
+        ) {
           lastPersistedByPeer.set(persistKey, Date.now());
           try {
-            updateLocalPeerNodeSnapshot(homeDir, peer.id, {
-              lastSeenAt: nowIso,
-              ...(version ? { lastVersion: version } : {}),
-            });
+            updateLocalPeerNodeSnapshot(
+              homeDir,
+              peer.id,
+              {
+                lastSeenAt: nowIso,
+                ...(version ? { lastVersion: version } : {}),
+              },
+              peer.url,
+            );
           } catch {
             // Non-fatal.
           }
@@ -221,11 +238,11 @@ export async function probeLocalPeerNodes(
     peers.map((peer) => {
       let token: string | null = null;
       try {
-        token = keychain.getSecret(peerAdminTokenKey(peer.id));
+        token = keychain.getSecret(peerAdminTokenKey(peer.id, peer.url));
       } catch {
         token = null;
       }
-      return probeSinglePeer(homeDir, peer, token, fetchImpl);
+      return probeSinglePeer(homeDir, peer, token, fetchImpl, gen);
     }),
   ).then((results) => {
     if ((cacheGeneration.get(homeDir) ?? 0) === gen) {

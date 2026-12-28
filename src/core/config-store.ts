@@ -217,8 +217,13 @@ export type VaultSecretKey =
 export type PeerSecretKey = `peerAdminToken:${string}`;
 export type KeychainSecretKey = SecretConfigKey | VaultSecretKey | PeerSecretKey;
 
-export function peerAdminTokenKey(peerId: string): PeerSecretKey {
+export function peerAdminTokenKey(peerId: string, peerUrl?: string): PeerSecretKey {
   const safeId = SafeIdentifierSchema.parse(peerId);
+  if (peerUrl) {
+    const normalizedUrl = parsePeerNodeUrl(peerUrl);
+    const endpointHash = crypto.createHash("sha256").update(normalizedUrl).digest("hex").slice(0, 12);
+    return `peerAdminToken:${safeId}:${endpointHash}`;
+  }
   return `peerAdminToken:${safeId}`;
 }
 
@@ -444,37 +449,50 @@ export function listLocalPeerNodes(homeDir: string): LocalPeerNodeConfig[] {
   return readLocalConfig(homeDir).peerNodes ?? [];
 }
 
-/** Derive a safe, deterministic identifier for an off-the-grid peer node. */
+/** Derive a safe, deterministic, endpoint-scoped identifier for an off-the-grid peer node. */
 export function derivePeerNodeId(name: string, url: string): string {
+  const normalizedUrl = (() => {
+    try {
+      return parsePeerNodeUrl(url);
+    } catch {
+      return url.trim().toLowerCase();
+    }
+  })();
+  const urlHash = crypto.createHash("sha256").update(normalizedUrl).digest("hex").slice(0, 8);
   const fromName = name
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
-  if (fromName.length > 0 && SafeIdentifierSchema.safeParse(fromName).success) {
-    return fromName;
+    .slice(0, 31);
+  if (fromName.length > 0 && SafeIdentifierSchema.safeParse(`${fromName}-${urlHash}`).success) {
+    return `${fromName}-${urlHash}`;
   }
   try {
-    const hostSlug = new URL(url).hostname
+    const hostSlug = new URL(normalizedUrl).hostname
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 40);
-    if (hostSlug.length > 0 && SafeIdentifierSchema.safeParse(hostSlug).success) {
-      return hostSlug;
+      .slice(0, 31);
+    if (hostSlug.length > 0 && SafeIdentifierSchema.safeParse(`${hostSlug}-${urlHash}`).success) {
+      return `${hostSlug}-${urlHash}`;
     }
   } catch {
-    // Fall through to deterministic default.
+    // Fall through to deterministic hash default.
   }
-  return `peer-${Date.now().toString(36)}`;
+  return `peer-${urlHash}`;
 }
 
 /** Upsert a persistent off-the-grid peer node in `HANSONHUB_HOME/config.json`. */
 export function upsertLocalPeerNode(
   homeDir: string,
   input: Omit<LocalPeerNodeConfig, "id"> & { id?: string }
-): { peer: LocalPeerNodeConfig; peers: LocalPeerNodeConfig[] } {
+): {
+  peer: LocalPeerNodeConfig;
+  peers: LocalPeerNodeConfig[];
+  urlChanged: boolean;
+  previousUrl?: string;
+} {
   const normalizedUrl = parsePeerNodeUrl(input.url);
   const id = input.id ? SafeIdentifierSchema.parse(input.id) : derivePeerNodeId(input.name, normalizedUrl);
   const validated = LocalPeerNodeSchema.parse({
@@ -485,10 +503,13 @@ export function upsertLocalPeerNode(
   const config = readLocalConfig(homeDir);
   const existing = config.peerNodes ?? [];
   const prev = existing.find((entry) => entry.id === validated.id);
-  const merged: LocalPeerNodeConfig = {
-    ...(prev ?? {}),
-    ...validated,
-  };
+  const urlChanged = Boolean(prev && prev.url !== validated.url);
+  const merged: LocalPeerNodeConfig = urlChanged
+    ? validated
+    : {
+        ...(prev ?? {}),
+        ...validated,
+      };
   const next = prev
     ? existing.map((entry) => (entry.id === validated.id ? merged : entry))
     : [...existing, merged];
@@ -496,7 +517,7 @@ export function upsertLocalPeerNode(
     throw new HansonError("VALIDATION_ERROR", "At most 16 off-the-grid peer devices are supported");
   }
   writeLocalConfig(homeDir, { ...config, peerNodes: next });
-  return { peer: merged, peers: next };
+  return { peer: merged, peers: next, urlChanged, ...(prev ? { previousUrl: prev.url } : {}) };
 }
 
 /** Remove an off-the-grid peer node from `HANSONHUB_HOME/config.json`. */
@@ -526,7 +547,8 @@ export function updateLocalPeerNodeSnapshot(
       LocalPeerNodeConfig,
       "lastSeenAt" | "lastPlatform" | "lastVersion" | "lastProfilesCount" | "lastClientsCount" | "lastVaultStates"
     >
-  >
+  >,
+  expectedUrl?: string
 ): void {
   const config = readLocalConfig(homeDir);
   const existing = config.peerNodes;
@@ -534,6 +556,7 @@ export function updateLocalPeerNodeSnapshot(
   let changed = false;
   const next = existing.map((entry) => {
     if (entry.id !== peerId) return entry;
+    if (expectedUrl && entry.url !== expectedUrl) return entry;
     const updated: LocalPeerNodeConfig = { ...entry, ...patch };
     if (JSON.stringify(updated) !== JSON.stringify(entry)) {
       changed = true;
@@ -651,19 +674,15 @@ function quoteMacOsSecurityArg(value: string): string {
 
 /**
  * Derive the OS keychain service name for a given `homeDir`.
- * Keeps the legacy `"hansonhub"` service for the default `HANSONHUB_HOME` (100% backward compatible),
- * while automatically namespacing explicitly isolated `HANSONHUB_HOME` instances (such as a side-by-side
- * Beta daemon) so they never overwrite Stable credentials in macOS Keychain or Linux `secret-tool`.
+ * Keeps the legacy `"hansonhub"` service for the default platform home directory (100% backward compatible),
+ * while automatically namespacing any non-default `homeDir` (whether set via `HANSONHUB_HOME` or passed
+ * programmatically) so isolated instances never overwrite each other's OS Keychain credentials.
  */
 export function resolveKeychainServiceName(
   homeDir: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform
 ): string {
-  const explicitHome = (env.HANSONHUB_HOME ?? "").trim();
-  if (!explicitHome) {
-    return KEYCHAIN_SERVICE;
-  }
   const resolved = path.resolve(homeDir);
   const defaultHome =
     platform === process.platform

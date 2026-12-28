@@ -249,7 +249,7 @@ export function SignInScreen(props: SignInScreenProps) {
         {guestOpen && (
           <div id="guest-mode-panel" className="guest-mode-panel">
             <p className="card-sub">
-              Manage your local browser, vaults, and Tailscale or tunnel peer devices directly on your machine with no cloud account.
+              Manage your local browser, vaults, and Tailscale or tunnel peer devices directly on your machine with no cloud account. On first visit, run <code>hansonhub up</code> and open its printed bootstrap URL to set your local session cookie.
             </p>
             {guestError && (
               <div className="inline-alert is-danger" role="alert">

@@ -31,6 +31,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  listLocalPeerNodes,
   parseAllowedHostsList,
   parsePeerNodeUrl,
   peerAdminTokenKey,
@@ -87,7 +88,7 @@ import {
   buildClearedAdminSessionCookie,
   constantTimeTokenEquals,
   errorResponse,
-  isAllowedExactOriginHeader,
+  isAllowedAdminOriginHeader,
   isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
   jsonResponse,
@@ -379,12 +380,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      // Guard all mutating requests against cross-origin and cross-port loopback CSRF.
+      // Guard all mutating requests against cross-origin and cross-port loopback CSRF,
+      // while permitting exact-origin HTTPS mutations from explicitly allowlisted remote hosts
+      // (such as Tailscale Serve or a configured custom tunnel).
       if (method !== "GET" && method !== "HEAD") {
-        const expectedHost = request.headers.get("host")?.trim();
-        const expectedOrigin = expectedHost
-          ? `http://${expectedHost}`
-          : formatLoopbackUrl(getHost(), getPort());
+        const expectedHost = request.headers.get("host")?.trim() ?? null;
+        const fallbackLoopbackOrigin = formatLoopbackUrl(getHost(), getPort());
+        const allowedHostsRaw = readLocalConfig(homeDir).allowedHosts;
+        const extraAllowedHosts = allowedHostsRaw
+          ? new Set(parseAllowedHostsList(allowedHostsRaw))
+          : undefined;
         const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
         const hasValidHeaderToken =
           headerToken.length > 0 && constantTimeTokenEquals(headerToken, getAdminToken());
@@ -392,9 +397,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         if (
           !isAllowedSecFetchSiteHeader(request.headers.get("sec-fetch-site")) ||
-          !isAllowedExactOriginHeader(
+          !isAllowedAdminOriginHeader(
             request.headers.get("origin"),
-            expectedOrigin,
+            expectedHost,
+            fallbackLoopbackOrigin,
+            extraAllowedHosts,
             requireExactOrigin
           )
         ) {
@@ -658,15 +665,37 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             : new URL(cleanUrl).protocol === "http:"
               ? "lan"
               : "tunnel");
-        const { peer } = upsertLocalPeerNode(homeDir, {
+        const keychain = resolveKeychainBackend(homeDir);
+        const existingPeers = listLocalPeerNodes(homeDir);
+        const existingForId = parsed.id ? existingPeers.find((entry) => entry.id === parsed.id) : undefined;
+        if (existingForId && existingForId.url !== cleanUrl && !parsed.adminToken) {
+          const hadCredential = Boolean(
+            keychain.getSecret(peerAdminTokenKey(existingForId.id, existingForId.url)) ??
+              keychain.getSecret(peerAdminTokenKey(existingForId.id))
+          );
+          if (hadCredential) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              "Peer URL changed; provide a new adminToken for the replacement endpoint or remove and re-add the peer."
+            );
+          }
+        }
+        const { peer, urlChanged, previousUrl } = upsertLocalPeerNode(homeDir, {
           ...(parsed.id ? { id: parsed.id } : {}),
           name: parsed.name,
           url: cleanUrl,
           transport: inferredTransport,
         });
+        if (urlChanged && previousUrl) {
+          try {
+            keychain.deleteSecret(peerAdminTokenKey(peer.id, previousUrl));
+            keychain.deleteSecret(peerAdminTokenKey(peer.id));
+          } catch {
+            // Best-effort cleanup of previous endpoint credential.
+          }
+        }
         if (parsed.adminToken) {
-          const keychain = resolveKeychainBackend(homeDir);
-          keychain.setSecret(peerAdminTokenKey(peer.id), parsed.adminToken);
+          keychain.setSecret(peerAdminTokenKey(peer.id, peer.url), parsed.adminToken);
         }
         invalidatePeerProbeCache(homeDir);
         const peers = await probeLocalPeerNodes(homeDir, { force: true });
@@ -682,12 +711,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       const peerMatch = /^\/api\/peers\/([^/]+)$/.exec(pathname);
       if (peerMatch && method === "DELETE") {
         const peerId = SafeIdentifierSchema.parse(safeDecodePathParam(peerMatch[1], "peerId"));
+        const existingPeer = listLocalPeerNodes(homeDir).find((entry) => entry.id === peerId);
         const removed = removeLocalPeerNode(homeDir, peerId);
         if (!removed) {
           return jsonResponse({ error: { code: "NOT_FOUND", message: "Peer device not found" } }, 404);
         }
         try {
           const keychain = resolveKeychainBackend(homeDir);
+          if (existingPeer) {
+            keychain.deleteSecret(peerAdminTokenKey(peerId, existingPeer.url));
+          }
           keychain.deleteSecret(peerAdminTokenKey(peerId));
         } catch {
           // Best-effort keychain cleanup.

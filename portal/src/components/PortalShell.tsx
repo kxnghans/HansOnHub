@@ -117,7 +117,11 @@ export function PortalShell({
 
       <main className="portal-main">
         {connectionError && (
-          <div className="inline-alert is-danger portal-offline-banner" role="status" aria-live="polite">
+          <div
+            className={`inline-alert ${lastVerifiedAt ? "is-warn" : "is-danger"} portal-offline-banner`}
+            role="status"
+            aria-live="polite"
+          >
             <div className="portal-offline-banner-text">
               <div>{connectionError}</div>
               {lastVerifiedAt ? (

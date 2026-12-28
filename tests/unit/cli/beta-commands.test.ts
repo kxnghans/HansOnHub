@@ -181,7 +181,8 @@ describe("hansonhub config and OS Keychain store", () => {
       };
     }) as unknown as typeof spawnSync;
 
-    const backend = resolveKeychainBackend(homeDir, {}, "darwin", mockSpawn);
+    const defaultDarwinHome = path.join(os.homedir(), "Library", "Application Support", "HansOnHub");
+    const backend = resolveKeychainBackend(defaultDarwinHome, {}, "darwin", mockSpawn);
     expect(backend.kind).toBe("macos_keychain");
 
     const secretWithSpecials = 'hsn_secret_with_"quotes"_and_\\slash';
@@ -201,10 +202,11 @@ describe("hansonhub config and OS Keychain store", () => {
     );
     expect(calls).toHaveLength(1);
 
-    // Explicitly isolated HANSONHUB_HOME namespaces the macOS Keychain service so Beta never clobbers Stable.
+    // Any non-default homeDir (whether set via HANSONHUB_HOME or passed programmatically)
+    // namespaces the macOS Keychain service so Beta / isolated homes never clobber Stable.
     const betaBackend = resolveKeychainBackend(
       homeDir,
-      { HANSONHUB_HOME: homeDir },
+      {},
       "darwin",
       mockSpawn
     );

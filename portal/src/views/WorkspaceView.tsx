@@ -1424,7 +1424,7 @@ export function WorkspaceView({
       <section id="scope" tabIndex={-1} className="panel-card" aria-label="Hub controls">
         <h2 className="card-title">Scope</h2>
         <ScopePicker
-          nodes={nodes}
+          nodes={nodes.filter((n) => !n.isPeer)}
           profiles={profiles}
           value={selection}
           change={(next) => {
@@ -1435,7 +1435,7 @@ export function WorkspaceView({
         <fieldset className="workspace-guard hub-controls-body" disabled={readOnly}>
           <ScopedControls
             readOnly={readOnly}
-            {...{ adapter, nodes, profiles, clients, policies, status, selection }}
+            {...{ adapter, nodes: nodes.filter((n) => !n.isPeer), profiles, clients, policies, status, selection }}
             onStrictModeChange={setStrictMode}
             refresh={onRefresh}
           />

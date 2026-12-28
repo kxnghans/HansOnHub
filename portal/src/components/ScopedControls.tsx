@@ -83,7 +83,7 @@ export function ScopedControls({
   selection,
   readOnly = false,
   adapter,
-  nodes,
+  nodes: rawNodes,
   profiles,
   policies,
   clients,
@@ -91,6 +91,7 @@ export function ScopedControls({
   onStrictModeChange,
   refresh,
 }: Props) {
+  const nodes = rawNodes.filter((n) => !n.isPeer);
   const { node: nodeId, profile: profileId, level: scope } = selection;
   const [states, setStates] = useState<Record<string, ControlState>>({});
   const [draft, setDraft] = useState<typeof states>();

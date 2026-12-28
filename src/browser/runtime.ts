@@ -185,7 +185,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly autoStepDownIdleMs: number;
   private readonly autoEscalatedProfiles = new Map<
     string,
-    { escalatedAt: number; lastActivityAt: number; clientId: string }
+    { escalatedAt: number; lastActivityAt: number; clientId: string; origin?: string }
   >();
   private autoStepDownTimer: ReturnType<typeof setInterval> | null = null;
   private onPendingRequestCreated?: () => void;
@@ -980,12 +980,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       },
       restoreOwnedTabsAfterModeSwitch: (clientId, profileId, captured) =>
         this.restoreOwnedTabsAfterModeSwitch(clientId, profileId, captured),
-      markAutoEscalated: (profileId, clientId) => {
+      markAutoEscalated: (profileId, clientId, origin) => {
         const now = Date.now();
         this.autoEscalatedProfiles.set(profileId, {
           escalatedAt: now,
           lastActivityAt: now,
           clientId,
+          ...(origin ? { origin } : {}),
         });
       },
       clearAutoEscalated: (profileId) => {
@@ -1063,7 +1064,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (!this.isProfileIdle(profileId) || this.hasActiveBackgroundWork()) continue;
       if (this.profileRestarts.has(profileId)) continue;
       if (this.takeoverSessions.isActive(profileId) || this.getDedicatedTakeoverPage(profileId)) continue;
-      if (this.store?.recovery?.state(profileId).pending) continue;
+      if (this.store?.getPaused()) continue;
+      const recovery = this.store?.recovery?.state(profileId);
+      if (recovery?.paused || recovery?.pending) continue;
       if (this.authChallenges.listPending().some((c) => c.profileId === profileId)) continue;
 
       const storedProfile = this.store?.getProfile(profileId);
@@ -1071,7 +1074,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         this.autoEscalatedProfiles.delete(profileId);
         continue;
       }
-      if (this.resolveRunInBackgroundMode(profileId, storedProfile) !== "auto") {
+      const controlsSnapshot = this.store?.controls?.read().controls;
+      const scopeAllowsStepDown = (origin?: string): boolean => {
+        const scoped = { clientId: entry.clientId, ...(origin ? { origin } : {}) };
+        if (this.resolveRunInBackgroundMode(profileId, storedProfile, scoped) !== "auto") {
+          return false;
+        }
+        if (controlsSnapshot) {
+          const effective = resolveControls(controlsSnapshot, {
+            profileId,
+            clientId: entry.clientId,
+            ...(origin ? { origin } : {}),
+          });
+          if (effective.systemManagement === "block") {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!scopeAllowsStepDown(entry.origin)) {
         this.autoEscalatedProfiles.delete(profileId);
         continue;
       }
@@ -1090,6 +1111,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const ownTabs = this.tabs.ownedTabs(profileId, entry.clientId);
+      const tabOriginBlocksStepDown = ownTabs.some((tab) => {
+        if (tab.page.isClosed()) return false;
+        const tabOrigin = this.policy.normalizeOrigin(tab.page.url());
+        return Boolean(tabOrigin && !scopeAllowsStepDown(tabOrigin));
+      });
+      if (tabOriginBlocksStepDown) {
+        this.autoEscalatedProfiles.delete(profileId);
+        continue;
+      }
       const activeOwn = this.tabs.getExistingTab(profileId, entry.clientId);
       const hasLiveOwnPopup = ownTabs.some(
         (t) => (t.interceptor?.getAllowedPopups?.() ?? []).some((p) => !p.isClosed()),
@@ -3060,9 +3090,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const safeId = this.canonicalTabProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, true);
-      const requestedExpectedOrigin = options?.expectedOrigin
-        ? this.policy.normalizeOrigin(options.expectedOrigin)
-        : null;
+      let requestedExpectedOrigin: string | null = null;
+      if (options?.expectedOrigin !== undefined) {
+        requestedExpectedOrigin = this.policy.normalizeOrigin(options.expectedOrigin);
+        if (!requestedExpectedOrigin) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            "expectedOrigin must be a valid http(s) origin.",
+          );
+        }
+      }
 
       if (tabId.startsWith("unowned:")) {
         const profile = this.store?.getProfile(safeId);

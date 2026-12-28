@@ -1,3 +1,4 @@
+import { transitionPage } from "./utils/globe-transition";
 import { portalHome } from "./utils/runtime-config";
 import { providerLabels } from "@hansonhub/contracts/provider-issues";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -279,6 +280,25 @@ function PortalAppContent({
     return () => media.removeEventListener("change", onChange);
   }, [themeMode]);
 
+  // Router resolution, popstate and selectPage can report the same destination.
+  const routeRoot = useRef<HTMLDivElement>(null);
+  const displayedPage = useRef(activePage);
+  const requestedPage = useRef(activePage);
+  const flight = useRef<AbortController | null>(null);
+  useEffect(() => () => flight.current?.abort(), []);
+
+  const changePage = useCallback((page: PortalPage) => {
+    if (requestedPage.current === page) return;
+    requestedPage.current = page;
+    flight.current?.abort();
+    const controller = new AbortController();
+    flight.current = controller;
+    transitionPage(routeRoot.current, displayedPage.current, page, controller.signal, () => {
+      displayedPage.current = page;
+      setActivePage(page);
+    });
+  }, []);
+
   // Keep TanStack Router synchronized with browser/hash navigation and legacy #profiles/#policies links.
   useEffect(() => {
     const rawHash = window.location.hash.replace(/^#\/?/, "").split("?")[0]?.trim().toLowerCase() ?? "";
@@ -288,18 +308,16 @@ function PortalAppContent({
 
     const unsubscribe = router.subscribe("onResolved", () => {
       const nextPage = routePathToPage(router.state.location.pathname);
-      setActivePage((prev) => {
-        if (prev === "workspace" && nextPage !== "workspace") {
-          actions.clearResolvedPending();
-        }
-        return nextPage;
-      });
+      if (displayedPage.current === "workspace" && nextPage !== "workspace") {
+        actions.clearResolvedPending();
+      }
+      changePage(nextPage);
     });
 
     const onPopOrHash = () => {
       const nextPage = readInitialPage(router, adapter.mode);
       if (nextPage !== "workspace") actions.clearResolvedPending();
-      setActivePage(nextPage);
+      changePage(nextPage);
     };
     window.addEventListener("hashchange", onPopOrHash);
     window.addEventListener("popstate", onPopOrHash);
@@ -308,7 +326,7 @@ function PortalAppContent({
       window.removeEventListener("hashchange", onPopOrHash);
       window.removeEventListener("popstate", onPopOrHash);
     };
-  }, [router, adapter.mode, actions.clearResolvedPending]);
+  }, [router, adapter.mode, actions.clearResolvedPending, changePage]);
 
   const selectPage = useCallback(
     (page: PortalPage) => {
@@ -316,11 +334,11 @@ function PortalAppContent({
       if (activePage === "workspace" && page !== "workspace") {
         actions.clearResolvedPending();
       }
-      setActivePage(page);
+      changePage(page);
       void router.navigate({ to: pageToRoutePath(page) as "/workspace" });
       window.scrollTo({ top: 0, behavior: "smooth" });
     },
-    [activePage, actions.clearResolvedPending, router]
+    [activePage, actions.clearResolvedPending, router, changePage]
   );
 
   // Resume pending /oauth or /pair?code=... automatically once PKCE sign-in completes.
@@ -334,13 +352,13 @@ function PortalAppContent({
     const nextPage = routePathToPage(parsed.pathname);
     if (nextPage === "oauth" || nextPage === "pair") {
       window.history.replaceState(null, "", `${parsed.pathname}${parsed.search}`);
-      setActivePage(nextPage);
+      changePage(nextPage);
     } else if (parsed.searchParams.has("focus") && !new URLSearchParams(window.location.search).has("focus")) {
       const url = new URL(window.location.href);
       url.searchParams.set("focus", parsed.searchParams.get("focus")!);
       window.history.replaceState(window.history.state, "", url);
     }
-  }, [loading, snapshot.auth.requiresSignIn]);
+  }, [loading, snapshot.auth.requiresSignIn, changePage]);
 
   // Capture pending ?code=XXXX-XXXX if user lands signed out on /pair.
   useEffect(() => {
@@ -435,7 +453,7 @@ function PortalAppContent({
       el?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(id);
-  }, [target]);
+  }, [target, activePage]);
 
   const handleBrandClick = useCallback(() => {
     setDrawerOpen(false);
@@ -876,8 +894,9 @@ function PortalAppContent({
         ) : showSignIn ? (
           <SignInScreen {...signInProps} />
         ) : (
-          <div key={activePage} className="page-transition">
+          <div ref={routeRoot} className="portal-route">
             <Suspense
+              key={activePage}
               fallback={
                 <section className="loading-stage" aria-label="Loading view">
                   <div className="skeleton-bar is-title" />

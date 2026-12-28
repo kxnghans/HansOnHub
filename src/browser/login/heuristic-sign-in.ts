@@ -414,6 +414,23 @@ export async function executeHeuristicSignIn(params: {
     }
   }
 
+  if (wall.authErrorCode === "invalid_credentials" || wall.authErrorCode === "rate_limited") {
+    circuitBreaker.recordFailure(profileId, expectedOrigin, wall.authErrorCode);
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary:
+        wall.authErrorCode === "invalid_credentials"
+          ? "Identity provider reported invalid email or password."
+          : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+      next_action:
+        "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+      takeover_url: takeoverUrl,
+      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+    };
+  }
+
   if (wall.isChallengeSelectionPage && !wall.authErrorCode && !wall.hasPassword && !wall.blocker) {
     return verificationStep();
   }
@@ -1805,6 +1822,19 @@ export async function executeHeuristicSignIn(params: {
   if (postWall.originMatches) {
     if (postWall.authErrorCode === "invalid_credentials" || postWall.authErrorCode === "rate_limited") {
       circuitBreaker.recordFailure(profileId, expectedOrigin, postWall.authErrorCode);
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary:
+          postWall.authErrorCode === "invalid_credentials"
+            ? "Identity provider reported invalid email or password."
+            : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+        next_action:
+          "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+        ...(postWall.ssoOptions?.length ? { sso_options: postWall.ssoOptions } : {}),
+      };
     }
     if (observeVerification(postWall)) return verificationStep();
     const postBlocker = buildBlockerOutcome(postWall);
@@ -1870,14 +1900,9 @@ export async function executeHeuristicSignIn(params: {
       };
     }
     if (postWall.hasPassword || postWall.hasUsername) {
-      const errorSummary =
-        postWall.authErrorCode === "invalid_credentials"
-          ? "Identity provider reported invalid email or password."
-          : postWall.authErrorCode === "rate_limited"
-            ? "Identity provider rate-limited or temporarily locked sign-in attempts."
-            : postWall.ssoOptions?.length
-              ? `The sign-in form still offers federated SSO (${postWall.ssoOptions.join(", ")}).`
-              : "Credentials were submitted, and the sign-in form is still visible.";
+      const errorSummary = postWall.ssoOptions?.length
+        ? `The sign-in form still offers federated SSO (${postWall.ssoOptions.join(", ")}).`
+        : "Credentials were submitted, and the sign-in form is still visible.";
       return {
         status: "blocked",
         challenge_id: null,
@@ -1911,6 +1936,8 @@ export async function executeHeuristicSignIn(params: {
     if (
       !settledWall ||
       !settledWall.originMatches ||
+      settledWall.authErrorCode === "invalid_credentials" ||
+      settledWall.authErrorCode === "rate_limited" ||
       settledWall.isChallengeSelectionPage ||
       settledWall.hasChallengeRoute ||
       settledWall.hasPassword ||
@@ -1918,6 +1945,25 @@ export async function executeHeuristicSignIn(params: {
       settledWall.hasOtp ||
       settledWall.blocker !== null
     ) {
+      if (
+        settledWall &&
+        (settledWall.authErrorCode === "invalid_credentials" || settledWall.authErrorCode === "rate_limited")
+      ) {
+        circuitBreaker.recordFailure(profileId, expectedOrigin, settledWall.authErrorCode);
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary:
+            settledWall.authErrorCode === "invalid_credentials"
+              ? "Identity provider reported invalid email or password."
+              : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+          next_action:
+            "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+          ...(settledWall.ssoOptions?.length ? { sso_options: settledWall.ssoOptions } : {}),
+        };
+      }
       if (
         settledWall &&
         settledOrigin &&

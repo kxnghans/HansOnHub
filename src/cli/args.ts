@@ -163,6 +163,7 @@ export type ParsedCliCommand =
       id?: string;
       transport?: "tailscale" | "tunnel" | "lan";
       token?: string;
+      tokenStdin?: boolean;
       json: boolean;
     }
   | { command: "peer"; subcommand: "remove"; peerId: string; json: boolean }
@@ -445,11 +446,11 @@ export const CLI_COMMAND_SPECS = [
     subcommand: "add",
     section: "Configuration & Keychain",
     usage:
-      "hansonhub peer add <name> --url <url> [--id <id>] [--transport tailscale|tunnel|lan] [--token <token>] [--json]",
-    helpUsage: "hansonhub peer add <name> --url <url> [--transport tailscale|tunnel|lan]",
+      "hansonhub peer add <name> --url <url> [--id <id>] [--transport tailscale|tunnel|lan] [--token-stdin | --token <token>] [--json]",
+    helpUsage: "hansonhub peer add <name> --url <url> [--transport tailscale|tunnel|lan] [--token-stdin]",
     summary: "Save a Tailscale, tunnel, or LAN peer device",
     valueFlags: ["--url", "--id", "--transport", "--token"],
-    booleanFlags: ["--json"],
+    booleanFlags: ["--token-stdin", "--json"],
     exactPositionals: 1,
   },
   {
@@ -1644,6 +1645,10 @@ function parsePeerCommand(rest: readonly string[]): ParsedCliCommand {
         transport = normalized;
       }
       const rawToken = getStringFlag(flags, "--token");
+      const tokenStdin = getBooleanFlag(flags, "--token-stdin");
+      if (rawToken !== undefined && tokenStdin) {
+        throw new HansonError("VALIDATION_ERROR", "Use either --token-stdin or --token, not both");
+      }
       if (rawToken !== undefined && (rawToken.trim().length < 8 || rawToken.trim().length > 512)) {
         throw new HansonError("VALIDATION_ERROR", "Peer --token must be 8-512 characters");
       }
@@ -1655,6 +1660,7 @@ function parsePeerCommand(rest: readonly string[]): ParsedCliCommand {
         ...(id !== undefined ? { id } : {}),
         ...(transport !== undefined ? { transport } : {}),
         ...(rawToken !== undefined ? { token: rawToken.trim() } : {}),
+        ...(tokenStdin ? { tokenStdin: true } : {}),
         json: getBooleanFlag(flags, "--json"),
       };
     }

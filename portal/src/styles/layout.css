@@ -518,7 +518,14 @@
   margin-bottom: 16px;
   flex-wrap: wrap;
   gap: 12px;
-  border: 1px solid var(--danger);
+  border: 1px solid color-mix(in srgb, var(--warm) 36%, var(--line-strong));
+  background: color-mix(in srgb, var(--warm-wash) 70%, var(--surface));
+  color: var(--ink);
+}
+
+.portal-offline-banner.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line-strong));
+  background: color-mix(in srgb, var(--danger-wash) 75%, var(--surface));
 }
 
 .portal-offline-banner-text {

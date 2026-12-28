@@ -37,7 +37,7 @@ describe("System optimizations, peer bounds, snapshot parity & lean guidance (E0
         url: "http://127.0.0.1:59999",
         transport: "lan",
       });
-      const keychain = makeMemoryKeychain({ [peerAdminTokenKey(peer.id)]: "tok_peer_b" });
+      const keychain = makeMemoryKeychain({ [peerAdminTokenKey(peer.id, peer.url)]: "tok_peer_b" });
       const requestedUrls: string[] = [];
       const peerHeaders: Array<string | null> = [];
 
@@ -79,6 +79,31 @@ describe("System optimizations, peer bounds, snapshot parity & lean guidance (E0
         expect(probed[0]?.status).toBe("online");
         expect(requestedUrls).toEqual(["http://127.0.0.1:59999/api/status?includePeers=0"]);
         expect(peerHeaders).toEqual(["1"]);
+
+        // True concurrent in-flight probe coalescing (without force/custom fetch):
+        // intercept globalThis.fetch temporarily so overlapping non-forced probes share 1 request.
+        invalidatePeerProbeCache(dir);
+        const origGlobalFetch = globalThis.fetch;
+        const origKeychainMode = process.env.HANSONHUB_KEYCHAIN_MODE;
+        process.env.HANSONHUB_KEYCHAIN_MODE = "file";
+        let coalescedFetchCount = 0;
+        try {
+          globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            coalescedFetchCount += 1;
+            await new Promise((r) => setTimeout(r, 25));
+            return fakeFetch(input, init);
+          }) as typeof fetch;
+          const [p1, p2] = await Promise.all([
+            probeLocalPeerNodes(dir),
+            probeLocalPeerNodes(dir),
+          ]);
+          expect(coalescedFetchCount).toBe(1);
+          expect(p1).toEqual(p2);
+        } finally {
+          globalThis.fetch = origGlobalFetch;
+          if (origKeychainMode === undefined) delete process.env.HANSONHUB_KEYCHAIN_MODE;
+          else process.env.HANSONHUB_KEYCHAIN_MODE = origKeychainMode;
+        }
       } finally {
         store.close();
       }

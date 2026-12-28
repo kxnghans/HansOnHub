@@ -110,7 +110,7 @@ export interface RuntimeHeadlessFallbackHost {
     profileId: string,
     captured: readonly CapturedOwnedTabState[],
   ): Promise<ModeSwitchRestoreSummary>;
-  markAutoEscalated?(profileId: string, clientId: string): void;
+  markAutoEscalated?(profileId: string, clientId: string, origin?: string): void;
   clearAutoEscalated?(profileId: string): void;
 }
 
@@ -714,7 +714,7 @@ export async function runtimeTryAutoHeadedFallback(
       if (relaunched.headless) {
         throw new HansonError("BROWSER_UNAVAILABLE", "Unable to open a visible browser.");
       }
-      host.markAutoEscalated?.(profileId, clientId);
+      host.markAutoEscalated?.(profileId, clientId, context.origin);
       return await host.requireClientTab(clientId, profileId, { allowAutoLaunch: false });
     } finally {
       if (host.profileRestarts.get(profileId) === restartBarrier) {

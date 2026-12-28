@@ -56,6 +56,13 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const errObj = data?.error as { message?: string; code?: string } | undefined;
+    if (res.status === 401) {
+      throw new LocalFetchError(
+        "Session cookie required. Run `hansonhub up` on this device and open its printed Dashboard bootstrap URL.",
+        res.status,
+        errObj?.code ?? "UNAUTHORIZED"
+      );
+    }
     throw new LocalFetchError(
       errObj?.message || `Local daemon request failed (${res.status})`,
       res.status,

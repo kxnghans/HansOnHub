@@ -246,13 +246,20 @@ describe("PullToRefresh & BrandMark rendering and sculpted token discipline", ()
     expect(html).toContain("ptr-fx-back");
     expect(html).toContain("ptr-fx-front");
     expect(html).toContain("ptr-globe-wrap");
-    expect(html).toContain("<clipPath");
+    expect(html).toContain("<mask");
+    expect(html).toContain('mask="url(#hh-tiles-');
+    expect(html).toContain('opacity="var(--hh-mark-core-opacity)"');
+    expect(html).toContain('data-meridian="left"');
+    expect(html).toContain('data-meridian="right"');
+    expect(html).not.toContain("translate(9 12)");
+    expect(html).not.toContain('stroke-width="14"');
     expect(html).toContain("var(--hh-mark-teal-hi)");
     expect(html).toContain("var(--hh-mark-globe-core)");
     expect((html.match(/class="ptr-shard"/g) ?? []).length).toBe(10);
 
     const brandHtml = renderToStaticMarkup(createElement(BrandMark, { size: 28 }));
     expect(brandHtml).toContain('viewBox="0 0 1024 1024"');
+    expect(brandHtml).toContain("<mask");
     expect(brandHtml).toContain("var(--hh-mark-teal-bevel)");
     expect(brandHtml).toContain("var(--hh-mark-globe-core)");
   });

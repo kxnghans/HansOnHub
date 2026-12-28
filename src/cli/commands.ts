@@ -24,6 +24,7 @@ import {
   getConfigPath,
   getKeychainSecurityPosture,
   isSecretConfigKey,
+  listLocalPeerNodes,
   mergeConfigIntoEnv,
   peerAdminTokenKey,
   readLocalConfig,
@@ -1590,14 +1591,49 @@ export async function runCliCommand(
               : parsedUrl.protocol === "http:"
                 ? "lan"
                 : "tunnel");
-          const { peer } = upsertLocalPeerNode(homeDir, {
+          let token = parsed.token;
+          if (parsed.tokenStdin) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of process.stdin) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            }
+            const stdinToken = Buffer.concat(chunks).toString("utf8").trim();
+            if (stdinToken.length < 8 || stdinToken.length > 512) {
+              throw new HansonError("VALIDATION_ERROR", "Peer admin token from stdin must be 8-512 characters");
+            }
+            token = stdinToken;
+          }
+          const existingForId = parsed.id
+            ? listLocalPeerNodes(homeDir).find((entry) => entry.id === parsed.id)
+            : undefined;
+          if (existingForId && existingForId.url !== parsed.url && !token) {
+            const hadCredential = Boolean(
+              backend.getSecret(peerAdminTokenKey(existingForId.id, existingForId.url)) ??
+                backend.getSecret(peerAdminTokenKey(existingForId.id))
+            );
+            if (hadCredential) {
+              throw new HansonError(
+                "VALIDATION_ERROR",
+                "Peer URL changed; provide a replacement admin token via --token-stdin (or remove and re-add the peer)."
+              );
+            }
+          }
+          const { peer, urlChanged, previousUrl } = upsertLocalPeerNode(homeDir, {
             ...(parsed.id ? { id: parsed.id } : {}),
             name: parsed.name,
             url: parsed.url,
             transport: inferredTransport,
           });
-          if (parsed.token) {
-            backend.setSecret(peerAdminTokenKey(peer.id), parsed.token);
+          if (urlChanged && previousUrl) {
+            try {
+              backend.deleteSecret(peerAdminTokenKey(peer.id, previousUrl));
+              backend.deleteSecret(peerAdminTokenKey(peer.id));
+            } catch {
+              // Best-effort cleanup of previous endpoint credential.
+            }
+          }
+          if (token) {
+            backend.setSecret(peerAdminTokenKey(peer.id, peer.url), token);
           }
           invalidatePeerProbeCache(homeDir);
           const probed = await probeLocalPeerNodes(homeDir, {
@@ -1610,7 +1646,7 @@ export async function runCliCommand(
             writeOut(
               formatJson({
                 peer: live ?? peer,
-                tokenStored: Boolean(parsed.token || live?.hasAdminToken),
+                tokenStored: Boolean(token || live?.hasAdminToken),
                 configPath: getConfigPath(homeDir),
               })
             );
@@ -1618,7 +1654,7 @@ export async function runCliCommand(
             const statusText = live ? live.status : "saved";
             writeOut(
               `Saved peer "${peer.name}" (${peer.id}) -> ${peer.url} [${peer.transport}, ${statusText}]${
-                parsed.token ? ` (admin token stored in ${backend.kind})` : ""
+                token ? ` (admin token stored in ${backend.kind})` : ""
               }`
             );
           }
@@ -1626,10 +1662,14 @@ export async function runCliCommand(
         }
 
         case "remove": {
+          const existingPeer = listLocalPeerNodes(homeDir).find((entry) => entry.id === parsed.peerId);
           const removed = removeLocalPeerNode(homeDir, parsed.peerId);
           let tokenRemoved = false;
           try {
-            tokenRemoved = backend.deleteSecret(peerAdminTokenKey(parsed.peerId));
+            if (existingPeer) {
+              tokenRemoved = backend.deleteSecret(peerAdminTokenKey(parsed.peerId, existingPeer.url)) || tokenRemoved;
+            }
+            tokenRemoved = backend.deleteSecret(peerAdminTokenKey(parsed.peerId)) || tokenRemoved;
           } catch {
             // Best-effort keychain cleanup.
           }

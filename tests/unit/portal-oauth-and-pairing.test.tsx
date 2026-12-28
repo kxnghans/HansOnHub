@@ -417,6 +417,7 @@ describe("PA-03 RFC 8628 DevicePairView & anti-phishing helpers", () => {
   test("normalizes and validates 8-char user codes and distinguishes /pair from PKCE callbacks", () => {
     expect(normalizeDeviceUserCode("abcd1234")).toBe("ABCD-1234");
     expect(normalizeDeviceUserCode("wxyz-9876")).toBe("WXYZ-9876");
+    expect(normalizeDeviceUserCode("INVALID-000")).toBe("INVALID-000");
     expect(parseStrictDeviceUserCode("abcd1234")).toBe("ABCD-1234");
     expect(parseStrictDeviceUserCode("INVALID-000")).toBeNull();
     expect(isValidDeviceUserCode("ABCD-1234")).toBe(true);
