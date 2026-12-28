@@ -383,7 +383,28 @@ export async function executeHeuristicSignIn(params: {
         const settled = await detectAuthWallHeuristics(page, nextOrigin).catch(() => null);
         if (
           settled &&
+          (settled.authErrorCode === "invalid_credentials" || settled.authErrorCode === "rate_limited")
+        ) {
+          circuitBreaker.recordFailure(profileId, expectedOrigin, settled.authErrorCode);
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: expectedOrigin,
+            summary:
+              settled.authErrorCode === "invalid_credentials"
+                ? "Identity provider reported invalid email or password."
+                : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+            next_action:
+              "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+            ...(settled.ssoOptions?.length ? { sso_options: settled.ssoOptions } : {}),
+          };
+        }
+        if (
+          settled &&
           settled.originMatches &&
+          !settled.authErrorCode &&
+          !settled.hasHeadlessRejection &&
           !settled.hasPassword &&
           !settled.hasUsername &&
           !settled.hasOtp &&

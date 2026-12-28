@@ -204,11 +204,11 @@ export function normalizeDeviceUserCode(raw: string): string {
   const trimmed = raw.trim().toUpperCase();
   if (!trimmed) return "";
   if (!STRICT_RAW_USER_CODE_RE.test(trimmed)) {
-    return trimmed.slice(0, 24);
+    return trimmed;
   }
   const cleaned = trimmed.replace(/[^A-Z0-9]/g, "");
   if (cleaned.length > 8) {
-    return trimmed.slice(0, 24);
+    return trimmed;
   }
   if (cleaned.length <= 4) return cleaned;
   return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
