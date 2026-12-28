@@ -1,0 +1,149 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { chromium } from "playwright-core";
+import { startLocalDaemon } from "../../src/bootstrap";
+import { discoverBrowser } from "../../src/browser/discovery";
+import { HansonAdminClient } from "../../src/cli/client";
+import { removeDirWithRetry } from "../fixtures/cleanup";
+
+test("Portal watches a repaint without input and refreshes without shifting the sticky heading", async () => {
+  const homeDir = mkdtempSync(path.join(tmpdir(), "hh-live-portal-"));
+  const hub = await startLocalDaemon({ homeDir, port: 0, relayConfig: null, installSignalHandlers: false });
+  const { port, adminToken } = hub.daemon;
+  const admin = new HansonAdminClient({ homeDir, port, adminToken });
+  const base = `http://127.0.0.1:${port}/`;
+  try {
+    const profile = await admin.createProfile({ id: "studio", name: "Studio" });
+    const launched = await admin.launchProfile(profile.id, { headless: true });
+    const session = await chromium.connectOverCDP("http://127.0.0.1:" + launched.cdpPort);
+    const browser = await chromium.launch({ executablePath: discoverBrowser()?.executablePath });
+    try {
+      const context = session.contexts()[0]!;
+      const target = context.pages()[0] ?? await context.newPage();
+      await target.setContent(`<!doctype html><style>
+        body{background:#eaf1fa;font:3vw system-ui;margin:8vw;color:#142e49}
+        article{padding:5vw;background:white;border-radius:2vw}
+        small{font-size:2vw;color:#3a6198}main{margin:3vw 0;font-size:5vw;font-weight:bold}
+        progress{width:100%;accent-color:#087966}
+      </style><article><small>STUDIO &nbsp; / &nbsp; WEEKLY REPORT</small>
+      <main>Reviewing the weekly report</main><progress value="1" max="4"></progress></article>`);
+      const viewer = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, colorScheme: "dark" });
+      viewer.setDefaultTimeout(8000);
+      const errors: string[] = [];
+      viewer.on("pageerror", e => errors.push(e.name));
+      viewer.on("console", msg => { if (msg.type() === "error") errors.push(msg.text().slice(0, 100)); });
+      const evidence = async (name: string) => {
+        if (process.env.HH_TEST_CAPTURES) {
+          await viewer.screenshot({ path: path.join(process.env.HH_TEST_CAPTURES, name + ".png") });
+        }
+      };
+      await viewer.request.get(base + "?token=" + encodeURIComponent(adminToken));
+      await viewer.goto(base);
+      const icon = viewer.locator(".session-icon").first();
+      await icon.waitFor();
+      expect(await icon.getAttribute("aria-label")).toContain("Watch Studio live");
+      await evidence("sessions-mobile-dark");
+      await icon.tap();
+      const image = viewer.locator(".takeover-overlay img[alt^='Remote browser view']");
+      await image.waitFor();
+      const first = await image.getAttribute("src");
+      expect(first?.startsWith("data:image/")).toBe(true);
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");
+      expect(hub.runtime.store.recovery?.state(profile.id).paused).toBe(false);
+      await target.locator("main").evaluate(el => {
+        el.textContent = "Report reviewed";
+        el.nextElementSibling!.setAttribute("value", "4");
+      });
+      await viewer.waitForFunction(old => {
+        const img = document.querySelector<HTMLImageElement>(".takeover-overlay img[alt^='Remote browser view']");
+        return img && img.complete && img.naturalWidth > 0 && img.src !== old;
+      }, first);
+      const remoteWidth = await target.evaluate(() => window.innerWidth);
+      await evidence("watch-mobile-dark");
+      const zoom = viewer.getByRole("button", { name: "Magnify live preview" });
+      await zoom.tap();
+      const watchStage = viewer.locator(".takeover-canvas-stage.is-magnified");
+      expect(await watchStage.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+      await watchStage.evaluate(el => el.scrollLeft = 100);
+      expect(await watchStage.evaluate(el => el.scrollLeft)).toBe(100);
+      expect(await target.evaluate(() => [window.innerWidth, window.scrollX])).toEqual([remoteWidth, 0]);
+      await evidence("watch-detail-mobile-dark");
+      await zoom.tap();
+      expect(await image.evaluate(el => el.clientWidth)).toBe(390);
+      for (const [width, height] of [[844, 390], [820, 1180], [1180, 820], [390, 844]] as const) {
+        await viewer.setViewportSize({ width, height });
+        await viewer.waitForFunction(() => {
+          const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+          const img = rect(".takeover-canvas-stage img");
+          const clear = (bar: DOMRect) => bar.bottom <= img.top || bar.top >= img.bottom || bar.left >= img.right;
+          return img.width >= innerWidth * 0.55 && img.height >= innerHeight * 0.55 &&
+            img.left >= 0 && img.right <= innerWidth && img.bottom <= innerHeight &&
+            clear(rect(".takeover-floating-top")) && clear(rect(".takeover-floating-bottom"));
+        });
+        expect(await image.evaluate(el => getComputedStyle(el).objectFit)).toBe("contain");
+        if (width !== 390) await evidence("watch-" + width + "x" + height);
+      }
+      expect(await target.evaluate(() => window.innerWidth)).toBe(remoteWidth);
+      await viewer.getByRole("button", { name: "Close remote studio" }).tap();
+      await viewer.locator(".takeover-overlay").waitFor({ state: "hidden" });
+      expect(target.isClosed()).toBe(false);
+      expect(await target.locator("main").textContent()).toBe("Report reviewed");
+
+      const stage = viewer.locator(".ptr-stage");
+      await viewer.locator(".page-refresh-btn").tap();
+      await viewer.locator(".ptr-stage.is-refreshing").waitFor();
+      await viewer.waitForFunction(() => (document.querySelector(".ptr-stage")?.clientHeight ?? 0) >= 150);
+      await evidence("orbit-mobile-dark");
+      await viewer.locator(".ptr-stage.is-diamond-fold").waitFor();
+      await viewer.waitForTimeout(307);
+      await evidence("fold-mobile-dark");
+      await viewer.locator(".ptr-stage.is-idle").waitFor({ state: "attached" });
+      expect(await stage.evaluate(el => el.clientHeight)).toBe(0);
+      await viewer.evaluate(() => window.scrollTo({ top: 260, behavior: "instant" }));
+      const y = await viewer.evaluate(() => window.scrollY);
+      expect(y).toBeGreaterThan(4);
+      await viewer.locator(".page-refresh-btn").tap();
+      await viewer.locator(".ptr-stage.is-pinned").waitFor();
+      await viewer.waitForTimeout(400);
+      await evidence("sticky-mobile-dark");
+      expect(await viewer.evaluate(() => window.scrollY)).toBe(y);
+      await viewer.locator(".ptr-stage.is-idle").waitFor({ state: "attached" });
+      await viewer.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+      await viewer.evaluate(() => {
+        const target = document.querySelector(".portal-main")!;
+        for (const [type, y] of [["touchstart", 100], ["touchmove", 255], ["touchend", 0]] as const) {
+          target.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true,
+            touches: y ? [new Touch({ identifier: 1, target, clientX: 150, clientY: y })] : [] }));
+        }
+      });
+      await viewer.locator(".ptr-stage.is-refreshing").waitFor();
+      await viewer.emulateMedia({ reducedMotion: "reduce", colorScheme: "light" });
+      await viewer.locator(".ptr-stage.is-reduced").waitFor({ state: "attached" });
+      await viewer.waitForFunction(() => !document.querySelector(".ptr-stage.is-active"));
+      expect(await viewer.locator(".ptr-stage canvas").count()).toBe(0);
+      await viewer.setViewportSize({ width: 1440, height: 900 });
+      const headings = { account: "Account & Devices", privacy: "Data & Privacy",
+        billing: "Usage & Billing", workspace: "Workspace & Policies" };
+      for (const [route, title] of Object.entries(headings)) {
+        await viewer.goto(base + "#/" + route);
+        await viewer.getByRole("heading", { name: title, exact: true }).waitFor();
+        await icon.waitFor();
+        await viewer.locator(".page-refresh-btn").click();
+        await viewer.locator(".ptr-stage.is-reduced.is-active").waitFor();
+        await viewer.waitForFunction(() => !document.querySelector(".ptr-stage.is-active"));
+        expect(await viewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await evidence(route + "-desktop-light");
+      }
+      expect(errors).toEqual([]);
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
+    } finally {
+      await browser.close();
+      await session.close();
+    }
+  } finally {
+    await hub.stop({ stopBrowsers: true });
+    await removeDirWithRetry(homeDir);
+  }
+}, 60_000);

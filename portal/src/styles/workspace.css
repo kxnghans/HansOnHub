@@ -1244,6 +1244,19 @@
   flex-wrap: wrap;
 }
 
+.seg-pill-track:is(.launch-format-seg, .mcp-mode-seg, .byo-mode-seg) .seg-pill-btn {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 32px;
+  padding: 4px clamp(5px, 2vw, 11px);
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  .launch-format-seg { width: 100%; }
+  :is(.mcp-mode-seg, .byo-mode-seg) .seg-pill-icon { display: none; }
+}
+
 .launch-cmd-box {
   display: flex;
   flex-direction: column;
@@ -1881,7 +1894,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  min-height: var(--touch-min);
   padding: 0 11px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--line-strong);
@@ -2004,8 +2017,8 @@
 .portal-main {
   max-width: 960px;
 }
-.portal-main [id] {
-  scroll-margin-top: calc(var(--header-h) + 24px);
+.portal-main :is([id], [data-focus-id]) {
+  scroll-margin-top: calc(var(--header-h) + var(--page-heading-h, 0px) + var(--s-3));
 }
 
 /* Shared Stitch auth/consent/pairing layouts */
@@ -2096,7 +2109,7 @@
   border-color: var(--line-strong);
   background: var(--surface-alt);
 }
-.line-row, .plan-lock, .pass-links, .profile-chips {
+.line-row, .plan-lock, .pass-links {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2284,20 +2297,6 @@
 }
 .connection select {
   max-width: 65%;
-}
-.profile-chips {
-  flex-wrap: wrap;
-}
-.profile-chips span {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: var(--surface-alt);
-  border: 1px solid var(--line);
-  padding: 6px 10px;
-  border-radius: 16px;
-  font-size: 12px;
 }
 .policy-group {
   display: grid;
@@ -2824,6 +2823,7 @@ body:has(.modal-backdrop) {
 
 .needs-you-otp-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -2832,7 +2832,7 @@ body:has(.modal-backdrop) {
   flex: 1 1 120px;
   min-width: 0;
   letter-spacing: 0.22em;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   background: var(--inner-row-bg);
 }
@@ -3074,7 +3074,14 @@ body:has(.modal-backdrop) {
   gap: 8px;
 }
 
+@media (max-width: 480px) {
+  .needs-you-otp-input { flex-basis: 100%; }
+  .needs-you-otp-row button { flex: 1; min-height: 44px; padding-inline: 6px; }
+}
+
 .needs-you-error {
+  scroll-margin-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+  overflow-wrap: anywhere;
   margin: 0;
   font-size: 12px;
   color: var(--danger);
@@ -3707,7 +3714,7 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
+  min-height: var(--touch-min);
   padding: 0 11px;
   border-radius: var(--radius-pill);
   border: 1px solid transparent;
@@ -3983,6 +3990,50 @@ body:has(.modal-backdrop) {
   -webkit-user-select: none;
 }
 
+/* Fit the entire page between controls, even as the device rotates or the ticker appears. */
+.is-watch-mode .takeover-floating-top,
+.is-watch-mode .takeover-floating-bottom {
+  position: relative;
+  flex: none;
+}
+
+.is-watch-mode .takeover-action-ticker {
+  max-width: 100%;
+}
+
+@media (max-height: 500px) and (min-width: 600px) and (orientation: landscape) {
+  .is-watch-mode .takeover-shell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 240px;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  }
+  .is-watch-mode .takeover-floating-top { grid-area: 1 / 2 / 3 / 3; align-self: start; }
+  .is-watch-mode .takeover-floating-bottom { grid-area: 3 / 2; }
+  .is-watch-mode .takeover-page-strip { grid-area: 1 / 1; }
+  .is-watch-mode .takeover-canvas-stage { grid-area: 2 / 1 / 4 / 2; height: 100%; }
+  .is-watch-mode .takeover-desktop-only,
+  .is-watch-mode .takeover-pill-sub,
+  .is-watch-mode .takeover-pill-state { display: none; }
+}
+
+/* Native-size inspection stays local. Never resize the agent's viewport. */
+.takeover-canvas-stage.is-watching.is-magnified {
+  align-items: flex-start;
+  justify-content: flex-start;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.takeover-canvas-stage.is-magnified img {
+  flex: none;
+  width: auto;
+  min-width: 100%;
+  max-width: none;
+  height: auto;
+  margin: auto;
+}
+
 .takeover-picker-stage {
   flex: 1 1 auto;
   display: flex;
@@ -4255,29 +4306,6 @@ body:has(.modal-backdrop) {
   resize: none;
   pointer-events: none;
   font-size: 16px;
-}
-
-.ptr-pill {
-  position: fixed;
-  top: max(8px, env(safe-area-inset-top));
-  left: 50%;
-  z-index: 85;
-  padding: 5px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  color: var(--ink-muted);
-  font-size: 12px;
-  font-weight: 500;
-  pointer-events: none;
-  box-shadow: var(--shadow-sm);
-}
-
-.ptr-pill.is-ready {
-  color: var(--ink);
-  border-color: var(--line-strong);
 }
 
 @media (max-width: 768px) {

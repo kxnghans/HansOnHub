@@ -12,6 +12,7 @@ export interface DaemonOperationalEvent {
     | "mcp.tool.error"
     | "mcp.tool.deny"
     | "mcp.tool.slow"
+    | "daemon.recovered"
     | "relay.disconnected"
     | "relay.connected"
     | "relay.error";

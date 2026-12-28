@@ -172,8 +172,14 @@ describe("CloudSupabaseAdapter", () => {
         { id: "bad", status: "online", last_seen_at: "broken" },
       ]);
       if (url.includes("/node_profiles?")) return jsonRes([
-        { node_id: "old", profile_id: "work" }, { node_id: "live", profile_id: "work" },
+        { node_id: "old", profile_id: "work", browser_running: true, stream_mode: "watch" },
+        { node_id: "live", profile_id: "work", health_status: "authenticated" },
+        { node_id: "live", profile_id: "stopped", browser_running: false, stream_mode: "control" },
       ]);
+      if (url.includes("/challenges")) return jsonRes({ challenges: [], watchHosts: [
+        { profileId: "work", headless: false, tabCount: 4, host: "example.org" },
+        { profileId: "stopped", headless: true, tabCount: 1 },
+      ] });
       if (url.includes("/node_policies?")) return jsonRes([
         { ...site, id: "operator", client_id: "editor", granted_by: "operator" },
         { ...site, id: "added", granted_by: "agent" },
@@ -186,6 +192,13 @@ describe("CloudSupabaseAdapter", () => {
     const snapshot = await new CloudSupabaseAdapter().loadSnapshot();
     expect(snapshot.nodes.map((node) => node.status)).toEqual(["online", "offline", "offline", "offline"]);
     expect(snapshot.status.connected).toBe(true);
+    expect(snapshot.profiles[0]).toMatchObject({ browserRunning: false, streamMode: null });
+    expect(snapshot.profiles[0]?.headless).toBeUndefined();
+    expect(snapshot.profiles[1]).toMatchObject({ browserRunning: true, headless: false, tabCount: 4, watchHost: "example.org" });
+    expect(snapshot.profiles[2]?.headless).toBeUndefined();
+    expect(resolvePortalFocus(snapshot, "profile:live::work")?.profileKey).toBe("live::work");
+    expect(resolvePortalFocus(snapshot, "profile:missing::work")).toBeNull();
+    expect(snapshot.profiles[2]).toMatchObject({ browserRunning: false, streamMode: null });
     expect(snapshot.hubControls).toMatchObject({ agentAutoApprove: true, agentAutoApproveExpiresAt: expiry });
     const rows = buildProfileSiteRows(snapshot.profiles[1]!, [], snapshot.policies);
     expect(rows[0]?.grantedBy).toBe("agent");
@@ -828,7 +841,7 @@ describe("CloudSupabaseAdapter", () => {
     expect(new TextDecoder().decode(plainBuf)).toBe(secret);
   });
 
-  test("treats 503 NODE_OFFLINE on /challenges as empty while flagging 500 and proxies same-origin dev relay URLs", async () => {
+  test("flags an unavailable live feed, recovers with exact-node metadata and uses same-origin dev relay URLs", async () => {
     const devHost = "mac.tail1234.ts.net";
     const devOrigin = `https://${devHost}`;
     installMockWindow({
@@ -861,10 +874,14 @@ describe("CloudSupabaseAdapter", () => {
       }
       if (url.includes("/challenges")) {
         challengeUrls.push(url);
-        if (challengeStatus === 503) {
-          return jsonRes({ error: "NODE_OFFLINE" }, 503);
-        }
-        return jsonRes({ error: "INTERNAL_ERROR" }, 500);
+        if (challengeStatus === 200) return jsonRes({
+          challenges: [{ id: "c", kind: "otp", nodeId: "other-node" }],
+          loginService: "missing", issues: [{ id: "bitwarden", reason: "locked" }, { id: "other", reason: "secret" }],
+          watchHosts: [{ profileId: "work", host: "example.com" }],
+        });
+        if (challengeStatus === 0) throw new TypeError("Network unavailable");
+        if (challengeStatus === 201) return jsonRes({}, 201);
+        return jsonRes({ error: "UNAVAILABLE" }, challengeStatus);
       }
       return jsonRes([]);
     });
@@ -873,7 +890,19 @@ describe("CloudSupabaseAdapter", () => {
     const betaSnap = await adapter.loadSnapshot();
     expect(challengeUrls).toEqual([`${devOrigin}/_dev-relay/beta/nodes/node-offline-ws/challenges`]);
     expect(betaSnap.challenges).toEqual([]);
-    expect(betaSnap.status.notificationSyncWarning).toBeNull();
+    expect(betaSnap.status.notificationSyncWarning).toBe("Live alerts temporarily unavailable — retrying.");
+    challengeStatus = 200;
+    const recovered = await adapter.loadSnapshot();
+    expect(recovered.status.notificationSyncWarning).toBeNull();
+    expect(recovered.challenges?.[0]?.nodeId).toBe("node-offline-ws");
+    expect(recovered.nodes[0]).toMatchObject({ loginService: "missing", issues: [{ id: "bitwarden", reason: "locked" }] });
+
+    for (const failure of [502, 504, 0, 201]) {
+      challengeStatus = failure;
+      expect((await adapter.loadSnapshot()).status.notificationSyncWarning).toBe("Live alerts temporarily unavailable — retrying.");
+      challengeStatus = 200;
+      expect((await adapter.loadSnapshot()).status.notificationSyncWarning).toBeNull();
+    }
 
     // Even when runtimeConfig is beta, cfg("prod") routes to the same-origin prod dev proxy path.
     const cfgFn = (adapter as unknown as { cfg: (env?: "prod" | "qa") => { relayUrl: string } }).cfg.bind(adapter);

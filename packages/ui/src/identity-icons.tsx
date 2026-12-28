@@ -1,4 +1,12 @@
-import { PortalIcon, type IconName } from "./icons";
+import { IdentityGlyph, PortalIcon, type IdentityMarkName } from "./icons";
+
+export type IdentityIconSize = 12 | 13 | 14 | 15 | 16 | 18 | 22 | 24;
+
+type IdentityIconProps = {
+  size?: IdentityIconSize;
+  className?: string;
+  decorative?: boolean;
+};
 
 export type OsIdentityId = "macos" | "windows" | "linux" | "unknown";
 export type BrowserIdentityId = "chrome" | "chromium" | "edge" | "brave" | "arc" | "vivaldi" | "opera" | "unknown";
@@ -6,13 +14,13 @@ export type BrowserIdentityId = "chrome" | "chromium" | "edge" | "brave" | "arc"
 export interface OsIdentity {
   id: OsIdentityId;
   label: string;
-  icon: IconName;
+  icon: IdentityMarkName | "laptop";
 }
 
 export interface BrowserIdentity {
   id: BrowserIdentityId;
   label: string;
-  icon: IconName;
+  icon: IdentityMarkName | "globe";
 }
 
 const OS_IDENTITIES: Readonly<Record<OsIdentityId, OsIdentity>> = {
@@ -81,7 +89,7 @@ export function resolveBrowserIdentity(browserKind?: string | null): BrowserIden
   if (normalized === "chrome" || normalized === "google chrome" || normalized === "google-chrome") {
     return BROWSER_IDENTITIES.chrome;
   }
-  if (normalized === "chromium") {
+  if (normalized === "chromium" || normalized === "playwright-chromium") {
     return BROWSER_IDENTITIES.chromium;
   }
   if (
@@ -112,21 +120,12 @@ export function OsIdentityIcon({
   size = 15,
   className,
   decorative = false,
-}: {
-  platform?: string | null;
-  size?: number;
-  className?: string;
-  decorative?: boolean;
-}) {
+}: IdentityIconProps & { platform?: string | null }) {
   const identity = resolveOsIdentity(platform);
-  return (
-    <PortalIcon
-      name={identity.icon}
-      size={size}
-      className={className}
-      ariaLabel={decorative ? undefined : identity.label}
-    />
-  );
+  const iconProps = { size, className, ariaLabel: decorative ? undefined : identity.label };
+  return identity.icon === "laptop"
+    ? <PortalIcon name={identity.icon} {...iconProps} />
+    : <IdentityGlyph name={identity.icon} {...iconProps} />;
 }
 
 export function BrowserIdentityIcon({
@@ -134,19 +133,31 @@ export function BrowserIdentityIcon({
   size = 14,
   className,
   decorative = false,
-}: {
-  browserKind?: string | null;
-  size?: number;
-  className?: string;
-  decorative?: boolean;
-}) {
+}: IdentityIconProps & { browserKind?: string | null }) {
   const identity = resolveBrowserIdentity(browserKind);
-  return (
-    <PortalIcon
-      name={identity.icon}
-      size={size}
-      className={className}
-      ariaLabel={decorative ? undefined : identity.label}
-    />
-  );
+  const iconProps = { size, className, ariaLabel: decorative ? undefined : identity.label };
+  return identity.icon === "globe"
+    ? <PortalIcon name={identity.icon} {...iconProps} />
+    : <IdentityGlyph name={identity.icon} {...iconProps} />;
+}
+
+const VAULT_IDENTITIES = new Map<string, { label: string; icon: IdentityMarkName }>([
+  ["bitwarden", { label: "Bitwarden", icon: "vaultBitwarden" }],
+  ["infisical", { label: "Infisical", icon: "vaultInfisical" }],
+  ["1password", { label: "1Password", icon: "vault1Password" }],
+  ["keepassxc", { label: "KeePassXC", icon: "vaultKeePassXC" }],
+  ["stripe_link", { label: "Stripe Link", icon: "vaultStripeLink" }],
+]);
+
+export function VaultIdentityIcon({
+  vaultId,
+  size = 16,
+  className,
+  decorative = false,
+}: IdentityIconProps & { vaultId?: string | null }) {
+  const identity = VAULT_IDENTITIES.get(vaultId ?? "");
+  const iconProps = { size, className, ariaLabel: decorative ? undefined : identity?.label ?? "Vault" };
+  return identity
+    ? <IdentityGlyph name={identity.icon} {...iconProps} />
+    : <PortalIcon name="vault" {...iconProps} />;
 }

@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { IBrowserRuntime } from "../../../src/contracts";
+import { createDisabledRelayStatus, HansonError, type IBrowserRuntime } from "../../../src/contracts";
 import { PolicyEvaluator } from "../../../src/core/policy";
-import { createMcpServerForClient } from "../../../src/server/mcp-tools";
+import { createMcpServerForClient, type McpToolsOptions } from "../../../src/server/mcp-tools";
 import { FakeBrowserRuntime, FakeStateStore } from "./fakes";
 
 async function connectTestMcp(options: {
@@ -14,6 +14,8 @@ async function connectTestMcp(options: {
   stagingEnabled?: boolean;
   onPendingRequestCreated?: () => void;
   browserOverrides?: Partial<IBrowserRuntime>;
+  pairedNodeId?: string;
+  getVaultHealth?: McpToolsOptions["getVaultHealth"];
 }) {
   const store = new FakeStateStore();
   const profile = store.createProfile({
@@ -40,6 +42,12 @@ async function connectTestMcp(options: {
     clientId: created.client.id,
     homeDir: options.homeDir,
     onPendingRequestCreated: options.onPendingRequestCreated,
+    getVaultHealth: options.getVaultHealth,
+    pairedNodeId: options.pairedNodeId,
+    getDiagnosticsContext: options.pairedNodeId ? () => ({
+      nodeId: options.pairedNodeId!, startedAt: null, cloudSync: null,
+      relayStatus: { ...createDisabledRelayStatus(), relayOrigin: "https://beta-relay.hansonhub.dev" },
+    }) : undefined,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -173,6 +181,64 @@ describe("Step 3: MCP P1 polish", () => {
     } finally {
       await ctx.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("paired recovery routes a disconnected vault and profile review to the right device", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-recovery-"));
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2",
+      getVaultHealth: () => [{ id: "bitwarden", label: "Bitwarden", installed: true, configured: true,
+        state: "needs_setup", verification: "disconnected", diagnostic: "runtime_error" }],
+    });
+    try {
+      const unscoped = JSON.parse(firstText(await ctx.client.callTool({
+        name: "session_status", arguments: { profileId: "work" },
+      })));
+      expect(unscoped.vaultRecovery).toBeUndefined();
+      expect(unscoped.portalUrl).toBeUndefined();
+      for (const name of ["list_vault_accounts", "session_status"]) {
+        const payload = JSON.parse(firstText(await ctx.client.callTool({ name, arguments: {
+          ...(name === "session_status" ? { profileId: "work" } : { profile: "work" }), origin: "https://example.com",
+        } })));
+        expect(new URL(payload.portalUrl).origin).toBe("https://beta.hansonhub.dev");
+        expect(new URL(payload.portalUrl).searchParams.get("focus")).toBe("vault:node-2:bitwarden");
+        expect(payload.vaultRecovery[0].reason).toBe("runtime_error");
+        if (name === "session_status") expect(new URL(payload.takeoverUrl).searchParams.get("focus")).toBe("profile:node-2::work");
+      }
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("restart blockers point to profile review and approval links target the challenge", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mode-"));
+    let blocked = true;
+    let nudges = 0;
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2", onPendingRequestCreated: () => nudges++, browserOverrides: {
+      restartProfileForClient: async () => {
+        if (blocked) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Tabs in use", {
+          blockingTabCount: 1, blockingTabs: [{ category: "another_client" }],
+        });
+        throw new HansonError("APPROVAL_REQUIRED", "Review", { challengeId: "change-mode" });
+      },
+    } });
+    try {
+      const restart = async () => JSON.parse(firstText(await ctx.client.callTool({
+        name: "restart_profile", arguments: { profileId: "work", mode: "headed" },
+      })));
+      const conflict = await restart();
+      expect(conflict.details.blockingTabs).toEqual([{ category: "another_client" }]);
+      expect(conflict.retry).toBe(false);
+      expect(conflict.takeoverUrl).toBeUndefined();
+      expect(new URL(conflict.portalUrl).searchParams.get("focus")).toBe("profile:node-2::work");
+      expect(nudges).toBe(0);
+      blocked = false;
+      expect(new URL((await restart()).portalUrl).searchParams.get("focus")).toBe("challenge:change-mode");
+      expect(nudges).toBe(1);
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
     }
   });
 

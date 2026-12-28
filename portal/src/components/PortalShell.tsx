@@ -8,6 +8,8 @@ import type {
 } from "../types";
 import type { ToastState } from "../hooks/usePortalActions";
 import { BurgerMenu } from "./BurgerMenu";
+import { LiveSessions } from "./LiveSessions";
+import { PageRefreshContext } from "./PageHeading";
 import { PortalFooter } from "./PortalFooter";
 import { PortalHeader } from "./PortalHeader";
 
@@ -21,9 +23,14 @@ export interface PortalShellProps {
   onSelectPage: (page: PortalPage) => void;
   onBrandClick: () => void;
   searchSlot?: ReactNode;
+  pullToRefreshSlot?: ReactNode;
   pendingCount: number;
   refreshing: boolean;
+  connectionError?: string | null;
+  lastVerifiedAt?: number | null;
+  nowTick?: number;
   onRefresh: () => void;
+  onSessionChange: () => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onCloseDrawer: () => void;
@@ -46,9 +53,14 @@ export function PortalShell({
   onSelectPage,
   onBrandClick,
   searchSlot,
+  pullToRefreshSlot,
   pendingCount,
   refreshing,
+  connectionError,
+  lastVerifiedAt,
+  nowTick,
   onRefresh,
+  onSessionChange,
   drawerOpen,
   onToggleDrawer,
   onCloseDrawer,
@@ -101,7 +113,37 @@ export function PortalShell({
         busy={busy}
       />
 
-      <main className="portal-main">{children}</main>
+      {pullToRefreshSlot}
+
+      <main className="portal-main">
+        {connectionError && (
+          <div className="inline-alert is-danger portal-offline-banner" role="status" aria-live="polite">
+            <div className="portal-offline-banner-text">
+              <div>{connectionError}</div>
+              {lastVerifiedAt ? (
+                <div className="portal-offline-banner-meta">
+                  Last verified {Math.max(0, Math.floor(((nowTick ?? Date.now()) - lastVerifiedAt) / 1000)) < 60
+                    ? "just now"
+                    : `${Math.floor(((nowTick ?? Date.now()) - lastVerifiedAt) / 60_000)}m ago`}
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm portal-offline-retry"
+              onClick={onRefresh}
+              disabled={refreshing}
+            >
+              {refreshing ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        )}
+        <PageRefreshContext.Provider value={{ refreshing, onRefresh }}>
+          <LiveSessions snapshot={snapshot} adapter={adapter} offline={!!connectionError} refresh={onSessionChange}>
+            {children}
+          </LiveSessions>
+        </PageRefreshContext.Provider>
+      </main>
 
       <PortalFooter version={snapshot.status.version} />
 

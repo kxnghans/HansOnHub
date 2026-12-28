@@ -555,7 +555,7 @@ export class SupabaseControlPlaneClient {
     >
   ): Promise<void> {
     const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
-    const vaultHealth = this.buildVaultHealthPayload(snapshot);
+    const vaultHealth = isPairingToken(trimmedToken) ? this.buildVaultHealthPayload(snapshot) : null;
     const { response: nodeRes, json: nodeJson } = await this.request(
       `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
       {
@@ -703,6 +703,7 @@ export class SupabaseControlPlaneClient {
               ...(typeof profile.browserRunning === "boolean"
                 ? { browser_running: profile.browserRunning }
                 : {}),
+              browser_kind: profile.browserKind ?? null,
               ...(profile.streamMode !== undefined ? { stream_mode: profile.streamMode } : {}),
             }
           : {}),

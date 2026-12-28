@@ -1,3 +1,5 @@
+import { ReviewedHttpProvider, readReviewedHttp } from "./vault/reviewed-http";
+import type { HeuristicVaultReader } from "./login/heuristic-sign-in";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +15,7 @@ const pluginSchema = z.object({
   origin: z.string().max(320).refine((v) => {
     try { return v.startsWith("https://") && parseCanonicalOrigin(v) === v; } catch { return false; }
   }),
-  provider: LocalCredentialProviderSchema.refine((v) => v.kind !== "infisical-api"),
+  provider: z.union([LocalCredentialProviderSchema.refine((v) => v.kind !== "infisical-api"), ReviewedHttpProvider]),
   secretKey: z.string().min(1).max(256).regex(/^[A-Za-z0-9_][A-Za-z0-9_./:-]*$/),
   selector: z.string().min(1).max(160),
 }).strict();
@@ -60,6 +62,7 @@ function loadCatalog(home: string): Plugin[] {
 
 function fingerprint(plugin: Plugin): string | null {
   try {
+    if (plugin.provider.kind === "http") return createHash("sha256").update(JSON.stringify(plugin)).digest("hex");
     const stat = lstatSync(plugin.provider.executable);
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return null;
     return createHash("sha256").update(JSON.stringify(plugin))
@@ -79,9 +82,9 @@ function publicProposal({ id, clientId, profileId, origin, adapterId, expiresAt 
   return { id, clientId, profileId, origin, adapterId, expiresAt };
 }
 
-export function listReviewedVaultAdapters(home: string, scope: Scope): { adapterId: string; transport: "stdio" | "cli" }[] {
+export function listReviewedVaultAdapters(home: string, scope: Scope): { adapterId: string; transport: "stdio" | "cli" | "http" }[] {
   return loadCatalog(home).filter((entry) => sameScope(entry, scope)).map((entry) => ({
-    adapterId: entry.id, transport: entry.provider.kind === "mcp" ? "stdio" : "cli",
+    adapterId: entry.id, transport: entry.provider.kind === "mcp" ? "stdio" : entry.provider.kind === "http" ? "http" : "cli",
   }));
 }
 
@@ -132,7 +135,7 @@ export function decideVaultPluginProposal(home: string, id: string, approve: boo
   return publicProposal(item);
 }
 
-export function listVaultPluginBindings(home: string, scope: Scope, handle?: string): ResolvedVaultBinding[] {
+export function listVaultPluginBindings(home: string, scope: Scope, handle?: string): (ResolvedVaultBinding & { vaultReader?: HeuristicVaultReader })[] {
   prune(active);
   const rows = active.filter((item) => item.home === home && sameScope(item, scope) &&
     (!handle || handle === "plugin:" + item.id));
@@ -141,6 +144,7 @@ export function listVaultPluginBindings(home: string, scope: Scope, handle?: str
   return rows.flatMap((item) => {
     const entry = catalog.find((candidate) => candidate.id === item.adapterId && sameScope(candidate, item));
     if (!entry || fingerprint(entry) !== item.fingerprint) return [];
+    const provider = entry.provider;
     return [{
       descriptor: {
         account_handle: "plugin:" + item.id,
@@ -157,7 +161,9 @@ export function listVaultPluginBindings(home: string, scope: Scope, handle?: str
       username: null,
       secretKey: entry.secretKey,
       selector: entry.selector,
-      sources: [entry.provider],
+      ...(provider.kind === "http" ? {
+        sources: [], vaultReader: { readSecret: () => readReviewedHttp(provider, entry.id) },
+      } : { sources: [provider] }),
       requiresConfirmation: true,
     }];
   });

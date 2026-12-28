@@ -9,6 +9,7 @@ import {
 } from "../../contracts";
 import { isSilentTrackerOrigin, type BlockedRequestRecord } from "../interceptor";
 import type { OwnedClientTab } from "../tab-manager";
+import { redactSensitiveValue } from "../../core/redaction";
 import { applyPageRedactions, scanPageRedactions } from "./redaction";
 
 export const NAVIGATE_TIMEOUT_MS = 15_000;
@@ -286,31 +287,25 @@ export async function retryOnContextDestroyed<T>(
 }
 
 
+export const MAX_POPUP_SUMMARIES = 5;
+export const MAX_POPUP_INDEX = 16;
+
 export async function summarizeOpenPopups(tab: OwnedClientTab): Promise<PopupTabSummary[]> {
-  const popups = tab.interceptor.getAllowedPopups();
-  if (popups.length === 0) {
-    return [];
-  }
-  const summaries: PopupTabSummary[] = [];
-  for (let index = 0; index < popups.length; index += 1) {
-    const popup = popups[index]!;
+  const initial = tab.interceptor.getAllowedPopups().slice(0, MAX_POPUP_SUMMARIES);
+  const titles = await Promise.all(initial.map(async (popup) => {
     const url = popup.url();
-    const origin = safeCanonicalOrigin(url);
-    if (!origin) {
-      continue;
-    }
     const rawTitle = await popup.title().catch(() => "");
     const scan = await scanPageRedactions(popup).catch(() => null);
-    // Fail closed if redaction scan failed so challenge numbers or QR payloads never leak in popup titles.
-    const cleanTitle = scan ? applyPageRedactions(rawTitle.trim(), scan) : "";
-    summaries.push({
-      index,
-      url,
-      origin,
-      title: truncateText(cleanTitle, MAX_TITLE_CHARS).value,
-    });
-  }
-  return summaries;
+    const title = scan ? redactSensitiveValue(applyPageRedactions(rawTitle.trim(), scan)) : "";
+    return { popup, url, title: title.slice(0, 120) };
+  }));
+  const current = tab.interceptor.getAllowedPopups();
+  return titles.flatMap(({ popup, url, title }) => {
+    const index = current.indexOf(popup);
+    const origin = safeCanonicalOrigin(url);
+    if (index < 0 || index > MAX_POPUP_INDEX || !origin || popup.url() !== url) return [];
+    return [{ index, url: origin, origin, title }];
+  });
 }
 
 /** Resolve either the client's primary tab or a policy-scoped allowed popup by index. */

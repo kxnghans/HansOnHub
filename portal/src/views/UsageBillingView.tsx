@@ -1,4 +1,5 @@
 import { Badge, Button, Card } from "@hansonhub/ui";
+import { PageHeading } from "../components/PageHeading";
 import { billingPresentation, planAllowanceMetrics } from "../utils/billing";
 import { PlanLockup } from "../components/PlanLockup";
 import { useState } from "react";
@@ -122,12 +123,10 @@ export function UsageBillingView({
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Usage &amp; Billing</h1>
-          <p className="page-sub">Relay activity, policy gate outcomes, and plan settings.</p>
-        </div>
-      </div>
+      <PageHeading
+        title="Usage &amp; Billing"
+        subtitle="Relay activity, policy gate outcomes, and plan settings."
+      />
 
       {mode === "local" ? (
         <Card heroGrid className="plan-hero gap-3.5">

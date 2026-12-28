@@ -17,6 +17,7 @@ import {
   getTrustedAuthFrameRuleForChildOrigin,
 } from "../local-login";
 import type { BlockedRequestRecord } from "../interceptor";
+import { AUTH_METHOD_PATH_SOURCE, AUTH_METHOD_TEXT_SOURCE } from "../login/trusted-frames";
 import {
   EMPTY_SPA_SHELL_LOADING_PATTERN,
   LOGIN_PATH_PATTERN,
@@ -119,7 +120,7 @@ export async function observePageAuth(
   try {
     const readSignals = () =>
       retryOnContextDestroyed(page, () =>
-      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource, pushPathSource }: { otpSel: string; qrSel: string; pushSel: string; pushTextSource: string; pushPathSource: string }) => {
+      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource, pushPathSource, methodPathSource, methodTextSource }) => {
         const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
         const hasVisiblePassword = passwordInputs.some((el) => {
           const htmlEl = el as HTMLElement;
@@ -216,10 +217,8 @@ export async function observePageAuth(
           );
 
         const isChallengeSelectionPage =
-          /\/challenge\/(?:selection|challenge-selector)\b/i.test(location.pathname) ||
-          /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
-            trimmedText,
-          );
+          new RegExp(methodPathSource, "i").test(location.pathname) ||
+          new RegExp(methodTextSource, "i").test(trimmedText);
         const hasExplicitOtpInput = Array.from(document.querySelectorAll(otpSel)).some(
           (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el)
         );
@@ -235,10 +234,10 @@ export async function observePageAuth(
           ).some((el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el));
         const hasVisibleOtp = hasExplicitOtpInput || hasContextualOtpWall;
         const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
-        const hasVisiblePush =
+        const hasVisiblePush = !isChallengeSelectionPage && (
           Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
           new RegExp(pushPathSource, "i").test(location.pathname) ||
-          (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(trimmedText));
+          new RegExp(pushTextSource, "i").test(trimmedText));
 
         // Detect Cloudflare Turnstile / hCaptcha / reCAPTCHA anti-bot walls so they are NEVER
         // misclassified as authenticated + ready (including 403/200 JS challenge interstitials).
@@ -330,6 +329,7 @@ export async function observePageAuth(
           ),
           hasDedicatedSignInForm,
           hasTwoStepSignInForm,
+          isChallengeSelectionPage,
           hasVisibleChallenge:
             hasVisibleOtp ||
             (hasVisibleQr && !hasUsableLoginInput) ||
@@ -348,6 +348,8 @@ export async function observePageAuth(
         pushSel: PUSH_CHALLENGE_SELECTOR,
         pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
         pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
+        methodPathSource: AUTH_METHOD_PATH_SOURCE,
+        methodTextSource: AUTH_METHOD_TEXT_SOURCE,
       })
     );
     let signals = await readSignals();
@@ -379,6 +381,9 @@ export async function observePageAuth(
       if (signals.hasVisibleChallenge || hasBlockingExplicitCaptcha || hasBlockingTurnstile) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
       }
+      if (signals.isChallengeSelectionPage && !signals.hasExplicitAuthSignal) {
+        return authAdvisory("auth_method_selector", "needs_reauth");
+      }
       // Check visible login forms BEFORE HTTP 403 so SPA login pages whose background authz XHRs
       // return 403 (e.g. dash.cloudflare.com/login) still surface sign-in cues and vaultHint.
       if (
@@ -407,6 +412,7 @@ export async function observePageAuth(
       initialLogin?.status === "needs_reauth" &&
       (initialReason === "visible_login_form" ||
         initialReason === "auth_challenge_detected" ||
+        initialReason === "auth_method_selector" ||
         initialReason === "http_auth_status")
     ) {
       return initialLogin;
@@ -426,6 +432,8 @@ export async function observePageAuth(
             qrSel,
             pushSel,
             pushTextSource,
+            methodPathSource,
+            methodTextSource,
             userSel,
             passSel,
           }: {
@@ -435,6 +443,8 @@ export async function observePageAuth(
             qrSel: string;
             pushSel: string;
             pushTextSource: string;
+            methodPathSource: string;
+            methodTextSource: string;
             userSel: string;
             passSel: string;
           }) => {
@@ -459,14 +469,19 @@ export async function observePageAuth(
             );
             const hasTwoFactorText = new RegExp(twoFactorTextSource, "i").test(trimmedText);
             const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
-            const hasVisiblePush =
+            const isChallengeSelectionPage =
+              new RegExp(methodPathSource, "i").test(location.pathname) ||
+              new RegExp(methodTextSource, "i").test(trimmedText);
+            const hasVisiblePush = !isChallengeSelectionPage && (
               Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
-              new RegExp(pushTextSource, "i").test(trimmedText);
+              new RegExp(pushTextSource, "i").test(trimmedText));
             return {
               hasVisiblePassword,
               hasVisibleUsername,
+              isChallengeSelectionPage,
               hasVisibleChallenge:
-                hasVisibleOtp || hasVisibleQr || hasVisiblePush || (!hasVisiblePassword && !hasVisibleUsername && hasTwoFactorText),
+                hasVisibleOtp || hasVisibleQr || hasVisiblePush ||
+                (!isChallengeSelectionPage && !hasVisiblePassword && !hasVisibleUsername && hasTwoFactorText),
             };
           },
           {
@@ -476,6 +491,8 @@ export async function observePageAuth(
             qrSel: QR_CHALLENGE_SELECTOR,
             pushSel: PUSH_CHALLENGE_SELECTOR,
             pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+            methodPathSource: AUTH_METHOD_PATH_SOURCE,
+            methodTextSource: AUTH_METHOD_TEXT_SOURCE,
             userSel: AUTH_USERNAME_INPUT_SELECTOR,
             passSel: AUTH_PASSWORD_INPUT_SELECTOR,
           },
@@ -484,6 +501,9 @@ export async function observePageAuth(
       if (!frameSignals) continue;
       if (frameSignals.hasVisibleChallenge) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
+      }
+      if (frameSignals.isChallengeSelectionPage) {
+        return authAdvisory("auth_method_selector", "needs_reauth");
       }
       if (frameSignals.hasVisiblePassword || frameSignals.hasVisibleUsername) {
         return authAdvisory("visible_login_form", "needs_reauth");

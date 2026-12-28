@@ -293,6 +293,15 @@ export class SqliteStateStore implements IStateStore {
     return this.auditRepo.appendAudit(params);
   }
 
+  public runtimeCounts(now = Date.now()) {
+    return this.db.query<{ watchdogRestartsLastHour: number; cdpTimeoutsLast15m: number; lastRestart: string | null }, [string, string]>(
+      `SELECT count(*) FILTER (WHERE action = 'daemon.watchdog.restart') AS watchdogRestartsLastHour,
+              max(ts) FILTER (WHERE action = 'daemon.watchdog.restart') AS lastRestart,
+              count(*) FILTER (WHERE ts >= ? AND reason_code IN ('CDP_OPERATION_TIMEOUT','CDP_CONNECT_TIMEOUT')) AS cdpTimeoutsLast15m
+       FROM audit_logs WHERE ts >= ?`
+    ).get(new Date(now - 900_000).toISOString(), new Date(now - 3600_000).toISOString())!;
+  }
+
   public listAudit(limit = 100): AuditLogRecord[] {
     return this.auditRepo.listAudit(limit);
   }

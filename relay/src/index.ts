@@ -1,3 +1,4 @@
+import { VaultSetupEnvelopeSchema, VaultPluginDecisionSchema } from "@hansonhub/contracts/vault-setup";
 import {
   MIN_COMPATIBLE_PROTOCOL_VERSION,
   PROTOCOL_CAPABILITIES,
@@ -688,7 +689,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
    */
   async function checkRelayUsageAndPause(
     env: RelayEnv,
-    nodeId: string
+    nodeId: string,
+    signal: AbortSignal
   ): Promise<RelayUsageCheckResult> {
     const supabase = resolveSupabaseConfig(env);
     if (!supabase.ok) {
@@ -704,48 +706,39 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       return { ok: true };
     }
 
+    // Retry only admission, before reading or forwarding any MCP body. The
+    // receipt binds both attempts to a single charge even if the reply was lost.
     const receipt = crypto.randomUUID();
-    const rpcResult = await callSupabaseRpc(
-      supabase.origin,
-      supabase.serviceRoleKey,
-      "reserve_relay_usage",
-      { p_node_id: nodeId, p_receipt: receipt },
-      supabaseAuthTimeoutMs,
-      deps?.fetchImpl
+    const reserve = () => callSupabaseRpc(
+      supabase.origin, supabase.serviceRoleKey, "reserve_relay_usage",
+      { p_node_id: nodeId, p_receipt: receipt }, supabaseAuthTimeoutMs, deps?.fetchImpl
     );
-
-    if (!rpcResult.ok) {
-      return {
-        ok: false,
-        response: jsonSecurityResponse(
-          {
-            error: {
-              code: "RELAY_QUOTA_UNAVAILABLE",
-              message:
-                rpcResult.reason === "network_error"
-                  ? "Relay usage check timed out or failed"
-                  : "Unable to verify relay usage quota",
-            },
-          },
-          503
-        ),
-      };
+    let result = await reserve();
+    const transient = (status: number) => [0, 408, 500, 502, 503, 504].includes(status);
+    const retried = !result.ok && transient(result.status);
+    if (retried && !signal.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 100 + Math.random() * 150));
+      if (!signal.aborted) result = await reserve();
     }
 
-    const parsed = parseRelayUsagePayload(rpcResult.payload);
-    if (!parsed) {
-      return {
-        ok: false,
-        response: jsonSecurityResponse(
-          {
-            error: {
-              code: "RELAY_QUOTA_UNAVAILABLE",
-              message: "Invalid response from relay usage quota verifier",
-            },
-          },
-          503
-        ),
-      };
+    const parsed = result.ok ? parseRelayUsagePayload(result.payload) : null;
+    if (!parsed || signal.aborted) {
+      const retryable = !result.ok && transient(result.status) && !signal.aborted;
+      const response = jsonSecurityResponse({
+        error: {
+          code: "RELAY_QUOTA_UNAVAILABLE",
+          message: retryable
+            ? "Relay usage check unavailable. This request was not forwarded. Wait 3 seconds and retry only this request once."
+            : "Relay could not verify usage. This request was not forwarded. Check the Relay connection before continuing.",
+          dispatched: false,
+          retryable,
+          ...(retryable ? { retryAfterSeconds: 3 } : {}),
+        },
+      }, 503, retryable ? { "Retry-After": "3" } : {});
+      // A timeout or malformed response can hide a committed charge.
+      return { ok: false, response: result.ok || retried
+        ? await settleAdmission(env, receipt, response)
+        : response };
     }
 
     if (parsed.nodesPaused) {
@@ -860,7 +853,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const usageCheck = await checkRelayUsageAndPause(env, verified.token.nodeId);
+    const usageCheck = await checkRelayUsageAndPause(env, verified.token.nodeId, request.signal);
     if (!usageCheck.ok) {
       return usageCheck.response;
     }
@@ -1174,76 +1167,70 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   });
 
   // Dedicated sealed vault setup route (operator Supabase JWT required, relay secret rejected).
-  app.all("/nodes/:nodeId/vault-setup", async (c) => {
-    const request = c.req.raw;
-    const nodeId = c.req.param("nodeId");
-    const method = request.method.toUpperCase();
-    const respond = (response: Response) => withTakeoverCors(request, response);
-    const invalid = () =>
-      respond(
-        jsonSecurityResponse(
-          { error: { code: "VALIDATION_ERROR", message: "Invalid sealed setup request" } },
-          400
+  for (const route of ["vault-setup", "vault-plugin-decision"] as const) {
+    app.all(`/nodes/:nodeId/${route}`, async (c) => {
+      const request = c.req.raw;
+      const nodeId = c.req.param("nodeId");
+      const method = request.method.toUpperCase();
+      const respond = (response: Response) => withTakeoverCors(request, response);
+      const invalid = () =>
+        respond(
+          jsonSecurityResponse(
+            { error: { code: "VALIDATION_ERROR", message: "Invalid vault request" } },
+            400
+          )
+        );
+      if (!isValidNodeId(nodeId)) return invalid();
+      if (method === "OPTIONS") {
+        return respond(new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } }));
+      }
+      if (method !== "POST") {
+        return respond(
+          jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "POST required" } }, 405)
+        );
+      }
+      const config = resolveSupabaseConfig(c.env);
+      const token = BEARER_HEADER_PATTERN.exec(request.headers.get("authorization") ?? "")?.[1];
+      if (!config.ok || !token || request.headers.has(RELAY_SECRET_HEADER)) {
+        return respond(
+          jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Operator session required" } }, 403)
+        );
+      }
+      const auth = await authenticateTakeoverWithSupabaseJwt(
+        config.origin,
+        config.serviceRoleKey,
+        nodeId,
+        token
+      );
+      if (!auth.ok) return respond(auth.response);
+      let payload;
+      try {
+        const raw = await readBoundedBodyBytes(request, route === "vault-setup" ? 25000 : 256, 3000);
+        const schema = route === "vault-setup" ? VaultSetupEnvelopeSchema : VaultPluginDecisionSchema;
+        payload = schema.parse(JSON.parse(new TextDecoder().decode(raw)));
+      } catch {
+        return invalid();
+      }
+      const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+      return respond(
+        await stub.fetch(
+          new Request("https://node-relay.internal/takeover", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              [RELAY_INTERNAL_TIER_HEADER]: auth.relayTier,
+              "x-hansonhub-internal-vault-setup": "1",
+            },
+            body: JSON.stringify({
+              profileId: "vault-setup",
+              action: route === "vault-setup" ? "vault_setup" : "vault_plugin_decision",
+              payload,
+            }),
+          })
         )
       );
-    if (!isValidNodeId(nodeId)) return invalid();
-    if (method === "OPTIONS") {
-      return respond(new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } }));
-    }
-    if (method !== "POST") {
-      return respond(
-        jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "POST required" } }, 405)
-      );
-    }
-    const config = resolveSupabaseConfig(c.env);
-    const token = BEARER_HEADER_PATTERN.exec(request.headers.get("authorization") ?? "")?.[1];
-    if (!config.ok || !token || request.headers.has(RELAY_SECRET_HEADER)) {
-      return respond(
-        jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Operator session required" } }, 403)
-      );
-    }
-    const auth = await authenticateTakeoverWithSupabaseJwt(
-      config.origin,
-      config.serviceRoleKey,
-      nodeId,
-      token
-    );
-    if (!auth.ok) return respond(auth.response);
-    let sealed: unknown;
-    try {
-      const raw = await readBoundedBodyBytes(request, 25000, 3000);
-      const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-      if (Object.keys(body).length !== 1) return invalid();
-      sealed = body.sealed;
-    } catch {
-      return invalid();
-    }
-    if (
-      typeof sealed !== "string" ||
-      sealed.length > 24000 ||
-      !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){4}$/.test(sealed)
-    ) {
-      return invalid();
-    }
-    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
-    return respond(
-      await stub.fetch(
-        new Request("https://node-relay.internal/takeover", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            [RELAY_INTERNAL_TIER_HEADER]: auth.relayTier,
-            "x-hansonhub-internal-vault-setup": "1",
-          },
-          body: JSON.stringify({
-            profileId: "vault-setup",
-            action: "vault_setup",
-            payload: { sealed },
-          }),
-        })
-      )
-    );
-  });
+    });
+  }
 
   app.all("/nodes/:nodeId/takeover", async (c) => {
     const request = c.req.raw;
@@ -1586,7 +1573,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const usageCheck = await checkRelayUsageAndPause(c.env, nodeId);
+    const usageCheck = await checkRelayUsageAndPause(c.env, nodeId, request.signal);
     if (!usageCheck.ok) {
       return usageCheck.response;
     }

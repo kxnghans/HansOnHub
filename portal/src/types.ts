@@ -1,3 +1,4 @@
+import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
 import type { Controls } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
 
@@ -32,6 +33,7 @@ export interface PortalHubControls {
 export type PortalVaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
 
 export interface PortalDetectedVault {
+  diagnostic?: "runtime_error" | "unauthenticated";
   id: string;
   label: string;
   installed: boolean;
@@ -58,6 +60,7 @@ export interface PortalUpdateSummary {
 }
 
 export interface PortalDetectedPayment {
+  diagnostic?: "runtime_error" | "unauthenticated";
   id: string;
   label: string;
   installed: boolean;
@@ -89,6 +92,7 @@ export interface PortalStatusSummary {
   /** Canonical account-level Global Hub controls from migration 0030 (`operator_accounts.hub_controls`). */
   accountHubControls?: ControlState["controls"]["hub"] | null;
   accountHubControlsRevision?: number | null;
+  runtimeWarning?: string;
   notificationSyncWarning?: string | null;
   update?: PortalUpdateSummary | null;
 }
@@ -139,6 +143,8 @@ export interface PortalUsageAnalytics {
 }
 
 export interface PortalNode {
+  issues?: import("@hansonhub/contracts/provider-issues").ProviderIssue[];
+  loginService?: "installed" | "missing" | "opted_out";
   id: string;
   name: string;
   platform: string;
@@ -155,6 +161,10 @@ export interface PortalProfile {
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
   browserRunning?: boolean;
+  watchHost?: string;
+  headless?: boolean;
+  tabCount?: number;
+  browserKind?: string;
   streamMode?: TakeoverMode | null;
   updatedAt?: string | null;
   id: string;
@@ -247,6 +257,11 @@ export interface PortalLiveChallengeBase {
 }
 
 export type PortalLiveChallenge =
+  | (PortalLiveChallengeBase & {
+      kind: "takeover_handoff";
+      profileId: string;
+      origin: string;
+    })
   | (PortalLiveChallengeBase & {
       kind: "otp";
       domain: string;
@@ -563,6 +578,7 @@ export type TakeoverCallResult =
   | void;
 
 export interface PortalVaultPluginProposal {
+  nodeId?: string;
   id: string;
   clientId: string;
   profileId: string;
@@ -611,7 +627,7 @@ export interface PortalAdapter {
   approveDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   denyDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
-  decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
+  decideVaultPluginProposal?(id: string, decision: "approve" | "deny", nodeId?: string): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
   saveHubControls?(
@@ -632,7 +648,7 @@ export interface PortalAdapter {
     payload: ChallengeResponsePayload,
     nodeId?: string,
   ): Promise<void>;
-  createVaultSetupTicket?(purpose: "connect" | "bind"): Promise<unknown>;
+  createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
   bindVaultKey?(input: {

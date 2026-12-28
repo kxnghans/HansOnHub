@@ -15,6 +15,7 @@ import {
   type IPolicyEvaluator,
   type IStateStore,
   type KeyModifier,
+  type ScrollReceipt,
 } from "../../contracts";
 import { hasAnyEffectiveFileAccess, resolveEffectiveFilePolicy } from "../file-policy";
 import {
@@ -33,6 +34,7 @@ import {
 import { resetPageToBlank } from "./auth-observation";
 import {
   INTERACT_TIMEOUT_MS,
+  MAX_POPUP_INDEX,
   PAYMENT_IFRAME_HINT_PATTERN,
   PAYMENT_IFRAME_HINT_SOURCE,
   PAYMENT_SUBMIT_PATTERN,
@@ -40,7 +42,6 @@ import {
   detectSensitiveActionCategory,
   normalizeUploadStagingPaths,
   resolveTargetPage,
-  retryOnContextDestroyed,
   safeCanonicalOrigin,
   summarizeActionTarget,
   summarizeOpenPopups,
@@ -136,7 +137,10 @@ async function resolveDragDestination(params: {
   if (toRef || toSelector || toText) {
     const resolved = toText
       ? await resolveTextTarget(page, toText, "drag")
-      : await resolveInteractionTarget(page, toRef ?? toSelector!, "drag", timeoutMs);
+      : await resolveInteractionTarget(
+          page, toRef ?? toSelector!, "drag", timeoutMs,
+          (url) => policy.evaluateNavigation(clientId, profileId, url).allowed,
+        );
     try {
       const destOrigin = safeCanonicalOrigin(resolved.targetUrl);
       if (!destOrigin || !policy.evaluateNavigation(clientId, profileId, resolved.targetUrl).allowed) {
@@ -307,6 +311,7 @@ function resolveBlindSecretPasteGate(
 
 async function pasteBlindClipboardViaKeyboard(page: Page): Promise<void> {
   const pasteShortcut = process.platform === "darwin" ? "Meta+v" : "Control+v";
+  assertRequestNotAborted("paste");
   await page.keyboard.press(pasteShortcut);
 }
 
@@ -550,7 +555,7 @@ async function inspectInPageCopyOrActive(
   );
 }
 
-export async function executeInteraction(params: {
+interface InteractionParams {
   tab: OwnedClientTab;
   policy: IPolicyEvaluator;
   store?: IStateStore;
@@ -562,11 +567,215 @@ export async function executeInteraction(params: {
   beforeDispatch?: (targetPage: Page) => Promise<void>;
   /** Optional visual overlay + Watch HUD telemetry hook invoked on agent actions. */
   onVisualAction?: OnVisualActionCallback;
-}): Promise<InteractResult> {
+}
+
+function readScrollMetrics(target: Element | null, nearestAncestor = false): ScrollReceipt | null {
+  if (target && !target.isConnected) return null;
+  let container = target;
+  if (nearestAncestor) {
+    container = null;
+    for (let node = target; node;) {
+      const root = node.getRootNode();
+      node = node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+      if (!node || node === document.scrollingElement) break;
+      const style = getComputedStyle(node);
+      if ((node.scrollHeight > node.clientHeight && /^(auto|scroll|hidden|overlay)$/.test(style.overflowY)) ||
+          (node.scrollWidth > node.clientWidth && /^(auto|scroll|hidden|overlay)$/.test(style.overflowX))) {
+        container = node;
+        break;
+      }
+    }
+  }
+  const root = document.scrollingElement ?? document.documentElement;
+  const scrollX = Math.round(container?.scrollLeft ?? window.scrollX);
+  const scrollY = Math.round(container?.scrollTop ?? window.scrollY);
+  const scrollWidth = container?.scrollWidth ?? root.scrollWidth;
+  const scrollHeight = container?.scrollHeight ?? root.scrollHeight;
+  const viewportWidth = container?.clientWidth ?? root.clientWidth;
+  const viewportHeight = container?.clientHeight ?? root.clientHeight;
+  return {
+    scope: container ? "container" : "viewport",
+    scrollX, scrollY, scrollWidth, scrollHeight, viewportWidth, viewportHeight,
+    atTop: scrollY <= 2,
+    atBottom: scrollY + viewportHeight >= scrollHeight - 2,
+  };
+}
+
+async function executeScrollInteraction(
+  params: InteractionParams,
+  page: Page,
+  pageUrl: string,
+  pageOrigin: string,
+  timeoutMs: number,
+  emitVisual: (action: ShowOverlayActionInput) => Promise<void>,
+): Promise<InteractResult> {
+  const { tab, policy, store, action, dashboardBaseUrl, beforeDispatch } = params;
+  const { clientId, profileId } = tab;
+  const wheel = action.type === "wheel";
+  const selector = action.selector.trim();
+  const container = action.containerRef ?? action.containerSelector;
+  const target = container ?? selector;
+  const hasCoords = action.x !== undefined || action.y !== undefined;
+  if ((action.containerRef && action.containerSelector) || (container && selector) ||
+      (wheel && hasCoords && (target || action.x === undefined || action.y === undefined))) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Choose one scroll target. For wheel, use a target or provide both x and y.",
+    );
+  }
+  const canRead = (url: string) => policy.evaluateNavigation(clientId, profileId, url).allowed;
+  if (!canRead(pageUrl)) {
+    throw new HansonError("ORIGIN_NOT_ALLOWED", "The active page is not authorized for scrolling.");
+  }
+  if (wheel && hasCoords) {
+    const hit = await inspectPointHit(page, action.x!, action.y!);
+    if (hit.outOfBounds) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Pointer coordinates (${action.x}, ${action.y}) are outside active viewport bounds (${hit.viewportWidth}x${hit.viewportHeight})`,
+        { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: action.x!, y: action.y! },
+      );
+    }
+  }
+
+  const resolved = target
+    ? await resolveInteractionTarget(page, target, action.type, timeoutMs, canRead)
+    : undefined;
+  const handle = resolved?.handle;
+  const reveal = Boolean(handle && !wheel && !container);
+  try {
+    const targetUrl = resolved?.targetUrl ?? pageUrl;
+    if (safeCanonicalOrigin(targetUrl) !== pageOrigin || !canRead(targetUrl)) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "The scroll target must be in an authorized same-origin document.");
+    }
+    await beforeDispatch?.(page);
+    const { reasonCode } = enforceInteractionPolicy({
+      policy, store, clientId, profileId,
+      currentUrl: targetUrl, currentOrigin: pageOrigin, action, dashboardBaseUrl,
+    });
+    if (!wheel) {
+      await emitVisual({
+        type: "scroll",
+        label: buildSafeAgentActionLabel({ type: "scroll", direction: action.direction }),
+      });
+    }
+
+    const run = async () => {
+      assertRequestNotAborted(action.type);
+      if (wheel) {
+        if (handle) {
+          // Playwright checks the hit target and scrolls it into view before moving the pointer.
+          await handle.hover({ timeout: timeoutMs });
+          await beforeDispatch?.(page);
+          if (!(await handle.evaluate((el) => el.isConnected).catch(() => false))) {
+            throw new HansonError("ELEMENT_NOT_INTERACTABLE", "The wheel target detached before dispatch.", {
+              reasonCode: "ELEMENT_DETACHED",
+            });
+          }
+        } else if (hasCoords) {
+          await page.mouse.move(action.x!, action.y!);
+        }
+        await page.mouse.wheel(action.deltaX ?? 0, action.deltaY ?? 0);
+      } else if (reveal) {
+        await handle!.scrollIntoViewIfNeeded({ timeout: timeoutMs });
+      } else {
+        const input = { direction: action.direction, deltaX: action.deltaX ?? 0, deltaY: action.deltaY };
+        if (handle) {
+          await handle.evaluate((el, { direction, deltaX, deltaY }) => {
+            if (!el.isConnected) throw new Error("Scroll target detached");
+            if (direction === "top" || direction === "bottom") {
+              el.scrollTo({ top: direction === "top" ? 0 : el.scrollHeight, behavior: "instant" });
+            } else {
+              const step = Math.max(1, Math.round(el.clientHeight * 0.75));
+              el.scrollBy({ top: deltaY ?? (direction === "up" ? -step : step), left: deltaX, behavior: "instant" });
+            }
+          }, input);
+        } else {
+          await page.evaluate(({ direction, deltaX, deltaY }) => {
+            if (direction === "top" || direction === "bottom") {
+              window.scrollTo({ top: direction === "top" ? 0 : document.documentElement.scrollHeight, behavior: "instant" });
+            } else {
+              const step = Math.max(240, Math.round(window.innerHeight * 0.75));
+              window.scrollBy({ top: deltaY ?? (direction === "up" ? -step : step), left: deltaX, behavior: "instant" });
+            }
+          }, input);
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+    try {
+      await (tab.humanActivity ? tab.humanActivity.runAsAgent(run) : run());
+    } catch (err) {
+      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+    }
+    const finalUrl = page.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    if (!finalOrigin || !canRead(finalUrl)) {
+      await resetPageToBlank(page);
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during scrolling", {
+        origin: finalOrigin,
+      });
+    }
+    const receipt = finalUrl === pageUrl
+      ? await (handle ? handle.evaluate(readScrollMetrics, reveal) : page.evaluate(readScrollMetrics, null))
+          .catch(() => null)
+      : null;
+    return {
+      executed: true,
+      status: "executed",
+      url: finalUrl,
+      origin: finalOrigin,
+      reasonCode,
+      message: wheel ? `Dispatched wheel (${action.deltaX ?? 0}, ${action.deltaY ?? 0})`
+        : receipt ? `Scrolled to y=${receipt.scrollY}/${receipt.scrollHeight}` : "Scroll completed",
+      ...(receipt ? { scrollReceipt: receipt } : {}),
+    };
+  } finally {
+    if (handle && !target.startsWith("@e")) await handle.dispose().catch(() => {});
+  }
+}
+
+export async function executeInteraction(params: InteractionParams): Promise<InteractResult> {
+  const { tab, policy, action } = params;
+  const targetPage = resolveTargetPage(tab, action.popupIndex);
+  const originalUrl = targetPage.url();
+  const previousPopups = new Set(tab.interceptor.getAllowedPopups());
+  const previousBlock = tab.interceptor.getLastBlockedDocument?.();
+  params.onTargetPage?.(targetPage);
+
+  const endAction = targetPage === tab.page ? tab.telemetry?.beginAction() : undefined;
+  const result = await executeInteractionOnPage(params, targetPage).finally(endAction);
+  if (result.status !== "executed" ||
+      action.type === "upload_file" || action.type === "capture_download" ||
+      action.type === "cleanup_staged_file") return result;
+
+  const currentPopups = tab.interceptor.getAllowedPopups();
+  const popupIndex = currentPopups.findIndex((popup, index) =>
+    index <= MAX_POPUP_INDEX && !previousPopups.has(popup) && popup !== targetPage,
+  );
+  const popupUrl = currentPopups[popupIndex]?.url();
+  const popupOrigin = popupUrl && safeCanonicalOrigin(popupUrl);
+  const sameTabChanged = result.url !== originalUrl && !targetPage.isClosed();
+  if (popupUrl && popupOrigin && policy.evaluateNavigation(tab.clientId, tab.profileId, popupUrl).allowed) {
+    result.navigationReceipt = {
+      kind: "popup_opened",
+      target: { tabId: tab.tabId, popupIndex, origin: popupOrigin },
+      ...(sameTabChanged ? { sameTabChanged: true } : {}),
+    };
+  } else {
+    const blocked = tab.interceptor.getLastBlockedDocument?.();
+    if (blocked && blocked !== previousBlock && blocked.origin) {
+      result.navigationReceipt = { kind: "blocked", reasonCode: blocked.reasonCode };
+    } else if (sameTabChanged) {
+      result.navigationReceipt = { kind: "same_tab", origin: result.origin };
+    }
+  }
+  return result;
+}
+
+async function executeInteractionOnPage(params: InteractionParams, targetPage: Page): Promise<InteractResult> {
   const { tab, policy, store, homeDir, action, dashboardBaseUrl, beforeDispatch, onVisualAction } = params;
   const { interceptor, clientId, profileId } = tab;
-  const targetPage = resolveTargetPage(tab, action.popupIndex);
-  params.onTargetPage?.(targetPage);
 
   const emitVisual = async (overlay: ShowOverlayActionInput): Promise<void> => {
     if (!onVisualAction) return;
@@ -595,6 +804,10 @@ export async function executeInteraction(params: {
   await interceptor.ensureAttached();
   assertRequestNotAborted(action.type);
   const timeoutMs = clampInt(action.timeoutMs, 100, 30_000, INTERACT_TIMEOUT_MS);
+  const canRead = (url: string) => policy.evaluateNavigation(clientId, profileId, url).allowed;
+  if ((action.containerRef || action.containerSelector) && action.type !== "scroll" && action.type !== "wheel") {
+    throw new HansonError("VALIDATION_ERROR", "Container targets are available for scroll and wheel.");
+  }
 
   // Page-level `wait` primitive (timeMs, url, text, textGone, selector/@ref with waitState, or load/networkidle).
   if (action.type === "wait") {
@@ -750,7 +963,7 @@ export async function executeInteraction(params: {
             'Each entry in "fill_form" requires either "ref" or "selector"',
           );
         }
-        const resolved = await resolveInteractionTarget(targetPage, sel, "fill", timeoutMs);
+        const resolved = await resolveInteractionTarget(targetPage, sel, "fill", timeoutMs, canRead);
         const targetOrigin = safeCanonicalOrigin(resolved.targetUrl);
         if (!targetOrigin || !policy.evaluateNavigation(clientId, profileId, resolved.targetUrl).allowed) {
           if (!sel.startsWith("@e")) await resolved.handle.dispose().catch(() => {});
@@ -1199,120 +1412,8 @@ export async function executeInteraction(params: {
     };
   }
 
-  // Page-level read-only `scroll` primitive (direction/delta or scroll selector into view).
-  if (action.type === "scroll") {
-    await beforeDispatch?.(targetPage);
-    const { reasonCode } = enforceInteractionPolicy({
-      policy,
-      store,
-      clientId,
-      profileId,
-      currentUrl: pageUrl,
-      currentOrigin: pageOrigin,
-      action,
-      dashboardBaseUrl,
-    });
-
-    await emitVisual({
-      type: "scroll",
-      label: buildSafeAgentActionLabel({ type: "scroll", direction: action.direction }),
-    });
-
-    const runScroll = async () => {
-      if (action.selector.trim().length > 0) {
-        await targetPage
-          .locator(action.selector.trim())
-          .first()
-          .scrollIntoViewIfNeeded({ timeout: timeoutMs });
-      } else {
-        await targetPage.evaluate(
-          ({
-            direction,
-            deltaY,
-            deltaX,
-          }: {
-            direction?: "down" | "up" | "top" | "bottom";
-            deltaY?: number;
-            deltaX?: number;
-          }) => {
-            if (direction === "top") {
-              window.scrollTo({ top: 0, behavior: "instant" });
-              return;
-            }
-            if (direction === "bottom") {
-              window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
-              return;
-            }
-            const step = Math.max(240, Math.round(window.innerHeight * 0.75));
-            const dy =
-              typeof deltaY === "number"
-                ? deltaY
-                : direction === "up"
-                  ? -step
-                  : step;
-            const dx = typeof deltaX === "number" ? deltaX : 0;
-            window.scrollBy({ top: dy, left: dx, behavior: "instant" });
-          },
-          {
-            direction: action.direction,
-            deltaY: action.deltaY,
-            deltaX: action.deltaX,
-          }
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    };
-
-    try {
-      await (tab.humanActivity ? tab.humanActivity.runAsAgent(runScroll) : runScroll());
-    } catch (err) {
-      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
-    }
-
-    const metrics = await retryOnContextDestroyed(targetPage, () =>
-      targetPage.evaluate(() => {
-        const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
-        const scrollX = Math.round(window.scrollX || document.documentElement.scrollLeft || 0);
-        const scrollHeight = Math.round(
-          Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0)
-        );
-        const viewportHeight = Math.round(window.innerHeight || 0);
-        return {
-          scrollX,
-          scrollY,
-          scrollHeight,
-          viewportHeight,
-          atTop: scrollY <= 2,
-          atBottom: scrollY + viewportHeight >= scrollHeight - 2,
-        };
-      })
-    ).catch(() => ({
-      scrollX: 0,
-      scrollY: 0,
-      scrollHeight: 0,
-      viewportHeight: 0,
-      atTop: true,
-      atBottom: false,
-    }));
-
-    const finalUrl = targetPage.url();
-    const finalOrigin = safeCanonicalOrigin(finalUrl);
-    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
-      await resetPageToBlank(targetPage);
-      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during scroll", {
-        origin: finalOrigin,
-      });
-    }
-
-    return {
-      executed: true,
-      status: "executed",
-      url: finalUrl,
-      origin: finalOrigin,
-      reasonCode,
-      message: `Scrolled to y=${metrics.scrollY}/${metrics.scrollHeight}`,
-      scrollReceipt: metrics,
-    };
+  if (action.type === "scroll" || action.type === "wheel") {
+    return executeScrollInteraction(params, targetPage, pageUrl, pageOrigin, timeoutMs, emitVisual);
   }
 
   // Page-level native JS `dialog` primitive (handles pending alert/confirm/prompt or arms next dialog).
@@ -1596,65 +1697,13 @@ export async function executeInteraction(params: {
     };
   }
 
-  // Page-level `wheel` primitive with optional `(x, y)` viewport coordinates.
-  if (action.type === "wheel") {
-    const hasCoords = action.x !== undefined && action.y !== undefined;
-    if (hasCoords) {
-      const hit = await inspectPointHit(targetPage, action.x!, action.y!);
-      if (hit.outOfBounds) {
-        throw new HansonError(
-          "VALIDATION_ERROR",
-          `Pointer coordinates (${action.x}, ${action.y}) are outside active viewport bounds (${hit.viewportWidth}x${hit.viewportHeight})`,
-          { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: action.x!, y: action.y! },
-        );
-      }
-    }
-    await beforeDispatch?.(targetPage);
-    const { reasonCode } = enforceInteractionPolicy({
-      policy,
-      store,
-      clientId,
-      profileId,
-      currentUrl: pageUrl,
-      currentOrigin: pageOrigin,
-      action,
-      dashboardBaseUrl,
-    });
-    const runWheel = async () => {
-      if (hasCoords) {
-        await targetPage.mouse.move(action.x!, action.y!);
-      }
-      await targetPage.mouse.wheel(action.deltaX ?? 0, action.deltaY ?? 0);
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    };
-    try {
-      await (tab.humanActivity ? tab.humanActivity.runAsAgent(runWheel) : runWheel());
-    } catch (err) {
-      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
-    }
-    const finalUrl = targetPage.url();
-    const finalOrigin = safeCanonicalOrigin(finalUrl);
-    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
-      await resetPageToBlank(targetPage);
-      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during wheel", {
-        origin: finalOrigin,
-      });
-    }
-    return {
-      executed: true,
-      status: "executed",
-      url: finalUrl,
-      origin: finalOrigin,
-      reasonCode,
-      message: `Dispatched wheel (${action.deltaX ?? 0}, ${action.deltaY ?? 0})`,
-    };
-  }
-
   const hasSelector = action.selector.trim().length > 0;
   const hasCoords = action.x !== undefined && action.y !== undefined;
   const hasTextFallback = Boolean(action.text && action.text.trim().length > 0);
-  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
-    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> => {
+    assertRequestNotAborted("browser input");
+    return tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  };
 
   // Selector-optional page-level `press` (inspects `document.activeElement` for submit/secret gating).
   if (action.type === "press" && !hasSelector && !hasCoords && !hasTextFallback) {
@@ -2116,6 +2165,7 @@ export async function executeInteraction(params: {
           action.selector,
           action.type,
           timeoutMs,
+          canRead,
         );
   try {
     return await authorizeAndDispatch({
@@ -2472,8 +2522,10 @@ async function authorizeAndDispatch(params: {
         targetSummary,
       });
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
-  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
-    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> => {
+    assertRequestNotAborted("browser input");
+    return tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  };
 
   const targetBox =
     typeof handle.boundingBox === "function"

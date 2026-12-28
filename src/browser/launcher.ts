@@ -822,11 +822,12 @@ export class ProfileBrowserLauncher {
       return pendingLaunch;
     }
 
+    const expectedGeneration = this.currentGeneration(safeId);
     const launchPromise = withProfileLock(
       safeId,
       this.homeDir,
       "launch",
-      () => this.launchProfileInternal(safeId, options, profileDirOverride)
+      () => this.launchProfileInternal(safeId, expectedGeneration, options, profileDirOverride)
     ).finally(() => {
       if (this.inFlightLaunches.get(safeId) === launchPromise) {
         this.inFlightLaunches.delete(safeId);
@@ -838,6 +839,7 @@ export class ProfileBrowserLauncher {
 
   private async launchProfileInternal(
     safeId: string,
+    expectedGeneration: number,
     options?: LaunchProfileOptions,
     profileDirOverride?: string
   ): Promise<BrowserRuntimeState> {
@@ -1012,7 +1014,7 @@ export class ProfileBrowserLauncher {
     const runtimePath = getBrowserRuntimePath(safeId, this.homeDir);
     writeRuntimeStateAtomic(runtimePath, state);
 
-    const handle = await this.connectAndCache(safeId, state);
+    const handle = await this.connectAndCache(safeId, state, { expectedGeneration });
     // Only a newly launched, known blank startup tab can be discarded by Auto fallback.
     const pages = handle.context.pages();
     if (!options?.initialUrl && pages.length === 1 && pages[0]?.url() === "about:blank") {
@@ -1175,7 +1177,7 @@ export class ProfileBrowserLauncher {
       return pendingAttach;
     }
 
-    const attachPromise = this.attachProfileInternal(safeId).finally(() => {
+    const attachPromise = this.attachProfileInternal(safeId, this.currentGeneration(safeId)).finally(() => {
       if (this.inFlightAttaches.get(safeId) === attachPromise) {
         this.inFlightAttaches.delete(safeId);
       }
@@ -1184,7 +1186,7 @@ export class ProfileBrowserLauncher {
     return attachPromise;
   }
 
-  private async attachProfileInternal(safeId: string): Promise<BrowserRuntimeState | null> {
+  private async attachProfileInternal(safeId: string, expectedGeneration: number): Promise<BrowserRuntimeState | null> {
     const persisted = readRuntimeState(safeId, this.homeDir);
     if (!persisted) {
       return null;
@@ -1195,7 +1197,7 @@ export class ProfileBrowserLauncher {
       return null;
     }
 
-    const handle = await this.connectAndCache(safeId, persisted);
+    const handle = await this.connectAndCache(safeId, persisted, { expectedGeneration });
     if (persisted.headless) {
       handle.reattachedOrphanPages = new Set(handle.context.pages());
     }
@@ -1225,7 +1227,13 @@ export class ProfileBrowserLauncher {
         if (ws === cached.state.wsEndpoint && Number(new URL(ws).port) === cached.state.cdpPort) {
           return { running: true, attached: true, runtime: cached.state };
         }
-        this.handles.delete(safeId);
+        // A slow HTTP probe is not a CDP disconnect. Dropping a live handle
+        // here leaks its WebSocket and listeners on every subsequent attach.
+        if (!ws && cached.browser.isConnected()) {
+          return { running: true, attached: true, runtime: cached.state };
+        }
+        if (this.handles.get(safeId) === cached) this.handles.delete(safeId);
+        await cached.browser.close().catch(() => {});
       }
     }
 
@@ -1277,9 +1285,11 @@ export class ProfileBrowserLauncher {
    * Chromium processes so authenticated user sessions survive daemon restarts.
    */
   public async detachAll(): Promise<void> {
-    for (const profileId of new Set([...this.handles.keys(), ...this.inFlightAttaches.keys()])) {
+    for (const profileId of new Set([...this.handles.keys(), ...this.inFlightAttaches.keys(), ...this.inFlightLaunches.keys()])) {
       this.bumpGeneration(profileId);
     }
+    // Invalidate pending attaches before draining the connected handles. A
+    // late connection checks the generation and disconnects instead of caching.
     await Promise.allSettled(Array.from(this.inFlightAttaches.values()));
     const handles = Array.from(this.handles.values());
     this.handles.clear();
@@ -1426,7 +1436,7 @@ export class ProfileBrowserLauncher {
         };
       },
       launch: (headless) =>
-        this.launchProfileInternal(safeId, { ...options?.launchOptions, headless }),
+        this.launchProfileInternal(safeId, this.currentGeneration(safeId), { ...options?.launchOptions, headless }),
     });
   }
 
@@ -1502,6 +1512,13 @@ export class ProfileBrowserLauncher {
         throw connectErr;
       }
     }
+    let context: BrowserContext;
+    try {
+      context = browser.contexts()[0] ?? (await browser.newContext());
+    } catch (error) {
+      await browser.close().catch(() => {});
+      throw error;
+    }
     if (
       options?.expectedGeneration !== undefined &&
       this.currentGeneration(profileId) !== options.expectedGeneration
@@ -1510,7 +1527,6 @@ export class ProfileBrowserLauncher {
       throw new HansonError("BROWSER_UNAVAILABLE", "Profile was detached during CDP connection");
     }
 
-    const context = browser.contexts()[0] ?? (await browser.newContext());
     const handle: AttachedBrowserHandle = {
       profileId,
       browser,

@@ -6,6 +6,7 @@ import type { ScalarDetailValue } from "./types";
  * Runtime-agnostic error codes and Zod schemas shared across daemon, relay, and Portal.
  */
 export type HansonErrorCode =
+  | "OFFLINE_EMULATED" | "BROWSER_NAV_ERROR"
   | "REQUEST_ABORTED" | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED" | "HUMAN_ACTIVE"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
@@ -26,6 +27,7 @@ export type HansonErrorCode =
   | "INTERNAL_ERROR";
 
 const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
+  OFFLINE_EMULATED: 409, BROWSER_NAV_ERROR: 502,
   REQUEST_ABORTED: 499, UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409, HUMAN_ACTIVE: 409,
   UNAUTHORIZED: 401,
   FORBIDDEN: 403,
@@ -670,18 +672,22 @@ export const ResetGuestDataInputSchema = z.object({
 export const SessionStatusInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema.optional(),
+  tabId: SafeIdentifierSchema.optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
 });
 
 export const NavigateInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   url: HttpUrlInputSchema.optional(),
   action: NavigateActionSchema.optional(),
+  destinationRef: z.string().uuid().optional(),
   tabId: SafeIdentifierSchema.optional(),
 });
 
 export const ManageTabsInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   action: z.enum(["list", "open", "switch", "close"]),
+  taskId: z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/).describe("Optional opaque run label. Use the same label to list or close exact owned tabs. No URLs or personal information.").optional(),
   url: z.string().trim().url().max(2048).optional(),
   tabId: z.string().trim().min(1).max(128).optional(),
   confirmUnowned: z.boolean().optional(),
@@ -718,11 +724,14 @@ export const ScreenshotInputSchema = z.object({
   tabId: SafeIdentifierSchema.optional(),
   format: z.enum(["png", "jpeg"]).optional(),
   quality: z.number().int().min(10).max(100).optional(),
-  maxBytes: z.number().int().min(4096).max(4 * 1024 * 1024).optional(),
+  maxBytes: z.number().int().min(4096).max(5 * 1024 * 1024 * 1024).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
   fullPage: z.boolean().optional(),
   ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().min(1).max(512).optional(),
+  saveToStaging: z.boolean().optional(),
+  evidenceMode: z.boolean().optional(),
+  destination: SafeIdentifierSchema.optional(),
 });
 
 /**
@@ -791,6 +800,10 @@ export const InteractToolInputShape = {
   stagingPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(20).optional(),
   maxBytes: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  containerRef: z.string().regex(/^@e[0-9]+$/).optional()
+    .describe("Visible container ref for scroll or wheel. Use instead of containerSelector."),
+  containerSelector: z.string().trim().min(1).max(512).optional()
+    .describe("Unique visible container selector for scroll or wheel. Use instead of containerRef."),
   direction: z.enum(["down", "up", "top", "bottom"]).optional(),
   deltaY: z.number().int().min(-20_000).max(20_000).optional(),
   deltaX: z.number().int().min(-20_000).max(20_000).optional(),

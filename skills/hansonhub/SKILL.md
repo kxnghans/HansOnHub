@@ -34,7 +34,7 @@ Operate authenticated websites through the operator's running browser profiles u
 
 ### 2. Orient, Research & Investigate
 
-1. Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop.
+1. Discover the connected tool catalog through your client (`tools/list` if exposed). Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop.
 2. Open targets with `navigate` (`action: "goto" | "back" | "forward" | "reload"`), then inspect with `read_page` (supports `query` search, `selector` scoping, `activeDialog`, `recentConsoleErrors`; use `includeSnapshot: true` only when structure is needed; use `set_viewport` with `color_scheme`/`reducedMotion`/`offline`/`timezoneId`/`locale` + `screenshot` with `fullPage`/`ref`/`selector` only for visual checks).
 3. Use `inspect_page` for declarative DOM/style inspection (`selector` or `@e...` `ref` -> tag, role, visibility, rect, safe computed styles, non-secret attributes), sanitized bounded console errors/warnings/logs, and origin+pathname-only network requests (zero arbitrary JS, headers, cookies, query strings, or bodies).
 4. Use `manage_tabs` (`list`, `open`, `switch`, `close`) to investigate multiple pages in parallel without losing your active page. Agent tabs persist across ungraceful daemon restarts automatically.
@@ -42,10 +42,13 @@ Operate authenticated websites through the operator's running browser profiles u
 
 ### 3. Act Safely & Co-Browse
 
+For a low-risk exploratory target on an already loaded page, start with `interact.timeoutMs` of 250–1000 ms. On timeout, refresh with `read_page` and inspect the current state before deciding whether to act again. Use a longer bounded wait for a known slow transition. `settleMs` is a separate post-action delay. Never replay an uncertain write.
+
 1. Pass a fresh `@e...` `ref` from `read_page` (or narrow selector, `(x, y)` coordinates, or visible `text`) to `interact`. Pass `settleMs` (e.g. `500`) and `returnSnapshot: true` to click/fill/press, wait for settle, and read updated refs/text in **1 call instead of 3**. Omit `value` on `interact(type: "paste")` to blindly paste the host OS clipboard into a secret/API-key field (governed by `Secrets & sign-in`, zero secret exposure). Use `fill_form` to atomically fill/select/check/uncheck multiple fields in one call, `check`/`uncheck` for toggles, target-based `drag` (`toRef`/`toSelector`/`toText`), rich `wait` (`text`/`textGone`/`selector`/`ref`/`url`/`timeMs`/`waitUntil`), `modifiers` on `click`/`double_click`/`press`, and `promptText` on `dialog` (Advanced clients can also request approval-gated `evaluate` when declarative `inspect_page` is not enough). On `STALE_REF`, `ELEMENT_NOT_INTERACTABLE`, or `BLOCKED_BY_OVERLAY`, call `read_page` first; dismiss only clearly harmless overlays.
 2. **Co-browsing (`HUMAN_ACTIVE` & Live Watch):** Operators can watch live agent activity in Watch mode without pausing agents, or grab Control instantaneously. On visible or attached everyday browsers, if the operator moves the mouse or types, pause briefly until they finish, call `read_page` to inspect their updated state, and continue seamlessly.
 3. **Payments:** Call `list_payment_methods` for masked descriptors, then `fill_payment_method` (governed by your `Payments` control: `Ask` confirms in Portal, `Allow` fills checkout fields blindly; never clicks Pay; never ask for card numbers or CVVs in chat).
-4. **`UNKNOWN_OUTCOME`:** Never replay an interrupted write automatically. Reconcile with `read_page` and `read_daemon_logs` first.
+4. **`RELAY_QUOTA_UNAVAILABLE`:** Only when `dispatched: false` and `retryable: true`, wait `retryAfterSeconds` and retry that single request once. Never replay the batch. If still unavailable, keep the last confirmed checkpoint and use an already authorized local or BYO connection to the same node if available.
+5. **`UNKNOWN_OUTCOME`:** Never replay an interrupted write automatically. Reconcile with `read_page` and `read_daemon_logs` first.
 
 ### 4. Sign-In, Google & Local Vaults
 

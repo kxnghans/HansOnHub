@@ -4,6 +4,7 @@ import { clientOverrideIsSet, type ClientOverrideKey, clientOverridesFor, device
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
+import { WatchLive } from "./LiveSessions";
 import { BrowserIdentityIcon, OsIdentityIcon, PortalIcon, resolveOsIdentity } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
 import { PortalModal } from "./Modals";
@@ -172,6 +173,12 @@ function Connection({
             )}
           </div>
         )}
+        {!client && node.loginService && (
+          <div className="line-row"><span>Startup at login</span>
+            <span>{node.loginService === "installed" ? "Configured" :
+              node.loginService === "opted_out" ? "Disabled" : "Not configured"}</span>
+          </div>
+        )}
         {client && <div className="line-row"><span>Connection</span><span>{locationOf(node.transport)}</span></div>}
         {client && state && (Object.keys(CLIENT_SETTING_OPTIONS) as ClientOverrideKey[]).map((key) => {
           const setting = CLIENT_SETTING_OPTIONS[key];
@@ -275,36 +282,25 @@ function Connection({
                 Manage ›
               </button>
             </div>
-            <div className="profile-chips">
-              {owned.slice(0, 3).map((p) => (
-                <span key={p.id} title={p.name}>
-                  {p.name}
+            {owned.map(p => (
+              <div key={p.id} className="line-row">
+                <span className="inline-flex items-center gap-1.5">
+                  {(!p.browserRunning || p.local?.unmanaged || p.isProtected || p.streamMode === "control") && (
+                    <BrowserIdentityIcon browserKind={p.local?.browserKind ?? p.browserKind} size={13} decorative />
+                  )}
+                  <span>
+                    {p.name}{p.local && ` · ${p.local.unmanaged ? "Attached" : "Managed"} · ${p.local.browserKind || "Not launched"}`}
+                  </span>
                 </span>
-              ))}
-              {owned.length > 3 && <span>+{owned.length - 3} more</span>}
-            </div>
-            {owned.map(
-              (p) =>
-                p.local && (
-                  <div key={p.id} className="line-row">
-                    <span className="inline-flex items-center gap-1.5">
-                      {p.local.browserKind && (
-                        <BrowserIdentityIcon browserKind={p.local.browserKind} size={13} decorative />
-                      )}
-                      <span>
-                        {p.name} · {p.local.unmanaged ? "Attached" : "Managed"} ·{" "}
-                        {p.local.browserKind || "Not launched"}
-                      </span>
-                    </span>
-                    <small>
-                      {p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests
-                    </small>
-                    {p.local.fallback && (
-                      <small>Preferred browser unavailable. You may need to sign in again.</small>
-                    )}
-                  </div>
-                )
-            )}
+                <WatchLive profile={p} />
+                {p.local && (
+                  <small>{p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests</small>
+                )}
+                {p.local?.fallback && (
+                  <small>Preferred browser unavailable. You may need to sign in again.</small>
+                )}
+              </div>
+            ))}
           </>
         )}
         <div className="line-row">

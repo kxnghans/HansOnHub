@@ -1,3 +1,4 @@
+import type { ResolvedVaultBinding } from "./bindings";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { HansonError, parseCanonicalOrigin } from "../../contracts";
 import { resolveKeychainBackend, type KeychainBackend, type VaultSecretKey } from "../../core/config-store";
 import {
   config,
+  resolveEnabledSourcesForEntry,
   detectInstalledVaultProviders,
   infisicalApiProvider,
   infisicalScopeSchema,
@@ -212,6 +214,7 @@ export async function bindScopedInfisicalKey(
   },
   listKeys = listScopedInfisicalFolderKeys,
   assertEligible: () => void = () => {},
+  verifyLogin?: (candidate: ResolvedVaultBinding, current: () => boolean) => Promise<boolean>,
 ): Promise<{ bound: true; created: boolean }> {
   const origin = parseCanonicalOrigin(input.origin);
   if (!origin.startsWith("https://") || origin.includes("*") || (input.origin !== origin && input.origin !== origin + "/")) {
@@ -239,6 +242,9 @@ export async function bindScopedInfisicalKey(
     throw new HansonError("VALIDATION_ERROR", "Local vault configuration is missing or invalid.");
   }
   const original = readConfig();
+  const current = () => {
+    try { assertEligible(); return readConfig() === original; } catch { return false; }
+  };
   let data: z.infer<typeof config>;
   try {
     data = config.parse(JSON.parse(original));
@@ -280,6 +286,7 @@ export async function bindScopedInfisicalKey(
           (entry.provider === input.vault || entry.providers?.includes(input.vault)),
       )
     ) {
+      if (verifyLogin) throw new HansonError("VALIDATION_ERROR", "Use the existing login binding.");
       return { bound: true, created: false };
     }
     if (loginMatches.length > 0) {
@@ -336,6 +343,17 @@ export async function bindScopedInfisicalKey(
   const content = JSON.stringify(next, null, 2) + "\n";
   if (Buffer.byteLength(content) > 1_048_576) {
     throw new HansonError("VALIDATION_ERROR", "Local vault configuration is too large to update.");
+  }
+  if (verifyLogin) {
+    const { primaryName, sources } = resolveEnabledSourcesForEntry(data, [input.vault], undefined, scope, home);
+    if (!username || kind !== "login" || primaryName !== input.vault || sources.length !== 1 || !current()) {
+      throw new HansonError("FORBIDDEN", "Login is unavailable.");
+    }
+    const verified = await verifyLogin({
+      kind: "login", username, origin, secretKey: input.key, sources,
+      descriptor: { account_handle: randomUUID(), kind: "login", username, origin, vault: input.vault, label: username },
+    }, current);
+    if (!verified || !current()) throw new HansonError("FORBIDDEN", "Login was not verified. No binding saved.");
   }
   const temp = path.join(home, ".credential-providers-" + randomUUID() + ".tmp");
   try {

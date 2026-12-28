@@ -1,4 +1,6 @@
+import { providerActions, providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
+import { DetectedPaymentHealthSummarySchema } from "@hansonhub/contracts";
 import { RELAY_MAX } from "../data/catalog";
 import { isDevicePairLocation, savePendingAuthReturn } from "../utils/auth-handoff";
 import { bytesToBase64Url } from "../utils/challenge-e2ee";
@@ -23,7 +25,9 @@ import type {
   PortalAuditEvent,
   PortalHubControls,
   PortalLiveChallenge,
+  PortalVaultPluginProposal,
   PortalSettingKey,
+  PortalProfile,
   PortalSnapshot,
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
@@ -809,6 +813,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return null;
   }
 
+  public async decideVaultPluginProposal(id: string, decision: "approve" | "deny", nodeId?: string) {
+    const token = this.session?.access_token;
+    if (!token || !nodeId) throw new Error("Select the paired device for this request.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/vault-plugin-decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id, decision }),
+    });
+    if (!res.ok || (await res.json()).complete !== true) throw new Error("Device did not confirm the decision.");
+  }
+
   public async respondChallenge(
     challengeId: string,
     payload: ChallengeResponsePayload,
@@ -847,7 +862,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private prefillEmail: string | null = null;
   private lastKnownNodeIds: string[] = [];
   private lastKnownProfiles: Array<{ nodeId: string; profileId: string }> = [];
-  private consecutiveChallengeFailures = 0;
   // Cache slow-changing endpoints across background polls (invalidated on force refresh or session change) (HH-49).
   private slowCache: {
     gen: number;
@@ -1319,7 +1333,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public startOAuth(provider: "google" | "github"): void {
     const hostname = window.location.hostname.toLowerCase();
     const returnPath = `${window.location.pathname}${window.location.search}`;
-    if (returnPath.includes("/oauth") || returnPath.includes("/pair")) {
+    if (returnPath.includes("/oauth") || returnPath.includes("/pair") || new URLSearchParams(window.location.search).has("focus")) {
       savePendingAuthReturn(returnPath);
     }
     const isProd = isProductionHostname(hostname);
@@ -1533,7 +1547,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       (this.profileStreamColumnsUnsupported
         ? Promise.reject(new Error("profile_stream_cached_unsupported"))
         : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
           ).catch((err) => {
             if (/400|42703|browser_running|stream_mode/i.test(String(err))) {
               this.profileStreamColumnsUnsupported = true;
@@ -1730,7 +1744,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : null;
     const account = accountRow ?? {};
     const now = Date.now();
-    const portalNodes = nodes.map((n) => {
+    const portalNodes: import("../types").PortalNode[] = nodes.map((n) => {
       const nodeId = String(n.id);
       const version = String(n.daemon_version || "");
       this.nodeVersions.set(nodeId, version);
@@ -1840,9 +1854,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
-    let challengeFetchHadError = false;
-    let challengeFetchHadTransient = false;
     const onlineNodes = portalNodes.filter((node) => node.status === "online");
+    const vaultPluginProposals: PortalVaultPluginProposal[] = [];
+    type WatchStatus = Pick<PortalProfile, "watchHost" | "headless" | "tabCount">;
+    const watchHosts = new Map<string, Map<string, WatchStatus>>();
     const liveChallengesByNode = await Promise.all(
       onlineNodes.map(async (node) => {
         const fetchNodeChallenges = async (token: string) =>
@@ -1860,36 +1875,55 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               res = await fetchNodeChallenges(tokenToUse);
             }
           }
-          if (res.status === 503) {
-            return [] as PortalLiveChallenge[];
-          }
-          if (res.status === 502 || res.status === 504) {
-            challengeFetchHadTransient = true;
-            return [] as PortalLiveChallenge[];
-          }
           if (!res.ok) {
-            challengeFetchHadError = true;
+            recordNotificationFailure("live challenges");
             return [] as PortalLiveChallenge[];
           }
-          const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+          const data = safeJsonParse(await res.text()) as {
+            issues?: ProviderIssue[];
+            loginService?: import("../types").PortalNode["loginService"];
+            watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
+            challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
+          } | null;
+          if (!Array.isArray(data?.challenges)) recordNotificationFailure("live challenges");
+          if (Array.isArray(data?.issues)) {
+            node.issues = data.issues.filter(item => typeof item?.id === "string" &&
+              Object.hasOwn(providerLabels, item.id) && typeof item.reason === "string" &&
+              Object.hasOwn(providerActions, item.reason)).slice(0, 6);
+          }
+          if (data?.loginService === "installed" || data?.loginService === "missing" || data?.loginService === "opted_out") {
+            node.loginService = data.loginService;
+          }
+          if (Array.isArray(data?.watchHosts)) {
+            const hosts = new Map<string, WatchStatus>();
+            for (const entry of data.watchHosts) {
+              if (typeof entry?.profileId !== "string") continue;
+              hosts.set(entry.profileId, {
+                watchHost: typeof entry.host === "string" && /^[a-zA-Z0-9.-]{1,253}$/.test(entry.host) ? entry.host : undefined,
+                headless: typeof entry.headless === "boolean" ? entry.headless : undefined,
+                tabCount: typeof entry.tabCount === "number" && Number.isSafeInteger(entry.tabCount) && entry.tabCount >= 0
+                  ? entry.tabCount : undefined,
+              });
+            }
+            watchHosts.set(node.id, hosts);
+          }
+          if (Array.isArray(data?.vaultPluginProposals)) {
+            for (const item of data.vaultPluginProposals.slice(0, 64)) {
+              if (item && [item.id, item.adapterId, item.clientId, item.profileId, item.origin, item.expiresAt]
+                .every(value => typeof value === "string" && value.length <= 320)) {
+                vaultPluginProposals.push({ ...item, nodeId: node.id });
+              }
+            }
+          }
           return Array.isArray(data?.challenges)
-            ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+            ? data.challenges.map((ch) => ({ ...ch, nodeId: node.id }))
             : [];
         } catch {
-          challengeFetchHadTransient = true;
+          recordNotificationFailure("live challenges");
           return [] as PortalLiveChallenge[];
         }
       }),
     );
-    if (challengeFetchHadError || challengeFetchHadTransient) {
-      this.consecutiveChallengeFailures += 1;
-      // Avoid flashing a scary warning banner on a single transient 502/504 hiccup.
-      if (challengeFetchHadError || this.consecutiveChallengeFailures >= 2) {
-        recordNotificationFailure("live challenges");
-      }
-    } else {
-      this.consecutiveChallengeFailures = 0;
-    }
     const liveChallenges = liveChallengesByNode.flat();
     const notificationSyncWarning =
       failedNotificationSources.length === 0
@@ -1907,6 +1941,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       bitwarden: "Bitwarden",
       keepassxc: "KeePassXC",
       stripe_link: "Stripe Link",
+      custom: "Custom payment bridges",
     };
     const vaultStateRank: Record<"not_installed" | "needs_setup" | "locked" | "ready", number> = {
       not_installed: 0,
@@ -1945,6 +1980,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         state: "not_installed" | "needs_setup" | "locked" | "ready";
         configured: boolean;
         cardCount?: number;
+        verification?: "verified" | "locked" | "disconnected" | "unverified";
         online: boolean;
       }
     >();
@@ -1993,12 +2029,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
       if (Array.isArray(rawVaultHealth.detected_payments)) {
         for (const entry of rawVaultHealth.detected_payments) {
-          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
-          const rec = entry as Record<string, unknown>;
-          const id = String(rec.id);
-          const state = normalizeHealthState(rec.state);
-          const configured = rec.configured === true;
-          const cardCount = typeof rec.cardCount === "number" ? rec.cardCount : undefined;
+          const parsed = DetectedPaymentHealthSummarySchema.safeParse(entry);
+          if (!parsed.success) continue;
+          const { id, state, configured } = parsed.data;
+          const cardCount = state === "ready" ? parsed.data.cardCount : undefined;
+          // Backward-compatible honesty guard: custom bridges from older nodes without verification stay unverified.
+          const verification = id === "custom" ? "unverified" : parsed.data.verification;
           const prev = mergedPayments.get(id);
           if (!prev) {
             mergedPayments.set(id, {
@@ -2008,25 +2044,27 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               state,
               configured,
               ...(cardCount !== undefined ? { cardCount } : {}),
+              ...(verification !== undefined ? { verification } : {}),
               online,
             });
           } else {
-            const betterState =
-              vaultStateRank[state] > vaultStateRank[prev.state] ||
-              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
-            const nextState = betterState ? state : prev.state;
-            const nextCards =
-              cardCount !== undefined && prev.cardCount !== undefined
-                ? Math.max(prev.cardCount, cardCount)
-                : (cardCount ?? prev.cardCount);
+            const betterState = online === prev.online
+              ? vaultStateRank[state] > vaultStateRank[prev.state]
+              : online;
+            const best = betterState ? { state, cardCount, verification, online } : prev;
+            const comparable = online === prev.online && state === prev.state;
+            const nextCards = comparable && cardCount !== undefined
+              ? Math.max(prev.cardCount ?? 0, cardCount)
+              : best.cardCount;
             mergedPayments.set(id, {
               id,
               label: prev.label,
-              installed: nextState !== "not_installed",
-              state: nextState,
+              installed: best.state !== "not_installed",
+              state: best.state,
               configured: prev.configured || configured,
               ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
-              online: prev.online || online,
+              ...(best.verification !== undefined ? { verification: best.verification } : {}),
+              online: best.online,
             });
           }
         }
@@ -2053,6 +2091,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             state: entry.state,
             configured: entry.configured,
             ...(entry.cardCount !== undefined ? { cardCount: entry.cardCount } : {}),
+            ...(entry.verification !== undefined ? { verification: entry.verification } : {}),
           }))
         : undefined;
 
@@ -2148,18 +2187,20 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         const nodeId = String(p.node_id);
         const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
         const healthStatus = String(p.health_status || "unknown");
-        const browserRunning =
-          typeof p.browser_running === "boolean"
-            ? p.browser_running
-            : nodeOnline && healthStatus !== "browser_stopped";
-        const streamMode =
-          p.stream_mode === "watch" || p.stream_mode === "control" ? p.stream_mode : null;
+        // Heartbeat data may outlive a disconnected browser. Only active devices can be live.
+        const browserRunning = nodeOnline && (typeof p.browser_running === "boolean"
+          ? p.browser_running
+          : healthStatus === "unknown" || healthStatus === "authenticated");
+        const streamMode = browserRunning && (p.stream_mode === "watch" || p.stream_mode === "control")
+          ? p.stream_mode : null;
         return {
           id: String(p.profile_id),
           nodeId,
           name: String(p.display_name || p.profile_id),
           healthStatus,
           browserRunning,
+          ...(browserRunning && !p.is_protected ? watchHosts.get(nodeId)?.get(String(p.profile_id)) : {}),
+          browserKind: typeof p.browser_kind === "string" ? p.browser_kind : undefined,
           streamMode,
           updatedAt:
             typeof p.health_changed_at === "string"
@@ -2212,6 +2253,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         expiresAt: String(a.expires_at),
       })),
       challenges: liveChallenges,
+      vaultPluginProposals,
       proposals: proposals.map((pr) => ({
         id: String(pr.id),
         nodeId: String(pr.node_id),

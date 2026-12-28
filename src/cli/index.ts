@@ -49,7 +49,7 @@ async function main(): Promise<void> {
     ]);
     const parsed = parseCliArgs(args);
     const exitCode = await runCliCommand(parsed);
-    if (exitCode !== 0) {
+    if (exitCode !== 0 || (parsed.command === "start" && parsed.foreground)) {
       process.exit(exitCode);
     }
   } catch (err) {

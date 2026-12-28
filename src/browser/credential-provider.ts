@@ -72,6 +72,7 @@ export {
   listPaymentMethods,
   readBitwardenCardForApprovedFill,
   readOnePasswordCardForApprovedFill,
+  readPaymentCardForFill,
   resolvePaymentMethodByHandle,
   resolvePaymentMethods,
   verifyPaymentHealth,

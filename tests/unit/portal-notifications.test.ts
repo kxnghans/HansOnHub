@@ -151,6 +151,48 @@ describe("derivePortalNotifications", () => {
     expect(alert?.focusId).toBe("challenge:ch-pay");
   });
 
+  test("prioritizes an urgent challenge and then live recovery over a newer launch request", () => {
+    const derived = derivePortalNotifications({
+      profiles: [{
+        id: "work",
+        nodeId: "node-1",
+        name: "Work",
+        healthStatus: "waiting_for_login",
+        recovery: { paused: true, pending: null, origin: "https://example.com", pausedAt: PAST_1M },
+      }],
+      nodes: [{ id: "node-1", status: "online" }],
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      challenges: [
+        {
+          id: "launch",
+          kind: "auto_launch",
+          nodeName: "Mac Studio",
+          profileName: "Work",
+          browserName: "Chrome",
+          createdAt: NOW_ISO,
+          expiresAt: FUTURE_5M,
+        },
+        {
+          id: "otp",
+          kind: "otp",
+          domain: "example.com",
+          createdAt: PAST_1M,
+          expiresAt: FUTURE_5M,
+        },
+      ],
+      nowMs: NOW_MS,
+    });
+
+    expect(derived.describeNewItems(new Set())?.focusId).toBe("challenge:otp");
+    expect(derived.describeNewItems(new Set(["challenge:otp"]))?.focusId).toBe("takeover:node-1::work");
+    expect(derived.describeNewItems(new Set(["challenge:otp", "recovery:node-1::work"]))).toMatchObject({
+      focusId: "challenge:launch",
+      urgent: false,
+    });
+  });
+
   test("excludes stale clearable recoveries from actionable badge count while keeping them visible", () => {
     const staleIso = new Date(NOW_MS - 60 * 60_000).toISOString();
     const derived = derivePortalNotifications({

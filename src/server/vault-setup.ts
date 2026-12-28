@@ -12,11 +12,13 @@ const LIFETIME_MS = 5 * 60_000;
 export class VaultSetupEnrollment {
   private state?: { box: ChallengeE2eeBox; ticket: VaultSetupTicket };
   private issuing = false;
+  private generation = 0;
   constructor(private readonly nodeId: string, private readonly now = Date.now) {}
 
   async issue(purpose: VaultSetupPurpose): Promise<VaultSetupTicket> {
     if (this.issuing) throw new HansonError("VALIDATION_ERROR", "A setup code is already being created.");
     this.issuing = true;
+    this.generation++;
     this.state = undefined;
     try {
       const box = new ChallengeE2eeBox();
@@ -34,7 +36,7 @@ export class VaultSetupEnrollment {
     }
   }
 
-  async receive(envelope: unknown, apply: (operation: Apply) => unknown | Promise<unknown>): Promise<Record<string, unknown> | null> {
+  async receive(envelope: unknown, apply: (operation: Apply, current: () => boolean) => unknown | Promise<unknown>): Promise<Record<string, unknown> | null> {
     const pending = this.state;
     if (!pending || pending.ticket.expiresAt <= this.now()) {
       this.state = undefined;
@@ -55,7 +57,8 @@ export class VaultSetupEnrollment {
     if (operation.action !== pending.ticket.purpose) return null;
     // Consume before the operation can await any provider I/O. No retry or replay.
     this.state = undefined;
-    await apply(operation);
+    const generation = this.generation;
+    await apply(operation, () => generation === this.generation && this.now() < pending.ticket.expiresAt);
     return { complete: true, receipt: operation.receipt };
   }
 }

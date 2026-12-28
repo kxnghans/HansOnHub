@@ -322,7 +322,10 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
     case "BLOCKED_BY_OVERLAY":
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];
     case "TAB_OWNERSHIP_VIOLATION":
-      return ["Use manage_tabs to inspect and switch only your own tabs.", "Use restart_profile only when permitted and you are the sole holder."];
+      return [
+        "Use manage_tabs to inspect only your own tabs. Review blockingTabs before restarting.",
+        "Leave other sessions open. Use a separate authorized profile for a different browser mode, or share portalUrl for operator review.",
+      ];
     case "REQUEST_ABORTED":
       return [
         "The request was cancelled or timed out before execution. Call read_page to verify current state before retrying any mutating action.",

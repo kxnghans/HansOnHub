@@ -6,14 +6,18 @@ Commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli
 
 ## Local setup (Guest Mode)
 
-Guest mode runs locally on your device with no HansOnHub account, zero outbound network calls, and zero OS keychain prompts:
+Follow the [three-step quick start](../README.md#quick-start) on the device that runs Chromium. Guest Mode uses no HansOnHub account, hosted Relay, or control-plane sync. Installation, site visits, and operator-enabled services can use the network.
 
-1. Run `hansonhub init --auto` (or `hansonhub up`) to start the daemon at `127.0.0.1:4321`, create the `default` browser profile and an MCP client, and print the local Control Portal link (`http://127.0.0.1:4321/?token=...`, which sets a local `HttpOnly` session cookie).
-2. Launch your dedicated Chromium profile and sign in to your sites directly, or attach an existing Chrome profile with `hansonhub profile attach <id> --name "Work" --cdp http://127.0.0.1:9222` (or `--user-data-dir <path>`).
-3. Review permissions in the local Control Portal (`http://127.0.0.1:4321`) or run `hansonhub allow <client> <profile> <origin>` for explicit origin overrides.
-4. Use the Claude Code, Cursor, or Codex config detected by `init --auto`, or paste the printed Streamable HTTP or stdio snippet into any MCP client. Install the bundled [agent skill](../skills/hansonhub/SKILL.md) with `npx skills add kxnghans/HansOnHub` so agents understand HansOnHub's tools, vault flow, and approval handoffs.
+- Use the detected Claude Code, Cursor, or Codex entry, or paste the printed HTTP or stdio snippet into a compatible local client.
+- Open the CLI-reported Control Portal URL to review profile, site, and client access. The first-run URL carries a token that establishes a local `HttpOnly` session cookie. Treat it as private.
+- A public first read needs no site login. For signed-in browsing, launch the dedicated Chromium profile and sign in yourself, or configure a supported vault as described below.
+- Install the [agent skill](../skills/hansonhub/SKILL.md) with `npx skills add kxnghans/HansOnHub` to teach agents discovery, sign-in, and approval handoffs.
 
-Run `hansonhub doctor --fix` any time to verify Chromium discovery, clear stale profile locks, check relay and cloud sync health, inspect OS keychain and vault CLI availability, and repair broken MCP client JSON entries without touching unrelated servers.
+Run `hansonhub doctor --fix` to verify Chromium discovery, clear stale locks, check configured relay and cloud sync, inspect keychain and vault CLI availability, and repair HansOnHub MCP config entries.
+
+### CLI reference
+
+Use `hansonhub up` for startup with printed client snippets, and `hansonhub status` to check the daemon. The default port is `4321`; override it with `--port <n>` or `HANSONHUB_PORT=<n>` and use the reported endpoint. To build from source, use Bun 1.2 or later, run `bun install`, then `bun run cli -- init --auto`. On Windows, `bun run build:exe` also produces `dist/hansonhub.exe`.
 
 ## Client IDs, bearer tokens, and rotation
 
@@ -25,35 +29,31 @@ Run `hansonhub doctor --fix` any time to verify Chromium discovery, clear stale 
 
 ## Policies, profiles, vaults, and staging
 
-HansOnHub evaluates controls cleanly downward through one inheritance model: `Global > Device > Profile > Site / Client`.
+The node resolves Global → Device → Profile → Site / Client controls. Review the effective setting and its source in the Control Portal. Unset values inherit. When Site and Client settings conflict on a security or capability control, the stricter setting wins. A protected profile is closed to agents. Site actions use **Allow**, **Ask**, or **Block**.
 
-- **Default policy and Strict Mode:** By default, blocklist mode starts with `Read` and `Write` on while `Files` and `Submit & delete` stay off, and third-party page assets load automatically. Turn on **Strict Mode** in the Control Portal any time to enforce per-origin allowlisting (with 1-click companion origin review when an SPA fetches from a separate API host). Password/2FA changes and account deletions stay hard-blocked, and agents can never upgrade `Ask` to `Auto` or bypass `Block`.
-- **Global pause:** Run `hansonhub pause` (`hansonhub pause --resume` to resume) or toggle **Pause All Devices** in the Control Portal to stop all MCP traffic immediately (`NODES_PAUSED`).
-- **Session recovery, vaults, and Remote Takeover:** Stopping the daemon keeps detached Chromium sessions alive while closing agent tabs. Turn on `autoLaunch` so remote `navigate` calls wake a stopped browser profile automatically. When a session expires (`needs_reauth` or `SSO_REDIRECT_NEEDS_REAUTH`), HansOnHub can authenticate locally through a bound password vault (1Password, Bitwarden, Infisical, KeePassXC, or a custom local CLI/MCP bridge) using blind injection so passwords never enter model context. When 2FA, a passkey, or a CAPTCHA requires a human, HansOnHub escalates to **Remote Takeover** so you can finish sign-in live in the Control Portal.
-- **Unmanaged profiles and cookie clearing:** `hansonhub profile attach <id> --name <name> --cdp <url>` (or `--user-data-dir <path>`) registers an unmanaged profile whose directory is never deleted on reset. Run `hansonhub profile clear-cookies <id> --origin <origin>` to wipe one origin's storage via CDP without affecting other signed-in sites.
-- **Isolated tabs and gentle pacing:** Each client runs in its own isolated tab, while tabs you open manually stay untouched. Allowed write actions on the same `(profileId, origin)` are paced at `350ms` by default (`HANSONHUB_PACE_MS` or `hansonhub config set paceMinIntervalMs <ms>`; set `0` to disable).
-- **Sandboxed local file staging:** Off by default per profile. When enabled (`stagingEnabled`), `upload_file`, `capture_download`, and `read_staged_file` stay strictly inside `HANSONHUB_HOME/staging/` with path-traversal and symlink guards so large files never cross the relay.
+| Action | Default or boundary | Operator control |
+| --- | --- | --- |
+| Read and write | Read and Write start on in blocklist mode. Password/2FA changes and account deletions are hard-blocked. | Turn on Strict Mode for exact-origin access. Review companion origins if an app needs a separate API host. Use `hansonhub allow <client> <profile> <origin>` for an explicit grant. |
+| Submit & delete and files | Both start off. File tools require enabled profile staging (`stagingEnabled`). | Review each action separately. `upload_file`, `capture_download`, and `read_staged_file` stay under `HANSONHUB_HOME/staging/` with traversal and symlink guards. Large files stay on the node. |
+| Sign-in | Sign in directly in Chromium, or use a bound, available local vault when Secrets & sign-in permits a blind fill. | [Configure and bind a vault](../docs/vault-bridge.md). For a human challenge, use Takeover in the Control Portal. Recheck the active account after handback. |
+| Browser lifecycle | Clients use isolated tabs. Daemon stop closes agent tabs and preserves detached Chromium. | Enable `autoLaunch` if permitted remote navigation should wake a stopped profile. Use `hansonhub profile attach <id> --name <name> --cdp <url>` (or `--user-data-dir <path>`) for unmanaged profiles, which reset preserves. Use `hansonhub profile clear-cookies <id> --origin <origin>` for per-site cleanup. |
+| Actions and pause | Writes are paced at 350 ms per profile and origin. | Set `HANSONHUB_PACE_MS` or `hansonhub config set paceMinIntervalMs <ms>` (0 disables pacing). Use `hansonhub pause` and `hansonhub pause --resume` locally, or **Pause All Devices** for paired fleet access. A paused node returns `NODES_PAUSED`. |
 
 ## Configuration, BYO tunnels, and background service
 
 - **Local config and OS keychain:** Use `hansonhub config list|get|set|unset` to manage non-secret settings in `HANSONHUB_HOME/config.json`. Secrets (such as the 30-day revocable pairing token) live in your OS keychain (macOS Keychain, Windows DPAPI, Linux `secret-tool`, or a `0600` fallback file).
-- **BYO tunnels (zero hosted relay):** Run `hansonhub up --tunnel tailscale`, `--tunnel cloudflared`, `--tunnel ngrok`, or `--public-url https://<host>` to allowlist the tunnel hostname automatically while keeping the daemon bound to `127.0.0.1`.
+- **Custom tunnels:** Run `hansonhub up --tunnel tailscale`, `--tunnel cloudflared`, `--tunnel ngrok`, or `--public-url https://<host>` to allowlist the tunnel hostname automatically while keeping the daemon bound to `127.0.0.1`. Limit ingress to intended clients with a private network or authenticated gateway and retain Hub bearer authentication.
 - **Approval alert webhook:** Run `hansonhub config set approvalWebhookUrl <https-url>` to receive a secret-free JSON POST whenever an agent waits on approval (3-second timeout, no cookies, tokens, or page bodies).
 - **Background service:** Preview your OS service definition with `hansonhub service install --dry-run`, then install with `hansonhub service install`. See [Background daemon setup](background-daemon.md) for OS-specific login and recovery details.
-- **Updates:** Run `hansonhub update --check` to compare your installed CLI version against npm and GitHub Releases.
+- **Updates:** Run `hansonhub update --check` to compare versions. The idle update setting sends notifications only. Use the explicit `hansonhub update` command for a supported signed install, or follow the [service reinstall guidance](background-daemon.md) for staged npm services.
 
 ## Remote access via HansOn Relay (OAuth 2.1)
 
-To connect remote MCP clients (Claude Code, T3 Code, Cursor, Codex, Executor, or a cloud agent) to your local browser sessions:
-
-1. Run `hansonhub login` on the device running Chromium. This starts RFC 8628 device pairing in the [Control Portal](https://hansonhub.dev/portal/pair) (or loopback callback), saves non-secret settings to `config.json`, and stores a 30-day revocable node token in your OS keychain (auto-rotated when fewer than 7 days remain). For headless setups, `hansonhub pair` also works.
-2. Start the daemon with `hansonhub up`. It opens an outbound WebSocket to `relay.hansonhub.dev` and syncs sanitized device status, policies, and approvals with the Control Portal.
-3. Add `https://relay.hansonhub.dev/mcp` to any OAuth 2.1 MCP client, sign in on `https://hansonhub.dev/portal/oauth`, and pick your device. You can revoke any client in one click from **Account & Devices**.
-4. Check status any time with `hansonhub relay status`, `hansonhub cloud status --check`, and `hansonhub status`.
-
-You can also set relay or environment overrides through `HANSONHUB_*` variables in [.env.example](../.env.example).
+Use the [remote client guide](remote-client-setup.md) for device pairing, client consent, verification, and revocation. Inspect the connection with `hansonhub relay status`, `hansonhub cloud status --check`, and `hansonhub status`. Environment overrides are listed in [.env.example](../.env.example).
 
 ## Who sees your data
+
+Relay forwards permitted traffic without storing browser payloads. Paired control-plane sync persists limited account, device, policy, usage, billing, and approval metadata. Local audit history stays on the node. AI clients and their providers may retain permitted results under their own policies. See [data and permissions](../docs/architecture.md#data-and-permissions).
 
 - **SSRF and read-only boundaries:** Non-web schemes (`file://`, `chrome://`) and loopback or private LAN origins are hard-blocked (`SSRF_BLOCKED`) by default (exact blocked ranges in [architecture](../docs/architecture.md#runtime-boundaries)). Read-only policies block MCP clicks, typing, and form submits, so grant access only to origins you trust.
 - **Local storage and single-user scope:** Cookies and site storage stay under `HANSONHUB_HOME` (`%LOCALAPPDATA%\HansOnHub` on Windows, `~/Library/Application Support/HansOnHub` on macOS, `~/.local/share/hansonhub` on Linux), and metadata lives in `hansonhub.db`. Detached Chromium exposes a loopback debugging port so the daemon can reattach after restarts, so run HansOnHub on a single-user device.

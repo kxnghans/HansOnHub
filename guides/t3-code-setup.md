@@ -20,7 +20,7 @@ npx skills add kxnghans/HansOnHub
 
 Pick the transport that fits your setup:
 
-### Option A: Local Streamable HTTP (same device, offline)
+### Option A: Local Streamable HTTP on the same device
 
 Use the URL and one-time `hsn_` bearer token printed by `hansonhub init --auto`:
 
@@ -40,18 +40,11 @@ Use the URL and one-time `hsn_` bearer token printed by `hansonhub init --auto`:
 
 ### Option B: Remote OAuth 2.1 via HansOn Relay
 
-Pair your device once:
-
-```bash
-hansonhub login
-hansonhub up
-```
-
-Then follow the [T3 Code row in the remote client setup guide](remote-client-setup.md#choose-your-client) to add `https://relay.hansonhub.dev/mcp` and approve the consent screen on `https://hansonhub.dev/portal/oauth`.
+Follow [device pairing and the T3 Code setup row](remote-client-setup.md) to add `https://relay.hansonhub.dev/mcp` and approve the consent screen on `https://hansonhub.dev/portal/oauth`. Verify remote HTTP MCP support for your active agent and T3 Code version.
 
 ## 3. Verify policies and sign-in
 
-Open the local Control Portal (`http://127.0.0.1:4321`) or hosted [Control Portal](https://hansonhub.dev/portal/), sign in to your target site in Chromium, and check your profile and site policies (or enable Strict Mode if you want per-origin allowlisting).
+Open the local Control Portal (`http://127.0.0.1:4321`) or hosted [Control Portal](https://hansonhub.dev/portal/), verify a harmless read on an allowed public page, and check your profile and site policies (or enable Strict Mode if you want per-origin allowlisting).
 
 Run diagnostics any time with:
 

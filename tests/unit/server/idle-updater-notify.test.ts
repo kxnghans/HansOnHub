@@ -116,7 +116,7 @@ describe("IdleAutoUpdater (PA-11 notify-only)", () => {
     const status = await updater.tick();
     expect(checkCalls).toBe(1);
     expect(status.updateAvailable).toBe(true);
-    expect(status.updateCommand).toBe("npm i -g @hansonhub/cli@latest");
+    expect(status.updateCommand).toBe("npm i -g @hansonhub/cli@beta");
     updater.stop();
   });
 

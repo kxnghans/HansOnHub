@@ -545,7 +545,7 @@ export function ControlImpactBody({
         seen.set(`autoUpdate:${fromVal}:${val}`, {
           id: `autoUpdate:${fromVal}:${val}`,
           icon: "refresh",
-          label: "Auto-update",
+          label: "Update notifications",
           fromValue: fromVal,
           value: val,
           tone: afterNode.autoUpdate ? "allow" : "deny",
@@ -989,6 +989,7 @@ export function ControlImpact(props: Props) {
     <PortalModal
       open
       wide
+      className="impact-sheet"
       title="Apply changes"
       icon="shield"
       headerActions={<span className="impact-scope-chip">{chipLabel}</span>}

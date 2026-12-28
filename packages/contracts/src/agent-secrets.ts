@@ -70,6 +70,27 @@ export interface ResolvedViewportSpec {
 export interface SetViewportResult extends ResolvedViewportSpec {
   profile: string;
   tabId?: string;
+  requestedViewport: {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    isMobile: boolean;
+  } | null;
+  effectiveViewport: ObservedViewport | null;
+  applied: boolean;
+  unsupported: boolean;
+  unsupportedOptions: Array<"deviceMetrics" | "color_scheme" | "reducedMotion" | "offline" | "timezoneId" | "locale">;
+}
+
+export interface ObservedViewport {
+  width: number;
+  height: number;
+  visualWidth: number;
+  visualHeight: number;
+  visualScale: number;
+  devicePixelRatio: number;
+  scrollableWidth: number;
+  scrollableHeight: number;
 }
 
 const TIMEZONE_ID_PATTERN = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){0,3}$/;

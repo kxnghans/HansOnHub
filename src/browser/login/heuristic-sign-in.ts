@@ -1,4 +1,5 @@
-import type { Page } from "playwright-core";
+import { getActiveRequestSignal } from "../../core/recovery";
+import type { Frame, Page } from "playwright-core";
 import {
   parseCanonicalOrigin,
   type AgentAuthBlockerPayload,
@@ -27,7 +28,7 @@ import {
   SPLIT_OTP_INPUT_SELECTOR,
   TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
   getPageId,
-  hasTrustedAuthFrameRule,
+  isLiveTrustedAuthFrame,
   isTrustedAuthFrameOrigin,
   resolveTrustedAuthFrameWithOrigin,
   waitForTrustedAuthFrame,
@@ -60,6 +61,8 @@ export async function executeHeuristicSignIn(params: {
   page: Page;
   binding: ResolvedVaultBinding;
   expectedOrigin: string;
+  requestedOrigin?: string;
+  authorize?: () => boolean;
   takeoverUrl: string;
   clientId: string;
   profileId: string;
@@ -73,6 +76,8 @@ export async function executeHeuristicSignIn(params: {
     page,
     binding,
     expectedOrigin,
+    requestedOrigin = expectedOrigin,
+    authorize,
     takeoverUrl,
     clientId,
     profileId,
@@ -83,16 +88,17 @@ export async function executeHeuristicSignIn(params: {
   } = params;
   const pageId = getPageId(page);
 
-  const pageOrigin = (() => {
+  const getPageOrigin = () => {
     try {
       return parseCanonicalOrigin(page.url());
     } catch {
       return null;
     }
-  })();
+  };
+  const pageOrigin = getPageOrigin();
   const isDirectPageMatch = Boolean(pageOrigin && pageOrigin === expectedOrigin);
   const isEmbeddedTrustedAuthFrame =
-    !isDirectPageMatch && Boolean(pageOrigin && isTrustedAuthFrameOrigin(pageOrigin, expectedOrigin));
+    !isDirectPageMatch && pageOrigin === requestedOrigin && isTrustedAuthFrameOrigin(requestedOrigin, expectedOrigin);
   if (!pageOrigin || binding.origin !== expectedOrigin || (!isDirectPageMatch && !isEmbeddedTrustedAuthFrame)) {
     return {
       status: "blocked",
@@ -107,7 +113,15 @@ export async function executeHeuristicSignIn(params: {
   // embedding parent origin when `binding.origin` targets an allowlisted first-party auth iframe).
   const hostOrigin = pageOrigin;
   const requiredChildOrigin = isEmbeddedTrustedAuthFrame ? expectedOrigin : undefined;
-  const wallDetectOptions = requiredChildOrigin ? { requiredChildOrigin } : undefined;
+  const wallDetectOptions = requiredChildOrigin ? { requiredChildOrigin } : { topLevelOnly: true };
+  const originChanged = (): AgentAuthBlockerPayload => ({
+    status: "blocked",
+    challenge_id: null,
+    origin: expectedOrigin,
+    summary: "The authorized sign-in destination changed or is unavailable.",
+    next_action: "Open the approved sign-in form or complete sign-in via Take Over.",
+    takeover_url: takeoverUrl,
+  });
   const resetSignInBreakers = () => {
     circuitBreaker.reset(profileId, expectedOrigin);
     if (hostOrigin !== expectedOrigin) {
@@ -145,7 +159,7 @@ export async function executeHeuristicSignIn(params: {
     !wall.hasUsername &&
     !wall.hasPassword &&
     !wall.hasAccountChooser &&
-    hasTrustedAuthFrameRule(hostOrigin) &&
+    requiredChildOrigin &&
     !resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)
   ) {
     const waitedFrame = await waitForTrustedAuthFrame(page, hostOrigin, 4000, requiredChildOrigin);
@@ -167,7 +181,9 @@ export async function executeHeuristicSignIn(params: {
   // Resolve the active evaluation target (either the allowlisted first-party auth iframe or top-level page).
   // Fail closed when `isEmbeddedTrustedAuthFrame`: a credential bound to an embedded child origin
   // (e.g. idmsa.apple.com) may ONLY execute inside that verified child frame, never on the parent document.
-  const initialAuthFrame = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
+  const initialAuthFrame = requiredChildOrigin
+    ? resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)
+    : null;
   if (isEmbeddedTrustedAuthFrame && (!initialAuthFrame || initialAuthFrame.origin !== expectedOrigin)) {
     return {
       status: "blocked",
@@ -179,7 +195,14 @@ export async function executeHeuristicSignIn(params: {
     };
   }
   let activeTarget: AuthEvalTarget = initialAuthFrame?.frame ?? page;
-  let targetOrigin = initialAuthFrame?.origin ?? expectedOrigin;
+  const targetOrigin = expectedOrigin;
+  const credentialTargetIsLive = () => {
+    if (getActiveRequestSignal()?.aborted || authorize?.() === false || getPageOrigin() !== hostOrigin) return false;
+    if (!requiredChildOrigin) return activeTarget === page;
+    return activeTarget !== page &&
+      isLiveTrustedAuthFrame(page, hostOrigin, activeTarget as Frame, requiredChildOrigin);
+  };
+  if (!credentialTargetIsLive()) return originChanged();
 
   // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
   if (!isEmbeddedTrustedAuthFrame && !wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
@@ -347,7 +370,7 @@ export async function executeHeuristicSignIn(params: {
           };
         }
       }
-      wall = await detectAuthWallHeuristics(page, expectedOrigin);
+      wall = await detectAuthWallHeuristics(page, expectedOrigin, wallDetectOptions);
       if (!wall.originMatches) {
         return {
           status: "blocked",
@@ -509,11 +532,14 @@ export async function executeHeuristicSignIn(params: {
           takeover_url: takeoverUrl,
         };
       }
+      if (!credentialTargetIsLive()) return originChanged();
       const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+      if (!credentialTargetIsLive()) return originChanged();
       if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
         const otpOutcome = await executeHeuristicSubmitOtp({
           page,
           expectedOrigin: hostOrigin,
+          credentialOrigin: expectedOrigin,
           code: vaultCode.trim(),
           takeoverUrl,
           challenges,
@@ -563,7 +589,9 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Read secret from local vault before typing; classify vault_locked without leaking stderr or burning attempt.
+  if (!credentialTargetIsLive()) return originChanged();
   const secretOutcome = await vaultReader.readSecret(binding);
+  if (!credentialTargetIsLive()) return originChanged();
   if (secretOutcome.locked) {
     circuitBreaker.reset(profileId, expectedOrigin);
     return {
@@ -607,43 +635,6 @@ export async function executeHeuristicSignIn(params: {
   const password = parsedLoginSecret.password;
   const userSelector = binding.usernameSelector ?? AUTH_USERNAME_INPUT_SELECTOR;
   const passSelector = binding.passwordSelector ?? AUTH_PASSWORD_INPUT_SELECTOR;
-
-  // Ensure we target the trusted auth frame if the login fields live inside it (and not top-level).
-  // In embedded-auth-frame mode, NEVER fall back to top-level inputs on the embedding parent page.
-  const topHasLoginInput = isEmbeddedTrustedAuthFrame
-    ? false
-    : await page
-        .evaluate(
-          ({ uSel, pSel }: { uSel: string; pSel: string }) => {
-            const isVis = (el: Element) =>
-              el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0;
-            return (
-              Array.from(document.querySelectorAll(uSel)).some(isVis) ||
-              Array.from(document.querySelectorAll(pSel)).some(isVis)
-            );
-          },
-          { uSel: userSelector, pSel: passSelector },
-        )
-        .catch(() => false);
-  if (topHasLoginInput) {
-    activeTarget = page;
-    targetOrigin = hostOrigin;
-  } else {
-    const liveFrame = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
-    if (liveFrame) {
-      activeTarget = liveFrame.frame;
-      targetOrigin = liveFrame.origin;
-    } else if (isEmbeddedTrustedAuthFrame) {
-      return {
-        status: "blocked",
-        challenge_id: null,
-        origin: expectedOrigin,
-        summary: `Trusted sign-in iframe (${expectedOrigin}) detached before credential entry.`,
-        next_action: "Reload the page or complete sign-in via Take Over.",
-        takeover_url: takeoverUrl,
-      };
-    }
-  }
 
   const fillAndSubmitCombined = await activeTarget.evaluate(
     ({
@@ -789,10 +780,11 @@ export async function executeHeuristicSignIn(params: {
   // Helper: fill + submit using Playwright's trusted input pipeline (isTrusted: true) when available,
   // falling back cleanly to synthetic DOM setters only for minimal unit-test mocks without `.locator`.
   const hasTrustedLocator = typeof activeTarget.locator === "function";
+  if (requiredChildOrigin && !hasTrustedLocator) return originChanged();
   // Re-verify document origin + same-origin form.action / formaction immediately before any async
   // trusted password fill or submit click so intermediate JS cannot redirect credentials cross-origin.
   const verifyTrustedSecretAndFormOrigin = async (mode: "password" | "submit"): Promise<boolean> =>
-    activeTarget
+    credentialTargetIsLive() && activeTarget
       .evaluate(
         ({
           origin,
@@ -850,18 +842,50 @@ export async function executeHeuristicSignIn(params: {
       )
       .catch(() => false);
 
+  // An element handle stays in the verified document if the iframe navigates during Playwright input.
+  const fillEmbeddedInput = async (selector: string, value: string): Promise<boolean> => {
+    if (!credentialTargetIsLive()) return false;
+    const handle = await activeTarget.evaluateHandle(({ origin, parentOrigin, selector }) => {
+      if (window.origin !== origin || location.origin !== origin || !location.ancestorOrigins.length ||
+        Array.from(location.ancestorOrigins).some((ancestor) => ancestor !== parentOrigin)) return null;
+      const input = document.querySelector(selector);
+      if (!(input instanceof HTMLInputElement) || input.disabled || input.readOnly ||
+        (input.form && new URL(input.form.action, document.baseURI).origin !== origin)) return null;
+      return input;
+    }, { origin: targetOrigin, parentOrigin: hostOrigin, selector }).catch(() => null);
+    if (!handle) return false;
+    try {
+      const input = handle.asElement();
+      return !!input && credentialTargetIsLive() && await input.fill(value, { timeout: 2500 })
+        .then(() => true).catch(() => false);
+    } finally {
+      await handle.dispose().catch(() => undefined);
+    }
+  };
+  const taggedUsername = '[data-hansonhub-auth-user="1"]';
+  const taggedPassword = '[data-hansonhub-auth-pass="1"]';
+  const fillUsernameTrusted = async (): Promise<boolean> => {
+    if (!username) return true;
+    if (requiredChildOrigin) return fillEmbeddedInput(taggedUsername, username);
+    if (!credentialTargetIsLive()) return false;
+    await activeTarget.locator(taggedUsername).first().fill(username, { timeout: 2500 }).catch(() => undefined);
+    return true;
+  };
+
   // Fill password via trusted Playwright input after re-verifying origin + same-origin form,
   // confirming the field actually received the value before allowing submit.
   const fillPasswordTrusted = async (): Promise<boolean> => {
     if (!password) return true;
     const safe = await verifyTrustedSecretAndFormOrigin("password");
     if (!safe) return false;
-    const taggedLoc = activeTarget.locator('[data-hansonhub-auth-pass="1"]').first();
+    if (requiredChildOrigin) return fillEmbeddedInput(taggedPassword, password);
+    const taggedLoc = activeTarget.locator(taggedPassword).first();
     const filledTagged = await taggedLoc
       .fill(password, { timeout: 2500 })
       .then(async () => (await taggedLoc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
       .catch(() => false);
     if (filledTagged) return true;
+    if (!await verifyTrustedSecretAndFormOrigin("password")) return false;
     const fallbackLoc = activeTarget.locator(`${passSelector}:visible`).first();
     return fallbackLoc
       .fill(password, { timeout: 2000 })
@@ -920,7 +944,7 @@ export async function executeHeuristicSignIn(params: {
       ];
 
   const syntheticFillAndClick = async (mode: "combined" | "user_only" | "password_only"): Promise<string> =>
-    activeTarget.evaluate(
+    requiredChildOrigin || !credentialTargetIsLive() ? Promise.resolve("origin_mismatch" as const) : activeTarget.evaluate(
       ({
         origin,
         uSel,
@@ -1043,10 +1067,8 @@ export async function executeHeuristicSignIn(params: {
   if (step1Status === "two_step_continue_ready" || step1Status === "step1_user_ready" || step1Status === "missing_next") {
     const wasMountedPassContinue = step1Status === "two_step_continue_ready";
     if (hasTrustedLocator) {
-      const userLoc = activeTarget.locator('[data-hansonhub-auth-user="1"]').first();
-      if (username) {
-        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
-      }
+      if (!await fillUsernameTrusted()) return originChanged();
+      const userLoc = activeTarget.locator(taggedUsername).first();
       const clickedNext = await clickTaggedOrFallbackButton(TRUSTED_NEXT_BTN_SELECTORS);
       if (clickedNext) {
         step1Status = "clicked_next";
@@ -1085,10 +1107,7 @@ export async function executeHeuristicSignIn(params: {
     }
   } else if (step1Status === "combined_ready" || step1Status === "combined_ready_no_btn") {
     if (hasTrustedLocator) {
-      const userLoc = activeTarget.locator('[data-hansonhub-auth-user="1"]').first();
-      if (username) {
-        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
-      }
+      if (!await fillUsernameTrusted()) return originChanged();
       const passFilled = await fillPasswordTrusted();
       if (!passFilled) {
         step1Status = "origin_mismatch";
@@ -1123,13 +1142,9 @@ export async function executeHeuristicSignIn(params: {
 
   if (step1Status === "clicked_next") {
     // Re-check live trusted auth frame handle in case step 1 reloaded the iframe.
-    const refreshTarget = (): { target: AuthEvalTarget; origin: string } | null => {
-      if (topHasLoginInput) return { target: page, origin: hostOrigin };
-      const fresh = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
-      if (fresh) return { target: fresh.frame, origin: fresh.origin };
-      if (isEmbeddedTrustedAuthFrame) return null;
-      return { target: activeTarget, origin: targetOrigin };
-    };
+    const refreshTarget = (): AuthEvalTarget | null => requiredChildOrigin
+      ? resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)?.frame ?? null
+      : page;
 
     // Ensure Step 1 actually triggered a transition if the SPA ignored synthetic `setNative` input events
     // (when trusted locator fill wasn't used on step 1).
@@ -1282,8 +1297,7 @@ export async function executeHeuristicSignIn(params: {
         if (parseCanonicalOrigin(page.url()) !== hostOrigin) return false;
         const current = refreshTarget();
         if (!current) return false;
-        activeTarget = current.target;
-        targetOrigin = current.origin;
+        activeTarget = current;
         const docKey = getDocKey(activeTarget, targetOrigin);
         const consumedControls = getConsumedForDoc(docKey);
 
@@ -1423,8 +1437,7 @@ export async function executeHeuristicSignIn(params: {
             if (parseCanonicalOrigin(page.url()) !== hostOrigin) return false;
             const followUpTarget = refreshTarget();
             if (!followUpTarget) return false;
-            activeTarget = followUpTarget.target;
-            targetOrigin = followUpTarget.origin;
+            activeTarget = followUpTarget;
             const followUpState = await checkPasswordOrOtpVisible(activeTarget, targetOrigin);
             if (followUpState === "password_visible") return true;
             if (followUpState === "otp_visible" || followUpState === "origin_mismatch") return false;
@@ -1505,8 +1518,8 @@ export async function executeHeuristicSignIn(params: {
         takeover_url: takeoverUrl,
       };
     }
-    activeTarget = refreshed.target;
-    targetOrigin = refreshed.origin;
+    activeTarget = refreshed;
+    if (!credentialTargetIsLive()) return originChanged();
 
     const step2Result = await activeTarget.evaluate(
       ({
@@ -1721,11 +1734,14 @@ export async function executeHeuristicSignIn(params: {
     if (postWall.blocker === "otp_required") {
       // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
       if (binding.totpKey && vaultReader.readTotp) {
+        if (!credentialTargetIsLive()) return originChanged();
         const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+        if (!credentialTargetIsLive()) return originChanged();
         if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
           const otpOutcome = await executeHeuristicSubmitOtp({
             page,
             expectedOrigin: hostOrigin,
+            credentialOrigin: expectedOrigin,
             code: vaultCode.trim(),
             takeoverUrl,
             challenges,

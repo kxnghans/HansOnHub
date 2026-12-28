@@ -1,3 +1,4 @@
+import { providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import type {
   PortalApproval,
   PortalLiveChallenge,
@@ -160,7 +161,7 @@ export interface DerivePortalNotificationsInput {
   settingProposals: readonly PortalSettingProposal[];
   challenges?: readonly PortalLiveChallenge[];
   profiles: readonly PortalProfile[];
-  nodes?: readonly Pick<PortalNode, "id" | "status">[];
+  nodes?: readonly Pick<PortalNode, "id" | "status" | "issues">[];
   vaultPluginProposals?: readonly PortalVaultPluginProposal[];
   resolvedProposalIds?: ReadonlySet<string> | Record<string, unknown>;
   resolvedSettingIds?: ReadonlySet<string> | Record<string, unknown>;
@@ -194,6 +195,7 @@ export interface NewNotificationAlert {
 }
 
 export interface DerivedPortalNotifications {
+  providerIssues: (ProviderIssue & { nodeId: string; focusId: string })[];
   approvals: PortalApproval[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
@@ -212,6 +214,12 @@ export interface DerivedPortalNotifications {
 
 function describeChallenge(challenge: PortalLiveChallenge): { title: string; message: string; urgent: boolean } {
   switch (challenge.kind) {
+    case "takeover_handoff":
+      return {
+        title: "Sign-in takeover needed",
+        message: `Continue sign-in on ${formatHost(challenge.origin)}`,
+        urgent: true,
+      };
     case "payment_fill":
       return {
         title: "Payment approval needed",
@@ -306,6 +314,8 @@ export function derivePortalNotifications(
     (input.challenges ?? []).filter(
       (ch) =>
         !hasId(input.resolvedChallengeIds, ch.id) &&
+        (ch.kind !== "takeover_handoff" || Boolean(ch.nodeId &&
+          profileIndex.byExactKey.get(makeProfileKey(ch.nodeId, ch.profileId))?.isProtected === false)) &&
         (!ch.status || ch.status === "pending") &&
         (!ch.expiresAt || isNotExpiredAt(ch.expiresAt, nowMs))
     )
@@ -349,10 +359,15 @@ export function derivePortalNotifications(
   const proposalIds = pendingProposals.map((p) => `proposal:${p.id}`);
   const settingIds = pendingSettings.map((sp) => `setting:${sp.id}`);
 
+  const providerIssues = (input.nodes ?? []).flatMap(node => node.status === "online"
+    ? (node.issues ?? []).map(issue => ({ ...issue, nodeId: node.id, focusId: `vault:${node.id}:${issue.id}` }))
+    : []);
+  const issueIds = providerIssues.map(issue => issue.focusId);
   const actionableIds = [
     ...liveRecoveryIds,
     ...challengeIds,
     ...vaultPluginIds,
+    ...issueIds,
     ...approvalIds,
     ...proposalIds,
     ...settingIds,
@@ -361,6 +376,7 @@ export function derivePortalNotifications(
     ...visibleRecoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
     ...challengeIds,
     ...vaultPluginIds,
+    ...issueIds,
     ...approvalIds,
     ...proposalIds,
     ...settingIds,
@@ -387,6 +403,7 @@ export function derivePortalNotifications(
     const newApprovals = pendingApprovals.filter((a) => !previousActionableIds.has(`approval:${a.id}`));
     const newProposals = pendingProposals.filter((p) => !previousActionableIds.has(`proposal:${p.id}`));
     const newSettings = pendingSettings.filter((sp) => !previousActionableIds.has(`setting:${sp.id}`));
+    const newIssues = providerIssues.filter(issue => !previousActionableIds.has(issue.focusId));
     const newPlugins = pendingVaultPlugins.filter((v) => !previousActionableIds.has(`vault-plugin:${v.id}`));
 
     const count =
@@ -395,18 +412,19 @@ export function derivePortalNotifications(
       newApprovals.length +
       newProposals.length +
       newSettings.length +
-      newPlugins.length;
+      newIssues.length + newPlugins.length;
     if (count === 0) return null;
 
-    if (newChallenges.length > 0) {
-      const top = newChallenges[0]!;
-      const copy = describeChallenge(top);
+    const urgentChallenge = newChallenges.find((challenge) => challenge.kind !== "auto_launch");
+    const topChallenge = urgentChallenge ?? (newRecoveries.length === 0 ? newChallenges[0] : undefined);
+    if (topChallenge) {
+      const copy = describeChallenge(topChallenge);
       return {
         count,
         title: count === 1 ? copy.title : `${count} new HansOnHub alerts`,
         message: count === 1 ? copy.message : `${copy.message} (+${count - 1} more)`,
-        urgent: newChallenges.some((c) => c.kind !== "auto_launch") || newRecoveries.length > 0,
-        focusId: `challenge:${top.id}`,
+        urgent: copy.urgent,
+        focusId: `challenge:${topChallenge.id}`,
       };
     }
 
@@ -460,6 +478,12 @@ export function derivePortalNotifications(
       };
     }
 
+    const issue = newIssues[0];
+    if (issue) return {
+      count, urgent: false, focusId: issue.focusId,
+      title: count === 1 ? "Vault needs attention" : `${count} new notifications`,
+      message: `Review ${providerLabels[issue.id]} in Account & Devices.`,
+    };
     const topPlugin = newPlugins[0]!;
     return {
       count,
@@ -473,6 +497,7 @@ export function derivePortalNotifications(
   };
 
   return {
+    providerIssues,
     approvals: pendingApprovals,
     proposals: pendingProposals,
     settingProposals: pendingSettings,

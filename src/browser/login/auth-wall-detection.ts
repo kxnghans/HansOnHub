@@ -2,6 +2,8 @@ import jsQR from "jsqr";
 import type { Page } from "playwright-core";
 import type { AgentAuthBlockerPayload, QrChallengeMetadata } from "../../contracts";
 import {
+  AUTH_METHOD_PATH_SOURCE,
+  AUTH_METHOD_TEXT_SOURCE,
   AUTH_PASSWORD_INPUT_SELECTOR,
   AUTH_USERNAME_INPUT_SELECTOR,
   GENERIC_2FA_TEXT_SOURCE,
@@ -196,6 +198,8 @@ async function detectAuthWallOnTarget(
       otpSel,
       splitOtpSel,
       twoFactorTextSource,
+      methodPathSource,
+      methodTextSource,
       passwordFallbackSource,
       qrSel,
       pushSel,
@@ -209,6 +213,8 @@ async function detectAuthWallOnTarget(
       otpSel: string;
       splitOtpSel: string;
       twoFactorTextSource: string;
+      methodPathSource: string;
+      methodTextSource: string;
       passwordFallbackSource: string;
       qrSel: string;
       pushSel: string;
@@ -366,16 +372,14 @@ async function detectAuthWallOnTarget(
       }
 
       const isChallengeSelectionPage =
-        /\/challenge\/(?:selection|challenge-selector)\b/i.test(document.location.pathname) ||
-        /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
-          bodyText,
-        );
+        new RegExp(methodPathSource, "i").test(document.location.pathname) ||
+        new RegExp(methodTextSource, "i").test(bodyText);
 
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
-      const hasPush =
+      const hasPush = !isChallengeSelectionPage && (
         Boolean(pushEl) ||
         new RegExp(pushPathSource, "i").test(document.location.pathname) ||
-        (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(bodyText));
+        new RegExp(pushTextSource, "i").test(bodyText));
       let pushNumber: string | null = null;
       if (hasPush) {
         const attrNum =
@@ -533,7 +537,7 @@ async function detectAuthWallOnTarget(
         availableAuthOptions,
         hasHeadlessRejection,
         hasChallengeRoute,
-        isChallengeSelectionPage,
+        isChallengeSelectionPage: isChallengeSelectionPage && !blocker,
         authErrorCode,
       };
     },
@@ -542,6 +546,8 @@ async function detectAuthWallOnTarget(
       otpSel: OTP_INPUT_SELECTOR,
       splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
       twoFactorTextSource: authFrameRule?.authContext2faTextSource ?? GENERIC_2FA_TEXT_SOURCE,
+      methodPathSource: AUTH_METHOD_PATH_SOURCE,
+      methodTextSource: AUTH_METHOD_TEXT_SOURCE,
       passwordFallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
       qrSel: QR_CHALLENGE_SELECTOR,
       pushSel: PUSH_CHALLENGE_SELECTOR,
@@ -671,10 +677,10 @@ async function detectAuthWallOnTarget(
 export async function detectAuthWallHeuristics(
   page: Page,
   expectedOrigin: string,
-  options?: { requiredChildOrigin?: string },
+  options?: { requiredChildOrigin?: string; topLevelOnly?: boolean },
 ): Promise<DetectedAuthWall> {
   const top = await detectAuthWallOnTarget(page, expectedOrigin);
-  if (!top.originMatches) return top;
+  if (!top.originMatches || options?.topLevelOnly) return top;
   if (options?.requiredChildOrigin) {
     const authFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin, options.requiredChildOrigin);
     if (!authFrame) {
@@ -707,6 +713,7 @@ export async function detectAuthWallHeuristics(
     top.hasUsername ||
     top.hasPassword ||
     top.hasOtp ||
+    top.isChallengeSelectionPage ||
     top.hasAccountChooser
   ) {
     return top;
@@ -720,6 +727,7 @@ export async function detectAuthWallHeuristics(
     frameWall.hasUsername ||
     frameWall.hasPassword ||
     frameWall.hasOtp ||
+    frameWall.isChallengeSelectionPage ||
     frameWall.hasAccountChooser ||
     frameWall.ssoOptions?.length ||
     frameWall.availableAuthOptions?.length

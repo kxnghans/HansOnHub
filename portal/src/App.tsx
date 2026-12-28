@@ -1,9 +1,11 @@
+import { providerLabels } from "@hansonhub/contracts/provider-issues";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddSitePolicy } from "./components/AddSitePolicy";
 import { ConnectClientModal } from "./components/Modals";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import { PortalShell } from "./components/PortalShell";
+import { PullToRefresh, type PullToRefreshTriggerRun } from "./components/PullToRefresh";
 import { SetupWizardModal } from "./components/SetupWizardModal";
 import { SignInScreen, type SignInFormProps } from "./components/SignInScreen";
 import { usePortalActions, type ToastState } from "./hooks/usePortalActions";
@@ -124,7 +126,7 @@ function PortalAppContent({
     NotificationPermission | "unsupported"
   >(() => getBrowserNotificationPermission());
 
-  const { snapshot, loading, refreshing, nowTick, refresh } = usePortalSnapshot(
+  const { snapshot, loading, refreshing, connectionError, lastVerifiedAt, nowTick, refresh, refreshPage } = usePortalSnapshot(
     adapter,
     handleSnapshotError,
     { browserAlertsEnabled: browserAlertsEnabled && browserAlertsPermission === "granted" }
@@ -332,6 +334,10 @@ function PortalAppContent({
     if (nextPage === "oauth" || nextPage === "pair") {
       window.history.replaceState(null, "", `${parsed.pathname}${parsed.search}`);
       setActivePage(nextPage);
+    } else if (parsed.searchParams.has("focus") && !new URLSearchParams(window.location.search).has("focus")) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("focus", parsed.searchParams.get("focus")!);
+      window.history.replaceState(window.history.state, "", url);
     }
   }, [loading, snapshot.auth.requiresSignIn]);
 
@@ -607,6 +613,15 @@ function PortalAppContent({
     [actions.clearResolvedPending, selectPage]
   );
 
+  const openVaultFocus = useCallback((focus: string) => {
+    const [kind, device, provider, ...rest] = focus.split(":");
+    if (kind !== "vault" || rest.length || !provider || !Object.hasOwn(providerLabels, provider) ||
+        !snapshot.nodes.some(node => node.id === device)) return false;
+    selectPage("account");
+    setTarget({ section: "vault-detail-" + provider, device });
+    return true;
+  }, [selectPage, snapshot.nodes]);
+
   const prevNotificationIdsRef = useRef<Set<string> | null>(null);
   useEffect(() => {
     if (loading || snapshot.auth.requiresSignIn) return;
@@ -626,6 +641,7 @@ function PortalAppContent({
       fireBrowserNotification(alert.title, alert.message, {
         tag: alert.focusId ?? "hansonhub-alert",
         onClick: () => {
+          if (alert.focusId && openVaultFocus(alert.focusId)) return;
           if (alert.focusId?.startsWith("takeover:")) {
             const takeover = parseTakeoverFocus(alert.focusId);
             selectPage("workspace");
@@ -659,6 +675,7 @@ function PortalAppContent({
     loading,
     snapshot,
     derivedNotifications,
+    openVaultFocus,
     activePage,
     workspaceTab,
     showToast,
@@ -680,14 +697,20 @@ function PortalAppContent({
     const url = new URL(window.location.href);
     const focus = url.searchParams.get("focus");
     if (focus === null) return;
+    if (focus.startsWith("vault:")) {
+      url.searchParams.delete("focus");
+      window.history.replaceState(window.history.state, "", url);
+      if (!openVaultFocus(focus)) showToast({ message: "Vault or device unavailable.", tone: "danger" });
+      return;
+    }
     if (focus.startsWith("takeover:") || focus.startsWith("controls:")) {
       const takeover = parseTakeoverFocus(focus);
       if (
         focus.startsWith("controls:") ||
         (takeover &&
-          snapshot.profiles.some(
+          snapshot.profiles.filter(
             (p) => p.id === takeover.profileId && (!takeover.nodeId || p.nodeId === takeover.nodeId)
-          ))
+          ).length === 1)
       ) {
         url.searchParams.delete("focus");
         window.history.replaceState(window.history.state, "", url);
@@ -721,7 +744,7 @@ function PortalAppContent({
     window.history.replaceState(window.history.state, "", url);
     if (resolvedFocus) handleSearchJump(resolvedFocus);
     else showToast({ message: "That request or site is no longer available.", tone: "danger" });
-  }, [adapter, loading, snapshot, handleSearchJump, selectPage, showToast]);
+  }, [adapter, loading, snapshot, handleSearchJump, openVaultFocus, selectPage, showToast]);
 
   const resetIdentityUiState = useCallback(() => {
     actions.resetOptimisticState();
@@ -762,56 +785,12 @@ function PortalAppContent({
         }, "Signed out")
     : undefined;
 
-  const [pullDistance, setPullDistance] = useState(0);
-  const pullStartYRef = useRef<number | null>(null);
-
-  // Pull-to-refresh on touch devices at scroll top (never fires inside modals or Remote Takeover).
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const isOverlayOpen = () =>
-      Boolean(document.querySelector(".takeover-overlay, .modal-backdrop"));
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || window.scrollY > 2 || isOverlayOpen()) {
-        pullStartYRef.current = null;
-        return;
-      }
-      pullStartYRef.current = e.touches[0]!.clientY;
-    };
-    const onTouchMove = (e: TouchEvent) => {
-      if (pullStartYRef.current === null || e.touches.length !== 1 || isOverlayOpen()) return;
-      if (window.scrollY > 2) {
-        pullStartYRef.current = null;
-        setPullDistance(0);
-        return;
-      }
-      const dy = e.touches[0]!.clientY - pullStartYRef.current;
-      if (dy > 12) {
-        setPullDistance(Math.min(88, Math.round(dy * 0.55)));
-      } else {
-        setPullDistance(0);
-      }
-    };
-    const onTouchEnd = () => {
-      if (pullStartYRef.current === null) return;
-      pullStartYRef.current = null;
-      setPullDistance((prev) => {
-        if (prev >= 56 && !refreshing) {
-          void refresh(true);
-        }
-        return 0;
-      });
-    };
-    window.addEventListener("touchstart", onTouchStart, { passive: true });
-    window.addEventListener("touchmove", onTouchMove, { passive: true });
-    window.addEventListener("touchend", onTouchEnd, { passive: true });
-    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
-    return () => {
-      window.removeEventListener("touchstart", onTouchStart);
-      window.removeEventListener("touchmove", onTouchMove);
-      window.removeEventListener("touchend", onTouchEnd);
-      window.removeEventListener("touchcancel", onTouchEnd);
-    };
-  }, [refresh, refreshing]);
+  const [refreshRun, setRefreshRun] = useState<PullToRefreshTriggerRun>({ id: 0, promise: null });
+  const triggerManualRefresh = useCallback(() => {
+    const promise = refreshPage();
+    setRefreshRun((prev) => ({ id: prev.id + 1, promise }));
+    return promise;
+  }, [refreshPage]);
 
   const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
   const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
@@ -830,16 +809,6 @@ function PortalAppContent({
 
   return (
     <>
-      {pullDistance > 0 && (
-        <div
-          className={pullDistance >= 56 ? "ptr-pill is-ready" : "ptr-pill"}
-          style={{ transform: `translate3d(-50%, ${Math.min(48, pullDistance - 24)}px, 0)` }}
-          role="status"
-          aria-live="polite"
-        >
-          <span>{pullDistance >= 56 ? "Release to refresh" : "Pull to refresh"}</span>
-        </div>
-      )}
       <PortalShell
         adapter={adapter}
         snapshot={snapshot}
@@ -849,6 +818,13 @@ function PortalAppContent({
         activePage={activePage}
         onSelectPage={selectPage}
         onBrandClick={handleBrandClick}
+        pullToRefreshSlot={
+          <PullToRefresh
+            refreshing={refreshing}
+            onRefresh={refreshPage}
+            triggerRun={refreshRun}
+          />
+        }
         searchSlot={
           !snapshot.auth.requiresSignIn ? (
             <PortalSearchModal
@@ -877,7 +853,11 @@ function PortalAppContent({
         }
         pendingCount={unresolvedPendingCount}
         refreshing={refreshing}
-        onRefresh={() => void refresh(true)}
+        connectionError={connectionError}
+        lastVerifiedAt={lastVerifiedAt}
+        nowTick={nowTick}
+        onRefresh={() => void triggerManualRefresh()}
+        onSessionChange={() => void refresh(true)}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
         onCloseDrawer={() => setDrawerOpen(false)}
@@ -885,7 +865,7 @@ function PortalAppContent({
         onOpenConnectClient={() => setConnectModalOpen(true)}
         onSwitchEnv={handleSwitchEnv}
         onSignOut={handleSignOut}
-        busy={actions.busy}
+        busy={actions.busy || Boolean(connectionError)}
         toast={toast}
       >
         {loading ? (
@@ -937,6 +917,7 @@ function PortalAppContent({
 
             {activePage === "workspace" && (
               <LazyWorkspaceView
+                env={snapshot.auth.env}
                 adapter={adapter}
                 navigate={navigate}
                 target={target}
@@ -954,7 +935,7 @@ function PortalAppContent({
                 settingProposals={snapshot.settingProposals}
                 blockedOrigins={snapshot.blockedOrigins}
                 audit={snapshot.audit}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 selectedProfileKey={selectedProfileKey}
                 onSelectProfileKey={handleSelectProfileKey}
                 activeTab={workspaceTab}
@@ -1023,7 +1004,7 @@ function PortalAppContent({
                 audit={snapshot.audit}
                 nodes={snapshot.nodes}
                 clients={snapshot.clients}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 onUpgradeRelay={
                   adapter.openBillingCheckout
                     ? async () => {
@@ -1089,7 +1070,7 @@ function PortalAppContent({
               <LazyDataPrivacyView
                 mode={adapter.mode}
                 snapshot={snapshot}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 onToggleTelemetry={(enabled) =>
                   actions.runAction(
                     () => adapter.setTelemetryEnabled(enabled),
@@ -1108,6 +1089,8 @@ function PortalAppContent({
 
             {activePage === "account" && (
               <LazyAccountView
+                vaultProvider={target.section?.startsWith("vault-detail-") ? target.section.slice(13) : undefined}
+                vaultDevice={target.device}
                 refresh={async () => {
                   await refresh(true);
                 }}
@@ -1119,7 +1102,7 @@ function PortalAppContent({
                 status={snapshot.status}
                 nodes={snapshot.nodes}
                 clients={snapshot.clients}
-                busy={actions.busy}
+                busy={actions.busy || Boolean(connectionError)}
                 onSaveProfile={
                   adapter.updateAccountProfile
                     ? (input) =>

@@ -4,6 +4,25 @@ HansOnHub keeps secret resolution strictly on the local host daemon. Remote agen
 
 This guide documents all four local vault pathways supported in `HANSONHUB_HOME/credential-providers.json` so operators and agents can connect built-in vaults or build custom local bridges for unsupported password managers, OAuth token brokers, and internal secret stores, along with setup custody and remembered-account boundaries.
 
+## Provider and setup reference
+
+| Pathway | Install and unlock on the host | Supported actions after scope and binding checks |
+| --- | --- | --- |
+| Infisical CLI | Install and sign in with `infisical`, then set the project, environment, and folder. | Bound sign-in and secret fills, with scoped key discovery. |
+| Infisical Direct API | Configure API credentials in the local Portal and OS credential store. | Bound sign-in and secret fills through the daemon. |
+| 1Password | Install `op` and authorize its local session. | Password and TOTP retrieval for blind fills, scoped item discovery, and supported card fills. |
+| Bitwarden | Install and unlock `bw` locally. | Login and secret fills, TOTP with Premium, and Type 3 card fills. |
+| KeePassXC | Install `keepassxc-cli` and configure and unlock the local database. | Bound password and TOTP fills. |
+| Custom local CLI or stdio MCP | Install and configure the operator-reviewed executable locally. | Only the bridge's configured operations. |
+
+Implementation support describes what the node can invoke. Check readiness on the actual host with `hansonhub vault status` and verify the intended account and origin in the local Portal. Apple Passwords has import guidance. Chrome Password Manager autofill remains an operator action in Chrome.
+
+## Common blind-injection flow
+
+1. Set up and verify the provider locally, then bind the intended login or secret to the profile and exact HTTPS origin. For scoped discovery, select the intended handle and verify the current destination.
+2. Call the authorized sign-in or fill tool for the current tab. **Block** denies, **Ask** pauses for approval, and **Allow** permits the operation when the remaining origin, scope, and provider checks pass.
+3. Handle any human challenge in the Control Portal. After sign-in, confirm the resulting account with `read_page`.
+
 ## Pathways
 
 ### 1. Built-in Local CLI Presets (`kind: "cli"`)
@@ -26,6 +45,8 @@ hansonhub vault bind --profile default --origin https://example.com --key SITE_P
 ```
 
 You can also configure Infisical CLI scope, Direct API credentials, site login/secret bindings, and local payment card bridge access directly in the local Control Portal under **Account & Devices -> Vaults**.
+
+For a first login from the hosted Portal, open the exact HTTPS sign-in page in the intended client’s active tab. Generate a one-use **Bind a site** code in the Guest Console. Verify the paired device, choose its profile, provider and key, then select the first sign-in option and confirm the client and username. **Approve Bind & Sign In** authorizes one attempt. The device saves a reference only after the page shows the expected identity and sign-out control. If the result is uncertain, inspect the site and local bindings before trying again. A new setup code invalidates the previous one.
 
 ### 2. Direct Local-Daemon HTTPS API (`kind: "infisical-api"`)
 
@@ -65,9 +86,11 @@ Contract rules enforced by the daemon:
 Infisical Direct API credentials are saved only in the target daemon's native OS credential store and never fall back to a plaintext file (use the local CLI on systems without a native keychain).
 
 For remote enrollment from another device:
-1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Connect Infisical** or **Bind a site**, and generate a five-minute single-use code.
+1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Unlock Bitwarden**, **Connect Infisical**, or **Bind a site**, and generate a five-minute single-use code.
 2. Transfer that code directly to your signed-in HansOnHub Portal (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
-3. Enrollment is purpose-bound, consumed before any write, limited to the default Infisical HTTPS origin (configure custom endpoints locally), and discarded on daemon restart. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
+3. Enrollment is purpose-bound, consumed before any write, and discarded on daemon restart. Infisical accepts only its US and EU Cloud endpoints remotely. Configure custom endpoints locally. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
+
+Bitwarden unlock requires a signed-in, locked CLI on the paired host and a native OS keychain. The operator enters the password only in the verified setup form. The host passes it to the [Bitwarden CLI](https://bitwarden.com/help/cli/) in the unlock process environment. The daemon checks the resulting session before storing it in the keychain. A missing runtime, disabled provider, expired authorization or failed verification stops the operation. Other vaults still use their own local authentication.
 
 ## Remembered Vault Account Choice
 
@@ -113,8 +136,8 @@ Use `providerOrder` or per-binding `providers: ["infisical", "local-mcp-vault"]`
 
 HansOnHub does not store credit card numbers or CVVs. Payment providers are managed inside the unified **Account & Devices -> Vaults** section alongside password and secret vaults (each provider displays capability icons for passwords, secrets, and payments):
 
-- **Policy (`agentPayments`):** Inherited across `Global -> Device -> Profile -> Site / Client` with deny-wins conflict resolution (`block` beats `ask`). Restricted to `"block" | "ask"` (default `"ask"`, never `"allow"`).
-- **MCP tools:** `list_payment_methods` returns strictly masked descriptors (`handle`, `provider`, `label`, `brand`, `last4`, `expMonth`, `expYear`, optional `cardholderName`; never PANs, CVVs, or Bitwarden item UUIDs). `fill_payment_method` always issues a single-use `payment_fill` Portal approval card showing merchant origin, masked card, expiry, and optional amount/merchant hints before reading the card locally, filling checkout inputs (including Stripe Elements / Braintree / Adyen iframes), tagging inputs and payment iframe hosts with `data-hansonhub-secret-field="1"`, wiping the ephemeral card payload in `finally`, and leaving final Pay / Place order confirmation to the operator.
+- **Policy (`agentPayments`):** Inherited across `Global -> Device -> Profile -> Site / Client` with the stricter sibling Site/Client setting winning (`block` > `ask` > `allow`). Defaults to `ask`.
+- **MCP tools:** `list_payment_methods` returns strictly masked descriptors (`handle`, `provider`, `label`, `brand`, `last4`, `expMonth`, `expYear`, optional `cardholderName`; never PANs, CVVs, or Bitwarden item UUIDs). `fill_payment_method` issues a single-use `payment_fill` Portal approval card under `Ask` showing merchant origin, masked card, expiry, and optional amount/merchant hints before reading the card locally. Under `Allow`, the daemon proceeds once the other checks pass. The daemon fills checkout inputs (including Stripe Elements / Braintree / Adyen iframes), tags inputs and payment iframe hosts with `data-hansonhub-secret-field="1"`, wipes the ephemeral card payload in `finally`, and leaves final Pay / Place order confirmation to the operator.
 - **Built-in bridges:** Bitwarden Type 3 cards (`bw list items` / `bw get item` on Bitwarden Free), 1Password Credit Card blind fill (`op item list` + post-approval `op item get <id> --format json` with `YYYYMM` and `MM/YY` expiry parsing, flag-injection guard, and immediate field wiping in `src/browser/vault/payments.ts`), and Stripe Link browser wallet handoff (`pm_stripe_link`).
 
 ## Non-Secret Readiness Sync & Apple Passwords Import Onboarding
@@ -159,12 +182,10 @@ reference (not the actual credential), and visible field selector.
 
 With Advanced tools enabled, an agent can call `propose_vault_plugin` with the
 exact profile and origin to list opaque adapter IDs, then specify an ID to
-draft an approval. Review it in **Notifications** on the host device's
-authenticated local Control Portal. Approval makes one **secret descriptor**
+draft an approval. Review it in **Notifications** in the local or hosted Control Portal. Check the device, client, profile and exact origin. Approval makes one **secret descriptor**
 available to that client at that origin until the proposal's ten-minute
 expiry; it does not authorize use, unlock a provider, or create a login
-binding. Use the existing `insert_secret` flow, which still requires a
-separate approval for each fill. Protected profiles, paused or revoked
+binding. Use `insert_secret` under the effective Secrets & sign-in setting. Ask requires a separate decision for each fill. Protected profiles, paused or revoked
 clients, navigation denies, and a Block sign-in policy stay blocked.
 
 The approval matches the exact local configuration and reviewed executable
@@ -175,6 +196,6 @@ small operator-owned wrapper in front of a larger implementation (inspect
 and manage its dependencies locally). The executable and its dependencies
 remain trusted local software; this does not make running unknown plugins
 safe. Agents cannot provide commands, environments, paths, credentials,
-or endpoint URLs. Use an operator-installed stdio wrapper for an HTTP-backed
-vault; native arbitrary HTTP adapters and hosted Portal approvals are not
-supported by this flow.
+or endpoint URLs.
+
+For a reviewed HTTP adapter, set the catalog provider to `{"kind":"http","port":8765,"version":"v1","publicKey":"<Ed25519 SPKI PEM>"}`. The device sends only `adapterId`, `version` and a fresh `nonce` to `POST http://127.0.0.1:8765/v1/secret`. Map the adapter ID to the local key. Return JSON with `value` and a base64url Ed25519 `signature` over the UTF-8 bytes of `JSON.stringify(["hansonhub-vault-v1", adapterId, version, nonce, value])`. No redirects or proxy transport are used. Responses must fit 16 KiB and arrive within five seconds. Changing the reviewed configuration requires new approval.

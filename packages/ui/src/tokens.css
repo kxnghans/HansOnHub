@@ -1,18 +1,18 @@
 /*
  * Canonical HansOnHub token system, mirrored 1:1 with hansonhub-cloud/site/css/tokens.css so the
  * marketing site and Control Portal read as one product.
- * Dark: obsidian + charcoal neutrals with sea-glass teal. Light: cool white + zinc with deep ocean teal.
+ * Dark: black and charcoal neutrals with sea-glass teal. Light: cool white + zinc with deep ocean teal.
  * Teal is the sole brand accent; red / amber / emerald are reserved for functional state.
  */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b0c0e;
-  --surface: #0f1013;
+  --bg: #000000;
+  --surface: #080808;
   --table-bg: #0d0e11;
   --table-line: #1a1c20;
   --surface-alt: #121417;
-  --surface-elevated: #14161a;
+  --surface-elevated: #111115;
   --surface-hover: #1c1f24;
   --line: rgba(255, 255, 255, 0.075);
   --line-strong: rgba(255, 255, 255, 0.135);

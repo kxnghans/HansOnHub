@@ -1,3 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { unlockBitwarden } from "../../src/browser/vault/bitwarden-unlock";
+import { buildVaultPresetProvider } from "../../src/browser/vault/schemas-and-presets";
 import { expect, test } from "bun:test";
 import { CompactEncrypt, importJWK } from "jose";
 import { VaultSetupEnrollment } from "../../src/server/vault-setup";
@@ -59,4 +64,66 @@ test("substituted key, wrong node or key, plaintext, wrong purpose, expired and 
   const third = await enroll.issue("bind");
   now = 300_001;
   expect(await enroll.receive(await seal(third, { ...bind, secret: third.secret }), apply)).toBeNull();
+});
+
+test("hosted first login requires explicit approval and expires during provider I/O", async () => {
+  let now = 1000;
+  const enroll = new VaultSetupEnrollment("device", () => now);
+  const ticket = await enroll.issue("bind");
+  const message = (approveSubmit: boolean) => seal(ticket, {
+    action: "bind", nodeId: ticket.nodeId, secret: ticket.secret, receipt: "t".repeat(43),
+    input: { profileId: "work", vault: "infisical", key: "ACCOUNT", origin: "https://example.com",
+      login: { clientId: "client", username: "owner", approveSubmit } },
+  });
+  expect(await enroll.receive(await message(false), () => { throw Error("unexpected"); })).toBeNull();
+  const command = await message(true);
+  await expect(enroll.receive(command, async (_, current) => {
+    expect(current()).toBe(true);
+    now = ticket.expiresAt;
+    if (!current()) throw Error("expired");
+  })).rejects.toThrow("expired");
+  expect(await enroll.receive(command, () => { throw Error("replay"); })).toBeNull();
+});
+
+test("Bitwarden unlock is purpose-bound, one-use and stores only a verified session", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-unlock-"));
+  try {
+    const source = buildVaultPresetProvider("bitwarden", path.join(home, "bw"));
+    fs.writeFileSync(path.join(home, "credential-providers.json"), JSON.stringify({ providers: { bitwarden: source }, logins: [] }));
+    const enroll = new VaultSetupEnrollment("node");
+    const password = "synthetic-unlock-fixture";
+    const session = "s".repeat(44);
+    const writes: string[] = [];
+    const keychain = { kind: "macos_keychain" as const, getSecret: () => null, deleteSecret: () => false,
+      setSecret: (key: string, value: string) => writes.push(key, value) };
+    const execute = async (_exe: string, args: string[], env: Record<string, string>) => {
+      expect(args).not.toContain(password);
+      if (args[0] === "unlock") {
+        expect(env.BW_PASSWORD).toBe(password);
+        return session;
+      }
+      expect(env.BW_PASSWORD).toBeUndefined();
+      return JSON.stringify({ status: env.BW_SESSION === session ? "unlocked" : "locked" });
+    };
+    for (const purpose of ["connect", "unlock_bitwarden"] as const) {
+      const ticket = await enroll.issue(purpose);
+      const envelope = await seal(ticket, { action: "unlock_bitwarden", nodeId: ticket.nodeId,
+        secret: ticket.secret, receipt: "r".repeat(43), input: { password } });
+      expect(envelope.sealed).not.toContain(password);
+      const result = await enroll.receive(envelope, (operation, current) => {
+        if (operation.action !== "unlock_bitwarden") throw new Error();
+        return unlockBitwarden(home, keychain, operation.input.password, current, execute);
+      });
+      expect(result?.complete).toBe(purpose === "connect" ? undefined : true);
+      expect(await enroll.receive(envelope, () => { throw new Error("replayed"); })).toBeNull();
+    }
+    expect(writes).toEqual(["bitwardenSession", session]);
+    await expect(unlockBitwarden(home, { ...keychain, kind: "file_0600_fallback" }, password, () => true, execute)).rejects.toThrow();
+    let current = true;
+    await expect(unlockBitwarden(home, keychain, password, () => current, async () => {
+      current = false;
+      return '{"status":"locked"}';
+    })).rejects.toThrow();
+    expect(writes).toHaveLength(2);
+  } finally { fs.rmSync(home, { force: true, recursive: true }); }
 });

@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { CDPSession, Page } from "playwright-core";
 import {
   HansonError,
   parseCanonicalOrigin,
@@ -9,13 +9,18 @@ import {
   VIEWPORT_PRESET_SPECS,
   type ApprovalReviewScreenshotResult,
   type IPolicyEvaluator,
+  type IStateStore,
   type ResolvedViewportSpec,
   type ScreenshotOptions,
   type ScreenshotResult,
+  type ScreenshotMode,
   type SessionStatusResult,
   type SetViewportOptions,
   type SetViewportResult,
 } from "../../contracts";
+import { assertRequestNotAborted } from "../../core/recovery";
+import { deliver, resolveDestination } from "../delivery";
+import { resolveEffectiveFilePolicy } from "../file-policy";
 import { classifyBrowserInternalPage, describeBrowserInternalPage } from "../internal-page-hints";
 import {
   PUSH_CHALLENGE_PATH_SOURCE,
@@ -24,6 +29,8 @@ import {
   PUSH_NUMBER_ELEMENT_SELECTOR,
   QR_CHALLENGE_SELECTOR,
 } from "../local-login";
+import { matchesScreenshotGeometry, observeViewport, readScreenshotDimensions, visibleViewportSize } from "../screenshot-geometry";
+import { DEFAULT_MAX_STAGING_FILE_BYTES, saveStagedScreenshot } from "../staging";
 import { withOverlayHiddenForScreenshot } from "./agent-visual-overlay";
 import {
   DEFAULT_SCREENSHOT_MAX_BYTES,
@@ -34,22 +41,48 @@ import {
 } from "./common";
 import { observePageAuth } from "./auth-observation";
 import { resolveInteractionTarget } from "./interaction-helpers";
+import {
+  EVIDENCE_MASK_SELECTOR,
+  finishScreenshotEvidenceMasks,
+  installScreenshotEvidenceMasks,
+  screenshotLocation,
+} from "./redaction";
+import { checkErrorDocument } from "./navigation-recovery";
 import type { OwnedClientTab } from "../tab-manager";
+
+const MAX_INLINE_SCREENSHOT_BYTES = 4 * 1024 * 1024;
+const requestedViewports = new WeakMap<Page, {
+  requested: NonNullable<SetViewportResult["requestedViewport"]>;
+  verifiedCommands: boolean;
+}>();
+
+function viewportMatches(
+  viewport: NonNullable<SetViewportResult["effectiveViewport"]>,
+  requested: NonNullable<SetViewportResult["requestedViewport"]>,
+): boolean {
+  const visible = visibleViewportSize(viewport);
+  return Math.abs(visible.width - requested.width) <= 2 &&
+    Math.abs(visible.height - requested.height) <= 2 &&
+    Math.abs(viewport.devicePixelRatio - requested.deviceScaleFactor) <= 0.01;
+}
 
 export async function takeScreenshot(params: {
   tab: OwnedClientTab;
   policy: IPolicyEvaluator;
   options?: ScreenshotOptions;
+  staging?: { homeDir: string; store?: IStateStore; signal?: AbortSignal };
 }): Promise<ScreenshotResult> {
-  const { tab, policy, options } = params;
+  const { tab, policy, options, staging } = params;
   const { clientId, profileId } = tab;
   const page = resolveTargetPage(tab, options?.popupIndex);
 
+  if (page === tab.page) checkErrorDocument(tab, policy);
   const currentUrl = page.url();
   const origin = safeCanonicalOrigin(currentUrl);
-  const decision = policy.evaluateScreenshot
-    ? policy.evaluateScreenshot(clientId, profileId, currentUrl)
-    : policy.evaluateNavigation(clientId, profileId, currentUrl);
+  const screenshotDecision = (url: string) => policy.evaluateScreenshot
+    ? policy.evaluateScreenshot(clientId, profileId, url)
+    : policy.evaluateNavigation(clientId, profileId, url);
+  const decision = screenshotDecision(currentUrl);
   if (!origin || !decision.allowed) {
     throw new HansonError(
       decision.reasonCode === "SCREENSHOT_BLOCKED" ? "FORBIDDEN" : "ORIGIN_NOT_ALLOWED",
@@ -63,15 +96,33 @@ export async function takeScreenshot(params: {
     );
   }
 
+  if (options?.destination && !options.saveToStaging) {
+    throw new HansonError("VALIDATION_ERROR", "A screenshot destination requires saveToStaging");
+  }
+  const evidenceMode = options?.saveToStaging === true || options?.evidenceMode === true;
+  const filesForOrigin = (sourceOrigin: string) =>
+    resolveEffectiveFilePolicy({ store: staging?.store, profileId, clientId, origin: sourceOrigin });
+  const filePolicy = options?.saveToStaging ? filesForOrigin(origin) : undefined;
+  const stagingDisabled = () => new HansonError(
+    "FEATURE_DISABLED",
+    "Screenshot staging requires Files for this profile and site. Enable Files in Hub Controls, or request an inline screenshot.",
+  );
+  if (options?.saveToStaging && (!staging || !filePolicy?.enabled)) throw stagingDisabled();
+  const destination = staging && options?.destination
+    ? resolveDestination(staging.homeDir, options.destination, profileId, clientId, origin)
+    : undefined;
+
   const format: "png" | "jpeg" = options?.format ?? "jpeg";
+  const mimeType: ScreenshotResult["mimeType"] = format === "png" ? "image/png" : "image/jpeg";
   const initialQuality =
     format === "jpeg" ? clampInt(options?.quality, 10, 100, 75) : undefined;
-  const maxBytes = clampInt(
+  const requestedMax = clampInt(
     options?.maxBytes,
     4_096,
-    4 * 1024 * 1024,
-    DEFAULT_SCREENSHOT_MAX_BYTES
+    filePolicy ? DEFAULT_MAX_STAGING_FILE_BYTES : MAX_INLINE_SCREENSHOT_BYTES,
+    filePolicy ? DEFAULT_MAX_STAGING_FILE_BYTES : DEFAULT_SCREENSHOT_MAX_BYTES,
   );
+  const maxBytes = Math.min(requestedMax, filePolicy?.maxFileBytes ?? requestedMax);
   const fullPage = options?.fullPage === true;
   const elementTarget = options?.ref?.trim() || options?.selector?.trim() || undefined;
   if (options?.ref?.trim() && options?.selector?.trim()) {
@@ -86,6 +137,7 @@ export async function takeScreenshot(params: {
       'Cannot combine "fullPage" with element-scoped "ref" or "selector"',
     );
   }
+  const captureMode: ScreenshotMode = elementTarget ? "element" : fullPage ? "fullPage" : "viewport";
 
   // Tag any live QR or push-number challenge elements before capture; fail closed if scanning fails.
   try {
@@ -149,13 +201,12 @@ export async function takeScreenshot(params: {
   }
 
   let clipBox: { x: number; y: number; width: number; height: number } | undefined;
+  let elementUrl: string | undefined;
   if (elementTarget) {
     const resolved = await resolveInteractionTarget(page, elementTarget, "click", INTERACT_TIMEOUT_MS);
     try {
       const targetOrigin = safeCanonicalOrigin(resolved.targetUrl);
-      const targetDecision = policy.evaluateScreenshot
-        ? policy.evaluateScreenshot(clientId, profileId, resolved.targetUrl)
-        : policy.evaluateNavigation(clientId, profileId, resolved.targetUrl);
+      const targetDecision = screenshotDecision(resolved.targetUrl);
       if (!targetOrigin || !targetDecision.allowed) {
         throw new HansonError(
           targetDecision.reasonCode === "SCREENSHOT_BLOCKED" ? "FORBIDDEN" : "ORIGIN_NOT_ALLOWED",
@@ -163,6 +214,8 @@ export async function takeScreenshot(params: {
           { origin: targetDecision.origin ?? targetOrigin, reasonCode: targetDecision.reasonCode },
         );
       }
+      if (filePolicy && !filesForOrigin(targetOrigin).enabled) throw stagingDisabled();
+      elementUrl = resolved.targetUrl;
       await resolved.handle.scrollIntoViewIfNeeded().catch(() => {});
       const box = await resolved.handle.boundingBox().catch(() => null);
       if (!box || box.width <= 0 || box.height <= 0) {
@@ -175,8 +228,8 @@ export async function takeScreenshot(params: {
       clipBox = {
         x: Math.max(0, Math.floor(box.x)),
         y: Math.max(0, Math.floor(box.y)),
-        width: Math.max(1, Math.ceil(box.width)),
-        height: Math.max(1, Math.ceil(box.height)),
+        width: Math.ceil(box.x + box.width) - Math.max(0, Math.floor(box.x)),
+        height: Math.ceil(box.y + box.height) - Math.max(0, Math.floor(box.y)),
       };
     } finally {
       if (!elementTarget.startsWith("@e")) {
@@ -185,13 +238,55 @@ export async function takeScreenshot(params: {
     }
   }
 
+  const pageStillAuthorized = () => page.url() === currentUrl && screenshotDecision(currentUrl).allowed &&
+    policy.evaluateNavigation(clientId, profileId, currentUrl).allowed &&
+    (!elementUrl || screenshotDecision(elementUrl).allowed);
+  const liveStagingAllowed = () => pageStillAuthorized() && filesForOrigin(origin).enabled &&
+    (!elementUrl || filesForOrigin(safeCanonicalOrigin(elementUrl) ?? origin).enabled) &&
+    !staging?.store?.getPaused() && !staging?.store?.recovery?.state(profileId).paused;
+  const verifyPage = () => {
+    assertRequestNotAborted("screenshot");
+    if (!pageStillAuthorized()) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Screenshot target changed or is no longer authorized", { origin });
+    }
+  };
+
+  const effectiveViewport = await observeViewport(page);
+  const requested = requestedViewports.get(page);
+  if (requested && (!requested.verifiedCommands || (effectiveViewport && !viewportMatches(effectiveViewport, requested.requested)))) {
+    throw new HansonError("BROWSER_UNAVAILABLE", "The requested viewport could not be verified for screenshot capture", {
+      reasonCode: "SCREENSHOT_VIEWPORT_MISMATCH",
+      requestedWidth: requested.requested.width,
+      requestedHeight: requested.requested.height,
+      requestedDpr: requested.requested.deviceScaleFactor,
+      effectiveWidth: effectiveViewport?.width ?? null,
+      effectiveHeight: effectiveViewport?.height ?? null,
+      effectiveDpr: effectiveViewport?.devicePixelRatio ?? null,
+    });
+  }
+  const visible = effectiveViewport && visibleViewportSize(effectiveViewport);
+  if (clipBox) {
+    if (visible) {
+      clipBox.width = Math.min(clipBox.width, Math.floor(visible.width) - clipBox.x);
+      clipBox.height = Math.min(clipBox.height, Math.floor(visible.height) - clipBox.y);
+    }
+    if (clipBox.width <= 0 || clipBox.height <= 0) {
+      throw new HansonError("ELEMENT_NOT_INTERACTABLE", "Target element is outside the visible screenshot area", {
+        reasonCode: "ELEMENT_HIDDEN",
+      });
+    }
+  }
+  verifyPage();
+
   // Always pass Playwright's native locator masks unconditionally on every capture (no check-then-capture race),
   // and cleanly hide the live agent visual overlay so agent screenshots stay crystal-clear.
   const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
   const challengeMask = page.locator(
     `[data-hansonhub-challenge-redact="1"],${QR_CHALLENGE_SELECTOR},${PUSH_CHALLENGE_SELECTOR}`,
   );
-  const maskOpt = { mask: [secretFieldMask, challengeMask], maskColor: "#111111" };
+  const mask = [secretFieldMask, challengeMask];
+  if (evidenceMode) mask.push(page.locator(EVIDENCE_MASK_SELECTOR));
+  const maskOpt = { mask, maskColor: "#111111" };
   const captureAtQuality = (q?: number) =>
     page.screenshot({
       type: format,
@@ -201,7 +296,7 @@ export async function takeScreenshot(params: {
       ...maskOpt,
     });
 
-  const buffer = await withOverlayHiddenForScreenshot(page, async () => {
+  const capture = () => withOverlayHiddenForScreenshot(page, async () => {
     let buf = await captureAtQuality(initialQuality);
 
     // Step down JPEG quality if the initial capture exceeds the caller's byte budget.
@@ -214,11 +309,29 @@ export async function takeScreenshot(params: {
         if (buf.byteLength <= maxBytes) {
           break;
         }
+        verifyPage();
         buf = await captureAtQuality(quality);
       }
     }
     return buf;
   });
+  let buffer: Buffer;
+  let masksVerified = !evidenceMode;
+  try {
+    if (evidenceMode) await installScreenshotEvidenceMasks(page);
+    verifyPage();
+    buffer = await capture();
+  } catch {
+    verifyPage();
+    throw new HansonError("BROWSER_UNAVAILABLE", "Could not capture the screenshot with the required masking");
+  } finally {
+    if (evidenceMode) masksVerified = await finishScreenshotEvidenceMasks(page);
+  }
+  verifyPage();
+  if (!masksVerified) {
+    throw new HansonError("BROWSER_UNAVAILABLE", "Could not verify evidence masking during screenshot capture");
+  }
+  const capturedAt = new Date().toISOString();
 
   if (buffer.byteLength > maxBytes) {
     throw new HansonError("VALIDATION_ERROR", "Screenshot exceeds maximum allowed byte size", {
@@ -227,22 +340,69 @@ export async function takeScreenshot(params: {
     });
   }
 
-  const viewport = clipBox
-    ? { width: clipBox.width, height: clipBox.height }
-    : (page.viewportSize() ??
-      (await page
-        .evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
-        .catch(() => ({ width: 0, height: 0 }))));
+  const dimensions = readScreenshotDimensions(buffer, mimeType);
+  if (!dimensions) {
+    throw new HansonError("BROWSER_UNAVAILABLE", "Screenshot did not contain valid encoded dimensions", {
+      reasonCode: "SCREENSHOT_INVALID_IMAGE",
+    });
+  }
+  const cssGeometry = clipBox ?? (fullPage && effectiveViewport
+    ? { width: effectiveViewport.scrollableWidth, height: effectiveViewport.scrollableHeight }
+    : visible);
+  const geometryCheck: ScreenshotResult["geometryCheck"] = cssGeometry && effectiveViewport ? "verified" : "unverified";
+  if (cssGeometry && effectiveViewport) {
+    const { devicePixelRatio } = effectiveViewport;
+    if (!matchesScreenshotGeometry(dimensions, cssGeometry, effectiveViewport, fullPage)) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "Encoded screenshot geometry differs from the observed capture area", {
+        reasonCode: "SCREENSHOT_GEOMETRY_MISMATCH", captureMode, ...dimensions,
+        expectedWidth: Math.round(cssGeometry.width * devicePixelRatio),
+        expectedHeight: Math.round(cssGeometry.height * devicePixelRatio),
+        effectiveDpr: devicePixelRatio,
+      });
+    }
+  } else if (evidenceMode || requested) {
+    throw new HansonError("BROWSER_UNAVAILABLE", "Could not verify the screenshot capture area", {
+      reasonCode: "SCREENSHOT_GEOMETRY_UNVERIFIED", captureMode,
+    });
+  }
 
-  return {
-    url: currentUrl,
+  const location = screenshotLocation(currentUrl, origin);
+  const metadata = { mimeType, ...dimensions, captureMode, pathCategory: location.pathCategory };
+  const result = {
+    ...metadata,
+    ...location,
     origin,
-    mimeType: format === "png" ? "image/png" : "image/jpeg",
-    base64: buffer.toString("base64"),
     byteLength: buffer.byteLength,
-    width: viewport.width,
-    height: viewport.height,
+    capturedAt,
+    effectiveViewport,
+    geometryCheck,
+    evidenceMode,
   };
+  if (!filePolicy || !staging) return { ...result, base64: buffer.toString("base64") };
+  if (!liveStagingAllowed()) throw stagingDisabled();
+  const evidence = await saveStagedScreenshot({
+    homeDir: staging.homeDir,
+    clientId,
+    profileId,
+    origin,
+    buffer,
+    screenshot: metadata,
+    capturedAt,
+    maxBytes,
+    diskReserveBytes: filePolicy.diskReserveBytes,
+    retentionMs: filePolicy.retentionMs,
+    signal: staging.signal,
+    stillAuthorized: liveStagingAllowed,
+  });
+  if (destination) {
+    evidence.delivery = await deliver(staging.homeDir, {
+      filename: evidence.stagingPath.split("/").at(-1)!,
+      bytes: evidence.byteLength,
+      sha256: evidence.sha256,
+      stagingRelativePath: evidence.stagingPath,
+    }, destination, staging.signal ?? new AbortController().signal, liveStagingAllowed);
+  }
+  return { ...result, evidence };
 }
 
 /**
@@ -254,6 +414,7 @@ export async function checkSessionStatus(params: {
   running: boolean;
   attached: boolean;
   tab: OwnedClientTab | null;
+  targetPage?: Page;
   policy: IPolicyEvaluator;
   clientId: string;
   targetOrigin?: string;
@@ -299,7 +460,8 @@ export async function checkSessionStatus(params: {
     };
   }
 
-  const currentUrl = tab.page.url();
+  const page = params.targetPage ?? tab.page;
+  const currentUrl = page.url();
   const currentOrigin = safeCanonicalOrigin(currentUrl);
   if (!currentOrigin) {
     const internalHint = classifyBrowserInternalPage(currentUrl);
@@ -342,14 +504,20 @@ export async function checkSessionStatus(params: {
   }
 
   const { status, advisory } = await observePageAuth(
-    tab.page,
-    tab.lastHttpStatus,
-    tab.interceptor.getRecentBlocked(),
-    tab.softAuthRedirectUrl,
+    page,
+    page === tab.page ? tab.lastHttpStatus : null,
+    page === tab.page ? tab.interceptor.getRecentBlocked() : undefined,
+    page === tab.page ? tab.softAuthRedirectUrl : undefined,
   );
+  if (page.isClosed() || page.url() !== currentUrl) {
+    return { profileId, browserRunning: true, attached, activeUrl: null, activeOrigin: null,
+      status: "unknown", operatorMessage: "The selected tab changed while checking its session." };
+  }
   const challengeDetected = status === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected";
   const operatorMessage =
-    status === "authenticated"
+    advisory?.signal_reason === "auth_method_selector"
+      ? "Choose a verification method on the selected tab."
+      : status === "authenticated"
       ? "Session appears authenticated on the active allowed origin."
       : challengeDetected
         ? "Security verification or authentication challenge detected. Switch to visible mode or complete via Take Over."
@@ -357,7 +525,7 @@ export async function checkSessionStatus(params: {
           ? "Session requires re-authentication. Open the profile browser to sign in."
           : "Unable to confirm session authentication status on the current page.";
 
-  const humanState = tab.humanActivity?.getState();
+  const humanState = tab.humanActivity?.getState(page);
   return {
     profileId,
     browserRunning: true,
@@ -366,6 +534,7 @@ export async function checkSessionStatus(params: {
     activeOrigin: currentOrigin,
     status,
     operatorMessage,
+    ...advisory,
     ...(challengeDetected ? { challengeDetected: true } : {}),
     ...(humanState?.humanActive
       ? { humanActive: true, humanIdleInMs: humanState.idleInMs }
@@ -412,6 +581,8 @@ export function resolveViewportSpec(
   }
 
   const hasEmulationOnlyOption =
+    options.device_scale_factor !== undefined ||
+    options.is_mobile !== undefined ||
     options.color_scheme !== undefined ||
     options.reducedMotion !== undefined ||
     options.offline !== undefined ||
@@ -428,7 +599,7 @@ export function resolveViewportSpec(
   if (width === undefined || height === undefined) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "Specify a preset (mobile, tablet, desktop, reset), width and height, or an emulation option (color_scheme, reducedMotion, offline, timezoneId, locale)"
+      "Specify a viewport preset, width and height, or an emulation option"
     );
   }
   if (!Number.isInteger(width) || width < VIEWPORT_MIN_WIDTH || width > VIEWPORT_MAX_WIDTH) {
@@ -472,138 +643,148 @@ export async function setPageViewport(params: {
 }): Promise<SetViewportResult> {
   const { tab, options } = params;
   const page = resolveTargetPage(tab, options.popupIndex);
-  const currentViewport = typeof page.viewportSize === "function" ? page.viewportSize() : null;
+  const currentViewport = page.viewportSize?.() ?? await observeViewport(page);
   const spec = resolveViewportSpec(options, currentViewport);
-
-  const wantsResize =
-    options.preset !== undefined ||
-    options.width !== undefined ||
-    options.height !== undefined;
-  if (wantsResize) {
-    await page.setViewportSize({ width: spec.width, height: spec.height });
-  }
-
-  if (typeof page.emulateMedia === "function") {
-    if (spec.reset) {
-      await page
-        .emulateMedia({
-          colorScheme: options.color_scheme ?? null,
-          reducedMotion: options.reducedMotion ?? null,
-        })
-        .catch(() => {});
-    } else if (options.color_scheme !== undefined || options.reducedMotion !== undefined) {
-      await page
-        .emulateMedia({
-          ...(options.color_scheme !== undefined ? { colorScheme: options.color_scheme } : {}),
-          ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
-        })
-        .catch(() => {});
+  const wantsResize = options.preset !== undefined || options.width !== undefined || options.height !== undefined ||
+    options.is_mobile !== undefined || options.device_scale_factor !== undefined;
+  const requestedViewport = wantsResize ? {
+    width: spec.width,
+    height: spec.height,
+    deviceScaleFactor: spec.device_scale_factor,
+    isMobile: spec.is_mobile,
+  } : null;
+  const unsupportedOptions = new Set<SetViewportResult["unsupportedOptions"][number]>();
+  const isPrimaryTab = options.popupIndex === undefined;
+  let cdp = isPrimaryTab ? tab.emulationCdp : tab.popupEmulationCdp?.get(page);
+  const needsCdp = wantsResize || options.offline !== undefined ||
+    options.timezoneId !== undefined || options.locale !== undefined;
+  if (needsCdp && !cdp) {
+    cdp = await page.context?.()?.newCDPSession?.(page).catch(() => undefined);
+    if (cdp && !spec.reset) {
+      if (isPrimaryTab) {
+        tab.emulationCdp = cdp;
+      } else {
+        tab.popupEmulationCdp ??= new WeakMap();
+        tab.popupEmulationSessions ??= new Set();
+        tab.popupEmulationCdp.set(page, cdp);
+        tab.popupEmulationSessions.add(cdp);
+        const popupCdp = cdp;
+        page.once("close", () => {
+          tab.popupEmulationCdp?.delete(page);
+          tab.popupEmulationSessions?.delete(popupCdp);
+          void popupCdp.detach().catch(() => {});
+        });
+      }
     }
   }
 
-  const needsPersistentCdp =
-    spec.reset ||
-    spec.is_mobile ||
-    spec.device_scale_factor !== 1 ||
-    options.offline !== undefined ||
-    options.timezoneId !== undefined ||
-    options.locale !== undefined;
-  const ctx = typeof page.context === "function" ? page.context() : null;
-  if (needsPersistentCdp && ctx && typeof ctx.newCDPSession === "function") {
-    const isPrimaryTab = options.popupIndex === undefined;
-    let cdp = isPrimaryTab
-      ? (tab.emulationCdp ?? null)
-      : (tab.popupEmulationCdp?.get(page) ?? null);
+  const tryCdp = async (feature: SetViewportResult["unsupportedOptions"][number], send: (session: CDPSession) => Promise<unknown>) => {
     try {
       if (!cdp) {
-        cdp = await ctx.newCDPSession(page);
-        if (!spec.reset) {
-          if (isPrimaryTab) {
-            tab.emulationCdp = cdp;
-          } else {
-            if (!tab.popupEmulationCdp) {
-              tab.popupEmulationCdp = new WeakMap();
-            }
-            if (!tab.popupEmulationSessions) {
-              tab.popupEmulationSessions = new Set();
-            }
-            tab.popupEmulationCdp.set(page, cdp);
-            tab.popupEmulationSessions.add(cdp);
-            const popupCdp = cdp;
-            page.once?.("close", () => {
-              tab.popupEmulationCdp?.delete(page);
-              tab.popupEmulationSessions?.delete(popupCdp);
-              void popupCdp.detach().catch(() => {});
-            });
-          }
-        }
+        unsupportedOptions.add(feature);
+        return;
       }
-      if (spec.reset) {
-        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
-        await cdp.send("Network.enable").catch(() => {});
-        await cdp
-          .send("Network.emulateNetworkConditions", {
-            offline: false,
-            latency: 0,
-            downloadThroughput: -1,
-            uploadThroughput: -1,
-          })
-          .catch(() => {});
-        await cdp.send("Emulation.setTimezoneOverride", { timezoneId: "" }).catch(() => {});
-        await cdp.send("Emulation.setLocaleOverride", { locale: "" }).catch(() => {});
-      } else {
-        if (spec.is_mobile || spec.device_scale_factor !== 1) {
-          await cdp.send("Emulation.setDeviceMetricsOverride", {
-            width: spec.width,
-            height: spec.height,
-            deviceScaleFactor: spec.device_scale_factor,
-            mobile: spec.is_mobile,
-          });
-        }
-        if (options.offline !== undefined) {
-          await cdp.send("Network.enable").catch(() => {});
-          await cdp.send("Network.emulateNetworkConditions", {
-            offline: options.offline,
-            latency: 0,
-            downloadThroughput: -1,
-            uploadThroughput: -1,
-          });
-        }
-        if (options.timezoneId !== undefined) {
-          await cdp.send("Emulation.setTimezoneOverride", { timezoneId: options.timezoneId });
-        }
-        if (options.locale !== undefined) {
-          await cdp.send("Emulation.setLocaleOverride", { locale: options.locale });
-        }
-      }
+      await send(cdp);
     } catch (err) {
-      if (options.timezoneId !== undefined || options.locale !== undefined) {
-        const msg = err instanceof Error ? err.message : "";
-        if (/invalid timezone|invalid locale/i.test(msg)) {
-          throw new HansonError("VALIDATION_ERROR", msg);
-        }
+      const msg = err instanceof Error ? err.message : "";
+      if ((feature === "timezoneId" || feature === "locale") && /invalid timezone|invalid locale/i.test(msg)) {
+        throw new HansonError("VALIDATION_ERROR", msg);
       }
-      // CDP emulation overrides are best-effort for unsupported targets; setViewportSize already applied.
-    } finally {
-      if (spec.reset && cdp) {
-        if (isPrimaryTab) {
-          if (tab.emulationCdp === cdp) {
-            tab.emulationCdp = null;
-          }
-        } else {
-          if (tab.popupEmulationCdp?.get(page) === cdp) {
-            tab.popupEmulationCdp.delete(page);
-          }
-          tab.popupEmulationSessions?.delete(cdp);
-        }
-        await cdp.detach().catch(() => {});
-      }
+      unsupportedOptions.add(feature);
+    }
+  };
+
+  if (spec.reset && cdp) {
+    await tryCdp("deviceMetrics", (session) => session.send("Emulation.clearDeviceMetricsOverride"));
+  }
+  if (wantsResize) {
+    try {
+      await page.setViewportSize({ width: spec.width, height: spec.height });
+    } catch {
+      unsupportedOptions.add("deviceMetrics");
+    }
+    // Set an explicit desktop override too. Replacing it on the same target clears previous
+    // mobile/DPR metrics without clearing offline, locale, or timezone on that session.
+    if (!spec.reset && (cdp || spec.is_mobile || spec.device_scale_factor !== 1)) {
+      await tryCdp("deviceMetrics", (session) => session.send("Emulation.setDeviceMetricsOverride", {
+        width: spec.width,
+        height: spec.height,
+        screenWidth: spec.width,
+        screenHeight: spec.height,
+        deviceScaleFactor: spec.device_scale_factor,
+        mobile: spec.is_mobile,
+      }));
     }
   }
 
+  if (spec.reset || options.color_scheme !== undefined || options.reducedMotion !== undefined) {
+    try {
+      await page.emulateMedia({
+        ...(spec.reset || options.color_scheme !== undefined ? { colorScheme: options.color_scheme ?? null } : {}),
+        ...(spec.reset || options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion ?? null } : {}),
+      });
+    } catch {
+      if (spec.reset || options.color_scheme !== undefined) unsupportedOptions.add("color_scheme");
+      if (spec.reset || options.reducedMotion !== undefined) unsupportedOptions.add("reducedMotion");
+    }
+  }
+  try {
+    if ((spec.reset && cdp) || options.offline !== undefined) {
+      await tryCdp("offline", async (session) => {
+        await session.send("Network.enable");
+        await session.send("Network.emulateNetworkConditions", {
+          offline: spec.reset ? false : options.offline!,
+          latency: 0,
+          downloadThroughput: -1,
+          uploadThroughput: -1,
+        });
+        if (isPrimaryTab) tab.offline = spec.reset ? false : options.offline;
+      });
+    }
+    if ((spec.reset && cdp) || options.timezoneId !== undefined) {
+      await tryCdp("timezoneId", (session) => session.send("Emulation.setTimezoneOverride", {
+        timezoneId: spec.reset ? "" : options.timezoneId!,
+      }));
+    }
+    if ((spec.reset && cdp) || options.locale !== undefined) {
+      await tryCdp("locale", (session) => session.send("Emulation.setLocaleOverride", {
+        locale: spec.reset ? "" : options.locale!,
+      }));
+    }
+  } finally {
+    if (spec.reset && cdp) {
+      if (isPrimaryTab) tab.emulationCdp = null;
+      else {
+        tab.popupEmulationCdp?.delete(page);
+        tab.popupEmulationSessions?.delete(cdp);
+      }
+      await cdp.detach().catch(() => {});
+    }
+  }
+
+  const effectiveViewport = await observeViewport(page);
+  const verifiedCommands = !unsupportedOptions.has("deviceMetrics");
+  if (spec.reset && verifiedCommands) requestedViewports.delete(page);
+  else if (requestedViewport) requestedViewports.set(page, { requested: requestedViewport, verifiedCommands });
+  const requestedViewportMatches = !requestedViewport || Boolean(effectiveViewport &&
+    (spec.reset
+      ? Math.abs(visibleViewportSize(effectiveViewport).width - spec.width) <= 2 &&
+        Math.abs(visibleViewportSize(effectiveViewport).height - spec.height) <= 2
+      : viewportMatches(effectiveViewport, requestedViewport)));
   return {
     profile: tab.profileId,
     ...spec,
+    ...(!wantsResize && effectiveViewport ? {
+      width: effectiveViewport.width,
+      height: effectiveViewport.height,
+      device_scale_factor: effectiveViewport.devicePixelRatio,
+      is_mobile: requestedViewports.get(page)?.requested.isMobile ?? false,
+    } : {}),
+    requestedViewport,
+    effectiveViewport,
+    applied: requestedViewportMatches && unsupportedOptions.size === 0,
+    unsupported: unsupportedOptions.size > 0,
+    unsupportedOptions: [...unsupportedOptions],
   };
 }
 

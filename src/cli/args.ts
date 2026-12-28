@@ -1,4 +1,5 @@
 import { version } from "../../package.json";
+import { z } from "zod";
 import {
   SupabaseAnonKeySchema,
   parseSupabaseOrigin,
@@ -52,7 +53,7 @@ export type ParsedCliCommand =
   | { command: "status"; port?: number; json: boolean }
   | { command: "stop"; port?: number; withBrowsers?: boolean }
   | { command: "profile"; subcommand: "list"; port?: number; json: boolean }
-  | { command: "profile"; subcommand: "sign-in"; profileId: string; port?: number; finish: boolean }
+  | { command: "profile"; subcommand: "sign-in"; profileId: string; port?: number; finish: boolean; account?: string }
   | {
       command: "profile";
       subcommand: "create";
@@ -482,9 +483,9 @@ export const CLI_COMMAND_SPECS = [
     command: "profile",
     subcommand: "sign-in",
     section: "Profiles",
-    usage: "hansonhub profile sign-in <id> [--finish]",
+    usage: "hansonhub profile sign-in <id> [--account <email>] [--finish]",
     summary: "Sign in to the mapped Google account on this device",
-    valueFlags: ["--port"],
+    valueFlags: ["--port", "--account"],
     booleanFlags: ["--finish"],
     exactPositionals: 1,
   },
@@ -1248,9 +1249,14 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
     case "sign-in": {
       const { positionals, flags } = parseAgainstSpec(subRest, "profile.sign-in");
+      const account = getStringFlag(flags, "--account")?.trim();
+      if (account !== undefined && !z.email().safeParse(account).success) {
+        throw new HansonError("VALIDATION_ERROR", "--account must be a Google account email address");
+      }
       return {
         command: "profile", subcommand: "sign-in", profileId: parseProfileId(positionals[0] ?? ""),
         port: parseOptionalPort(flags), finish: getBooleanFlag(flags, "--finish"),
+        ...(account !== undefined ? { account } : {}),
       };
     }
     case "list": {

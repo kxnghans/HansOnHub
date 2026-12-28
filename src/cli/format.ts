@@ -25,6 +25,7 @@ import type { ServicePlan } from "./service";
 import type { TunnelPlan } from "./tunnel";
 
 export interface StatusDiagnostics {
+  readonly loginService?: string;
   readonly relayOrigin?: string | null;
   readonly relayHealth?: RelayHealthProbeResult | null;
   readonly legacyRelayUrl?: boolean;
@@ -91,6 +92,7 @@ export function formatStatus(
     `Clients:   ${status.clientsCount} | Active grants: ${status.activePoliciesCount} | Pending approvals: ${status.pendingApprovalsCount}`,
   ];
 
+  if (diagnostics?.loginService) lines.push(`Login service: ${diagnostics.loginService}`);
   if (diagnostics?.relayOrigin && diagnostics.relayHealth) {
     const healthLabel = diagnostics.relayHealth.ok
       ? `ok (${diagnostics.relayHealth.latencyMs}ms)`

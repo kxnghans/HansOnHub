@@ -388,7 +388,7 @@ async function checkPort(port: number): Promise<DoctorCheck> {
 }
 
 /** Check 4: Inspect daemon.json PID liveness and optionally clean stale daemon state. */
-function checkDaemonState(homeDir: string, fix: boolean): DoctorCheck {
+export function checkDaemonState(homeDir: string, fix: boolean): DoctorCheck {
   const statePath = getDaemonStatePath(homeDir);
   if (!fs.existsSync(statePath)) {
     return {
@@ -1127,6 +1127,17 @@ function checkVaultProviders(homeDir: string, fix: boolean): DoctorCheck {
  * Execute all local secret-free diagnostics and return a structured report suitable
  * for both `--json` automation and human-readable CLI output.
  */
+export async function checkLoginService(homeDir: string, port: number, platform = process.platform, userHome = os.homedir()): Promise<DoctorCheck> {
+  const { loginServiceState } = await import("./service");
+  const state = loginServiceState({ homeDir, port, platform, userHome });
+  return {
+    name: "login_service", status: state === "installed" ? "ok" : "warn", details: { state },
+    summary: state === "installed" ? "Login service definition found"
+      : state === "opted_out" ? "Startup at login disabled by operator"
+      : "No login service found. Run hansonhub service install to start at login.",
+  };
+}
+
 export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport> {
   const rawEnv = options.env ?? process.env;
   const env = mergeConfigIntoEnv(options.homeDir, rawEnv);
@@ -1149,6 +1160,7 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     checkKeychain(options.homeDir, env, platform, commandExists),
     checkVaultProviders(options.homeDir, fix),
     checkCloudSync(env),
+    ...(env.HANSONHUB_RELAY_URL ? [await checkLoginService(options.homeDir, port, platform, userHome)] : []),
     await checkRelay(options.homeDir, env, fix, options.fetchImpl),
   ];
 

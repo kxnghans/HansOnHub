@@ -21,7 +21,7 @@ import {
   makeProfileKey,
   type WorkspaceJumpTarget,
 } from "../utils/workspace";
-import { PortalIcon, resolveOsIdentity, type IconName } from "./Icons";
+import { OsIdentityIcon, PortalIcon, resolveOsIdentity, type IconName } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
 
 interface PortalSearchModalProps {
@@ -51,6 +51,7 @@ interface SearchResultItem {
   group: SearchGroup;
   icon: IconName;
   origin?: string;
+  platform?: string;
   title: string;
   breadcrumb: string;
   badgeLabel: string;
@@ -255,7 +256,8 @@ export function PortalSearchModal({
       items.push({
         id: `node-${node.id}`,
         group: "Devices",
-        icon: os.icon,
+        icon: "laptop",
+        platform: node.platform,
         title: node.name,
         breadcrumb: `${osLabel} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
         badgeLabel: node.status === "online" ? "Online" : node.status === "paused" ? "Paused" : "Offline",
@@ -562,6 +564,8 @@ export function PortalSearchModal({
                         <span className="hh-search-item-icon" aria-hidden="true">
                           {item.origin ? (
                             <SiteFavicon originOrHost={item.origin} mode={mode} size={13} />
+                          ) : item.platform !== undefined ? (
+                            <OsIdentityIcon platform={item.platform} size={13} decorative />
                           ) : (
                             <PortalIcon name={item.icon} size={13} />
                           )}

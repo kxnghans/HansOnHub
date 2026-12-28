@@ -1,3 +1,5 @@
+import { resolveHansonHome } from "../contracts/paths";
+import { managedNpmServiceOptedOut } from "./managed-npm";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -36,6 +38,7 @@ export interface ServiceInstallOptions {
   /** Keep custom-home registrations from replacing the standard one. */
   isolated?: boolean;
   userHome?: string;
+  runtimePath?: string;
   windowsUserId?: string;
   dryRun?: boolean;
   /** Register now, but defer Windows start when the port is already in use. */
@@ -109,6 +112,19 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
   const platform = options.platform ?? process.platform;
   const userHome = options.userHome ?? os.homedir();
   const { program, args } = resolveServiceProgram(options);
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  // Capture absolute runtime directories, excluding project-local shims and shell-relative entries.
+  const runtimePathInput = options.runtimePath ?? ["node", "bun", "pnpm", "bw", "op", "infisical", "keepassxc-cli"]
+    .flatMap(name => {
+      const binary = Bun.which(name);
+      return binary ? [paths.dirname(binary)] : [];
+    }).join(paths.delimiter);
+  const dirs = runtimePathInput.split(paths.delimiter)
+    .filter(dir => paths.isAbsolute(dir) && !/[\\/]node_modules[\\/]\.bin/i.test(dir) && !/[\r\n]/.test(dir));
+  if (paths.isAbsolute(program)) dirs.push(paths.dirname(program));
+  if (platform !== "win32") dirs.push(paths.join(userHome, ".local/bin"), paths.join(userHome, ".bun/bin"),
+    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin");
+  const runtimePath = [...new Set(dirs)].join(paths.delimiter);
   const logDir = path.join(options.homeDir, "logs");
   const npmRelative = options.scriptPath ? path.relative(path.join(options.homeDir, "npm-runtime"), options.scriptPath) : null;
   const managedRuntime = Boolean(npmRelative && !path.isAbsolute(npmRelative) && !npmRelative.split(path.sep).includes(".."));
@@ -136,6 +152,8 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `  </array>`,
       `  <key>EnvironmentVariables</key>`,
       `  <dict>`,
+      `    <key>PATH</key>`,
+      `    <string>${escapeXml(runtimePath)}</string>`,
       `    <key>HANSONHUB_HOME</key>`,
       `    <string>${escapeXml(options.homeDir)}</string>`,
       `    <key>HANSONHUB_PORT</key>`,
@@ -192,6 +210,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `env("HANSONHUB_HOME") = "${escapeVbsString(options.homeDir)}"`,
       `env("HANSONHUB_PORT") = "${escapeVbsString(String(options.port))}"`,
       `env("HANSONHUB_SERVICE") = "1"`,
+      ...(runtimePath ? [`env("PATH") = "${escapeVbsString(runtimePath)};" & env("PATH")`] : []),
       ...(managedRuntime ? [`env("HANSONHUB_MANAGED_RUNTIME") = "1"`] : []),
       `' Expand a single dedicated variable so percent sequences in paths stay literal.`,
       `env("HANSONHUB_SERVICE_COMMAND") = "${escapeVbsString(childCommandLine)}"`,
@@ -277,6 +296,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
     `Environment="HANSONHUB_HOME=${escapeSystemdQuotedValue(options.homeDir).replaceAll("%", "%%")}"`,
     `Environment=HANSONHUB_PORT=${options.port}`,
     `Environment=HANSONHUB_SERVICE=1`,
+    `Environment="PATH=${escapeSystemdQuotedValue(runtimePath).replaceAll("%", "%%")}"`,
     ...(managedRuntime ? [`Environment=HANSONHUB_MANAGED_RUNTIME=1`] : []),
     `Restart=on-failure`,
     `RestartSec=5`,
@@ -445,6 +465,15 @@ export function inspectOsServiceStatus(options: ServiceInstallOptions): {
     plan,
     definitionExists: fs.existsSync(plan.definitionPath),
   };
+}
+
+export function loginServiceState(options: ServiceInstallOptions): "installed" | "missing" | "opted_out" {
+  if (managedNpmServiceOptedOut(options.homeDir)) return "opted_out";
+  const isolated = path.resolve(options.homeDir) !== resolveHansonHome({ ...process.env, HANSONHUB_HOME: undefined });
+  const { definitionExists, plan } = inspectOsServiceStatus({ ...options, isolated });
+  if (!definitionExists) return "missing";
+  if (plan.platform === "win32" && inspectWindowsRegistration(plan, options.spawnImpl ?? spawnSync) !== "matching") return "missing";
+  return "installed";
 }
 
 export function windowsServiceStopPath(homeDir: string, port: number): string {

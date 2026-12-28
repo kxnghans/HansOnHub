@@ -629,10 +629,16 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       ).rejects.toMatchObject({ code: "PROFILE_PAUSED", details: { reasonCode: "NODES_PAUSED" } });
       store.setPaused(false);
 
+      await expect(runtime.takeOver("work", true, undefined, { remote: true, mode: "watch" }))
+        .rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
+
       // Pending interrupted write MUST refuse Control -> Watch handback (never silently unpause or lie paused: false)!
       const { page } = createFakeTakeoverPage("https://app.example.com/checkout");
       const sessions = (runtime as unknown as { takeoverSessions: TakeoverSessionManager }).takeoverSessions;
       const snap = await sessions.start("work", page, { mode: "control", sessionId: "tab-a" });
+      store.setPaused(true);
+      await expect(runtime.getTakeoverFrame("work")).rejects.toMatchObject({ code: "PROFILE_PAUSED" });
+      store.setPaused(false);
       store.recovery.begin("work", "cli_1", "https://app.example.com", { action: "submit", targetSummary: "submit(#pay)" });
       store.recovery.pause("work", "https://app.example.com");
 

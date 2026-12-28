@@ -794,7 +794,7 @@ describe("Per-client tab isolation and page operations", () => {
       expect(shot.mimeType).toBe("image/jpeg");
       expect(shot.byteLength).toBeGreaterThan(0);
       expect(shot.byteLength).toBeLessThanOrEqual(512_000);
-      expect(shot.base64.length).toBeGreaterThan(0);
+      expect(shot.base64?.length ?? 0).toBeGreaterThan(0);
 
       // Interaction in `approve` mode must throw APPROVAL_REQUIRED with approvalId BEFORE clicking.
       let approvalErr: unknown = null;

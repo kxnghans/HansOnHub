@@ -49,6 +49,7 @@ export function diagnoseMappedAccount(
   profile: string,
   origin?: string,
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  googleAccount?: string,
 ): MappedAccountDiagnostic {
   let data: z.infer<typeof config>;
   const filePath = path.join(home, "credential-providers.json");
@@ -68,7 +69,11 @@ export function diagnoseMappedAccount(
     return false;
   });
   const exactMatches = profileMatches.filter((entry) => entry.profile === profile);
-  const matches = exactMatches.length > 0 ? exactMatches : profileMatches;
+  const scopedMatches = exactMatches.length > 0 ? exactMatches : profileMatches;
+  const account = googleAccount?.trim().toLowerCase();
+  const matches = account === undefined
+    ? scopedMatches
+    : scopedMatches.filter((entry) => entry.flow === "google" && entry.username.toLowerCase() === account);
 
   if (matches.length === 0) {
     return { ok: false, reason: "missing-binding", matchedCount: 0, matchedAccounts: [] };

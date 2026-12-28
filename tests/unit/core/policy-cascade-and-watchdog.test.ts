@@ -372,3 +372,17 @@ describe("5-level deny-wins policy cascade, proposals, HH-31 sync, watchdog, and
     expect(props.email).toBeUndefined();
   });
 });
+
+test("default watchdog tolerates stable warm RSS, recovers on continued idle growth", async () => {
+  let now = 300_000;
+  let rss = 310 * 1024 * 1024;
+  let collections = 0;
+  const watchdog = new IdleRssWatchdog({
+    now: () => now, getLastActivityAt: () => 0, getRssBytes: () => rss,
+    isIdle: () => true, runIdleGc: () => { collections++; }, onTrigger: () => {},
+  });
+  for (let i = 0; i < 20; i++, now += 30_000) expect(await watchdog.checkOnce()).toBe(false);
+  expect(collections).toBe(2);
+  rss += 40 * 1024 * 1024;
+  expect(await watchdog.checkOnce()).toBe(true);
+});

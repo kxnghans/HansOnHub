@@ -1,4 +1,6 @@
+import { providerActions } from "@hansonhub/contracts/provider-issues";
 import { Badge, Button, Card, Input } from "@hansonhub/ui";
+import { PageHeading } from "../components/PageHeading";
 import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
@@ -15,7 +17,7 @@ import type {
   PortalStatusSummary,
   PortalVaultKeySummary,
 } from "../types";
-import { PortalIcon, type IconName } from "../components/Icons";
+import { PortalIcon, VaultIdentityIcon } from "../components/Icons";
 
 import { ImportPasswordsModal } from "../components/ImportPasswordsModal";
 import { VAULT_PROVIDER_RECOMMENDATIONS } from "../data/vault-import";
@@ -27,6 +29,8 @@ import { setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
 import { getActiveHubClients } from "../utils/workspace";
 
 interface AccountViewProps {
+  vaultProvider?: string;
+  vaultDevice?: string;
   refresh: () => Promise<void>;
   adapter: PortalAdapter;
   profiles: PortalProfile[];
@@ -205,6 +209,7 @@ function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[
 }
 
 export function AccountView({
+  vaultProvider, vaultDevice,
   refresh,
   adapter,
   profiles,
@@ -260,6 +265,20 @@ export function AccountView({
     });
     return () => window.cancelAnimationFrame(id);
   }, [mode]);
+  const focusedDevice = nodes.find(node => node.id === vaultDevice);
+  const focusedNodeId = focusedDevice?.id;
+  const remoteProvider = vaultProvider === "infisical" || vaultProvider === "bitwarden" ? vaultProvider : undefined;
+  const focusedIssue = focusedDevice?.issues?.find(issue => issue.id === vaultProvider);
+  useEffect(() => {
+    if (!vaultProvider || !focusedNodeId) return;
+    setOpenVault(vaultProvider);
+    const frame = requestAnimationFrame(() => {
+      const panel = document.getElementById("vault-detail-" + vaultProvider) ?? document.getElementById("vaults");
+      panel?.scrollIntoView({ block: "center" });
+      panel?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [vaultProvider, focusedNodeId]);
   const [verifyingVault, setVerifyingVault] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importTargetVaultId, setImportTargetVaultId] = useState<string>("bitwarden");
@@ -271,6 +290,7 @@ export function AccountView({
   };
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
+  const customPaymentHealth = status.detectedPayments?.find((entry) => entry.id === "custom");
 
   const loadVaultKeys = (force = false) => {
     if ((!force && vaultKeysLoaded) || !adapter.listVaultKeys || mode !== "local") return;
@@ -430,17 +450,14 @@ export function AccountView({
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Account &amp; Devices</h1>
-        </div>
+      <PageHeading title="Account &amp; Devices">
         {onOpenSetupWizard && (
           <Button variant="secondary" size="sm" onClick={onOpenSetupWizard}>
             <PortalIcon name="sliders" size={14} />
             <span>Quick setup</span>
           </Button>
         )}
-      </div>
+      </PageHeading>
 
       <section>
         <Card heroGrid className="info-card gap-3.5 min-w-0">
@@ -667,7 +684,7 @@ export function AccountView({
                 <div key={vault.id} role="listitem">
                   <div className="vault-row">
                     <div className="vault-identity">
-                      <span className="icon-bay" aria-hidden="true"><PortalIcon name="vaultStripeLink" size={16} /></span>
+                      <span className="icon-bay" aria-hidden="true"><VaultIdentityIcon vaultId={vault.id} decorative /></span>
                       <div className="vault-copy">
                         <div className="vault-title-line">
                           <strong>{vault.name}</strong>
@@ -691,7 +708,10 @@ export function AccountView({
                       >Manage</button>
                     </div>
                   </div>
-                  <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  <div id={detailId} tabIndex={-1} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  {focusedIssue?.id === vault.id && <p role="status" className="inline-notice is-warn">
+                    {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
+                  </p>}
                     <div className="vault-custom-form vault-copy">
                       <ol className="vault-setup-steps">
                         <li>Uses your browser&apos;s built-in saved wallet handoff on checkout pages.</li>
@@ -737,7 +757,8 @@ export function AccountView({
                       ? { label: "Needs setup", good: false }
                       : null
                 : null;
-            const displayBadge = badge ? { label: badge, good: connected } : cloudBadge;
+            const displayBadge = focusedIssue?.id === vault.id
+              ? { label: "Needs attention", good: false } : badge ? { label: badge, good: connected } : cloudBadge;
             const cardCountSuffix =
               paymentEntry?.enabled &&
               detectedPayment?.state === "ready" &&
@@ -746,25 +767,15 @@ export function AccountView({
                 ? ` · ${detectedPayment.cardCount} ${detectedPayment.cardCount === 1 ? "card" : "cards"}`
                 : "";
             const canImportApple = Boolean(recMeta?.supportsAppleImport || vault.custom);
-            const vaultIconName: IconName =
-              vault.id === "bitwarden"
-                ? "vaultBitwarden"
-                : vault.id === "infisical"
-                  ? "vaultInfisical"
-                  : vault.id === "1password"
-                    ? "vault1Password"
-                    : vault.id === "keepassxc"
-                      ? "vaultKeePassXC"
-                      : vault.custom
-                        ? "terminal"
-                        : "vault";
 
             return (
               <div key={vault.id} role="listitem">
                 <div className="vault-row">
                   <div className="vault-identity">
                     <span className="icon-bay" aria-hidden="true">
-                      <PortalIcon name={vaultIconName} size={16} />
+                      {vault.custom
+                        ? <PortalIcon name="terminal" size={16} />
+                        : <VaultIdentityIcon vaultId={vault.id} decorative />}
                     </span>
                     <div className="vault-copy">
                       <div className="vault-title-line">
@@ -802,7 +813,10 @@ export function AccountView({
                     >{action}</button>
                   </div>
                 </div>
-                <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                <div id={detailId} tabIndex={-1} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  {focusedIssue?.id === vault.id && <p role="status" className="inline-notice is-warn">
+                    {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
+                  </p>}
                   <div className="vault-custom-form vault-copy">
                     {mode === "cloud" ? (
                       vault.id === "infisical" ? (
@@ -936,7 +950,9 @@ export function AccountView({
             );
           })}
         </div>
-        <VaultRemoteSetup adapter={adapter} devices={nodes} profiles={profiles} />
+        <VaultRemoteSetup key={JSON.stringify([vaultDevice, remoteProvider])} clients={activeClients}
+          adapter={adapter} devices={nodes} profiles={profiles}
+          targetProvider={remoteProvider} targetNode={remoteProvider ? vaultDevice : undefined} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
@@ -969,6 +985,33 @@ export function AccountView({
               <PortalIcon name="chevronDown" className="disclosure-caret" />
             </div>
           </summary>
+          {customPaymentHealth && (
+            <div className="vault-sub-row">
+              <div className="vault-copy"><strong>Custom card fills</strong></div>
+              <span className={customPaymentHealth.state === "ready" ? "badge is-good" : "badge is-warn"}>
+                {customPaymentHealth.state === "ready" && customPaymentHealth.cardCount !== undefined
+                  ? `Configured (${customPaymentHealth.cardCount} ${customPaymentHealth.cardCount === 1 ? "card" : "cards"})`
+                  : "Needs setup"}
+              </span>
+            </div>
+          )}
+          {mode === "local" && localNodeId && payments.filter((entry) => entry.custom).map((entry) => (
+            <div key={entry.id} className="vault-sub-row">
+              <div className="vault-copy">
+                <strong>{entry.name}</strong>
+                <small>{entry.subtitle}</small>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                aria-label={`${entry.enabled ? "Disable" : "Enable"} ${entry.name} card fills`}
+                disabled={busy || savingPayments}
+                onClick={() => void changePaymentAccess(entry.id, !entry.enabled)}
+              >
+                {entry.enabled ? "Disable" : "Enable"}
+              </button>
+            </div>
+          ))}
           {customDetectedVaults.length > 0 && (
             <div className="vault-list" role="list">
               {customDetectedVaults.map((cv) => (

@@ -1,6 +1,6 @@
 import type { Page, Request as PlaywrightRequest, Response as PlaywrightResponse } from "playwright-core";
 import type { InspectConsoleEntry, InspectNetworkEntry, InspectPageOptions } from "../../contracts";
-import { redactSensitiveValue } from "../../core/redaction";
+import { diagnosticPath, redactSensitiveValue } from "../../core/redaction";
 import { safeCanonicalOrigin } from "./common";
 
 const DEFAULT_MAX_CONSOLE_ENTRIES = 100;
@@ -50,7 +50,7 @@ export function sanitizeNetworkUrlParts(rawUrl: string): { origin: string; pathn
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
-    const cleanPath = redactSensitiveValue(parsed.pathname || "/");
+    const cleanPath = diagnosticPath(parsed.pathname || "/");
     const boundedPath =
       cleanPath.length > MAX_PATHNAME_CHARS
         ? `${cleanPath.slice(0, MAX_PATHNAME_CHARS - 3)}...`
@@ -87,7 +87,16 @@ export class PageTelemetryBuffer {
   private readonly maxNetwork: number;
   private readonly consoleRing: InternalConsoleEntry[] = [];
   private readonly networkRing: InternalNetworkEntry[] = [];
-  private readonly requestStarts = new WeakMap<object, number>();
+  private readonly requestStarts = new WeakMap<object, { time: number; actionId?: number }>();
+  private actionSequence = 0;
+  private activeAction?: number;
+  private incomingDocument?: InternalNetworkEntry;
+
+  beginAction(): () => void {
+    const id = ++this.actionSequence;
+    this.activeAction = id;
+    return () => { if (this.activeAction === id) this.activeAction = undefined; };
+  }
   private currentDocumentOrigin: string | undefined = undefined;
   private navigationGeneration = 0;
   private totalConsoleErrors = 0;
@@ -111,8 +120,11 @@ export class PageTelemetryBuffer {
     if (this.currentDocumentOrigin !== undefined && this.currentDocumentOrigin !== nextOrigin) {
       this.consoleRing.length = 0;
       this.networkRing.length = 0;
+      // Chromium emits a main response before committing a cross-origin document.
+      if (this.incomingDocument?.origin === nextOrigin) this.networkRing.push(this.incomingDocument);
       this.navigationGeneration += 1;
     }
+    this.incomingDocument = undefined;
     this.currentDocumentOrigin = nextOrigin;
   }
 
@@ -143,7 +155,7 @@ export class PageTelemetryBuffer {
   }
 
   public markRequestStart(request: object): void {
-    this.requestStarts.set(request, Date.now());
+    this.requestStarts.set(request, { time: Date.now(), actionId: this.activeAction });
   }
 
   public recordResponse(params: {
@@ -151,6 +163,7 @@ export class PageTelemetryBuffer {
     method: string;
     url: string;
     status: number;
+    incoming?: boolean;
     resourceType: string;
     documentOrigin?: string;
   }): void {
@@ -161,12 +174,10 @@ export class PageTelemetryBuffer {
     const parts = sanitizeNetworkUrlParts(params.url);
     if (!parts) return;
     const startedAt = this.requestStarts.get(params.request);
-    const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : null;
-    if (this.networkRing.length >= this.maxNetwork) {
-      this.networkRing.shift();
-    }
+    const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt.time) : null;
     const resolvedDocOrigin = params.documentOrigin ?? this.currentDocumentOrigin;
-    this.networkRing.push({
+    const entry: InternalNetworkEntry = {
+      ...(startedAt?.actionId ? { actionId: startedAt.actionId } : {}),
       method: params.method.toUpperCase().slice(0, 16),
       origin: parts.origin,
       pathname: parts.pathname,
@@ -176,7 +187,12 @@ export class PageTelemetryBuffer {
       failed,
       ts: new Date().toISOString(),
       ...(resolvedDocOrigin !== undefined ? { documentOrigin: resolvedDocOrigin } : {}),
-    });
+    };
+    if (params.incoming) this.incomingDocument = entry;
+    else {
+      if (this.networkRing.length >= this.maxNetwork) this.networkRing.shift();
+      this.networkRing.push(entry);
+    }
   }
 
   public recordRequestFailed(params: {
@@ -191,7 +207,7 @@ export class PageTelemetryBuffer {
     const parts = sanitizeNetworkUrlParts(params.url);
     if (!parts) return;
     const startedAt = this.requestStarts.get(params.request);
-    const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : null;
+    const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt.time) : null;
     const failureText = params.failureText
       ? redactSensitiveValue(params.failureText).replace(/\s+/g, " ").trim().slice(0, MAX_FAILURE_TEXT_CHARS)
       : undefined;
@@ -200,6 +216,7 @@ export class PageTelemetryBuffer {
     }
     const resolvedDocOrigin = params.documentOrigin ?? this.currentDocumentOrigin;
     this.networkRing.push({
+      ...(startedAt?.actionId ? { actionId: startedAt.actionId } : {}),
       method: params.method.toUpperCase().slice(0, 16),
       origin: parts.origin,
       pathname: parts.pathname,
@@ -309,6 +326,8 @@ export class PageTelemetryBuffer {
       ...(entry.source ? { source: entry.source } : {}),
     });
     const stripNetwork = (entry: InternalNetworkEntry): InspectNetworkEntry => ({
+      phase: entry.status === null ? "failed" : "response",
+      ...(entry.actionId ? { actionId: entry.actionId } : {}),
       method: entry.method,
       origin: entry.origin,
       pathname: entry.pathname,
@@ -406,6 +425,7 @@ export class PageTelemetryBuffer {
     const onRequest = (req: PlaywrightRequest) => {
       try {
         this.markRequestStart(req);
+        if (req.isNavigationRequest?.() && req.frame() === page.mainFrame()) this.incomingDocument = undefined;
       } catch {
         // Ignore telemetry listener errors.
       }
@@ -418,13 +438,16 @@ export class PageTelemetryBuffer {
         const method = typeof req?.method === "function" ? req.method() : "GET";
         const resourceType = typeof req?.resourceType === "function" ? req.resourceType() : "other";
         const status = typeof res.status === "function" ? res.status() : 0;
+        const incoming = req?.isNavigationRequest?.() && req.frame() === page.mainFrame() &&
+          (status < 300 || status >= 400) && safeCanonicalOrigin(url) !== docOrigin;
         this.recordResponse({
           request: req ?? res,
           method,
           url,
           status,
           resourceType,
-          documentOrigin: docOrigin,
+          incoming,
+          documentOrigin: incoming ? safeCanonicalOrigin(url) ?? "" : docOrigin,
         });
       } catch {
         // Ignore telemetry listener errors.
@@ -488,6 +511,7 @@ export function getOrAttachPageTelemetry(page: Page): PageTelemetryBuffer {
   const dispose = () => {
     if (closed) return;
     closed = true;
+    page.off?.("close", dispose);
     detachListeners();
     if (pageTelemetryRegistry.get(page)?.buffer === buffer) {
       pageTelemetryRegistry.delete(page);

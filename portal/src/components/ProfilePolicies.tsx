@@ -1,3 +1,4 @@
+import { NotificationAge } from "./NotificationAge";
 import { WorkflowApproval } from "./WorkflowApproval";
 import { Binary } from "./ScopePicker";
 import { writeActions, fileActions } from "../utils/site-policy";
@@ -19,7 +20,6 @@ import {
   formatActionCategoryLabel,
   formatExpiry,
   formatHost,
-  formatRelativeTime,
   formatShortExpiry,
   formatTierLabel,
   getActiveHubClients,
@@ -50,6 +50,7 @@ export interface ProfilePoliciesProps {
   activeTab: "pending" | "reviewed";
   siteRows: SiteRow[];
   pendingApprovals: PortalApproval[];
+  nowMs?: number;
   visibleProposals: PortalPolicyProposal[];
   highlightId: string | null;
   rowSaveStates: Record<string, "saving" | "saved">;
@@ -192,6 +193,7 @@ export function ProfilePolicies({
   activeTab,
   siteRows,
   pendingApprovals,
+  nowMs,
   visibleProposals,
   highlightId,
   rowSaveStates,
@@ -283,11 +285,7 @@ export function ProfilePolicies({
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
                     <div className="notif-card-top-meta">
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatRelativeTime(item.createdAt)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowMs} />
                       <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
@@ -345,11 +343,7 @@ export function ProfilePolicies({
                     </div>
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatRelativeTime(item.createdAt)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowMs} />
                       {item.actionCategory && (
                         <span className="badge is-warn">
                           {formatActionCategoryLabel(item.actionCategory)}

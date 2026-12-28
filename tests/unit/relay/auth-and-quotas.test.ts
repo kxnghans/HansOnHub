@@ -807,6 +807,72 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect((await rejectedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
   });
 
+  test("retries admission with one receipt, never retries a forwarded write, and distinguishes an outage", async () => {
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    const receipts: string[] = [];
+    const releases: string[] = [];
+    let writes = 0;
+    env.NODE_RELAY.get = () => ({ fetch: async () => {
+      writes++;
+      return new Response(null, { status: 504 });
+    } });
+    const worker = createRelayWorker({ fetchImpl: async (url, options) => {
+      const { p_receipt } = JSON.parse(String(options?.body));
+      if (String(url).endsWith("/release_rejected_relay_usage")) {
+        releases.push(p_receipt);
+        return Response.json(true);
+      }
+      receipts.push(p_receipt);
+      if (receipts.length === 1) throw new Error("lost response");
+      if (receipts.length === 2) return Response.json({ allowed: true, tier: "free" });
+      if (receipts.length === 5) return new Response(null, { status: 403 });
+      return new Response(null, { status: 503 });
+    } });
+    const send = () => worker.fetch(new Request("https://relay.hansonhub.dev/nodes/fixture/mcp", {
+      method: "POST", headers: { Authorization: "Bearer fixture" },
+      body: JSON.stringify({ method: "tools/call", params: { name: "interact" } }),
+    }), env);
+    expect((await send()).status).toBe(504);
+    expect(receipts[0]).toBe(receipts[1]);
+    expect(writes).toBe(1);
+    const unavailable = await send();
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("Retry-After")).toBe("3");
+    expect((await unavailable.json()).error).toMatchObject({
+      code: "RELAY_QUOTA_UNAVAILABLE", retryable: true, dispatched: false, retryAfterSeconds: 3,
+    });
+    expect(receipts[2]).toBe(receipts[3]);
+    expect(receipts[2]).not.toBe(receipts[0]);
+    expect(releases).toEqual([receipts[2]!]);
+    expect((await (await send()).json()).error.retryable).toBe(false);
+    expect(receipts).toHaveLength(5);
+    expect(writes).toBe(1);
+  });
+
+  test("a client disconnect during admission refunds the receipt without forwarding or retrying", async () => {
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    const abort = new AbortController();
+    const requests: string[] = [];
+    const worker = createRelayWorker({ fetchImpl: async (url) => {
+      requests.push(String(url).split("/").at(-1)!);
+      abort.abort();
+      return Response.json(requests.length === 1 ? { allowed: true, tier: "free" } : true);
+    } });
+    const response = await worker.fetch(new Request("https://relay.hansonhub.dev/nodes/fixture/mcp", {
+      method: "POST", headers: { Authorization: "Bearer fixture" }, signal: abort.signal,
+      body: JSON.stringify({ method: "tools/call", params: { name: "interact" } }),
+    }), env);
+    expect(response.status).toBe(503);
+    expect((await response.json()).error).toMatchObject({ dispatched: false, retryable: false });
+    expect(requests).toEqual(["reserve_relay_usage", "release_rejected_relay_usage"]);
+  });
+
   test("releases rejected reservations once and fails closed on missing quota RPC", async () => {
     const { env } = createMultiTenantHarness({
       supabaseUrl: "https://control.hansonhub.supabase.co",
@@ -1276,5 +1342,139 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
     expect(cancelFrame.action).toBe("challenge_cancel");
     expect(cancelFrame.payload).toEqual({ challengeId: "ch_1" });
     expect((await cancelPromise).status).toBe(200);
+  });
+});
+
+describe("relay authoritative quota, pause, and tier enforcement without reconnect", () => {
+  test("enforces immediate nodes_paused, tier downgrade, and exact paid+Free accounting on every call without reconnecting", async () => {
+    const clockMs = 1_700_000_000_000;
+    const nodeToken = "hsn_node_abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+    let proReserveCalls = 0;
+    let freeReserveCalls = 0;
+    let proNodesPaused = false;
+    let proDowngradedToCappedFree = false;
+
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) {
+          return Response.json(true);
+        }
+        if (url.endsWith("/rpc/verify_node_relay_token")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
+          const tier = body.p_node_id?.startsWith("node-free") ? "free" : "pro";
+          return Response.json({ authorized: true, relay_tier: tier });
+        }
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
+          if (body.p_node_id === "node-free-exact") {
+            freeReserveCalls += 1;
+            return Response.json({
+              allowed: true,
+              tier: "free",
+              used: freeReserveCalls,
+              cap: 3000,
+              nodes_paused: false,
+            });
+          }
+          proReserveCalls += 1;
+          if (proNodesPaused) {
+            return Response.json({
+              allowed: false,
+              tier: "pro",
+              used: proReserveCalls,
+              cap: null,
+              nodes_paused: true,
+            });
+          }
+          if (proDowngradedToCappedFree) {
+            return Response.json({
+              allowed: false,
+              tier: "free",
+              used: 3000,
+              cap: 3000,
+              nodes_paused: false,
+            });
+          }
+          return Response.json({
+            allowed: true,
+            tier: "pro",
+            used: proReserveCalls,
+            cap: null,
+            nodes_paused: false,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const { env, getDO } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+      now: () => clockMs,
+    });
+
+    async function connectNode(nodeId: string): Promise<void> {
+      const res = await worker.fetch(
+        new Request(`https://relay.hansonhub.dev/nodes/${nodeId}/connect`, {
+          headers: { Upgrade: "websocket", [RELAY_SECRET_HEADER]: nodeToken },
+        }),
+        env
+      );
+      expect(res.status).toBe(200);
+    }
+
+    async function sendMcpCall(nodeId: string, respond = true): Promise<Response> {
+      const pending = worker.fetch(
+        new Request(`https://relay.hansonhub.dev/nodes/${nodeId}/mcp`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer hsn_client_token",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }),
+        env
+      );
+      if (respond) {
+        await Bun.sleep(10);
+        const doEntry = getDO(nodeId);
+        const sock = doEntry.serverSockets[doEntry.serverSockets.length - 1];
+        if (sock) {
+          respondToLatestMcpFrame(doEntry.doInstance, sock);
+        }
+      }
+      return pending;
+    }
+
+    // 1. Every paid call accounts usage authoritatively via reserve_relay_usage.
+    await connectNode("node-pro-live");
+    for (let i = 0; i < 3; i += 1) {
+      expect((await sendMcpCall("node-pro-live")).status).toBe(200);
+    }
+    expect(proReserveCalls).toBe(3);
+
+    // 2. Pause takes effect immediately on the very next call WITHOUT reconnecting.
+    proNodesPaused = true;
+    const pausedRes = await sendMcpCall("node-pro-live", false);
+    expect(pausedRes.status).toBe(503);
+    expect(((await pausedRes.json()) as { error: { code: string } }).error.code).toBe("NODES_PAUSED");
+    expect(proReserveCalls).toBe(4);
+
+    // 3. Tier downgrade / cap exhaustion takes effect immediately WITHOUT reconnecting.
+    proNodesPaused = false;
+    proDowngradedToCappedFree = true;
+    const downgradedRes = await sendMcpCall("node-pro-live", false);
+    expect(downgradedRes.status).toBe(429);
+    expect(((await downgradedRes.json()) as { error: { code: string } }).error.code).toBe("RELAY_MONTHLY_CAP_EXCEEDED");
+    expect(proReserveCalls).toBe(5);
+
+    // 4. Free tier counts remain exact on every call.
+    await connectNode("node-free-exact");
+    for (let i = 0; i < 3; i += 1) {
+      expect((await sendMcpCall("node-free-exact")).status).toBe(200);
+    }
+    expect(freeReserveCalls).toBe(3);
   });
 });

@@ -254,6 +254,28 @@ The beta.4 changes below addressed the original reports `HH-32` through `HH-41`.
 
 Each item is tagged **[Slam dunk]** (clear, low-risk work ready to execute) or **[Needs investigation]** (requires credentials, design, measurement, or hardware verification).
 
+### December 26 macOS memory-leak & orphan-process incident (CEO Blueprint next proposal)
+
+Live triage on a `48 GiB` Mac (`mac-studio`, `v0.1.0-beta.18`) caught HansOnHub consuming **`~71.2 GiB` of RAM + swap** across **7 zombie `bun` daemons**, driving the host to **`66.1 / 66.6 GiB` swap used (`433 MB` free)**, **memory pressure level `2` (Warning)**, and **`65 GiB`** of `/System/Volumes/VM` disk overhead. Terminating the 7 orphaned PIDs (keeping active `PID 2156` on `:4321`) plus 1 leaked test Chrome immediately dropped swap from `66.1 GiB` -> **`2.8 GiB`**, pressure `2` -> **`1` (Normal)**, free RAM `172 MB` -> **`16 GiB`**, and reclaimed **`+61 GiB` disk** (`+65 GiB` total including stale cache pruning).
+
+#### Verified evidence & root causes
+
+1. **Standalone watchdog respawn leaks non-exiting daemon chains (`P0`)**:
+   - In [commands.ts](../src/cli/commands.ts#L745-L770), when `IdleRssWatchdog` fires in standalone mode (`HANSONHUB_SERVICE !== "1"`), it calls `ensureDaemonRunning(...)` to spawn a fresh child daemon and then executes `return 0;`.
+   - In [index.ts](../src/cli/index.ts#L51-L54), `process.exit(exitCode)` runs **only** when `exitCode !== 0`. Service mode returns `75` and hard-exits; standalone mode returns `0` and waits for the event loop to drain.
+   - Because stale handles (notably Playwright CDP WebSocket connections inside [launcher.ts](../src/browser/launcher.ts#L1279-L1299) or unref'd/pending resources) keep the event loop alive, **old daemons never exit**. On `Tue Dec 22` (`16:34–17:50 MST`), chained parent→child zombies formed (`55886 → 58070`, `60073 → 60807 → 60927`, plus `48349` and `59507`), matching `daemon.log`'s `daemon.watchdog.restart` timestamps down to the second (`2026-12-22T23:34:22Z` → `PID 48349` started `16:34:23 MST`).
+   - All 7 orphans released port `4321` yet retained `ESTABLISHED` sockets to Chrome CDP `127.0.0.1:62812`, growing from ~`280–416 MB` at recycle time to **`6.0–12.0 GiB` each** (`58070` `12G`, `55886` `12G`, `60927` `12G`, `60807` `12G`, `60073` `11G`, `59507` `6.2G`, `48349` `6.0G`). Meanwhile, active `PID 2156` logged `CDP_OPERATION_TIMEOUT` on `profileId: "mac"` (`16:33:38`, `16:34:23`, `16:35:04`) while contending for the same Chrome CDP port.
+2. **Frequent idle watchdog churn & external/heap memory retention (`P1`)**:
+   - `daemon.log` recorded **30 `daemon.watchdog.restart` events** between Dec 21 and Dec 26 (threshold `250 MB` after 5m idle in [watchdog.ts](../src/server/watchdog.ts#L10-L15)), including back-to-back recycles 60s apart (`2026-12-22T23:33:21Z` → `23:34:22Z`).
+   - Every logged restart showed high JS/external retention (`rssBytes: 283–416 MB`, `heapUsed: 244–474 MB`, `external: 182–303 MB`), suggesting retained Playwright/CDP buffers, snapshot strings, or session closures—and in Bun/JSC, `external` + compressed memory in orphaned daemons climbs unboundedly without exiting.
+3. **Leaked test/diagnostic temp profiles & headless Chrome (`P2`)**:
+   - `$TMPDIR` accumulated **54 leftover `hh-*` directories (`841 MB`)**, led by `hh-e2e-large-Xg6X6g` (`763 MB`) and `hh-durable-tabs-Jh7djX` (`78 MB`), plus **1 orphaned headless Chrome (`PID 65944`)** running since `Tue Dec 22` on port `56768` targeting dead localhost pages (`/private`, `/leftover`).
+
+#### Implemented mitigations & remaining release checks
+
+- **Hard exit, bounded teardown, single-instance lock & stale-daemon reaper (Implemented on `feat/dev-workflow-reliability`)**: [daemon-ownership.ts](../src/server/daemon-ownership.ts) enforces per-home single-instance ownership and reaps stale daemon PIDs; [commands.ts](../src/cli/commands.ts) and [launcher.ts](../src/browser/launcher.ts) bound shutdown teardown while preserving detached Chromium and releasing slow-probe browser handles cleanly; [watchdog.ts](../src/server/watchdog.ts) gates default soft recycles on sustained idle growth above baseline with backoff; [runtime-health.ts](../src/server/runtime-health.ts) surfaces zero-overhead `memoryMb.external`, `watchdogRestartsLastHour`, `orphanDaemonPidsCount`, `cdpTimeoutsLast15m`, and on-demand `hostMemoryPressure` through `read_daemon_logs`, `status`, `doctor`, and exception-only Portal Notifications; [test-cleanup.ts](../tests/helpers/test-cleanup.ts) and [watchdog-recycle-hygiene.test.ts](../tests/unit/server/watchdog-recycle-hygiene.test.ts) verify zero surviving old PIDs and temp/Chrome teardown.
+- **50-cycle retention & Bun vs. Node check (Locally verified; multi-OS soak open)**: A 50-cycle navigate/read/screenshot workload passed with one owned tab and stable warm RSS on macOS, and a controlled 50-cycle Playwright comparison after warmup showed ~3 MiB driver RSS growth on Bun vs. ~24 MiB on Node (supporting keeping Bun). Physical Windows/Linux multi-hour soaks and service-managed restarts remain open in [checklist.md](checklist.md#phase-0-remote-agent-release-remaining-calibration--live-2fa-verification).
+
 ### Auth, live OAuth verification, relay deploy, and benchmarks
 
 - **Live 1-click OAuth import and refresh verification [Needs investigation]**: `https://hansonhub.dev` and `https://relay.hansonhub.dev` (now advertising `authorization_code` + `refresh_token`) are live, and Google + GitHub OAuth + Resend SMTP are enabled in Supabase Auth. Log end-to-end 1-click OAuth import, silent refresh, and remote revoke tests in Executor (`apps.importCustom`), Claude (Custom Connector), and Cursor.

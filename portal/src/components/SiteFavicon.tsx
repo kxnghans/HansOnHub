@@ -7,6 +7,7 @@ interface SiteFaviconProps {
   mode?: PortalMode;
   size?: number;
   className?: string;
+  fallback?: "globe" | "none";
 }
 
 const PUBLIC_FQDN_RE =
@@ -69,6 +70,7 @@ export const SiteFavicon = memo(function SiteFavicon({
   mode = "cloud",
   size = 16,
   className = "icon-bay",
+  fallback = "globe",
 }: SiteFaviconProps) {
   const lookupHost = mode === "cloud" ? extractFaviconHost(originOrHost) : null;
   const [failed, setFailed] = useState(false);
@@ -80,10 +82,11 @@ export const SiteFavicon = memo(function SiteFavicon({
   }, [lookupHost]);
 
   const showImg = Boolean(lookupHost && !failed);
+  if (!showImg && fallback === "none") return null;
 
   return (
     <span className={className} aria-hidden="true">
-      {(!showImg || !loaded) && <PortalIcon name="globe" size={size} />}
+      {fallback === "globe" && (!showImg || !loaded) && <PortalIcon name="globe" size={size} />}
       {showImg && lookupHost && (
         <img
           src={`/api/favicon?host=${encodeURIComponent(lookupHost)}`}

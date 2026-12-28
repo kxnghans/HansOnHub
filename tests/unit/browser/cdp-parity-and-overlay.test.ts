@@ -371,6 +371,8 @@ describe("Live Agent Visual Overlay helpers & screenshot hiding", () => {
     await showAgentVisualAction(inspectPageEval, { type: "click", label: "Clicking element", x: 40, y: 50 });
     expect(capturedSource).not.toContain("Symbol.for");
     expect(capturedSource).not.toContain("globalThis");
+    expect(capturedSource).not.toContain('createElement("style")');
+    expect(capturedSource).not.toContain("cssText");
     expect(capturedSource).toContain('attachShadow({ mode: "closed" })');
 
     expect(
@@ -507,6 +509,7 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
 
     const fakePage = {
       viewportSize: () => ({ width: 1280, height: 800 }),
+      evaluate: async () => null,
       setViewportSize: async () => {},
       emulateMedia: async (opts: unknown) => {
         mediaCalls.push(opts);
@@ -676,12 +679,17 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
         isClosed: () => false,
         mainFrame: () => "main",
         frames: () => [],
-        locator: () => ({
-          count: async () => 1,
-          first: () => ({
+        locator: () => {
+          const loc = {
+            count: async () => 1,
+            filter: () => loc,
             elementHandle: async () => fakeTextInputHandle,
-          }),
-        }),
+            first: () => ({
+              elementHandle: async () => fakeTextInputHandle,
+            }),
+          };
+          return loc;
+        },
         keyboard: {
           press: async (key: string) => {
             pressedKeys.push(key);
@@ -773,13 +781,24 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
       mainFrame: () => "main",
       viewportSize: () => ({ width: 1280, height: 800 }),
       evaluate: async () => {},
-      locator: () => ({
-        count: async () => 1,
-        first: () => ({ elementHandle: async () => fakeHandle }),
-      }),
+      locator: () => {
+        const loc = {
+          count: async () => 1,
+          filter: () => loc,
+          elementHandle: async () => fakeHandle,
+          first: () => ({ elementHandle: async () => fakeHandle }),
+        };
+        return loc;
+      },
       screenshot: async (opts: unknown) => {
         shotArgs.push(opts);
-        return Buffer.from("jpeg-bytes");
+        const clip = (opts as { clip?: { width: number; height: number } })?.clip;
+        const w = clip ? Math.round(clip.width) : 1280;
+        const h = clip ? Math.round(clip.height) : 800;
+        const buf = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0, 0, 0, 0, 0x01, 0x01, 0x11, 0x00]);
+        buf.writeUInt16BE(h, 7);
+        buf.writeUInt16BE(w, 9);
+        return buf;
       },
     } as unknown as Page;
 
@@ -957,10 +976,15 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
         mainFrame: () => "main",
         frames: () => [],
         evaluate: async () => ({ text: "", blockedSecret: false, isPaymentFrame: false, label: "", implicitSubmit: false }),
-        locator: (sel: string) => ({
-          count: async () => 1,
-          first: () => ({ elementHandle: async () => fieldHandles[sel] }),
-        }),
+        locator: (sel: string) => {
+          const loc = {
+            count: async () => 1,
+            filter: () => loc,
+            elementHandle: async () => fieldHandles[sel],
+            first: () => ({ elementHandle: async () => fieldHandles[sel] }),
+          };
+          return loc;
+        },
       } as unknown as Page;
       const formTab = {
         profileId: "work",
@@ -1008,10 +1032,15 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
       const bioHandle = makeFieldHandle(false);
       const pastePage = {
         ...formPage,
-        locator: () => ({
-          count: async () => 1,
-          first: () => ({ elementHandle: async () => bioHandle }),
-        }),
+        locator: () => {
+          const loc = {
+            count: async () => 1,
+            filter: () => loc,
+            elementHandle: async () => bioHandle,
+            first: () => ({ elementHandle: async () => bioHandle }),
+          };
+          return loc;
+        },
       } as unknown as Page;
       await expect(
         executeInteraction({
@@ -1122,6 +1151,7 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
         url: () => "https://app.example.com/pop",
         isClosed: () => false,
         viewportSize: () => ({ width: 800, height: 600 }),
+        evaluate: async () => null,
         setViewportSize: async () => {},
         emulateMedia: async () => {},
         once: () => {},
@@ -1148,4 +1178,23 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
       store.close();
     }
   });
+});
+
+test("main response survives commit with its initiating action, sanitized path and no prior document data", () => {
+  const buffer = new PageTelemetryBuffer();
+  buffer.onMainFrameNavigation("https://old.example/");
+  buffer.recordConsole("info", "prior");
+  const request = {};
+  const end = buffer.beginAction();
+  buffer.markRequestStart(request);
+  end();
+  buffer.recordResponse({ request, method: "GET", resourceType: "document", status: 401,
+    url: "https://new.example/invite/ShortToken?key=no", incoming: true, documentOrigin: "https://new.example" });
+  expect(buffer.snapshot().networkRequests).toHaveLength(0);
+  buffer.onMainFrameNavigation("https://new.example/invite/ShortToken");
+  const page = buffer.snapshot({ expectedOrigin: "https://new.example" });
+  expect(page.consoleMessages).toHaveLength(0);
+  expect(page.networkRequests).toMatchObject([{ actionId: 1, phase: "response", status: 401, pathname: "/invite/[REDACTED]" }]);
+  buffer.onMainFrameNavigation("https://elsewhere.example/");
+  expect(buffer.snapshot().networkRequests).toHaveLength(0);
 });

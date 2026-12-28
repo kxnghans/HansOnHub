@@ -386,8 +386,8 @@
 }
 
 @media (max-width: 640px) {
-  .portal-header {
-    height: 56px;
+  .portal-shell {
+    --header-h: 56px;
   }
 
   .portal-header-inner {
@@ -469,3 +469,26 @@
   }
 }
 
+.portal-offline-banner {
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+  gap: 12px;
+  border: 1px solid var(--danger);
+}
+
+.portal-offline-banner-text {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.portal-offline-banner-meta {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.portal-offline-retry {
+  min-height: 44px;
+  flex-shrink: 0;
+}
