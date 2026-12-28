@@ -1,4 +1,4 @@
-import { providerActions, providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
+import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { DetectedPaymentHealthSummarySchema } from "@hansonhub/contracts";
 import { RELAY_MAX } from "../data/catalog";
@@ -1880,12 +1880,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             return [] as PortalLiveChallenge[];
           }
           const data = safeJsonParse(await res.text()) as {
+            vaultStates?: LiveVault[];
             issues?: ProviderIssue[];
             loginService?: import("../types").PortalNode["loginService"];
             watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
             challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
           } | null;
           if (!Array.isArray(data?.challenges)) recordNotificationFailure("live challenges");
+          if (Array.isArray(data?.vaultStates)) {
+            node.vaultStates = data.vaultStates.flatMap(row =>
+              vaultIds.includes(row?.id) && vaultStates.includes(row.state) ? [{ id: row.id, state: row.state }] : []
+            ).slice(0, vaultIds.length);
+          }
           if (Array.isArray(data?.issues)) {
             node.issues = data.issues.filter(item => typeof item?.id === "string" &&
               Object.hasOwn(providerLabels, item.id) && typeof item.reason === "string" &&
@@ -2010,7 +2016,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           }
         }
       }
-      if (Array.isArray(rawVaultHealth.detected_payments)) {
+      if (online && Array.isArray(rawVaultHealth.detected_payments)) {
         for (const entry of rawVaultHealth.detected_payments) {
           const parsed = DetectedPaymentHealthSummarySchema.safeParse(entry);
           if (!parsed.success) continue;

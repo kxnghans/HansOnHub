@@ -123,7 +123,10 @@ describe("local vault health", () => {
       expect(activeRes[0]?.verification).toBe("verified");
       expect(JSON.stringify(activeRes)).not.toContain("live@test.dev");
 
-      const expiredTable = "*  live@test.dev  live@test.dev  OrgB  expired  https://app.infisical.com";
+      const [unscoped] = await verifyVaultHealth(root, [{ ...entry("infisical"), configured: false }], async () => activeTable);
+      expect(unscoped).toMatchObject({ verification: "verified", state: "needs_setup", configured: false });
+      expect(JSON.stringify(unscoped)).not.toContain("live@test.dev");
+      const expiredTable = "*  active@test.dev  live@test.dev  OrgB  expired  https://app.infisical.com";
       const expiredRes = await verifyVaultHealth(root, [entry("infisical")], async () => expiredTable);
       expect(expiredRes[0]?.verification).toBe("locked");
       expect(expiredRes[0]?.state).toBe("locked");

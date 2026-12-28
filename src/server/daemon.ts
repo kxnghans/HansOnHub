@@ -1,5 +1,5 @@
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
-import { providerIssues } from "@hansonhub/contracts/provider-issues";
+import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
 import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
 import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
@@ -631,9 +631,11 @@ export class DaemonServer implements IDaemonServer {
                 return live ? [{ profileId: profile.id, ...live }] : [];
               });
               const controls = this.store.controls?.read().controls;
-              const issues = providerIssues(this.vaultHealth?.snapshot() ?? [], controls?.vaults,
+              const vaults = this.vaultHealth?.snapshot() ?? [];
+              const vaultStates = liveVaultStates(vaults, controls?.vaults);
+              const issues = providerIssues(vaults, controls?.vaults,
                 this.vaultHealth?.paymentSnapshot(), controls?.payments);
-              return { status: 200, ok: true, data: { challenges, vaultPluginProposals, watchHosts, issues, loginService } };
+              return { status: 200, ok: true, data: { challenges, vaultPluginProposals, watchHosts, vaultStates, issues, loginService } };
             }
             if (action === "vault_plugin_decision") {
               const parsed = VaultPluginDecisionSchema.safeParse(payload);

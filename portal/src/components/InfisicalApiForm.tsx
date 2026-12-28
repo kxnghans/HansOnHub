@@ -12,13 +12,15 @@ export function InfisicalApiForm({
   configureCli,
   onConfigured,
   sealedRemote = false,
+  initiallyOpen = false,
 }: {
   configure: NonNullable<PortalAdapter["configureInfisicalApi"]>;
   configureCli?: PortalAdapter["configureInfisicalCli"];
   onConfigured: () => void;
   sealedRemote?: boolean;
+  initiallyOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen || sealedRemote);
   const [setupMode, setSetupMode] = useState<"cli" | "api">(configureCli && !sealedRemote ? "cli" : "api");
   const [authMode, setAuthMode] = useState<"token" | "universal_auth">("universal_auth");
   const [regionPreset, setRegionPreset] = useState<"us" | "eu" | "custom">("us");

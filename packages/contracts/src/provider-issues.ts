@@ -28,3 +28,34 @@ export function providerIssues(vaults: readonly Health[], controls?: Access, pay
   }
   return [...issues.values()];
 }
+
+/** Only these categories and preset IDs may leave the device on the live operator feed. */
+export const vaultStates = [
+  "ready", "disabled", "missing", "installed", "locked", "signed_out", "project",
+  "unverified", "unavailable", "runtime_error", "needs_setup",
+] as const;
+export type VaultState = typeof vaultStates[number];
+export const vaultIds = ["bitwarden", "infisical", "1password", "keepassxc"] as const;
+export type LiveVault = { id: typeof vaultIds[number]; state: VaultState };
+
+export function vaultState(row: Health, enabled: boolean): VaultState {
+  if (!enabled) return "disabled";
+  if (row.state === "not_installed") return "missing";
+  if (row.verification === "unverified" && row.configured) return "unverified";
+  if (row.diagnostic === "runtime_error") return "runtime_error";
+  if (row.diagnostic === "unauthenticated") return "signed_out";
+  if (row.verification === "locked" || row.state === "locked") return "locked";
+  if (row.verification === "disconnected") return "unavailable";
+  if (row.id === "infisical" && !row.configured && row.verification === "verified") return "project";
+  if (row.configured === false) return "installed";
+  if (row.verification !== "verified") return "unverified";
+  return row.state === "ready" && row.configured ? "ready" : "needs_setup";
+}
+
+export function liveVaultStates(rows: readonly Health[], controls?: Access): LiveVault[] {
+  return vaultIds.flatMap(id => {
+    const row = rows.find(entry => entry.id === id);
+    const enabled = !controls?.some(rule => rule.id.toLowerCase() === id && !rule.enabled);
+    return row ? [{ id, state: vaultState(row, enabled) }] : [];
+  });
+}

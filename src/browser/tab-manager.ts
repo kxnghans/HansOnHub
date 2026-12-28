@@ -194,7 +194,7 @@ export class ClientTabManager {
       tab.profileId === profileId && tab.clientId === clientId && !tab.isPopup && !tab.page.isClosed());
   }
 
-  /** Return the most recently active live agent page on `profileId`, if any (used by Watch mode). */
+  /** Return the most recently active live agent page (or its newest live popup) on `profileId`, if any (used by Watch mode). */
   public getMostRecentActivePage(profileId: string): Page | null {
     let best: OwnedClientTab | null = null;
     for (const tab of this.tabsById.values()) {
@@ -203,7 +203,13 @@ export class ClientTabManager {
         best = tab;
       }
     }
-    return best?.page ?? null;
+    if (!best) return null;
+    const popups = best.interceptor?.getAllowedPopups?.() ?? [];
+    for (let i = popups.length - 1; i >= 0; i -= 1) {
+      const popup = popups[i];
+      if (popup && !popup.isClosed()) return popup;
+    }
+    return best.page;
   }
 
   /** Return true if a live (non-closed) tab with `tabId` exists in memory or quarantine. */
@@ -519,9 +525,23 @@ export class ClientTabManager {
     const activePage = this.getExistingTab(profileId, requestingClientId)?.page;
     const pages = contextPages ?? [...this.tabsById.values()]
       .filter(tab => tab.profileId === profileId).map(tab => tab.page);
-    const descriptors: BlockingTabDescriptor[] = [];
-    for (const page of pages) {
-      if (page.isClosed() || page === activePage || page === startupPage) continue;
+    const probeOpener = async (page: Page): Promise<boolean> => {
+      if (typeof page.opener !== "function") return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          page.opener().then(Boolean).catch(() => false),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), 1_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+    const entries = await Promise.all(pages.map(async (page): Promise<BlockingTabDescriptor | null> => {
+      if (page.isClosed() || page === activePage || page === startupPage) return null;
       const owner = this.getPageOwner(page);
       if (owner?.clientId === requestingClientId && owner.profileId === profileId) {
         const ownedTab = [...this.tabsById.values()].find(
@@ -530,25 +550,22 @@ export class ClientTabManager {
         const ownedPopup = !ownedTab && [...this.tabsById.values()].some(
           (tab) => tab.profileId === profileId && tab.clientId === requestingClientId && tab.interceptor.ownsPopupPage(page),
         );
-        descriptors.push({
+        return {
           category: "extra_owned_tab",
           ...(ownedTab?.tabId ? { tabId: ownedTab.tabId } : {}),
           ...(ownedTab?.isPopup || ownedPopup ? { isPopup: true } : {}),
-        });
-      } else if (owner) {
-        descriptors.push({ category: "another_client" });
-      } else {
-        const hasOpener =
-          typeof page.opener === "function"
-            ? Boolean(await page.opener().catch(() => null))
-            : false;
-        descriptors.push({
-          category: "operator_tab_or_popup",
-          ...(hasOpener ? { isPopup: true } : {}),
-        });
+        };
       }
-    }
-    return descriptors;
+      if (owner) {
+        return { category: "another_client" };
+      }
+      const hasOpener = await probeOpener(page);
+      return {
+        category: "operator_tab_or_popup",
+        ...(hasOpener ? { isPopup: true } : {}),
+      };
+    }));
+    return entries.filter((entry): entry is BlockingTabDescriptor => entry !== null);
   }
 
   /**

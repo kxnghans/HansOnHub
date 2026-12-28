@@ -8,9 +8,10 @@ import { PortalIcon } from "./Icons";
 import { InfisicalApiForm } from "./InfisicalApiForm";
 
 export function VaultRemoteSetup({
-  adapter, devices, profiles, clients = [], targetNode, targetProvider, onComplete,
+  adapter, devices, profiles, clients = [], targetNode, targetProvider, onComplete, initiallyOpen,
 }: {
   adapter: PortalAdapter;
+  initiallyOpen?: boolean;
   onComplete?: () => Promise<void>;
   targetNode?: string;
   targetProvider?: "bitwarden" | "infisical";
@@ -85,7 +86,7 @@ export function VaultRemoteSetup({
     void onComplete?.().catch(() => undefined);
   }
   if (!adapter.createVaultSetupTicket && !adapter.sendVaultSetupEnvelope) return null;
-  return <details open={targetProvider ? true : undefined} className="vault-custom-disclosure">
+  return <details open={initiallyOpen || undefined} className="vault-custom-disclosure">
     <summary className="vault-row">
       <span className="vault-identity">
         <span className="icon-bay" aria-hidden="true"><PortalIcon name="smartphone" size={16} /></span>

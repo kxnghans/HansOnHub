@@ -159,8 +159,11 @@ describe("CloudSupabaseAdapter", () => {
     });
     setMockFetch(async url => url.includes("/nodes?") ? jsonRes([
       node("desktop", "online", "locked", 1), node("laptop", "offline", "ready", 9),
-    ]) : jsonRes([]));
+    ]) : url.includes("/challenges") ? jsonRes({ challenges: [], vaultStates: [
+      { id: "bitwarden", state: "ready", email: "private" }, { id: "other", state: "ready" }, { id: "infisical", state: "invalid" },
+    ] }) : jsonRes([]));
     const snapshot = await new CloudSupabaseAdapter().loadSnapshot();
+    expect(snapshot.nodes[0]?.vaultStates).toEqual([{ id: "bitwarden", state: "ready" }]);
     expect(snapshot.nodes[0]?.vaults?.[0]).toMatchObject({ state: "locked", mappedCount: 1 });
     expect(snapshot.nodes[1]?.vaults).toBeUndefined();
     expect(snapshot.status.detectedVaults?.[0]).toMatchObject({ state: "locked", mappedCount: 1 });

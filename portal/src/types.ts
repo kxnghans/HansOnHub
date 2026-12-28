@@ -143,6 +143,7 @@ export interface PortalUsageAnalytics {
 }
 
 export interface PortalNode {
+  vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
   vaults?: PortalDetectedVault[];
   issues?: import("@hansonhub/contracts/provider-issues").ProviderIssue[];
   loginService?: "installed" | "missing" | "opted_out";

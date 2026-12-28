@@ -161,8 +161,10 @@ function parseInfisicalProfileListStatus(stdout: string): VaultProbeResult {
   if (lines.length === 0) return "disconnected";
   const currentLine = lines.find((line) => line.startsWith("*")) ?? (lines.length === 1 ? lines[0] : undefined);
   if (!currentLine) return "disconnected";
-  if (/\bactive\b/i.test(currentLine)) return "verified";
-  if (/\bexpired\b/i.test(currentLine)) return "locked";
+  // Session is the last field before the domain. Names and emails can contain “active”.
+  const status = currentLine.match(/(?:^|\s)(active|expired)(?:\s+https?:\/\/\S+)?$/i)?.[1]?.toLowerCase();
+  if (status === "active") return "verified";
+  if (status === "expired") return "locked";
   return "disconnected";
 }
 
@@ -222,7 +224,9 @@ export async function verifyVaultHealth(
     const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
     let diagnostic: DetectedVaultSummary["diagnostic"];
     let verification: VaultProbeResult = "unverified";
-    if (!source || !summary.configured) return { ...summary, verification };
+    // A registered CLI may already be signed in before a project has been selected.
+    const unscopedCli = source?.kind === "cli" && summary.id === "infisical" && detectPresetForSource(source) === "infisical";
+    if (!source || (!summary.configured && !unscopedCli)) return { ...summary, verification };
     if (source.kind === "infisical-api" && summary.id === "infisical") {
       if (remaining === 0) return { ...summary, verification };
       remaining -= 1;
@@ -256,6 +260,10 @@ export async function verifyVaultHealth(
       else if (isInfisicalCli) {
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
+        if (verification === "verified" && !summary.configured) {
+          return { ...summary, state: "needs_setup" as const, verification,
+            setupHint: "Signed in to Infisical. Choose a project, environment and folder." };
+        }
       } else if (isOnePassword) {
         // `op whoami --format=json` succeeds only when authenticated/unlocked; discard all account details.
         const parsedOp: unknown = JSON.parse(await run(source, args));

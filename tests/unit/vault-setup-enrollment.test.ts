@@ -153,10 +153,10 @@ test("local Bitwarden sign-in verifies a session before saving and reuses it wit
       return JSON.stringify({ status: valid && env.BW_SESSION === session ? "unlocked" : "unauthenticated" });
     };
     await expect(unlockBitwarden(home, keychain, input, () => true, execute)).rejects.toThrow();
-    expect(stored).toBeNull();
+    expect(keychain.getSecret()).toBeNull();
     valid = true;
     await unlockBitwarden(home, keychain, input, () => true, execute);
-    expect(stored).toBe(session);
+    expect(keychain.getSecret()).toBe(session);
     await unlockBitwarden(home, keychain, { password: input.password }, () => true, execute);
     expect(logins).toBe(2);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
