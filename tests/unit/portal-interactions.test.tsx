@@ -296,12 +296,21 @@ test("Account opens the selected remote vault and mounts the import guide only w
     refresh: async () => {}, navigate() {}, onRevokeClient: async () => {}, onOpenConnectClient() {}, onCopy() {},
   })));
   const doc = win.document;
+  const waitForDom = async (predicate: () => boolean) => {
+    for (let i = 0; i < 40; i += 1) {
+      if (predicate()) return;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    }
+  };
   const toggle = doc.querySelector<HTMLButtonElement>('button[aria-controls="vault-detail-bitwarden"]')!;
   expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();
   await act(async () => {
     toggle.click();
     await import("../../portal/src/components/VaultRemoteSetup");
   });
+  await waitForDom(() => Boolean(doc.querySelector("#vault-detail-bitwarden details")?.textContent?.includes("Unlock Bitwarden on a paired device")));
   expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden on a paired device");
   expect(doc.querySelector("#vault-detail-infisical details")).toBeNull();
   await act(async () => toggle.click());
@@ -313,6 +322,7 @@ test("Account opens the selected remote vault and mounts the import guide only w
     trigger.click();
     await import("../../portal/src/components/ImportPasswordsModal");
   });
+  await waitForDom(() => Boolean(doc.querySelector(".vault-import-modal")?.textContent?.includes("Import from")));
   expect(doc.querySelector(".vault-import-modal")?.textContent).toContain("Import from");
   await act(async () => doc.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]')!.click());
   expect(doc.querySelector('[role="dialog"]')).toBeNull();
