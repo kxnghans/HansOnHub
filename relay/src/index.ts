@@ -58,6 +58,7 @@ const TAKEOVER_CORS_ALLOWED_ORIGINS = new Set([
 const BETA_RELAY_HOSTS = new Set(["beta-relay.hansonhub.dev", "qa-relay.hansonhub.dev"]);
 const BETA_WORKER_PREVIEW_HOST_RE =
   /^[a-z0-9][a-z0-9-]{0,62}-hansonhub-cloud-beta\.hansoncreation\.workers\.dev$/i;
+const BETA_TAILSCALE_DEV_HOST_RE = /^[a-z0-9][a-z0-9.-]{0,126}\.ts\.net$/i;
 
 function resolveTakeoverCorsOrigin(request: Request): string | null {
   const rawOrigin = request.headers.get("origin")?.trim();
@@ -71,7 +72,11 @@ function resolveTakeoverCorsOrigin(request: Request): string | null {
     ) {
       return parsed.origin;
     }
-    if (parsed.protocol === "https:" && BETA_WORKER_PREVIEW_HOST_RE.test(parsed.hostname)) {
+    if (
+      parsed.protocol === "https:" &&
+      (BETA_WORKER_PREVIEW_HOST_RE.test(parsed.hostname) ||
+        BETA_TAILSCALE_DEV_HOST_RE.test(parsed.hostname))
+    ) {
       const reqHost = new URL(request.url).hostname.toLowerCase();
       if (BETA_RELAY_HOSTS.has(reqHost)) {
         return parsed.origin;

@@ -3,6 +3,7 @@ import { Window } from "happy-dom";
 import { act, createElement as h } from "../../portal/node_modules/react";
 import { createRoot } from "../../portal/node_modules/react-dom/client";
 import { LiveSessions, SessionIcons, WatchLive } from "../../portal/src/components/LiveSessions";
+import { AddSitePolicy } from "../../portal/src/components/AddSitePolicy";
 import { PageHeading, PageRefreshContext } from "../../portal/src/components/PageHeading";
 import { PullToRefresh, type PullToRefreshProps } from "../../portal/src/components/PullToRefresh";
 import { createInitialSnapshot } from "../../portal/src/hooks/usePortalSnapshot";
@@ -244,3 +245,20 @@ test("refresh handles interruption, failure, motion changes, sticky positioning 
     await act(async () => root.render(null));
     expect(timer).toBeUndefined();
   }));
+
+test("AddSitePolicy renders inline SSRF validation errors for blocked origins", () => withPortal(async (win, root) => {
+  const snapshot = createInitialSnapshot("cloud");
+  await act(async () => root.render(
+    h(AddSitePolicy, {
+      snapshot,
+      initial: "",
+      review: { site: "http://localhost:3000", client: "cli_test" },
+      onClose() {},
+      save: async () => undefined,
+    })
+  ));
+  const alert = win.document.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Loopback and private network hosts are blocked by SSRF policy");
+  expect(win.document.body.textContent).toContain("Blocked or invalid site");
+  expect(win.document.body.textContent).not.toContain("Enter a site domain");
+}));

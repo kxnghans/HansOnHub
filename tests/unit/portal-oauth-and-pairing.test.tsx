@@ -151,6 +151,20 @@ describe("PA-02 runtime /config.json isolation", () => {
     ).toBe("qa");
     expect(
       resolveInitialEnvKey({
+        hostname: "pr-103-hansonhub-cloud-beta.hansoncreation.workers.dev",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "kxbs-macstu.tailbeb795.ts.net",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
         hostname: "localhost",
         search: "?env=stable",
         storedEnv: "qa",

@@ -76,6 +76,8 @@ export function resolveEnvForHost(hostname: string): CloudEnvKey {
     host.startsWith("beta.") ||
     host.startsWith("qa.") ||
     host.includes("pages.dev") ||
+    host.endsWith(".workers.dev") ||
+    host.endsWith(".ts.net") ||
     isLocalDevHostname(host)
   ) {
     return "qa";

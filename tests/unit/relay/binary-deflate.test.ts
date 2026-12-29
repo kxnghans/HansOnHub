@@ -274,5 +274,24 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
       {} as never
     );
     expect(prodPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    const tsOrigin = "https://kxbs-macstu.tailbeb795.ts.net:8443";
+    const betaTsPreflight = await worker.fetch(
+      new Request("https://beta-relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "OPTIONS",
+        headers: { Origin: tsOrigin },
+      }),
+      {} as never
+    );
+    expect(betaTsPreflight.headers.get("Access-Control-Allow-Origin")).toBe(tsOrigin);
+
+    const prodTsPreflight = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "OPTIONS",
+        headers: { Origin: tsOrigin },
+      }),
+      {} as never
+    );
+    expect(prodTsPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 });
