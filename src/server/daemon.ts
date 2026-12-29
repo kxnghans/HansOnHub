@@ -441,6 +441,7 @@ export class DaemonServer implements IDaemonServer {
         const relayStatus = this.getRelayStatus();
         const cloudStatus = this.getCloudSyncStatus();
         return {
+          daemonVersion: this.version,
           runtimeHealth: () => this.health.sample(this.store),
           nodeId: cloudStatus?.nodeId ?? relayStatus.nodeId,
           startedAt: this.startedAt,
@@ -481,6 +482,7 @@ export class DaemonServer implements IDaemonServer {
       const { loginServiceState } = await import("../cli/service");
       const loginService = loginServiceState({ homeDir: this.homeDir, port: this.boundPort });
       this.relayClient = new NodeRelayClient({
+        daemonVersion: this.version,
         config: this.relayConfig,
         onStatusChange: (relayStatus) => {
           if (!this.relayClient) return; // Intentional daemon shutdown.
@@ -713,12 +715,7 @@ export class DaemonServer implements IDaemonServer {
               if (result?.ok) {
                 this.eventBus.publish("challenge");
               }
-              const failStatus =
-                result?.status === "invalid_action" ||
-                result?.status === "invalid_otp_response" ||
-                result?.status === "invalid_selection"
-                  ? 400
-                  : 404;
+              const failStatus = !result || result.status === "not_found" ? 404 : 400;
               return result?.ok
                 ? { status: 200, ok: true, data: result }
                 : {

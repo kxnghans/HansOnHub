@@ -91,6 +91,7 @@ export interface DetectedAuthWall {
   hasUsername: boolean;
   hasPassword: boolean;
   hasOtp: boolean;
+  otpMethod?: "authenticator" | "email" | "sms" | "unknown";
   hasNextOrSubmit: boolean;
   /** True when the page is an IdP account chooser (e.g. Google /v3/signin/accountchooser). */
   hasAccountChooser?: boolean;
@@ -506,6 +507,15 @@ async function detectAuthWallOnTarget(
           bodyText,
         );
 
+      // Classify locally. Multiple channels (e.g. a method picker) are ambiguous.
+      const channels = [
+        /\b(?:authenticator app|authentication app|google authenticator|apple passwords|totp)\b/i.test(bodyText) && "authenticator",
+        /\b(?:sms|text message|texted|sent (?:a |the )?code to your phone)\b/i.test(bodyText) && "sms",
+        /\b(?:check your (?:e-?mail|inbox)|e-?mailed|sent (?:a |the )?(?:verification )?code to your e-?mail|e-?mail code)\b/i.test(bodyText) && "email",
+      ] as const;
+      const methods = channels.filter(method => method !== false);
+      const otpMethod = methods.length === 1 ? methods[0] : "unknown" as const;
+
       const isOtpWall =
         (hasOtp && !hasPassword) ||
         (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText);
@@ -551,6 +561,7 @@ async function detectAuthWallOnTarget(
         hasUsername,
         hasPassword,
         hasOtp: hasOtp || isOtpWall,
+        otpMethod,
         hasNextOrSubmit,
         hasAccountChooser,
         ssoOptions,
@@ -678,6 +689,7 @@ async function detectAuthWallOnTarget(
     hasUsername: raw.hasUsername,
     hasPassword: raw.hasPassword,
     hasOtp: raw.hasOtp,
+    otpMethod: raw.otpMethod,
     hasNextOrSubmit: raw.hasNextOrSubmit,
     hasAccountChooser: raw.hasAccountChooser,
     ssoOptions: raw.ssoOptions,

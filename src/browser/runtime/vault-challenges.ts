@@ -733,6 +733,7 @@ export function runtimeListAuthChallenges(
           return {
             ...base,
             kind: "otp",
+            ...rec.guidance,
             ...(rec.hint ? { hint: rec.hint } : {}),
             digits: 6,
             ...(host.challengeE2eePublicJwk ? { e2eePublicKey: host.challengeE2eePublicJwk } : {}),
@@ -780,7 +781,7 @@ export function runtimeListAuthChallenges(
             ...base,
             kind: "phone_push",
             promptText: rec.promptText ?? "Approve sign-in on your trusted device",
-            ...(rec.challengeNumber ? { challengeNumber: rec.challengeNumber } : {}),
+            ...rec.guidance,
           };
         case "auto_launch":
           return {
@@ -821,7 +822,7 @@ export async function runtimeRespondAuthChallenge(
       return { ok: false, status: "invalid_action", challengeId };
     }
     const existing = host.authChallenges.get(challengeId);
-    if (!existing) {
+    if (!existing || existing.status !== "pending") {
       return { ok: false, status: "not_found", challengeId };
     }
     if (payload.expectedClientId && existing.clientId !== payload.expectedClientId) {

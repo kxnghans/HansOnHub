@@ -177,6 +177,16 @@ export interface QrChallengeMetadata {
   destination_host: string | null;
 }
 
+/** Operator-only metadata. Never copy page text, codes or vault keys into these fields. */
+export interface VerificationGuidance {
+  method: "authenticator" | "sms" | "email" | "push" | "unknown";
+  source: string;
+  action: string;
+  hint?: string;
+  account?: string;
+  returnHost?: string;
+}
+
 export type VisibleAuthOption = "try_another_way" | "try_signing_in_another_way" | "use_password" | "email_code" | "send_sms";
 
 export type VaultReadErrorCode =
@@ -201,6 +211,8 @@ export interface AgentAuthBlockerPayload {
   tabId?: string;
   /** Fixed, non-secret diagnostic code when local vault retrieval fails. */
   error_code?: VaultReadErrorCode;
+  field_detection?: "combined" | "shadow" | "iframe" | "late-render" | "no-match" | "ambiguous";
+  identity_observation?: "match" | "mismatch" | "unknown";
   qr_kind?: QrKind;
   qr_payload_url?: string | null;
   qr_trust?: QrTrustLevel;

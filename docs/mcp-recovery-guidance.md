@@ -14,7 +14,9 @@ The profile badge shows the live process mode when the device reports it. Each b
 
 If another session prevents a restart, review `details.blockingTabs` and share `portalUrl` with the operator. The link selects the matching profile without taking control. An approval links to its own card. Never close another session to change modes.
 
-Control-plane checks (`manage_tabs(action: "list")`, `session_status`, `list_profiles`, `read_daemon_logs`, `restart_profile`) run on an isolated Relay lane with bounded per-call deadlines well below 30 s, and `manage_tabs(action: "list")` reads tab state without waiting behind an active browser action or hung unowned page probe. Newly spawned OAuth/SSO popups register an exact popup `takeover_handoff` card and emit a tab-specific `takeoverUrl` automatically.
+For a timeout or missing feature, inspect `connection` in `list_profiles` or `read_daemon_logs`. Compare `daemonVersion`, `relayHost`, and `negotiatedRelayCapabilities`. Use the paired `portalOrigin` (`hansonhub.dev` for production or `beta.hansonhub.dev` for Beta). A legacy relay can use JSON when it does not confirm binary support. A healthy endpoint confirms reachability only. Reproduce on a matched lane before attributing a regression.
+
+Live `session_status` probes have separate capacity from control requests and browser operations. If `manage_tabs(action: "list")` works while a specific `dom_probe` times out, inspect the opener’s `tabId` and `popupIndex` with `read_page` or share its exact `takeoverUrl`. Preserve the original popup and avoid refreshing a standalone provider tab.
 
 The badge counts requests that need action. Watching a session adds nothing to that count. A warning means the live feed is incomplete. For a locked, unconfigured, or disconnected provider, share the device-specific `portalUrl` from `list_vault_accounts`, `session_status` or `sign_in` (`session_status` reports effective `vaultAccess` only for an authorized origin). Only the operator should enter a setup code or password. See [vault recovery](vault-bridge.md#vault-setup-custody).
 

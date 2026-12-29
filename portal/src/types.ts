@@ -1,3 +1,4 @@
+import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
 import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
 import type { Controls, TriStateControlMode } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
@@ -173,6 +174,7 @@ export interface PortalProfile {
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
   browserRunning?: boolean;
+  lastReportedRunning?: boolean;
   watchHost?: string;
   headless?: boolean;
   tabCount?: number;
@@ -274,7 +276,7 @@ export type PortalLiveChallenge =
       profileId: string;
       origin: string;
     })
-  | (PortalLiveChallengeBase & {
+  | (PortalLiveChallengeBase & Partial<VerificationGuidance> & {
       kind: "otp";
       domain: string;
       hint?: string;
@@ -314,7 +316,7 @@ export type PortalLiveChallenge =
       host: string;
       qrDataUrl?: string;
     })
-  | (PortalLiveChallengeBase & {
+  | (PortalLiveChallengeBase & Partial<VerificationGuidance> & {
       kind: "phone_push";
       domain?: string;
       promptText: string;
@@ -674,7 +676,7 @@ export interface PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void>;
+  ): Promise<void | "stale">;
   verifyVaultHealth?(): Promise<void>;
   connectBitwarden?(input: { prepare: true } | { email?: string; password: string }): Promise<void>;
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;

@@ -645,8 +645,8 @@ export class NodeRelayDO {
 
     if (frame.type === "ping") {
       try {
-        const caps = this.supportsBinaryDeflate(ws) ? [RELAY_BINARY_DEFLATE_CAPABILITY] : undefined;
-        ws.send(JSON.stringify({ type: "pong", ts: frame.ts, ...(caps ? { capabilities: caps } : {}) }));
+        const caps = this.supportsBinaryDeflate(ws) ? this.getSocketProtocolInfo(ws).capabilities : [];
+        ws.send(JSON.stringify({ type: "pong", ts: frame.ts, ...(caps.length ? { capabilities: caps } : {}) }));
       } catch {
         this.failPendingForSocket(ws, "Failed to write pong to local HansOnHub node");
       }
@@ -1090,7 +1090,7 @@ export class NodeRelayDO {
     if (capabilities.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
       try {
         serverSocket.send(
-          JSON.stringify({ type: "pong", ts: 0, capabilities: [RELAY_BINARY_DEFLATE_CAPABILITY] })
+          JSON.stringify({ type: "pong", ts: 0, capabilities })
         );
       } catch {
         // Ignore if mock socket isn't ready for pre-upgrade writes; regular ping/pong also negotiates it.

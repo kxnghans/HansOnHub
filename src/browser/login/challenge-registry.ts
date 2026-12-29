@@ -1,3 +1,4 @@
+import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
 import crypto from "node:crypto";
 import type { VaultAccountDescriptor } from "../../contracts";
 
@@ -225,6 +226,7 @@ export interface AuthChallengeRecord {
   promptText?: string | null;
   challengeNumber?: string | null;
   hint?: string | null;
+  guidance?: VerificationGuidance;
   status: AuthChallengeState;
   createdAt: number;
   expiresAt: number;
@@ -299,6 +301,7 @@ export class SignInChallengeRegistry {
     promptText?: string | null;
     challengeNumber?: string | null;
     hint?: string | null;
+    guidance?: VerificationGuidance;
     ttlMs?: number;
   }): AuthChallengeRecord {
     const now = Date.now();
@@ -323,7 +326,11 @@ export class SignInChallengeRegistry {
           existing.pageId === params.pageId &&
           (params.kind !== "auto_launch" || existing.accountHandle === (params.accountHandle ?? null))
         ) {
-          existing.expiresAt = now + (params.ttlMs ?? defaultTtlMs);
+          // Polling must not extend a pending request indefinitely or overwrite a chosen account.
+          if (params.guidance && (!existing.accountHandle || params.accountHandle)) {
+            existing.guidance = params.guidance;
+            existing.accountHandle = params.accountHandle ?? null;
+          }
           if (params.requestedOrigin !== undefined) existing.requestedOrigin = params.requestedOrigin;
           if (params.pageUrl !== undefined) existing.pageUrl = params.pageUrl;
           if (params.qrUrl !== undefined) existing.qrUrl = params.qrUrl;
@@ -367,6 +374,7 @@ export class SignInChallengeRegistry {
       ...(params.qrDataUrl !== undefined ? { qrDataUrl: params.qrDataUrl } : {}),
       ...(params.promptText !== undefined ? { promptText: params.promptText } : {}),
       ...(params.challengeNumber !== undefined ? { challengeNumber: params.challengeNumber } : {}),
+      ...(params.guidance ? { guidance: params.guidance } : {}),
       ...(params.hint !== undefined ? { hint: params.hint } : {}),
       status: "pending",
       createdAt: now,
@@ -379,7 +387,7 @@ export class SignInChallengeRegistry {
   public get(challengeId: string): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
-    if (Date.now() > rec.expiresAt) {
+    if (Date.now() >= rec.expiresAt) {
       this.retire(challengeId, "expired");
       return null;
     }
@@ -392,7 +400,7 @@ export class SignInChallengeRegistry {
   ): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
-    if (Date.now() > rec.expiresAt) {
+    if (Date.now() >= rec.expiresAt) {
       this.retire(challengeId, "expired");
       return null;
     }
@@ -523,8 +531,7 @@ export class SignInChallengeRegistry {
   public cancel(challengeId: string): boolean {
     const tomb = this.tombstones.get(challengeId);
     if (tomb === "canceled" || tomb === "revoked") return true;
-    const rec = this.challenges.get(challengeId);
-    if (!rec) return false;
+    if (!this.get(challengeId)) return false;
     this.retire(challengeId, "canceled");
     return true;
   }
@@ -609,7 +616,7 @@ export class SignInChallengeRegistry {
     }
     const rec = this.challenges.get(challengeId);
     if (!rec) return { ok: false, reason: "CHALLENGE_NOT_FOUND" };
-    if (Date.now() > rec.expiresAt) {
+    if (Date.now() >= rec.expiresAt) {
       this.retire(challengeId, "expired");
       return { ok: false, reason: "CHALLENGE_EXPIRED" };
     }

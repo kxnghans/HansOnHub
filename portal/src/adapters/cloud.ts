@@ -908,7 +908,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void> {
+  ): Promise<void | "stale"> {
     const token = this.session?.access_token;
     if (!token || !nodeId) {
       throw new Error("Select a paired device to respond to this challenge.");
@@ -925,9 +925,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         body: JSON.stringify(payload),
       },
     );
+    if (res.status === 404) return "stale";
     if (!res.ok) {
       throw new Error(`Challenge response failed (${res.status})`);
     }
+    if (action === "cancel" && (await res.json()).canceled === false) return "stale";
   }
 
   public readonly mode = "cloud" as const;
@@ -2543,6 +2545,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           name: String(p.display_name || p.profile_id),
           healthStatus,
           browserRunning,
+          ...(!nodeOnline && p.browser_running === true ? { lastReportedRunning: true } : {}),
           ...(browserRunning && !p.is_protected ? watchHosts.get(nodeId)?.get(String(p.profile_id)) : {}),
           browserKind: typeof p.browser_kind === "string" ? p.browser_kind : undefined,
           streamMode,

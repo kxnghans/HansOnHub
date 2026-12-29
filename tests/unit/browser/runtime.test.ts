@@ -386,6 +386,17 @@ beforeAll(() => {
         return new Response("ok");
       }
 
+      if (url.pathname === "/oauth-start") {
+        return new Response(null, { status: 302, headers: {
+          location: "/oauth-return?state=" + encodeURIComponent(url.searchParams.get("state")!),
+          "set-cookie": "oauth_fixture=yes; HttpOnly; SameSite=Lax; Path=/",
+        } });
+      }
+      if (url.pathname === "/oauth-return") {
+        return new Response(cookie.includes("oauth_fixture=yes") && url.searchParams.get("state") === "a+b&c"
+          ? "State preserved" : "Missing state", { headers: { "content-type": "text/html" } });
+      }
+
       if (url.pathname === "/302-to-b") {
         return new Response(null, {
           status: 302,
@@ -699,6 +710,23 @@ describe("Default-deny network, redirect, iframe, and popup enforcement", () => 
     30_000
   );
 });
+
+test("guarded OAuth popup keeps native 302 cookies and encoded state", async () => {
+  const { profileId, policy, runtime } = await ensureSharedRuntime();
+  const client = "oauth-redirect";
+  policy.grant(client, profileId, originA, { readAllowed: true, interactMode: "allow" });
+  await runtime.navigate(client, profileId, originA + "/popup-to-b?flow=oauth");
+  const tab = runtime.getClientTabManager().getExistingTab(profileId, client)!;
+  const pending = tab.page.waitForEvent("popup", { timeout: 3000 });
+  await tab.page.evaluate(() => { window.open("/oauth-start?state=a%2Bb%26c"); });
+  const popup = await pending;
+  try {
+    await popup.getByText("State preserved").waitFor({ timeout: 4000 });
+    expect(tab.interceptor.getAllowedPopups()).toContain(popup);
+  } finally {
+    await popup.close();
+  }
+}, 10000);
 
 describe("Per-client tab isolation and page operations", () => {
   test(

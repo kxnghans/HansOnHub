@@ -8,17 +8,36 @@ const Studio = lazy(() => import("./Recovery").then(({ Recovery }) => ({ default
 
 type Session = { key: string; profile: PortalProfile; device: string };
 
-export function liveSessions(snapshot: PortalSnapshot): Session[] {
-  if (snapshot.auth.requiresSignIn || snapshot.status.paused) return [];
-  const online = new Map(snapshot.nodes.filter(n => n.status === "online").map(n => [n.id, n.name]));
-  return snapshot.profiles.flatMap(profile => {
-    const device = profile.nodeId && online.get(profile.nodeId);
-    if (!device || profile.isProtected || profile.local?.unmanaged || !profile.browserRunning) return [];
-    return [{ key: makeProfileKey(profile.nodeId, profile.id), profile, device }];
-  });
+export function sessionAvailability(snapshot: PortalSnapshot, offline = false, takeover = true) {
+  const sessions: Session[] = [];
+  const unavailable: { key: string; name: string; reason: string }[] = [];
+  const nodes = new Map(snapshot.nodes.map(node => [node.id, node]));
+  for (const profile of snapshot.profiles) {
+    if (!profile.browserRunning && !profile.lastReportedRunning && !profile.streamMode && !profile.watchHost && !profile.tabCount) continue;
+    const node = profile.nodeId ? nodes.get(profile.nodeId) : undefined;
+    const key = makeProfileKey(profile.nodeId, profile.id);
+    const reason = snapshot.auth.requiresSignIn ? "Sign in to watch"
+      : offline ? "Portal disconnected"
+      : snapshot.status.paused ? "Hub paused"
+      : node?.status === "paused" ? "Device paused"
+      : !node || node.status !== "online" ? "Device offline"
+      : profile.isProtected ? "Protected profile"
+      : profile.local?.unmanaged ? "Unmanaged browser"
+      : !profile.browserRunning ? "Browser not running"
+      : !takeover ? "Live view unavailable" : null;
+    if (reason) unavailable.push({ key, name: profile.name, reason });
+    else if (node) sessions.push({ key, profile, device: node.name });
+  }
+  return { sessions, unavailable };
 }
 
-const WatchContext = createContext<{ mode: PortalAdapter["mode"]; sessions: Session[]; open: (key: string) => void } | null>(null);
+export function liveSessions(snapshot: PortalSnapshot): Session[] {
+  return sessionAvailability(snapshot).sessions;
+}
+
+const WatchContext = createContext<(ReturnType<typeof sessionAvailability> & {
+  mode: PortalAdapter["mode"]; open: (key: string) => void;
+}) | null>(null);
 
 export function LiveSessions({ snapshot, adapter, offline, refresh, children }: {
   snapshot: PortalSnapshot;
@@ -28,7 +47,7 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
   children: ReactNode;
 }) {
   const [key, setKey] = useState<string | null>(null);
-  const sessions = adapter.takeover && !offline ? liveSessions(snapshot) : [];
+  const { sessions, unavailable } = sessionAvailability(snapshot, offline, Boolean(adapter.takeover));
   const active = sessions.find(s => s.key === key);
   // Never reconnect a previous viewer automatically after protection or connectivity changes.
   useEffect(() => {
@@ -36,7 +55,7 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
   }, [key, active]);
 
   return (
-    <WatchContext.Provider value={{ mode: adapter.mode, sessions, open: setKey }}>
+    <WatchContext.Provider value={{ mode: adapter.mode, sessions, unavailable, open: setKey }}>
       {children}
       {active && (
         <Suspense fallback={<div role="status" className="toast-bar">Opening live view…</div>}>
@@ -116,16 +135,20 @@ function WatchButton({ session, compact, showName }: { session: Session; compact
 
 export function SessionIcons({ label = "Live", showNames = false }: { label?: string; showNames?: boolean } = {}) {
   const watch = useContext(WatchContext);
-  const sessions = watch?.sessions;
-  if (!sessions?.length) return null;
+  if (!watch) return null;
+  const { sessions, unavailable } = watch;
+  if (!sessions.length && !(showNames && unavailable.length)) return null;
   return (
     <div className={showNames ? "session-icons is-labeled" : "session-icons"} role="group" aria-label="Active browser sessions">
       <span className="session-icons-label">
-        <span className="session-live-dot" aria-hidden="true" />
+        {sessions.length > 0 && <span className="session-live-dot" aria-hidden="true" />}
         <span>{label}</span>
       </span>
       <div className="session-icons-list">
         {sessions.map(session => <WatchButton key={session.key} session={session} compact showName={showNames} />)}
+        {showNames && unavailable.map(({ key, name, reason }) => (
+          <small key={key} className="session-unavailable">{name} · {reason}</small>
+        ))}
       </div>
     </div>
   );

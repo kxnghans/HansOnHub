@@ -290,6 +290,13 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     harness.getActiveSocket()!.send(JSON.stringify({ type: "ping", ts: 424242 }));
     await waitUntil(() => harness.receivedPongs.includes(424242));
     await waitUntil(() => harness.receivedPings.length >= 1);
+    // beta.18 responds to keepalive with a bare pong. Stay connected on standard JSON.
+    await waitUntil(() => client.getStatus().negotiatedRelayCapabilities?.length === 0);
+    expect(client.getStatus().state).toBe("connected");
+    harness.getActiveSocket()!.send(JSON.stringify({ type: "pong", ts: 0,
+      capabilities: ["catalog_listen", "binary_deflate_v1", "untrusted-peer-data"] }));
+    await waitUntil(() => client.getStatus().negotiatedRelayCapabilities?.length === 2);
+    expect(client.getStatus().negotiatedRelayCapabilities).toEqual(["catalog_listen", "binary_deflate_v1"]);
   });
 
   test("binary MCP dispatch preserves plain and deflated request bytes and response IDs", async () => {

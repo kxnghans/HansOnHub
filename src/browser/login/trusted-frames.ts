@@ -131,7 +131,7 @@ export interface ResolvedTrustedAuthFrame {
 }
 
 export function isLiveTrustedAuthFrame(page: Page, parentOrigin: string, frame: Frame, childOrigin: string): boolean {
-  if (!isTrustedAuthFrameOrigin(parentOrigin, childOrigin) ||
+  if ((parentOrigin !== childOrigin && !isTrustedAuthFrameOrigin(parentOrigin, childOrigin)) ||
     canonicalHttpsDefaultPortOrigin(page.url()) !== parentOrigin ||
     frame.isDetached() || canonicalHttpsDefaultPortOrigin(frame.url()) !== childOrigin) return false;
 
@@ -167,7 +167,7 @@ export function resolveTrustedAuthFrameWithOrigin(
     if (typeof frame.isDetached === "function" && frame.isDetached()) continue;
     const frameUrl = typeof frame.url === "function" ? frame.url() : "";
     const frameOrigin = canonicalHttpsDefaultPortOrigin(frameUrl);
-    if (!frameOrigin) continue;
+    if (!frameOrigin || frameOrigin === parentOrigin) continue;
     if (canonicalRequired && frameOrigin !== canonicalRequired) continue;
     if (isLiveTrustedAuthFrame(page, parentOrigin, frame, frameOrigin)) {
       return { frame, origin: frameOrigin };

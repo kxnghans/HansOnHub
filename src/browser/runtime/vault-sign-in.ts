@@ -14,6 +14,7 @@ import {
 } from "../credential-provider";
 import {
   detectAuthWallHeuristics,
+  getPageId,
   executeHeuristicSignIn,
   isTrustedAuthFrameOrigin,
   type SignInChallengeRegistry,
@@ -60,7 +61,7 @@ export interface RuntimeVaultSignInHost {
  * so federated OAuth popups (e.g. Google Sign-In opened from Stripe) work seamlessly
  * without ever widening beyond exact-origin equality or caller tab ownership.
  */
-export function resolveExactOriginPage(tab: OwnedClientTab, expectedOrigin: string): Page {
+export function resolveExactOriginPage(tab: OwnedClientTab, expectedOrigin: string, preferredPageId?: string): Page {
   const safeOrigin = (rawUrl: string): string | null => {
     try {
       return parseCanonicalOrigin(rawUrl);
@@ -68,6 +69,11 @@ export function resolveExactOriginPage(tab: OwnedClientTab, expectedOrigin: stri
       return null;
     }
   };
+  if (preferredPageId) {
+    const pinned = [tab.page, ...(tab.interceptor?.getAllowedPopups?.() ?? [])].find(page =>
+      !page.isClosed() && getPageId(page) === preferredPageId && safeOrigin(page.url()) === expectedOrigin);
+    if (pinned) return pinned;
+  }
   if (!tab.page.isClosed() && safeOrigin(tab.page.url()) === expectedOrigin) {
     return tab.page;
   }
@@ -136,7 +142,13 @@ export async function runtimeSignInWithVault(
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const origin = parseCanonicalOrigin(originInput);
-    const explicitTabId = options?.tabId?.trim() || undefined;
+    // Pin the opener before queuing an implicit OAuth request. A slow popup should
+    // only serialize work on its own tab, even if the client changes selection.
+    const requestedTabId = options?.tabId?.trim();
+    const current = !requestedTabId && host.tabs.getExistingTab(safeId, clientId);
+    const explicitTabId = requestedTabId || (current && current.interceptor?.getAllowedPopups?.().some(
+      popup => !popup.isClosed() && host.policy.normalizeOrigin(popup.url()) === origin,
+    ) ? current.tabId : undefined);
     const rawUsername = typeof options?.username === "string" ? options.username.trim() : "";
     const hasControlChar = Array.from(rawUsername).some((ch) => {
       const code = ch.charCodeAt(0);
@@ -188,6 +200,8 @@ export async function runtimeSignInWithVault(
         selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
       const earlyPage = earlyTab ? resolveExactOriginPage(earlyTab, origin) : undefined;
       const currentUrl = earlyPage?.url();
+      const requestedPopup = earlyPage && earlyPage !== earlyTab?.page &&
+        host.policy.normalizeOrigin(earlyPage.url()) === origin ? earlyPage : undefined;
       const activeAtRequest = earlyTab && earlyPage && currentUrl && host.policy.normalizeOrigin(currentUrl) === origin
         ? { tab: earlyTab, page: earlyPage } : undefined;
       const attachCurrent = (destination = origin) => {
@@ -382,7 +396,13 @@ export async function runtimeSignInWithVault(
         }
         // Wait for any active operator input BEFORE consuming the one-shot multi-account challenge.
         const tab = await requireSignInTab([resolvedFanOut[0]!.origin, origin]);
-        const fanOutInitialPage = resolveExactOriginPage(tab, resolvedFanOut[0]!.origin);
+        const fanOutInitialPage = resolveExactOriginPage(tab, resolvedFanOut[0]!.origin, challengeRecord!.pageId);
+        if (challengeRecord!.pageId && getPageId(fanOutInitialPage) !== challengeRecord!.pageId) {
+          host.authChallenges.cancel(suppliedChallengeId);
+          return { status: "blocked", challenge_id: null, origin,
+            summary: "The approved sign-in popup closed or changed origin.",
+            next_action: "Inspect the active sign-in tab before requesting fresh approval.", takeover_url: takeoverUrl };
+        }
         await host.yieldForHumanActivity?.(tab, fanOutInitialPage);
         const consumedFanOut = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
@@ -426,7 +446,7 @@ export async function runtimeSignInWithVault(
           const context = tab.page.context();
           const settled = await Promise.allSettled(
             resolvedFanOut.map(async (binding, index) => {
-              const targetPage = index === 0 ? resolveExactOriginPage(tab, binding.origin) : await context.newPage();
+              const targetPage = index === 0 ? fanOutInitialPage : await context.newPage();
               try {
                 const runSingle = () =>
                   executeHeuristicSignIn({
@@ -477,7 +497,7 @@ export async function runtimeSignInWithVault(
           }
         } else {
           for (const binding of resolvedFanOut) {
-            const bindingPage = resolveExactOriginPage(tab, binding.origin);
+            const bindingPage = challengeRecord!.pageId ? fanOutInitialPage : resolveExactOriginPage(tab, binding.origin);
             const single = await executeHeuristicSignIn({
               page: bindingPage,
               binding,
@@ -576,6 +596,7 @@ export async function runtimeSignInWithVault(
           const uniqueDestinations = [...new Set(bindings.map((b) => b.origin))];
           const displayOrigin = uniqueDestinations.length === 1 ? uniqueDestinations[0]! : origin;
           const multiChallenge = host.authChallenges.create({
+            ...(requestedPopup && displayOrigin === origin ? { pageId: getPageId(requestedPopup) } : {}),
             clientId,
             profileId: safeId,
             origin: displayOrigin,
@@ -628,6 +649,7 @@ export async function runtimeSignInWithVault(
       // directly (still enforcing exact HTTPS origin, trusted auth frames, redaction, and zero secret exposure).
       const mustAsk = destCheck.mode === "ask";
       let tab: OwnedClientTab | null = null;
+      let pinnedPage: Page;
       if (suppliedChallengeId) {
         // Always validate and wait for any active operator input BEFORE consuming the one-shot
         // challenge so a HUMAN_ACTIVE timeout never burns valid operator consent.
@@ -646,8 +668,14 @@ export async function runtimeSignInWithVault(
           };
         }
         tab = await requireSignInTab([matchedBinding.origin, origin]);
-        const suppliedInitialTarget = resolveExactOriginPage(tab, matchedBinding.origin);
-        await host.yieldForHumanActivity?.(tab, suppliedInitialTarget);
+        pinnedPage = resolveExactOriginPage(tab, matchedBinding.origin, challengeRecord?.pageId);
+        if (challengeRecord?.pageId && getPageId(pinnedPage) !== challengeRecord.pageId) {
+          host.authChallenges.cancel(suppliedChallengeId);
+          return { status: "blocked", challenge_id: null, origin: matchedBinding.origin,
+            summary: "The approved sign-in popup closed or changed origin.",
+            next_action: "Inspect the active sign-in tab before requesting fresh approval.", takeover_url: takeoverUrl };
+        }
+        await host.yieldForHumanActivity?.(tab, pinnedPage);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -668,7 +696,10 @@ export async function runtimeSignInWithVault(
         }
       } else if (mustAsk) {
         // Present the actual IdP destination origin in consent so operators approve the exact fill target.
+        const consentPage = requestedPopup && matchedBinding.origin === origin
+          ? requestedPopup : earlyTab && resolveExactOriginPage(earlyTab, matchedBinding.origin);
         const consent = host.authChallenges.create({
+          ...(consentPage && consentPage !== earlyTab?.page ? { pageId: getPageId(consentPage) } : {}),
           clientId,
           profileId: safeId,
           origin: matchedBinding.origin,
@@ -724,18 +755,26 @@ export async function runtimeSignInWithVault(
 
       if (!tab) {
         tab = await requireSignInTab([matchedBinding.origin, origin]);
-        const initialTarget = resolveExactOriginPage(tab, matchedBinding.origin);
-        await host.yieldForHumanActivity?.(tab, initialTarget);
+        pinnedPage = requestedPopup && matchedBinding.origin === origin
+          ? requestedPopup : resolveExactOriginPage(tab, matchedBinding.origin);
+        await host.yieldForHumanActivity?.(tab, pinnedPage);
       }
       const activeTab = tab;
-      let targetPage = resolveExactOriginPage(activeTab, matchedBinding.origin);
+      let targetPage = pinnedPage!;
+      if (targetPage.isClosed() || (targetPage !== activeTab.page && !activeTab.interceptor.getAllowedPopups().includes(targetPage))) {
+        return { status: "blocked", challenge_id: null, origin: matchedBinding.origin,
+          summary: "The selected sign-in popup is no longer available.",
+          next_action: "Inspect the active sign-in tab before retrying.", takeover_url: takeoverUrl };
+      }
       const initialSignInUrl = targetPage.url();
+      const opener = activeTab.page !== targetPage ? host.policy.normalizeOrigin(activeTab.page.url()) : null;
       const runHeuristic = () =>
         executeHeuristicSignIn({
           page: targetPage,
           binding: matchedBinding,
           expectedOrigin: matchedBinding.origin,
           requestedOrigin: origin,
+          returnOrigin: opener && canSurfaceMfaOrigin(opener) ? opener : origin,
           takeoverUrl,
           clientId,
           profileId: safeId,

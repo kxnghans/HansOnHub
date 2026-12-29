@@ -27,6 +27,7 @@ import {
   type RelayTakeoverRequestWireFrame,
   type RelayTakeoverResponseFrame,
   type RelayStatusSummary,
+  relayDiagnostics,
 } from "../contracts/relay";
 const RELAY_PROTOCOL_CAPABILITIES_HEADER = "x-hansonhub-protocol-capabilities";
 import { redactSensitiveValue } from "../core/redaction";
@@ -52,7 +53,6 @@ const CONTROL_PLANE_RPC_METHODS = new Set([
 
 const CONTROL_PLANE_TOOL_NAMES = new Set([
   "list_profiles",
-  "session_status",
   "read_daemon_logs",
   "restart_profile",
   "list_vault_accounts",
@@ -70,7 +70,7 @@ const MUTATING_MCP_TOOL_NAMES = new Set([
 ]);
 
 function classifyMcpRequestBody(decodedBody?: Uint8Array): {
-  lane: "control" | "browser";
+  lane: "control" | "probe" | "browser";
   isMutatingWrite: boolean;
 } {
   if (!decodedBody || decodedBody.byteLength === 0) {
@@ -87,6 +87,7 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
     }
     if (method === "tools/call") {
       const toolName = typeof parsed?.params?.name === "string" ? parsed.params.name : "";
+      if (toolName === "session_status") return { lane: "probe", isMutatingWrite: false };
       if (toolName === "manage_tabs") {
         const action = typeof parsed?.params?.arguments?.action === "string" ? parsed.params.arguments.action : "";
         if (action === "list") {
@@ -125,6 +126,7 @@ export type RelayTakeoverDispatcher = (
 ) => Promise<Omit<RelayTakeoverResponseFrame, "type" | "id">>;
 
 export interface NodeRelayClientOptions {
+  daemonVersion?: string;
   config: RelayConfig;
   dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   dispatchTakeover?: RelayTakeoverDispatcher;
@@ -277,9 +279,10 @@ function buildJsonErrorFrame(
   status: number,
   code: string,
   message: string,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  connection?: ReturnType<typeof relayDiagnostics>,
 ): RelayMcpResponseFrame {
-  const payload = JSON.stringify({ error: { code, message } });
+  const payload = JSON.stringify({ error: { code, message, connection } });
   return {
     type: "mcp_response",
     id,
@@ -319,6 +322,8 @@ export class NodeRelayClient {
   private socket: WebSocket | null = null;
   private readonly catalogGeneration = new WeakMap<WebSocket, symbol>();
   private readonly wsConnGen = new WeakMap<WebSocket, number>();
+  private readonly daemonVersion: string;
+  private readonly confirmed = new WeakMap<WebSocket, NonNullable<RelayStatusSummary["negotiatedRelayCapabilities"]>>();
   private readonly wsBinaryDeflate = new WeakSet<WebSocket>();
   private currentConnGen = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -328,6 +333,8 @@ export class NodeRelayClient {
   private reconnectAttempt = 0;
   private inFlightMcpRequests = 0;
   private inFlightControlRequests = 0;
+  private inFlightProbes = 0;
+  private readonly waitingProbes: NodeRelayClient["waiting"] = [];
   private readonly waiting: Array<{
     ws: WebSocket;
     frame: RelayMcpRequestFrame;
@@ -345,6 +352,7 @@ export class NodeRelayClient {
 
   constructor(options: NodeRelayClientOptions) {
     this.config = options.config;
+    this.daemonVersion = options.daemonVersion ?? "unknown";
     this.dispatchLocalMcp = options.dispatchLocalMcp;
     this.dispatchTakeover = options.dispatchTakeover;
     this.onStatusChange = options.onStatusChange;
@@ -450,6 +458,9 @@ export class NodeRelayClient {
       enabled: true,
       state: this.state,
       relayOrigin: this.config.relayUrl,
+      ...(this.socket && this.state === "connected" ? {
+        negotiatedRelayCapabilities: this.confirmed.get(this.socket),
+      } : {}),
       nodeId: this.config.nodeId,
       remoteMcpUrl: this.remoteMcpUrl,
       lastConnectedAt: this.lastConnectedAt,
@@ -486,6 +497,7 @@ export class NodeRelayClient {
     this.catalogWaiters.clear();
     // Queued calls belong to this socket only. Never replay them after a reconnect.
     for (const item of this.waiting.splice(0)) clearTimeout(item.timer);
+    for (const item of this.waitingProbes.splice(0)) clearTimeout(item.timer);
     for (const item of this.waitingControl.splice(0)) clearTimeout(item.timer);
     for (const controller of this.activeDispatches) controller.abort();
     this.activeDispatches.clear();
@@ -663,7 +675,6 @@ export class NodeRelayClient {
       }
       if (binaryBytes && isBinaryRelayFrame(binaryBytes)) {
         if (this.stopped || this.socket !== ws) return;
-        this.wsBinaryDeflate.add(ws);
         let decoded: Awaited<ReturnType<typeof decodeBinaryRelayFrame>>;
         try {
           decoded = await decodeBinaryRelayFrame(binaryBytes, RELAY_MAX_BODY_BYTES);
@@ -673,6 +684,10 @@ export class NodeRelayClient {
         // Recheck socket freshness after async decompression so a superseded socket never dispatches.
         if (!decoded || this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
           return;
+        }
+        this.wsBinaryDeflate.add(ws);
+        if (!this.confirmed.get(ws)?.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
+          this.confirmed.set(ws, [...this.confirmed.get(ws) ?? [], RELAY_BINARY_DEFLATE_CAPABILITY]);
         }
         const { header, body } = decoded;
         if (
@@ -727,6 +742,14 @@ export class NodeRelayClient {
     if (frame.type === "pong") {
       if (frame.capabilities?.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
         this.wsBinaryDeflate.add(ws);
+      }
+      // Legacy relays reply with only ts. Record fallback only after a real
+      // response, and never copy peer-controlled strings into diagnostics.
+      if (frame.ts === 0 || this.pendingPingTs === frame.ts || frame.capabilities) {
+        const caps: NonNullable<RelayStatusSummary["negotiatedRelayCapabilities"]> = [];
+        if (frame.capabilities?.includes("catalog_listen")) caps.push("catalog_listen");
+        if (this.wsBinaryDeflate.has(ws)) caps.push(RELAY_BINARY_DEFLATE_CAPABILITY);
+        this.confirmed.set(ws, caps);
       }
       if (this.pendingPingTs === frame.ts) {
         this.pendingPingTs = null;
@@ -892,9 +915,11 @@ export class NodeRelayClient {
 
     const { lane, isMutatingWrite } = classifyMcpRequestBody(decodedBody);
     const isControlLane = lane === "control";
-    const inFlight = isControlLane ? this.inFlightControlRequests : this.inFlightMcpRequests;
-    const limit = isControlLane ? this.maxInFlightControlRequests : this.maxInFlightRequests;
-    const queue = isControlLane ? this.waitingControl : this.waiting;
+    // Live status remains reachable behind a hung write, but cannot occupy ping/health slots.
+    const probe = lane === "probe";
+    const inFlight = probe ? this.inFlightProbes : isControlLane ? this.inFlightControlRequests : this.inFlightMcpRequests;
+    const limit = probe ? 2 : isControlLane ? this.maxInFlightControlRequests : this.maxInFlightRequests;
+    const queue = probe ? this.waitingProbes : isControlLane ? this.waitingControl : this.waiting;
 
     if (inFlight >= limit) {
       const busy = () => this.safeSend(ws, buildJsonErrorFrame(
@@ -914,7 +939,8 @@ export class NodeRelayClient {
       return;
     }
 
-    if (isControlLane) this.inFlightControlRequests += 1;
+    if (probe) this.inFlightProbes += 1;
+    else if (isControlLane) this.inFlightControlRequests += 1;
     else this.inFlightMcpRequests += 1;
 
     const controller = new AbortController();
@@ -937,7 +963,7 @@ export class NodeRelayClient {
 
       try {
         const delivered: Array<() => void> = [];
-        const dispatchTimeoutMs = isControlLane ? this.controlDispatchTimeoutMs : this.mcpDispatchTimeoutMs;
+        const dispatchTimeoutMs = isControlLane || probe ? this.controlDispatchTimeoutMs : this.mcpDispatchTimeoutMs;
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutTimer = setTimeout(() => {
             controller.abort();
@@ -991,6 +1017,7 @@ export class NodeRelayClient {
           return;
         }
         if (err instanceof RelayDispatchTimeoutError) {
+          const connection = relayDiagnostics(this.getStatus(), this.daemonVersion);
           if (isMutatingWrite) {
             this.safeSend(
               ws,
@@ -998,13 +1025,14 @@ export class NodeRelayClient {
                 frame.id,
                 504,
                 "UNKNOWN_OUTCOME",
-                "Browser operation timed out waiting for the tab. Reconcile with read_page and read_daemon_logs before retrying."
+                "Browser operation timed out. Reconcile with read_page and read_daemon_logs before retrying.",
+                undefined, connection
               )
             );
           } else {
             this.safeSend(
               ws,
-              buildJsonErrorFrame(frame.id, 504, "RELAY_DISPATCH_TIMEOUT", "Local MCP dispatch timed out")
+              buildJsonErrorFrame(frame.id, 504, "RELAY_DISPATCH_TIMEOUT", "Local MCP dispatch timed out", undefined, connection)
             );
           }
           return;
@@ -1020,7 +1048,8 @@ export class NodeRelayClient {
                 isMutatingWrite ? "UNKNOWN_OUTCOME" : "RELAY_DISCONNECTED",
                 isMutatingWrite
                   ? "Relay connection interrupted mid-write. Reconcile with read_page and read_daemon_logs before retrying."
-                  : "Relay connection interrupted during dispatch; safe to retry."
+                  : "Relay connection interrupted during dispatch; safe to retry.",
+                undefined, relayDiagnostics(this.getStatus(), this.daemonVersion)
               )
             );
           }
@@ -1035,7 +1064,8 @@ export class NodeRelayClient {
     } finally {
       if (timeoutTimer !== null) clearTimeout(timeoutTimer);
       this.activeDispatches.delete(controller);
-      if (isControlLane) this.inFlightControlRequests -= 1;
+      if (probe) this.inFlightProbes -= 1;
+      else if (isControlLane) this.inFlightControlRequests -= 1;
       else this.inFlightMcpRequests -= 1;
       const next = queue.shift();
       if (next) {

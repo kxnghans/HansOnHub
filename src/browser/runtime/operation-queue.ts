@@ -1,6 +1,14 @@
 import { HansonError } from "../../contracts";
 import { assertRequestNotAborted, getActiveRequestSignal, mcpRequestSignal } from "../../core/recovery";
 
+type Phase = "queue_wait" | "attach_guard" | "dom_probe" | "cdp_focus" | "execute";
+const phases = new WeakMap<AbortSignal, { phase: Phase; started: number }>();
+
+export function markOperationPhase(phase: Phase): void {
+  const signal = getActiveRequestSignal();
+  if (signal && phases.has(signal)) phases.set(signal, { phase, started: performance.now() });
+}
+
 type Ticket = { owner: string; tab?: string; ready: () => void; running: boolean };
 
 /** An implicit (active-tab) target conflicts with every explicit target for that client. */
@@ -35,6 +43,7 @@ export class OperationQueue {
       owner, tab, running: false,
       ready: () => { this.active.set(key, completion); wake(); },
     };
+    markOperationPhase("queue_wait");
     this.tickets.add(ticket);
     this.dispatch();
     try {
@@ -44,6 +53,7 @@ export class OperationQueue {
         signal?.removeEventListener("abort", wake);
       }
       assertRequestNotAborted();
+      markOperationPhase("execute");
       return await operation();
     } finally {
       this.tickets.delete(ticket);
@@ -61,10 +71,12 @@ export async function withOperationDeadline<T>(timeoutMs: number, operation: () 
   const controller = new AbortController();
   const abort = () => controller.abort(new HansonError("REQUEST_ABORTED", "Request was aborted by the client.", { retryable: false }));
   parent?.addEventListener("abort", abort, { once: true });
+  phases.set(controller.signal, { phase: "execute", started: performance.now() });
   const timer = timeoutMs > 0 && Number.isFinite(timeoutMs) ? setTimeout(() => {
+    const { phase, started } = phases.get(controller.signal)!;
     controller.abort(new HansonError("UNKNOWN_OUTCOME",
       "Browser operation timed out. Reconcile with read_page and read_daemon_logs before retrying.",
-      { reasonCode: "CDP_OPERATION_TIMEOUT" }));
+      { reasonCode: "CDP_OPERATION_TIMEOUT", phase, phaseMs: Math.round(performance.now() - started) }));
   }, timeoutMs) : undefined;
   timer?.unref?.();
   const { signal } = controller;
@@ -76,6 +88,7 @@ export async function withOperationDeadline<T>(timeoutMs: number, operation: () 
     return await Promise.race([cancelled, mcpRequestSignal.run(signal, operation)]);
   } finally {
     clearTimeout(timer);
+    phases.delete(signal);
     signal.removeEventListener("abort", onAbort);
     parent?.removeEventListener("abort", abort);
   }

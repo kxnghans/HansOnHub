@@ -1,3 +1,4 @@
+import { parseRelayOrigin, relayDiagnostics } from "../contracts/relay";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -51,6 +52,7 @@ import {
   formatBlockedOrigins,
   formatClients,
   formatCloudStatus,
+  formatConnection,
   formatConfigGet,
   formatConfigList,
   formatCreatedClient,
@@ -911,13 +913,13 @@ export async function runCliCommand(
         );
       }
 
-      const configuredRelayUrl = (effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
+      const configuredRelayUrl = (status.relay?.relayOrigin ?? effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
       if (configuredRelayUrl.length > 0) {
         const { checkLoginService, CANONICAL_RELAY_ORIGIN, isLegacyRelayOrigin, probeRelayHealth } = await import("./doctor.ts");
         const service = await checkLoginService(homeDir, resolvePort(parsed.port), context.platform, context.userHome);
         loginService = String(service.details?.state);
         if (service.status === "warn") warnings.push(service.summary);
-        relayOrigin = configuredRelayUrl.replace(/\/+$/, "");
+        relayOrigin = parseRelayOrigin(configuredRelayUrl);
         if (isLegacyRelayOrigin(relayOrigin)) {
           legacyRelayUrl = true;
           warnings.push(
@@ -1423,7 +1425,15 @@ export async function runCliCommand(
         fetchImpl: context.fetchImpl,
       });
       const client = createClient(parsed.port);
-      const warning = await client.status().then(status => status.runtimeWarning).catch(() => undefined);
+      const daemon = await client.status().catch(() => undefined);
+      if (daemon?.relay) {
+        const info = relayDiagnostics(daemon.relay, daemon.version);
+        report.checks.push({
+          name: "connection", status: info.capabilitySkew ? "warn" : "ok", summary: formatConnection(info),
+          details: { ...info, negotiatedRelayCapabilities: info.negotiatedRelayCapabilities?.join(",") ?? null },
+        });
+      }
+      const warning = daemon?.runtimeWarning;
       if (warning) report.checks.push({ name: "Runtime", status: "warn", summary: warning });
       const profiles = await client.listProfiles().catch(() => []);
       let consoleErrors = 0, networkErrors = 0;
