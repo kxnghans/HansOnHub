@@ -62,18 +62,17 @@ function extractUrlHost(rawUrl: string, fallbackHost?: string): string {
 function VerificationDetails({ challenge }: {
   challenge: Extract<PortalLiveChallenge, { kind: "otp" | "phone_push" }>;
 }) {
-  const otp = challenge.kind === "otp";
+  const parts: string[] = [];
+  if (challenge.source) parts.push(challenge.source);
+  if (challenge.account) parts.push(challenge.account);
+  if (challenge.expiresAt) {
+    parts.push(`Expires ${new Date(challenge.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`);
+  }
+  if (!challenge.returnHost && parts.length === 0) return null;
   return (
     <div className="needs-you-detail">
-      {challenge.returnHost && <div>First verify {challenge.domain}, then return to {challenge.returnHost}.</div>}
-      <strong>{challenge.source ?? (otp ? "Code source unknown" : "Trusted device")}</strong>
-      {" · "}{challenge.account ?? "Account unconfirmed"}
-      {challenge.expiresAt && <> · Request expires {new Date(challenge.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</>}
-      {otp && <>
-        <div>{challenge.action ?? "Check the site’s instructions in Take Over."}</div>
-        <small>Code rejected? Check the site and account. For rotating codes, wait for a fresh 30-second window.
-          Don’t repeat submissions or share codes in chat.</small>
-      </>}
+      {challenge.returnHost && <div>{challenge.domain} → {challenge.returnHost}</div>}
+      {parts.length > 0 && <span>{parts.join(" · ")}</span>}
     </div>
   );
 }

@@ -79,7 +79,9 @@ export function OAuthConsentView({
     [nodes]
   );
 
-  const [selectedNodeId, setSelectedNodeId] = useState<string>(() => activeNodes[0]?.id ?? "");
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    () => activeNodes.find((n) => n.status === "online")?.id ?? activeNodes[0]?.id ?? ""
+  );
   const [clientName, setClientName] = useState<string>(() =>
     parsedResult.valid ? parsedResult.request.clientId : ""
   );
@@ -87,8 +89,9 @@ export function OAuthConsentView({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!selectedNodeId && activeNodes[0]?.id) {
-      setSelectedNodeId(activeNodes[0].id);
+    const preferred = activeNodes.find((n) => n.status === "online")?.id ?? activeNodes[0]?.id;
+    if (!selectedNodeId && preferred) {
+      setSelectedNodeId(preferred);
     }
   }, [activeNodes, selectedNodeId]);
 
@@ -368,8 +371,9 @@ export function OAuthConsentView({
                       onChange={(e) => setSelectedNodeId(e.target.value)}
                       disabled={busy}
                     >
-                      {activeNodes.map((node) => (
+                      {activeNodes.map((node, index) => (
                         <option key={node.id} value={node.id}>
+                          {activeNodes.length > 1 ? `#${index + 1} · ` : ""}
                           {node.name} ({node.id})
                         </option>
                       ))}

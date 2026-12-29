@@ -4736,3 +4736,111 @@ fieldset.workspace-guard {
 fieldset.workspace-guard:not(.disclosure-body) {
   padding: 0;
 }
+
+/* Device Priority Rank & Reorder Mode */
+
+.devices-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.device-priority-rank {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--ink-muted);
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+}
+
+.device-priority-rank.is-primary {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface-alt));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+}
+
+.device-reorder-hint {
+  margin: 0;
+}
+
+.device-reorder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-reorder-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  cursor: grab;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-silk),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.device-reorder-row:active {
+  cursor: grabbing;
+}
+
+.device-reorder-row.is-dragging {
+  opacity: 0.55;
+  transform: scale(0.99);
+}
+
+.device-reorder-row.is-drag-over {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-alt));
+}
+
+.device-reorder-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.device-reorder-arrows {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.device-reorder-step {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+}
+
+@media (max-width: 640px) {
+  .notif-advisory-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .notif-advisory-row .notif-card-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}

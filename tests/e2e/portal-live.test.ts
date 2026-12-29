@@ -68,7 +68,7 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       const image = viewer.locator(".takeover-overlay img[alt^='Remote browser view']");
       await image.waitFor();
       const first = await image.getAttribute("src");
-      expect(first?.startsWith("data:image/")).toBe(true);
+      expect(first?.startsWith("data:image/") || first?.startsWith("blob:")).toBe(true);
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");
       expect(hub.runtime.store.recovery?.state(profile.id).paused).toBe(false);
       await target.locator("main").evaluate(el => {

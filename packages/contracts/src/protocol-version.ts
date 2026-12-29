@@ -17,6 +17,7 @@ export const PROTOCOL_CAPABILITIES = [
   "policy_explanations",
   "e2ee_challenges",
   "binary_deflate_v1",
+  "takeover_ws_v1",
 ] as const;
 
 export type ProtocolCapability = (typeof PROTOCOL_CAPABILITIES)[number];

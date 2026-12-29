@@ -20,7 +20,8 @@ import type {
   PortalStatusSummary,
   PortalVaultKeySummary,
 } from "../types";
-import { PortalIcon, VaultIdentityIcon } from "../components/Icons";
+import { PortalIcon, OsIdentityIcon, VaultIdentityIcon } from "../components/Icons";
+import { deviceStatus } from "../utils/access";
 
 import { VAULT_PROVIDER_RECOMMENDATIONS } from "../data/vault-import";
 import { ByoTunnelPanel, PortalModal } from "../components/Modals";
@@ -322,9 +323,81 @@ export function AccountView({
   const [peerAdminToken, setPeerAdminToken] = useState("");
   const [peerError, setPeerError] = useState<string | null>(null);
   const [savingPeer, setSavingPeer] = useState(false);
+  const [reorderingDevices, setReorderingDevices] = useState(false);
+  const [draftNodeOrder, setDraftNodeOrder] = useState<string[]>([]);
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [dragOverNodeId, setDragOverNodeId] = useState<string | null>(null);
+  const [savingNodeOrder, setSavingNodeOrder] = useState(false);
+  const [orderError, setOrderError] = useState<string | null>(null);
   const actions = useRestoreAction(adapter, nodes);
   const peerNodes = nodes.filter((node) => node.isPeer);
   const localNode = nodes.find((node) => node.id === "local-node") ?? nodes.find((node) => !node.isPeer);
+
+  const canReorderDevices = nodes.length >= 2 && Boolean(adapter.setNodePriorities);
+
+  const startReorderingDevices = () => {
+    setOrderError(null);
+    setDraftNodeOrder(nodes.map((node) => node.id));
+    setDraggingNodeId(null);
+    setDragOverNodeId(null);
+    setReorderingDevices(true);
+  };
+
+  const cancelReorderingDevices = () => {
+    setReorderingDevices(false);
+    setDraggingNodeId(null);
+    setDragOverNodeId(null);
+    setOrderError(null);
+  };
+
+  const moveDraftNode = (nodeId: string, delta: -1 | 1) => {
+    setDraftNodeOrder((prev) => {
+      const idx = prev.indexOf(nodeId);
+      const target = idx + delta;
+      if (idx < 0 || target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved!);
+      return next;
+    });
+  };
+
+  const dropDraftNode = (sourceId: string, targetId: string) => {
+    if (!sourceId || sourceId === targetId) return;
+    setDraftNodeOrder((prev) => {
+      const from = prev.indexOf(sourceId);
+      const to = prev.indexOf(targetId);
+      if (from < 0 || to < 0 || from === to) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved!);
+      return next;
+    });
+  };
+
+  const saveDeviceOrder = async () => {
+    if (!adapter.setNodePriorities) return;
+    setOrderError(null);
+    setSavingNodeOrder(true);
+    try {
+      await adapter.setNodePriorities(draftNodeOrder);
+      await refresh();
+      setReorderingDevices(false);
+      setDraggingNodeId(null);
+      setDragOverNodeId(null);
+    } catch (err) {
+      setOrderError(err instanceof Error ? err.message : "Could not save device priority order.");
+    } finally {
+      setSavingNodeOrder(false);
+    }
+  };
+
+  const draftOrderedNodes = reorderingDevices
+    ? draftNodeOrder
+        .map((id) => nodes.find((node) => node.id === id))
+        .filter((node): node is PortalNode => Boolean(node))
+        .concat(nodes.filter((node) => !draftNodeOrder.includes(node.id)))
+    : nodes;
 
   const openImportPasswords = (vaultId = "bitwarden") => {
     setImportTargetVaultId(vaultId);
@@ -1132,27 +1205,67 @@ export function AccountView({
       <section className="panel-card" id="devices" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Devices</h2>
-          {mode === "local" && adapter.addLocalPeer ? (
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              aria-expanded={peerFormOpen}
-              onClick={() => {
-                setPeerError(null);
-                setPeerFormOpen((prev) => !prev);
-              }}
-            >
-              <PortalIcon name="plus" size={14} /> Add device
-            </button>
-          ) : onOpenSetupWizard ? (
-            <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
-              <PortalIcon name="plus" size={14} /> Pair device
-            </button>
-          ) : null}
+          <div className="devices-head-actions">
+            {reorderingDevices ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  disabled={savingNodeOrder}
+                  onClick={cancelReorderingDevices}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  disabled={busy || savingNodeOrder}
+                  onClick={() => void saveDeviceOrder()}
+                >
+                  {savingNodeOrder ? "Saving…" : "Done"}
+                </button>
+              </>
+            ) : (
+              <>
+                {canReorderDevices && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={startReorderingDevices}
+                  >
+                    <PortalIcon name="arrowUpDown" size={14} /> Order
+                  </button>
+                )}
+                {mode === "local" && adapter.addLocalPeer ? (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    aria-expanded={peerFormOpen}
+                    onClick={() => {
+                      setPeerError(null);
+                      setPeerFormOpen((prev) => !prev);
+                    }}
+                  >
+                    <PortalIcon name="plus" size={14} /> Add device
+                  </button>
+                ) : onOpenSetupWizard ? (
+                  <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
+                    <PortalIcon name="plus" size={14} /> Pair device
+                  </button>
+                ) : null}
+              </>
+            )}
+          </div>
         </div>
-        {peerError && (
+        {(peerError || orderError) && (
           <p className="inline-notice is-danger" role="alert">
-            {peerError}
+            {orderError || peerError}
+          </p>
+        )}
+        {reorderingDevices && (
+          <p className="card-sub device-reorder-hint">
+            Drag devices or use arrows to set agent priority. Agents start on #1 and fall back in order if offline.
           </p>
         )}
         {mode === "local" && peerFormOpen && adapter.addLocalPeer && (
@@ -1236,13 +1349,108 @@ export function AccountView({
             </div>
           </form>
         )}
-        <Connections
-          {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
-          clients={activeClients}
-          paused={status.paused}
-          update={status.update}
-          onRemovePeer={handleRemovePeer}
-        />
+        {reorderingDevices ? (
+          <div className="device-reorder-list" role="list" aria-label="Device priority order">
+            {draftOrderedNodes.map((node, index) => {
+              const rank = index + 1;
+              const presence = deviceStatus(node, node.isPeer ? false : status.paused);
+              const isDragging = draggingNodeId === node.id;
+              const isDragOver = dragOverNodeId === node.id && draggingNodeId !== node.id;
+              return (
+                <div
+                  key={node.id}
+                  role="listitem"
+                  draggable={!savingNodeOrder}
+                  className={
+                    "device-reorder-row" +
+                    (isDragging ? " is-dragging" : "") +
+                    (isDragOver ? " is-drag-over" : "")
+                  }
+                  onDragStart={(e) => {
+                    setDraggingNodeId(node.id);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", node.id);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dragOverNodeId !== node.id) setDragOverNodeId(node.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverNodeId === node.id) setDragOverNodeId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const sourceId = draggingNodeId || e.dataTransfer.getData("text/plain");
+                    dropDraftNode(sourceId, node.id);
+                    setDraggingNodeId(null);
+                    setDragOverNodeId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingNodeId(null);
+                    setDragOverNodeId(null);
+                  }}
+                >
+                  <span
+                    className={rank === 1 ? "device-priority-rank is-primary" : "device-priority-rank"}
+                    aria-label={`Priority ${rank}`}
+                  >
+                    {rank}
+                  </span>
+                  <span className="device-reorder-grip" aria-hidden="true" title="Drag to reorder">
+                    <PortalIcon name="gripVertical" size={14} />
+                  </span>
+                  <span className="icon-bay" aria-hidden="true">
+                    <OsIdentityIcon platform={node.platform} size={16} decorative />
+                  </span>
+                  <div className="person">
+                    <strong>{node.name}</strong>
+                    <small className="connection-caption">
+                      <span>{rank === 1 ? "Primary device" : `Fallback #${rank}`}</span>
+                    </small>
+                  </div>
+                  <StatusDot active={presence === "Online"} label={presence} exception={presence === "Paused"} />
+                  <div className="device-reorder-arrows">
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm device-reorder-step"
+                      disabled={savingNodeOrder || index === 0}
+                      aria-label={
+                        index === 0
+                          ? `${node.name} is already priority 1`
+                          : `Move ${node.name} up to priority ${rank - 1}`
+                      }
+                      onClick={() => moveDraftNode(node.id, -1)}
+                    >
+                      <PortalIcon name="chevronUp" size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm device-reorder-step"
+                      disabled={savingNodeOrder || index === draftOrderedNodes.length - 1}
+                      aria-label={
+                        index === draftOrderedNodes.length - 1
+                          ? `${node.name} is already lowest priority`
+                          : `Move ${node.name} down to priority ${rank + 1}`
+                      }
+                      onClick={() => moveDraftNode(node.id, 1)}
+                    >
+                      <PortalIcon name="chevronDown" size={14} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <Connections
+            {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
+            clients={activeClients}
+            paused={status.paused}
+            update={status.update}
+            onRemovePeer={handleRemovePeer}
+          />
+        )}
         {adapter.discoverProfiles && <LocalProfiles {...{adapter, profiles, refresh}} />}
         {mode === "cloud" && !nodes.length && (
           <>

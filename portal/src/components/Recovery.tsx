@@ -2,6 +2,7 @@ import { NotificationAge } from "./NotificationAge";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@hansonhub/ui";
+import { decodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
 import type {
   PortalSnapshot,
   PortalAdapter,
@@ -716,6 +717,10 @@ export function Recovery({
   const inputInFlightCountRef = useRef(0);
   const lastFrameHashRef = useRef<string | undefined>(undefined);
   const frameKickRef = useRef<(() => void) | null>(null);
+  const streamWsRef = useRef<WebSocket | null>(null);
+  const streamWsActiveRef = useRef(false);
+  const streamObjectUrlRef = useRef<string | null>(null);
+  const [streamTicketState, setStreamTicketState] = useState<{ ticket: string; path: string; seq: number } | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const lastViewportRef = useRef<string>("");
@@ -806,6 +811,24 @@ export function Recovery({
   const activeNodeId = p?.nodeId;
   const activeProfileKey = p ? `${p.nodeId}:${p.id}` : "";
 
+  const closeStreamSocket = useCallback(() => {
+    streamWsActiveRef.current = false;
+    const ws = streamWsRef.current;
+    streamWsRef.current = null;
+    if (ws) {
+      try {
+        ws.close(1000, "Session closed");
+      } catch {
+        // Ignore already-closed WebSocket.
+      }
+    }
+    if (streamObjectUrlRef.current) {
+      URL.revokeObjectURL(streamObjectUrlRef.current);
+      streamObjectUrlRef.current = null;
+    }
+    setStreamTicketState(null);
+  }, []);
+
   const clearInputRefreshTimer = useCallback(() => {
     if (inputRefreshTimerRef.current !== null) {
       window.clearTimeout(inputRefreshTimerRef.current);
@@ -841,6 +864,7 @@ export function Recovery({
   );
 
   const dispatchStop = useCallback(() => {
+    closeStreamSocket();
     clearInputRefreshTimer();
     if (resizeTimerRef.current !== null) {
       window.clearTimeout(resizeTimerRef.current);
@@ -873,10 +897,11 @@ export function Recovery({
         }),
       )
       .then(() => {}, () => {});
-  }, [adapter, clearInputRefreshTimer]);
+  }, [adapter, clearInputRefreshTimer, closeStreamSocket]);
 
   const handleTerminalFailure = useCallback(
     (kind: "expired" | "disconnected") => {
+      closeStreamSocket();
       clearInputRefreshTimer();
       takeoverSessionSeqRef.current += 1;
       takeoverActiveRef.current = false;
@@ -896,10 +921,11 @@ export function Recovery({
           : "Connection lost. Reconnect when the device is online."
       );
     },
-    [clearInputRefreshTimer]
+    [clearInputRefreshTimer, closeStreamSocket]
   );
 
   useEffect(() => {
+    closeStreamSocket();
     clearInputRefreshTimer();
     takeoverSessionSeqRef.current += 1;
     takeoverActiveRef.current = false;
@@ -928,7 +954,7 @@ export function Recovery({
     setFrame(null);
     setStatusNote("");
     setError("");
-  }, [activeProfileKey, clearInputRefreshTimer, studioOnly, initialMode]);
+  }, [activeProfileKey, clearInputRefreshTimer, closeStreamSocket, studioOnly, initialMode]);
 
   // Pin takeover overlay cleanly to visualViewport height, trap focus, and restore trigger focus on close (HH-66).
   useEffect(() => {
@@ -1063,11 +1089,12 @@ export function Recovery({
       if (
         cancelled ||
         inFlight ||
+        streamWsActiveRef.current ||
         inputInFlightCountRef.current > 0 ||
         document.hidden ||
         !adapter.takeover
       ) {
-        if (!cancelled && !document.hidden) scheduleNext(300);
+        if (!cancelled && !document.hidden) scheduleNext(streamWsActiveRef.current ? 1200 : 300);
         return;
       }
       inFlight = true;
@@ -1149,6 +1176,140 @@ export function Recovery({
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [open, takeover, activeProfileId, activeNodeId, adapter, applyFrameIfFresh, handleTerminalFailure]);
+
+  // Unified zero-base64 binary WebSocket push stream (local, Tailscale, Cloudflare Relay).
+  // Automatically falls back to adaptive HTTP polling above if WS is unavailable or drops.
+  useEffect(() => {
+    if (
+      !open ||
+      !takeover ||
+      !streamTicketState ||
+      !adapter.resolveTakeoverStreamUrl ||
+      typeof WebSocket === "undefined"
+    ) {
+      return;
+    }
+    const { ticket, path, seq } = streamTicketState;
+    if (takeoverSessionSeqRef.current !== seq) return;
+    const wsUrl = adapter.resolveTakeoverStreamUrl(path, ticket);
+    if (!wsUrl) return;
+
+    let closed = false;
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+    } catch {
+      return;
+    }
+    streamWsRef.current = ws;
+
+    const sendAck = (rev?: number) => {
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify({ type: "ack", ...(rev !== undefined ? { rev } : {}), ts: Date.now() }));
+      } catch {
+        // Ignore send errors on closing socket.
+      }
+    };
+
+    ws.onopen = () => {
+      if (closed || takeoverSessionSeqRef.current !== seq) {
+        ws.close(1000, "Stale session");
+        return;
+      }
+      streamWsActiveRef.current = true;
+      setConnState("connected");
+    };
+
+    ws.onmessage = (evt) => {
+      if (closed || takeoverSessionSeqRef.current !== seq) return;
+      if (!(evt.data instanceof ArrayBuffer)) return;
+      const decoded = decodeTakeoverStreamPacket(evt.data);
+      if (!decoded) return;
+      const hdr = decoded.header;
+      if (hdr.type !== "takeover_frame_push") return;
+      const mimeType = hdr.mimeType === "image/jpeg" ? "image/jpeg" : "image/jpeg";
+      const nextUrl =
+        decoded.imageBytes.byteLength > 0
+          ? URL.createObjectURL(new Blob([decoded.imageBytes], { type: mimeType }))
+          : undefined;
+      const prevUrl = streamObjectUrlRef.current;
+      if (nextUrl) {
+        streamObjectUrlRef.current = nextUrl;
+      }
+      const nextSnap: TakeoverFrameSnapshot = {
+        profileId: typeof hdr.profileId === "string" ? hdr.profileId : activeProfileId,
+        mimeType,
+        base64: "",
+        ...(nextUrl ? { objectUrl: nextUrl } : {}),
+        width: typeof hdr.width === "number" ? hdr.width : 1280,
+        height: typeof hdr.height === "number" ? hdr.height : 800,
+        url: typeof hdr.url === "string" ? hdr.url : "",
+        origin: typeof hdr.origin === "string" ? hdr.origin : null,
+        title: typeof hdr.title === "string" ? hdr.title : "",
+        timestamp: typeof hdr.timestamp === "string" ? hdr.timestamp : new Date().toISOString(),
+        hasVaultEntry: hdr.hasVaultEntry === true,
+        ...(typeof hdr.frameHash === "string" ? { frameHash: hdr.frameHash } : {}),
+        ...(typeof hdr.frameRevision === "number" ? { frameRevision: hdr.frameRevision } : {}),
+        ...(hdr.mode === "watch" || hdr.mode === "control" ? { mode: hdr.mode } : {}),
+        ...(typeof hdr.suspendedAgents === "boolean" ? { suspendedAgents: hdr.suspendedAgents } : {}),
+        ...(hdr.bandwidthProfile === "high" ||
+        hdr.bandwidthProfile === "balanced" ||
+        hdr.bandwidthProfile === "low" ||
+        hdr.bandwidthProfile === "cellular"
+          ? { bandwidthProfile: hdr.bandwidthProfile }
+          : {}),
+        ...(typeof hdr.lockId === "string" ? { lockId: hdr.lockId } : {}),
+        ...(typeof hdr.lockExpiresAt === "string" ? { lockExpiresAt: hdr.lockExpiresAt } : {}),
+        ...(hdr.agentAction !== undefined ? { agentAction: hdr.agentAction as TakeoverAgentAction | null } : {}),
+        ...(hdr.barrier !== undefined ? { barrier: hdr.barrier as TakeoverBarrierClassification | null } : {}),
+        ...(hdr.activeInput !== undefined ? { activeInput: hdr.activeInput as { editable: boolean; inputType?: string } | null } : {}),
+        ...(Array.isArray(hdr.openPages) ? { openPages: hdr.openPages as TakeoverOpenPageSummary[] } : {}),
+      };
+      if (nextSnap.frameHash) lastFrameHashRef.current = nextSnap.frameHash;
+      if (nextSnap.lockId) lockIdRef.current = nextSnap.lockId;
+      if (nextSnap.mode) setStreamMode(nextSnap.mode);
+      if (nextSnap.bandwidthProfile) setBandwidthProfile(nextSnap.bandwidthProfile);
+      setFrame((prev) =>
+        nextUrl
+          ? nextSnap
+          : prev
+            ? { ...prev, ...nextSnap, base64: prev.base64, ...(prev.objectUrl ? { objectUrl: prev.objectUrl } : {}) }
+            : nextSnap,
+      );
+      setConnState("connected");
+      if (prevUrl && nextUrl && prevUrl !== nextUrl) {
+        // Defer revocation slightly so the browser finishes painting the new frame cleanly.
+        window.setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+      }
+      // Send 1-slot backpressure ACK immediately after frame decode/paint scheduling.
+      window.requestAnimationFrame(() => sendAck(nextSnap.frameRevision));
+    };
+
+    const handleDrop = () => {
+      if (closed) return;
+      streamWsActiveRef.current = false;
+      if (streamWsRef.current === ws) streamWsRef.current = null;
+      // Silently resume adaptive HTTP polling if WS drops while session is still active.
+      if (takeoverSessionSeqRef.current === seq) {
+        frameKickRef.current?.();
+      }
+    };
+    ws.onerror = handleDrop;
+    ws.onclose = handleDrop;
+
+    return () => {
+      closed = true;
+      streamWsActiveRef.current = false;
+      if (streamWsRef.current === ws) streamWsRef.current = null;
+      try {
+        ws.close(1000, "Effect cleanup");
+      } catch {
+        // Ignore already-closed WebSocket.
+      }
+    };
+  }, [open, takeover, streamTicketState, activeProfileId, adapter]);
 
   // Route remote viewport resize through inputQueueRef ONLY while in explicit "control" mode (HH-61).
   // In "watch" mode, scale the agent's native desktop stream locally without mutating remote emulation.
@@ -1429,6 +1590,17 @@ export function Recovery({
         }
         if (res && !("base64" in res)) {
           setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
+        }
+        if (
+          res &&
+          typeof (res as { streamTicket?: unknown }).streamTicket === "string" &&
+          typeof (res as { streamPath?: unknown }).streamPath === "string"
+        ) {
+          setStreamTicketState({
+            ticket: (res as { streamTicket: string }).streamTicket,
+            path: (res as { streamPath: string }).streamPath,
+            seq: sessionSeq,
+          });
         }
         takeoverActiveRef.current = true;
         setTakeover(true);
@@ -2158,7 +2330,7 @@ export function Recovery({
     });
   };
 
-  const frameDataUrl = frame ? `data:${frame.mimeType};base64,${frame.base64}` : null;
+  const frameDataUrl = frame ? (frame.objectUrl || `data:${frame.mimeType};base64,${frame.base64}`) : null;
   const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
   const activeAgentAction = frame?.agentAction ?? null;
   const activeBarrier = frame?.barrier ?? null;

@@ -554,7 +554,21 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       if (cacheKey) takeoverJwtCache.delete(cacheKey);
     };
 
-    const userResult = await fetchSupabaseJsonWithTimeout(`${supabaseOrigin}/auth/v1/user`, {
+    const fetchTransientSafe = async (
+      url: string,
+      headers: Record<string, string>,
+    ): Promise<{ ok: true; status: number; payload: unknown } | { ok: false }> => {
+      const first = await fetchSupabaseJsonWithTimeout(url, headers);
+      if (first.ok && first.status < 500) {
+        return first;
+      }
+      // One bounded retry absorbs transient Supabase cold-start / 5xx blips on read-only
+      // ownership verification while remaining strictly fail-closed on 401/403 and non-matches.
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      return fetchSupabaseJsonWithTimeout(url, headers);
+    };
+
+    const userResult = await fetchTransientSafe(`${supabaseOrigin}/auth/v1/user`, {
       Authorization: `Bearer ${bearerToken}`,
       apikey: serviceRoleKey,
       Accept: "application/json",
@@ -620,7 +634,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       Accept: "application/json",
     };
 
-    const nodesResult = await fetchSupabaseJsonWithTimeout(
+    const nodesResult = await fetchTransientSafe(
       `${supabaseOrigin}/rest/v1/nodes?select=id,relay_tier&id=eq.${encodeURIComponent(nodeId)}&owner_id=eq.${encodeURIComponent(userId)}&revoked_at=is.null&status=neq.revoked`,
       serviceHeaders
     );
@@ -1441,6 +1455,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     forwardHeaders.delete("authorization");
     forwardHeaders.delete("x-hansonhub-internal-vault-setup");
     forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+    forwardHeaders.set("x-hansonhub-node-id", nodeId);
     const doResponse = await stub.fetch(
       new Request("https://node-relay.internal/takeover", {
         method: "POST",
@@ -1453,6 +1468,48 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       takeoverJwtCache.delete(jwtCacheKey);
     }
     return withTakeoverCors(request, doResponse);
+  });
+
+  app.all("/nodes/:nodeId/takeover/stream", async (c) => {
+    const request = c.req.raw;
+    const nodeId = c.req.param("nodeId");
+    if (!isValidNodeId(nodeId)) {
+      return jsonSecurityResponse(
+        { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+        400
+      );
+    }
+    if (request.method.toUpperCase() !== "GET") {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /takeover/stream" } },
+        405,
+        { Allow: "GET" }
+      );
+    }
+    const url = new URL(request.url);
+    const ticket = url.searchParams.get("ticket")?.trim() ?? "";
+    if (!ticket || !/^[a-f0-9]{32,128}$/i.test(ticket)) {
+      return jsonSecurityResponse(
+        { error: { code: "UNAUTHORIZED", message: "Valid stream ticket required" } },
+        401
+      );
+    }
+    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+    const upgradeHeaders = new Headers();
+    const upgrade = request.headers.get("upgrade");
+    if (upgrade) upgradeHeaders.set("upgrade", upgrade);
+    const connection = request.headers.get("connection");
+    if (connection) upgradeHeaders.set("connection", connection);
+    const wsKey = request.headers.get("sec-websocket-key");
+    if (wsKey) upgradeHeaders.set("sec-websocket-key", wsKey);
+    const wsVersion = request.headers.get("sec-websocket-version");
+    if (wsVersion) upgradeHeaders.set("sec-websocket-version", wsVersion);
+    return stub.fetch(
+      new Request(`https://node-relay.internal/takeover-stream?ticket=${encodeURIComponent(ticket)}`, {
+        method: "GET",
+        headers: upgradeHeaders,
+      })
+    );
   });
 
   app.all("/nodes/:nodeId/connect", async (c) => {

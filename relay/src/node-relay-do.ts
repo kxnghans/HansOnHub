@@ -7,6 +7,7 @@ import {
   RELAY_INTERNAL_TIER_HEADER,
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_BINARY_DEFLATE_CAPABILITY,
+  RELAY_TAKEOVER_WS_CAPABILITY,
   RELAY_CATALOG_NOTIFY_SSE,
   RELAY_CATALOG_IDLE_SSE,
   isCatalogListen,
@@ -411,6 +412,11 @@ export class NodeRelayDO {
     { protocolVersion: number; capabilities: readonly string[] }
   >();
   private readonly catalogSockets = new WeakSet<RelayDurableSocket>();
+  private readonly viewerStates = new WeakMap<
+    RelayDurableSocket,
+    { profileId: string; inFlight: boolean; pendingPacket: Uint8Array | null; lastSentAt: number; lastRttSentAt: number }
+  >();
+  private readonly viewerStreamTickets = new Map<string, { profileId: string; expiresAt: number }>();
   private readonly tokenCache = new Map<string, CachedDoNodeToken>();
   private currentGeneration = 0;
   private catalogWaiters = 0;
@@ -605,7 +611,228 @@ export class NodeRelayDO {
       return this.handleTakeoverForward(request);
     }
 
+    if (url.pathname === "/takeover-stream") {
+      if (method !== "GET") {
+        return jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /takeover-stream" } },
+          405,
+          { Allow: "GET" }
+        );
+      }
+      return this.handleViewerStreamUpgrade(request, url);
+    }
+
     return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
+  }
+
+  private isViewerSocket(ws: RelayDurableSocket): boolean {
+    if (this.viewerStates.has(ws)) return true;
+    const att = this.readAttachment(ws);
+    return att?.role === "viewer" && typeof att.profileId === "string";
+  }
+
+  private getViewerState(ws: RelayDurableSocket): {
+    profileId: string;
+    inFlight: boolean;
+    pendingPacket: Uint8Array | null;
+    lastSentAt: number;
+    lastRttSentAt: number;
+  } | null {
+    const existing = this.viewerStates.get(ws);
+    if (existing) return existing;
+    const att = this.readAttachment(ws);
+    if (att?.role === "viewer" && typeof att.profileId === "string" && att.profileId.length > 0) {
+      const hydrated = {
+        profileId: att.profileId,
+        inFlight: false,
+        pendingPacket: null,
+        lastSentAt: 0,
+        lastRttSentAt: 0,
+      };
+      this.viewerStates.set(ws, hydrated);
+      return hydrated;
+    }
+    return null;
+  }
+
+  private getLiveViewerSockets(profileId?: string): RelayDurableSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      if (this.closingSockets.has(ws)) return false;
+      if (ws.readyState !== undefined && ws.readyState !== WEBSOCKET_OPEN_READY_STATE) return false;
+      const state = this.getViewerState(ws);
+      if (!state) return false;
+      return profileId === undefined || state.profileId === profileId;
+    });
+  }
+
+  private issueViewerStreamTicket(profileId: string): string {
+    const now = this.now();
+    for (const [key, entry] of this.viewerStreamTickets.entries()) {
+      if (entry.expiresAt <= now) this.viewerStreamTickets.delete(key);
+    }
+    while (this.viewerStreamTickets.size >= 64) {
+      const oldest = this.viewerStreamTickets.keys().next().value;
+      if (oldest === undefined) break;
+      this.viewerStreamTickets.delete(oldest);
+    }
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const ticket = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    this.viewerStreamTickets.set(ticket, { profileId, expiresAt: now + 30_000 });
+    return ticket;
+  }
+
+  private consumeViewerStreamTicket(ticket: string): { profileId: string } | null {
+    const now = this.now();
+    const entry = this.viewerStreamTickets.get(ticket);
+    if (!entry) return null;
+    this.viewerStreamTickets.delete(ticket);
+    if (entry.expiresAt <= now) return null;
+    return { profileId: entry.profileId };
+  }
+
+  private notifyNodeTakeoverSubscribe(profileId: string, active: boolean, rttMs?: number): void {
+    const liveDaemons = this.getLiveDaemonSockets();
+    const daemonSocket = liveDaemons[liveDaemons.length - 1];
+    if (!daemonSocket || !this.supportsTakeoverWs(daemonSocket)) return;
+    try {
+      daemonSocket.send(
+        JSON.stringify({
+          type: "takeover_subscribe",
+          profileId,
+          active,
+          ...(rttMs !== undefined ? { rttMs } : {}),
+        }),
+      );
+    } catch {
+      // Ignore send failure on disconnecting daemon socket.
+    }
+  }
+
+  private closeViewerSockets(profileId?: string, code = 1000, reason = "Stream ended"): void {
+    for (const viewer of this.getLiveViewerSockets(profileId)) {
+      this.closingSockets.add(viewer);
+      const state = this.viewerStates.get(viewer);
+      if (state) state.pendingPacket = null;
+      try {
+        viewer.close(code, reason);
+      } catch {
+        // Ignore already-closed viewer socket.
+      }
+    }
+  }
+
+  private handleViewerStreamUpgrade(request: Request, url: URL): Response {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return jsonSecurityResponse(
+        { error: { code: "UPGRADE_REQUIRED", message: "WebSocket upgrade required" } },
+        426,
+        { Upgrade: "websocket" },
+      );
+    }
+    const ticket = url.searchParams.get("ticket")?.trim() ?? "";
+    const verified = ticket ? this.consumeViewerStreamTicket(ticket) : null;
+    if (!verified) {
+      return jsonSecurityResponse(
+        { error: { code: "UNAUTHORIZED", message: "Invalid or expired stream ticket" } },
+        401,
+      );
+    }
+    const liveDaemons = this.getLiveDaemonSockets();
+    const daemonSocket = liveDaemons[liveDaemons.length - 1];
+    if (!daemonSocket || !this.supportsTakeoverWs(daemonSocket)) {
+      return jsonSecurityResponse(
+        { error: { code: "NODE_OFFLINE", message: "Streaming node unavailable" } },
+        503,
+      );
+    }
+    if (this.getLiveViewerSockets().length >= 8) {
+      return jsonSecurityResponse(
+        { error: { code: "RELAY_BUSY", message: "Too many concurrent stream viewers for this node" } },
+        429,
+      );
+    }
+    const pair = this.createWebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+    this.ctx.acceptWebSocket(server, ["viewer", verified.profileId]);
+    server.serializeAttachment?.({ role: "viewer", profileId: verified.profileId });
+    this.viewerStates.set(server, {
+      profileId: verified.profileId,
+      inFlight: false,
+      pendingPacket: null,
+      lastSentAt: 0,
+      lastRttSentAt: 0,
+    });
+    this.notifyNodeTakeoverSubscribe(verified.profileId, true);
+    return this.createUpgradeResponse(client);
+  }
+
+  private handleViewerMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
+    const state = this.getViewerState(ws);
+    if (!state) return;
+    const raw = typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
+    if (raw.length > 512) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || (parsed as { type?: unknown }).type !== "ack") {
+      return;
+    }
+    const now = this.now();
+    if (state.lastSentAt > 0 && now - state.lastRttSentAt >= 2_000) {
+      state.lastRttSentAt = now;
+      const rttMs = Math.max(0, now - state.lastSentAt);
+      this.notifyNodeTakeoverSubscribe(state.profileId, true, rttMs);
+    }
+    state.inFlight = false;
+    const pending = state.pendingPacket;
+    state.pendingPacket = null;
+    if (pending) {
+      state.inFlight = true;
+      state.lastSentAt = now;
+      try {
+        ws.send(
+          pending.byteOffset === 0 && pending.byteLength === pending.buffer.byteLength && pending.buffer instanceof ArrayBuffer
+            ? pending.buffer
+            : (pending.buffer.slice(pending.byteOffset, pending.byteOffset + pending.byteLength) as ArrayBuffer),
+        );
+      } catch {
+        state.inFlight = false;
+      }
+    }
+  }
+
+  private fanOutTakeoverFramePush(profileId: string, packet: Uint8Array): void {
+    const viewers = this.getLiveViewerSockets(profileId);
+    if (viewers.length === 0) {
+      this.notifyNodeTakeoverSubscribe(profileId, false);
+      return;
+    }
+    const now = this.now();
+    const wirePayload =
+      packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength && packet.buffer instanceof ArrayBuffer
+        ? packet.buffer
+        : (packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength) as ArrayBuffer);
+    for (const viewer of viewers) {
+      const state = this.getViewerState(viewer);
+      if (!state) continue;
+      if (state.inFlight) {
+        // 1-slot backpressure mailbox: drop stale intermediate frames on slow links.
+        state.pendingPacket = packet;
+        continue;
+      }
+      state.inFlight = true;
+      state.lastSentAt = now;
+      try {
+        viewer.send(wirePayload);
+      } catch {
+        state.inFlight = false;
+      }
+    }
   }
 
   /**
@@ -614,6 +841,10 @@ export class NodeRelayDO {
    * replies to keepalive pings, and resolves matching in-flight MCP/takeover requests.
    */
   public webSocketMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
+    if (this.isViewerSocket(ws)) {
+      this.handleViewerMessage(ws, message);
+      return;
+    }
     const activeGeneration = this.getActiveGeneration();
     const socketGeneration = this.getSocketGeneration(ws);
     const liveSockets = this.getLiveDaemonSockets();
@@ -697,6 +928,10 @@ export class NodeRelayDO {
     return this.getSocketProtocolInfo(ws).capabilities.includes(RELAY_BINARY_DEFLATE_CAPABILITY);
   }
 
+  private supportsTakeoverWs(ws: RelayDurableSocket): boolean {
+    return this.getSocketProtocolInfo(ws).capabilities.includes(RELAY_TAKEOVER_WS_CAPABILITY);
+  }
+
   private async handleBinaryWebSocketMessage(
     ws: RelayDurableSocket,
     message: ArrayBuffer,
@@ -705,6 +940,16 @@ export class NodeRelayDO {
     const peeked = peekBinaryRelayHeader(message);
     if (!peeked) return;
     const peekType = peeked.type;
+    if (
+      peekType === "takeover_frame_push" &&
+      typeof peeked.profileId === "string" &&
+      peeked.profileId.length > 0 &&
+      peeked.profileId.length <= 128
+    ) {
+      // Zero-copy pass-through of pre-framed binary JPEG/WebP push packet to ready viewers.
+      this.fanOutTakeoverFramePush(peeked.profileId, new Uint8Array(message));
+      return;
+    }
     const peekId =
       typeof peeked.id === "string" && peeked.id.length > 0 && peeked.id.length <= 128 ? peeked.id : null;
     if (!peekId) return;
@@ -819,6 +1064,23 @@ export class NodeRelayDO {
    */
   public webSocketClose(ws: RelayDurableSocket, code = 1000, reason = ""): void {
     this.closingSockets.add(ws);
+    if (this.isViewerSocket(ws)) {
+      const state = this.getViewerState(ws);
+      if (state) {
+        state.pendingPacket = null;
+        if (this.getLiveViewerSockets(state.profileId).length === 0) {
+          this.notifyNodeTakeoverSubscribe(state.profileId, false);
+        }
+      }
+      const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+      try {
+        ws.close(safeCode, reason);
+      } catch {
+        // Ignore close errors.
+      }
+      return;
+    }
+    this.closeViewerSockets(undefined, 1012, "Node disconnected");
     this.failPendingForSocket(ws, "Local HansOnHub node disconnected mid-request");
     const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
     try {
@@ -834,6 +1096,17 @@ export class NodeRelayDO {
    */
   public webSocketError(ws: RelayDurableSocket): void {
     this.closingSockets.add(ws);
+    if (this.isViewerSocket(ws)) {
+      const state = this.getViewerState(ws);
+      if (state) {
+        state.pendingPacket = null;
+        if (this.getLiveViewerSockets(state.profileId).length === 0) {
+          this.notifyNodeTakeoverSubscribe(state.profileId, false);
+        }
+      }
+      return;
+    }
+    this.closeViewerSockets(undefined, 1011, "Node socket error");
     this.failPendingForSocket(ws, "Local HansOnHub node socket error mid-request");
   }
 
@@ -887,7 +1160,7 @@ export class NodeRelayDO {
 
   private getLiveDaemonSockets(): RelayDurableSocket[] {
     return this.ctx.getWebSockets().filter((ws) => {
-      if (this.closingSockets.has(ws)) {
+      if (this.closingSockets.has(ws) || this.isViewerSocket(ws)) {
         return false;
       }
       return ws.readyState === undefined || ws.readyState === WEBSOCKET_OPEN_READY_STATE;
@@ -1573,9 +1846,26 @@ export class NodeRelayDO {
         !response.ok && typeof responseRecord?.outcome === "string"
           ? responseRecord.outcome
           : undefined;
+      if (rec.action === "stop" && response.ok) {
+        this.closeViewerSockets(frame.profileId, 1000, "Takeover stopped");
+        this.notifyNodeTakeoverSubscribe(frame.profileId, false);
+      }
+      const nodeIdHeader = request.headers.get("x-hansonhub-node-id")?.trim() ?? "";
+      const withStreamTicket =
+        response.ok &&
+        rec.action === "start" &&
+        nodeIdHeader.length > 0 &&
+        this.supportsTakeoverWs(daemonSocket) &&
+        responseRecord
+          ? {
+              ...responseRecord,
+              streamTicket: this.issueViewerStreamTicket(frame.profileId),
+              streamPath: `/nodes/${encodeURIComponent(nodeIdHeader)}/takeover/stream`,
+            }
+          : response.data ?? { ok: true };
       return jsonSecurityResponse(
         response.ok
-          ? (response.data ?? { ok: true })
+          ? withStreamTicket
           : {
               ...(errorOutcome ? { outcome: errorOutcome } : {}),
               error: response.error ?? { code: "TAKEOVER_FAILED", message: "Takeover command failed" },

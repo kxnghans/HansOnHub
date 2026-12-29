@@ -38,6 +38,7 @@ import {
   readLocalConfig,
   removeLocalPeerNode,
   resolveKeychainBackend,
+  saveLocalNodeOrder,
   upsertLocalPeerNode,
 } from "../core/config-store";
 import { invalidatePeerProbeCache, PEER_PROBE_HEADER, probeLocalPeerNodes } from "./peer-probe";
@@ -157,6 +158,7 @@ export interface AdminApiOptions {
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
   eventBus?: LocalNotificationEventBus;
+  issueTakeoverStreamTicket?: (profileId: string) => { streamTicket: string; streamPath: string };
   onKeepAwakeChange?: () => void;
   onPauseChange?: () => void;
   onPendingRequestCreated?: () => void;
@@ -220,6 +222,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/vaults/infisical-api",
   "POST /api/vaults/infisical-cli",
   "POST /api/peers",
+  "PUT /api/nodes/order",
 ]);
 
 /**
@@ -606,6 +609,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           detectedVaults,
           detectedPayments,
           peers,
+          ...(localConfig.nodeOrder?.length ? { nodeOrder: localConfig.nodeOrder } : {}),
           loginService,
           issues: providerIssues(detectedVaults, providerControls?.vaults, detectedPayments, providerControls?.payments),
           update: getUpdateStatus?.() ?? null,
@@ -739,6 +743,25 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
         eventBus?.publish("status");
         return jsonResponse({ removed: true, id: peerId, peers });
+      }
+
+      // --- Device Priority Order (Local + Peer Fallback Hierarchy) ---
+      if (pathname === "/api/nodes/order" && method === "PUT") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(
+          z.object({
+            nodeIds: z.array(z.string().trim().min(1).max(80)).min(1).max(32),
+          }),
+          rawBody
+        );
+        const nodeOrder = saveLocalNodeOrder(homeDir, parsed.nodeIds);
+        store.appendAudit({
+          action: "admin.nodes.order",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        eventBus?.publish("status");
+        return jsonResponse({ ok: true, nodeOrder });
       }
 
       // --- Global Pause All Nodes Kill Switch ---
@@ -1099,6 +1122,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
               initialFrame && typeof initialFrame === "object" && "lockExpiresAt" in initialFrame && typeof (initialFrame as { lockExpiresAt?: unknown }).lockExpiresAt === "string"
                 ? (initialFrame as { lockExpiresAt: string }).lockExpiresAt
                 : undefined;
+            const streamTicketInfo =
+              actionName === "takeover" && (input.remote || requestedMode === "watch")
+                ? options.issueTakeoverStreamTicket?.(profileId)
+                : undefined;
             return jsonResponse({
               profileId,
               paused: recoveryState?.paused ?? (actionName === "takeover" && requestedMode === "control"),
@@ -1108,6 +1135,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
                     suspendedAgents: (activeMode ?? requestedMode) === "control",
                     ...(frameLockId ? { lockId: frameLockId } : {}),
                     ...(frameLockExpiresAt ? { lockExpiresAt: frameLockExpiresAt } : {}),
+                    ...(streamTicketInfo ? streamTicketInfo : {}),
                   }
                 : {}),
               ...(recoveryState?.pausedAt ? { pausedAt: recoveryState.pausedAt } : {}),

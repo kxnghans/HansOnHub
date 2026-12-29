@@ -702,6 +702,24 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.takeoverSessions.getMode(id);
   }
 
+  public subscribeTakeoverFrames(
+    id: string,
+    listener: (frame: TakeoverFrameSnapshot) => void,
+  ): () => void {
+    const safeId = assertSafeProfileId(id);
+    return this.takeoverSessions.subscribe(safeId, listener, { emitLatest: true });
+  }
+
+  public touchTakeoverViewer(id: string): boolean {
+    const safeId = assertSafeProfileId(id);
+    return this.takeoverSessions.touchStreamViewer(safeId);
+  }
+
+  public reportTakeoverViewerRtt(id: string, rttMs: number): void {
+    const safeId = assertSafeProfileId(id);
+    this.takeoverSessions.reportViewerRtt(safeId, rttMs);
+  }
+
   public async setTakeoverMode(
     id: string,
     mode: TakeoverMode,

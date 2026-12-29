@@ -10,6 +10,7 @@ import {
 } from "node:crypto";
 import type { CDPSession, Page } from "playwright-core";
 import { z } from "zod";
+import { encodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
 import { HansonError } from "../contracts";
 import type { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 
@@ -396,6 +397,11 @@ interface ActiveTakeoverSession {
   overrideHeight: number | null;
   overrideDpr: number;
   overrideMobile: boolean;
+  manualBandwidthOverride: boolean;
+  viewerRttEwmaMs: number | null;
+  lastAdaptiveAdjustAt: number;
+  streamSubscribers: number;
+  streamQuietTimer: ReturnType<typeof setInterval> | null;
   pressedMouseButton: { button: "left" | "right" | "middle"; x: number; y: number } | null;
   onClose: () => void;
   onPopup: (popup: Page) => void;
@@ -1190,6 +1196,44 @@ export class TakeoverSessionManager {
     const now = Date.now();
     if (mode === "watch") {
       void this.releasePressedMouseButton(session);
+      if (session.viewportOverridden) {
+        const preset = TAKEOVER_BANDWIDTH_PRESETS[session.bandwidthProfile];
+        session.viewportOverridden = false;
+        session.overrideWidth = null;
+        session.overrideHeight = null;
+        session.overrideMobile = false;
+        session.maxWidth = preset.maxWidth;
+        session.maxHeight = preset.maxHeight;
+        session.latestFrame = null;
+        session.viewportVersion += 1;
+        const ver = session.viewportVersion;
+        const boundCdp = session.cdp;
+        void (async () => {
+          try {
+            await boundCdp.send("Emulation.clearDeviceMetricsOverride");
+          } catch {
+            // Ignore already-closed page/CDP session.
+          }
+          if (
+            session.viewportVersion !== ver ||
+            this.sessions.get(profileId) !== session ||
+            session.cdp !== boundCdp ||
+            session.page.isClosed()
+          ) {
+            return;
+          }
+          await boundCdp.send("Page.stopScreencast").catch(() => {});
+          await boundCdp
+            .send("Page.startScreencast", {
+              format: "jpeg",
+              quality: session.quality,
+              maxWidth: session.maxWidth,
+              maxHeight: session.maxHeight,
+              everyNthFrame: session.everyNthFrame,
+            })
+            .catch(() => {});
+        })();
+      }
     }
     session.mode = mode;
     if (options?.operatorId?.trim()) {
@@ -1338,15 +1382,159 @@ export class TakeoverSessionManager {
   public subscribe(
     profileId: string,
     listener: (frame: TakeoverFrameSnapshot) => void,
+    options?: { emitLatest?: boolean },
   ): () => void {
     const session = this.sessions.get(profileId);
     if (!session) {
       return () => {};
     }
     session.listeners.add(listener);
+    const isStreamSub = options?.emitLatest === true;
+    if (isStreamSub) {
+      session.streamSubscribers += 1;
+      session.lastClientAccessAt = Date.now();
+      void this.ensureScreencastActive(session).catch(() => {});
+      this.ensureStreamQuietWatchdog(session);
+      if (session.latestFrame) {
+        try {
+          listener(session.latestFrame);
+        } catch {
+          // Isolate observer callback errors.
+        }
+      }
+    }
+    let unsubscribed = false;
     return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
       session.listeners.delete(listener);
+      if (isStreamSub) {
+        session.streamSubscribers = Math.max(0, session.streamSubscribers - 1);
+        if (session.streamSubscribers === 0) {
+          this.clearStreamQuietWatchdog(session);
+        }
+      }
     };
+  }
+
+  private clearStreamQuietWatchdog(session: ActiveTakeoverSession): void {
+    if (session.streamQuietTimer !== null) {
+      clearInterval(session.streamQuietTimer);
+      session.streamQuietTimer = null;
+    }
+  }
+
+  /**
+   * Headless Chromium's `Page.startScreencast` can skip quiet single-frame DOM repaints.
+   * While at least one binary WS stream viewer is attached, probe only when screencast has
+   * been silent for >= 850ms and emit ONLY when the JPEG hash actually changed (0 WS traffic
+   * on static pages, guaranteed repaint delivery on headless DOM mutations).
+   */
+  private ensureStreamQuietWatchdog(session: ActiveTakeoverSession): void {
+    if (session.streamQuietTimer !== null) return;
+    session.streamQuietTimer = setInterval(() => {
+      if (
+        this.sessions.get(session.profileId) !== session ||
+        session.streamSubscribers <= 0 ||
+        session.page.isClosed()
+      ) {
+        this.clearStreamQuietWatchdog(session);
+        return;
+      }
+      if (Date.now() - session.lastFanoutAt < 850 || session.captureInFlight) {
+        return;
+      }
+      const prevHash = session.frameHash;
+      void this.captureSnapshot(session, session.maxWidth, session.maxHeight, false, false)
+        .then((snap) => {
+          if (
+            this.sessions.get(session.profileId) !== session ||
+            session.streamSubscribers <= 0 ||
+            !snap.frameHash ||
+            snap.frameHash === prevHash
+          ) {
+            return;
+          }
+          session.lastFanoutAt = Date.now();
+          for (const listener of session.listeners) {
+            try {
+              listener(snap);
+            } catch {
+              // Isolate observer callback errors.
+            }
+          }
+        })
+        .catch(() => {});
+    }, 900);
+    session.streamQuietTimer.unref?.();
+  }
+
+  /** Keep screencast warm while a WebSocket stream viewer is connected/ACKing. */
+  public touchStreamViewer(profileId: string): boolean {
+    if (this.expireIfIdle(profileId)) return false;
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) return false;
+    session.lastClientAccessAt = Date.now();
+    void this.ensureScreencastActive(session).catch(() => {});
+    return true;
+  }
+
+  /**
+   * Auto-adapt screencast quality/resolution from measured viewer ACK RTT when the operator
+   * has not manually pinned a bandwidth preset, using 8s hysteresis to prevent flapping.
+   */
+  public reportViewerRtt(profileId: string, rttMs: number, now = Date.now()): void {
+    if (!Number.isFinite(rttMs) || rttMs < 0) return;
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed() || session.manualBandwidthOverride) return;
+    const clamped = Math.min(10_000, Math.max(0, rttMs));
+    session.viewerRttEwmaMs =
+      session.viewerRttEwmaMs === null ? clamped : session.viewerRttEwmaMs * 0.65 + clamped * 0.35;
+    if (now - session.lastAdaptiveAdjustAt < 8_000) return;
+
+    const order: readonly TakeoverBandwidthProfile[] = ["high", "balanced", "low", "cellular"];
+    const idx = order.indexOf(session.bandwidthProfile);
+    if (idx < 0) return;
+    let nextProfile: TakeoverBandwidthProfile | null = null;
+    if (session.viewerRttEwmaMs > 650 && idx < order.length - 1) {
+      nextProfile = order[idx + 1]!;
+    } else if (session.viewerRttEwmaMs < 140 && idx > 1) {
+      // Auto-recover back up to `balanced` on fast links without aggressively jumping to `high`.
+      nextProfile = order[idx - 1]!;
+    }
+    if (!nextProfile || nextProfile === session.bandwidthProfile) return;
+    session.lastAdaptiveAdjustAt = now;
+    void this.applyBandwidthPreset(session, nextProfile).catch(() => {});
+  }
+
+  private async applyBandwidthPreset(
+    session: ActiveTakeoverSession,
+    profile: TakeoverBandwidthProfile,
+  ): Promise<TakeoverBandwidthPreset> {
+    const preset = TAKEOVER_BANDWIDTH_PRESETS[profile];
+    session.lastClientAccessAt = Date.now();
+    session.bandwidthProfile = profile;
+    session.quality = preset.quality;
+    if (!session.viewportOverridden || !session.overrideWidth || !session.overrideHeight) {
+      session.maxWidth = preset.maxWidth;
+      session.maxHeight = preset.maxHeight;
+    }
+    session.everyNthFrame = preset.everyNthFrame;
+    session.minFrameIntervalMs = preset.minFrameIntervalMs;
+
+    session.screencastPaused = true;
+    this.clearScreencastIdleTimer(session);
+    await session.cdp.send("Page.stopScreencast").catch(() => {});
+    await session.cdp.send("Page.startScreencast", {
+      format: "jpeg",
+      quality: session.quality,
+      maxWidth: session.maxWidth,
+      maxHeight: session.maxHeight,
+      everyNthFrame: session.everyNthFrame,
+    });
+    session.screencastPaused = false;
+    this.scheduleScreencastIdlePause(session);
+    return { ...preset };
   }
 
   private attachScreencastListener(session: ActiveTakeoverSession): void {
@@ -1387,10 +1575,14 @@ export class TakeoverSessionManager {
           .catch(() => {});
       }
       const frameHash = hashFrameData(payload.data);
-      if (frameHash !== session.frameHash) {
+      const prevHash = session.frameHash;
+      const hashChanged = frameHash !== prevHash;
+      if (hashChanged) {
         session.frameHash = frameHash;
         session.frameRevision += 1;
       }
+      const prevSnap = session.latestFrame;
+      const freshAgentAction = this.getFreshAgentAction(session, now);
       const snapshot: TakeoverFrameSnapshot = {
         profileId: session.profileId,
         mimeType: "image/jpeg",
@@ -1404,7 +1596,7 @@ export class TakeoverSessionManager {
         hasVaultEntry: session.hasVaultEntry,
         mode: session.mode,
         suspendedAgents: session.mode === "control",
-        agentAction: this.getFreshAgentAction(session, now),
+        agentAction: freshAgentAction,
         frameHash,
         frameRevision: session.frameRevision,
         publicKeyPem: session.publicKeyPem,
@@ -1416,6 +1608,20 @@ export class TakeoverSessionManager {
       };
       session.latestFrame = snapshot;
       session.lastFanoutAt = now;
+
+      // Skip fanning out identical unchanged frames on idle static pages (saves ~99% idle WS bandwidth
+      // and Cloudflare DO message billing) while still emitting on any hash, mode, URL, or HUD change.
+      if (
+        !hashChanged &&
+        prevSnap !== null &&
+        prevSnap.mode === snapshot.mode &&
+        prevSnap.bandwidthProfile === snapshot.bandwidthProfile &&
+        prevSnap.url === snapshot.url &&
+        prevSnap.agentAction?.ts === snapshot.agentAction?.ts &&
+        prevSnap.barrier?.barrierKind === snapshot.barrier?.barrierKind
+      ) {
+        return;
+      }
 
       for (const listener of session.listeners) {
         try {
@@ -1512,6 +1718,11 @@ export class TakeoverSessionManager {
       overrideHeight: null,
       overrideDpr: 2,
       overrideMobile: false,
+      manualBandwidthOverride: Boolean(options?.bandwidthProfile),
+      viewerRttEwmaMs: null,
+      lastAdaptiveAdjustAt: now,
+      streamSubscribers: 0,
+      streamQuietTimer: null,
       pressedMouseButton: null,
       parentPages: [],
       listeners: new Set(),
@@ -1713,31 +1924,8 @@ export class TakeoverSessionManager {
       "change stream bandwidth",
       session.mode === "control",
     );
-    const preset = TAKEOVER_BANDWIDTH_PRESETS[profile];
-    session.lastClientAccessAt = Date.now();
-    session.bandwidthProfile = profile;
-    session.quality = preset.quality;
-    // Preserve active responsive viewport overrides when switching quality mid-session.
-    if (!session.viewportOverridden || !session.overrideWidth || !session.overrideHeight) {
-      session.maxWidth = preset.maxWidth;
-      session.maxHeight = preset.maxHeight;
-    }
-    session.everyNthFrame = preset.everyNthFrame;
-    session.minFrameIntervalMs = preset.minFrameIntervalMs;
-
-    session.screencastPaused = true;
-    this.clearScreencastIdleTimer(session);
-    await session.cdp.send("Page.stopScreencast").catch(() => {});
-    await session.cdp.send("Page.startScreencast", {
-      format: "jpeg",
-      quality: session.quality,
-      maxWidth: session.maxWidth,
-      maxHeight: session.maxHeight,
-      everyNthFrame: session.everyNthFrame,
-    });
-    session.screencastPaused = false;
-    this.scheduleScreencastIdlePause(session);
-    return { ...preset };
+    session.manualBandwidthOverride = true;
+    return this.applyBandwidthPreset(session, profile);
   }
 
   public async getLatestFrame(profileId: string): Promise<TakeoverFrameSnapshot | null>;
@@ -1819,7 +2007,7 @@ export class TakeoverSessionManager {
       };
       return maybeUnchanged(session.latestFrame);
     }
-    const fresh = await this.captureSnapshot(session, session.maxWidth, session.maxHeight, false);
+    const fresh = await this.captureSnapshot(session, session.maxWidth, session.maxHeight, false, false);
     return maybeUnchanged(fresh);
   }
 
@@ -2408,6 +2596,7 @@ export class TakeoverSessionManager {
     }
     this.sessions.delete(profileId);
     this.clearScreencastIdleTimer(session);
+    this.clearStreamQuietWatchdog(session);
     await this.releasePressedMouseButton(session);
     session.page.off?.("close", session.onClose);
     session.page.off?.("popup", session.onPopup);
@@ -2442,11 +2631,18 @@ export class TakeoverSessionManager {
     fallbackWidth: number,
     fallbackHeight: number,
     refreshMetadata = false,
+    fanOut = true,
   ): Promise<TakeoverFrameSnapshot> {
     if (session.captureInFlight) {
       return session.captureInFlight;
     }
-    const task = this.captureSnapshotUncached(session, fallbackWidth, fallbackHeight, refreshMetadata);
+    const task = this.captureSnapshotUncached(
+      session,
+      fallbackWidth,
+      fallbackHeight,
+      refreshMetadata,
+      fanOut,
+    );
     session.captureInFlight = task;
     try {
       return await task;
@@ -2462,6 +2658,7 @@ export class TakeoverSessionManager {
     fallbackWidth: number,
     fallbackHeight: number,
     refreshMetadata: boolean,
+    fanOut: boolean,
   ): Promise<TakeoverFrameSnapshot> {
     const boundCdp = session.cdp;
     const boundPageSwitchVersion = session.pageSwitchVersion;
@@ -2574,6 +2771,31 @@ export class TakeoverSessionManager {
       ...(openPages ? { openPages } : {}),
     };
     session.latestFrame = snapshot;
+    if (fanOut) {
+      for (const listener of session.listeners) {
+        try {
+          listener(snapshot);
+        } catch {
+          // Isolate frame observer errors from captureSnapshot.
+        }
+      }
+    }
     return snapshot;
   }
+}
+
+/**
+ * Convert a `TakeoverFrameSnapshot` into a zero-base64 uncompressed binary push packet (`HH\x01\x00`)
+ * shared verbatim by the local daemon WS, Cloudflare Relay DO fan-out, and Portal WS decoder.
+ */
+export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Array<ArrayBuffer> {
+  const { base64, ...meta } = snapshot;
+  const imageBytes = base64 ? Uint8Array.from(Buffer.from(base64, "base64")) : new Uint8Array(0);
+  return encodeTakeoverStreamPacket(
+    {
+      type: "takeover_frame_push",
+      ...meta,
+    },
+    imageBytes,
+  );
 }

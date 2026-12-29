@@ -556,4 +556,52 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       clickCount: 1,
     });
   });
+
+  test("clears mobile device metrics override when handing back from Control to Watch", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, {
+      operatorId: "mobile-operator",
+      mode: "control",
+      viewport: { width: 390, height: 844, deviceScaleFactor: 3, isMobile: true },
+    });
+
+    expect(mock.cdpCalls.some((c) => c.method === "Emulation.setDeviceMetricsOverride")).toBe(true);
+    mock.cdpCalls.length = 0;
+
+    const watchState = manager.setMode("work", "watch", { operatorId: "mobile-operator" });
+    expect(watchState.mode).toBe("watch");
+    await Bun.sleep(15);
+
+    expect(mock.cdpCalls.some((c) => c.method === "Emulation.clearDeviceMetricsOverride")).toBe(true);
+    await manager.stopAll();
+  });
+
+  test("auto-adapts streaming bandwidth preset on high viewer RTT and respects manual override", async () => {
+    const mock = createMockTakeoverPage();
+    let nowMs = Date.now() + 10_000;
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, {
+      operatorId: "stream-viewer",
+      mode: "watch",
+    });
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("balanced");
+
+    // High RTT (>650ms EWMA) over hysteresis window steps down balanced -> low -> cellular.
+    manager.reportViewerRtt("work", 800, nowMs);
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("low");
+
+    nowMs += 9_000;
+    manager.reportViewerRtt("work", 900, nowMs);
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("cellular");
+
+    // Manual override locks preset against automatic downgrades.
+    await manager.setBandwidthProfile("work", "high", { operatorId: "stream-viewer" });
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("high");
+    nowMs += 10_000;
+    manager.reportViewerRtt("work", 950, nowMs);
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("high");
+
+    await manager.stopAll();
+  });
 });

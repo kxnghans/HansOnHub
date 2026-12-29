@@ -59,6 +59,8 @@ export type IconName =
   | "signal"
   | "rotateCcw"
   | "star"
+  | "gripVertical"
+  | "arrowUpDown"
   | "clientClaude"
   | "clientCursor"
   | "clientCodex"
@@ -682,6 +684,10 @@ function Glyph({
       return <svg {...common}><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>;
     case "star":
       return <svg {...common}><polygon points="12 2.5 14.95 8.45 21.5 9.4 16.75 14.05 17.85 20.6 12 17.5 6.15 20.6 7.25 14.05 2.5 9.4 9.05 8.45 12 2.5" fill="currentColor" /></svg>;
+    case "gripVertical":
+      return <svg {...common}><circle cx="9" cy="6" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="6" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="18" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="18" r="1.2" fill="currentColor" stroke="none" /></svg>;
+    case "arrowUpDown":
+      return <svg {...common}><path d="m7 15 5 5 5-5" /><path d="m7 9 5-5 5 5" /></svg>;
     case "osLinux":
       return (
         <svg {...common}>

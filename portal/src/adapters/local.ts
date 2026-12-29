@@ -85,6 +85,17 @@ export class LocalDaemonAdapter implements PortalAdapter {
     }
     return localFetch("/api/controls", { method: "PUT", body: JSON.stringify(state) });
   }
+  resolveTakeoverStreamUrl(streamPath: string, streamTicket: string): string | null {
+    if (typeof window === "undefined" || !streamPath || !streamTicket) return null;
+    try {
+      const url = new URL(streamPath, window.location.origin);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("ticket", streamTicket);
+      return url.toString();
+    } catch {
+      return null;
+    }
+  }
   async takeover(
     id: string,
     action: import("../types").TakeoverAction,
@@ -319,6 +330,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       issues?: ProviderIssue[];
       detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
       detectedPayments?: import("../types").PortalDetectedPayment[];
+      nodeOrder?: string[];
       peers?: Array<{
         id: string;
         name: string;
@@ -573,37 +585,50 @@ export class LocalDaemonAdapter implements PortalAdapter {
       },
       waitlist: [],
       usageAnalytics: buildAnalyticsFromAudit(audit, 14),
-      nodes: [
-        {
-          id: "local-node",
-          name: statusRes.nodeName || "This device (Guest Mode)",
-          issues: statusRes.issues,
-          platform: statusRes.platform || "local",
-          daemonVersion: statusRes.version,
-          status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",
-          transport: statusRes.transport || "local",
-          lastSeenAt: new Date().toISOString(),
-          ...(statusRes.loginService ? { loginService: statusRes.loginService } : {}),
-          keepAwake,
-          profilesCount: profiles.length,
-          clientsCount: activeClientIds.size,
-        },
-        ...(statusRes.peers ?? []).map((peer) => ({
-          id: `peer:${peer.id}`,
-          name: peer.name,
-          platform: peer.platform || "unknown",
-          daemonVersion: peer.version || "",
-          status: peer.status,
-          transport: peer.transport,
-          lastSeenAt: peer.lastSeenAt,
-          isPeer: true,
-          peerUrl: peer.url,
-          profilesCount: peer.profilesCount,
-          clientsCount: peer.clientsCount,
-          hasAdminToken: peer.hasAdminToken,
-          ...(peer.vaultStates ? { vaultStates: peer.vaultStates } : {}),
-        })),
-      ],
+      nodes: (() => {
+        const rawNodes: import("../types").PortalNode[] = [
+          {
+            id: "local-node",
+            name: statusRes.nodeName || "This device (Guest Mode)",
+            issues: statusRes.issues,
+            platform: statusRes.platform || "local",
+            daemonVersion: statusRes.version,
+            status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",
+            transport: statusRes.transport || "local",
+            lastSeenAt: new Date().toISOString(),
+            ...(statusRes.loginService ? { loginService: statusRes.loginService } : {}),
+            keepAwake,
+            profilesCount: profiles.length,
+            clientsCount: activeClientIds.size,
+          },
+          ...(statusRes.peers ?? []).map((peer) => ({
+            id: `peer:${peer.id}`,
+            name: peer.name,
+            platform: peer.platform || "unknown",
+            daemonVersion: peer.version || "",
+            status: peer.status,
+            transport: peer.transport,
+            lastSeenAt: peer.lastSeenAt,
+            isPeer: true,
+            peerUrl: peer.url,
+            profilesCount: peer.profilesCount,
+            clientsCount: peer.clientsCount,
+            hasAdminToken: peer.hasAdminToken,
+            ...(peer.vaultStates ? { vaultStates: peer.vaultStates } : {}),
+          })),
+        ];
+        const savedOrder = statusRes.nodeOrder ?? [];
+        if (savedOrder.length > 0) {
+          const rankMap = new Map<string, number>();
+          savedOrder.forEach((id, idx) => rankMap.set(id, idx));
+          rawNodes.sort((a, b) => {
+            const ra = rankMap.get(a.id) ?? 1000;
+            const rb = rankMap.get(b.id) ?? 1000;
+            return ra - rb;
+          });
+        }
+        return rawNodes.map((node, idx) => ({ ...node, priority: idx + 1 }));
+      })(),
       profiles,
       profileDomains: [],
       clients,
@@ -687,6 +712,13 @@ export class LocalDaemonAdapter implements PortalAdapter {
     const cleanId = peerId.startsWith("peer:") ? peerId.slice(5) : peerId;
     await localFetch(`/api/peers/${encodeURIComponent(cleanId)}`, {
       method: "DELETE",
+    });
+  }
+
+  public async setNodePriorities(nodeIds: string[]): Promise<void> {
+    await localFetch("/api/nodes/order", {
+      method: "PUT",
+      body: JSON.stringify({ nodeIds }),
     });
   }
 

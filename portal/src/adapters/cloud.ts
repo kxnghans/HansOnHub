@@ -585,6 +585,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
   private accountHubColumnsUnsupported = false;
   private profileStreamColumnsUnsupported = false;
+  private nodePriorityColumnUnsupported = false;
   private nodeExpiryColumnUnsupported = false;
   private ownedPairingsRpcUnsupported = false;
   private snapshotRpcUnsupported = false;
@@ -691,6 +692,19 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     });
     if (!res.ok) throw new Error("The paired device did not accept the setup code.");
     return await res.json() as Record<string, unknown>;
+  }
+
+  resolveTakeoverStreamUrl(streamPath: string, streamTicket: string): string | null {
+    if (!streamPath || !streamTicket) return null;
+    try {
+      const relayBase = this.cfg().relayUrl;
+      const url = new URL(streamPath, relayBase);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("ticket", streamTicket);
+      return url.toString();
+    } catch {
+      return null;
+    }
   }
 
   async takeover(
@@ -1827,6 +1841,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1",
       ];
       const nodePaths = [
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health,pairing_token_expires_at,priority&order=priority.asc,created_at.desc",
         "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health,pairing_token_expires_at&order=created_at.desc",
         "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc",
         "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc",
@@ -1865,8 +1880,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           failedInventory
         ),
         this.supaFallback(
-          this.nodeExpiryColumnUnsupported ? nodePaths.slice(1) : nodePaths,
-          { match: /400|403|42501|42703|pairing_token_expires_at/i, mark: () => { this.nodeExpiryColumnUnsupported = true; } },
+          this.nodePriorityColumnUnsupported
+            ? this.nodeExpiryColumnUnsupported
+              ? nodePaths.slice(2)
+              : nodePaths.slice(1)
+            : nodePaths,
+          {
+            match: /400|403|42501|42703|priority|pairing_token_expires_at/i,
+            mark: () => {
+              this.nodePriorityColumnUnsupported = true;
+            },
+          },
           failedInventory
         ),
         this.supaFallback(
@@ -2059,23 +2083,28 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const revokedIds = new Set(nodes.filter(n => n.status === "revoked").map(n => String(n.id)));
     const keepForActiveNode = (nodeId: unknown): boolean =>
       typeof nodeId !== "string" || !revokedIds.has(nodeId);
-    const portalNodes: import("../types").PortalNode[] = pairedNodes.map((n) => {
-      const nodeId = String(n.id);
-      const version = String(n.daemon_version || "");
-      this.nodeVersions.set(nodeId, version);
-      return {
-        id: nodeId,
-        name: String(n.name || n.id),
-        platform: String(n.platform || "unknown"),
-        daemonVersion: version,
-        status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
-        transport: typeof n.transport === "string" ? n.transport : "relay",
-        lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
-        pairingTokenExpiresAt:
-          typeof n.pairing_token_expires_at === "string" ? n.pairing_token_expires_at : null,
-        keepAwake: n.keep_awake === true,
-      };
-    });
+    const portalNodes: import("../types").PortalNode[] = pairedNodes
+      .map((n) => {
+        const nodeId = String(n.id);
+        const version = String(n.daemon_version || "");
+        this.nodeVersions.set(nodeId, version);
+        const priority =
+          typeof n.priority === "number" && Number.isFinite(n.priority) ? n.priority : undefined;
+        return {
+          id: nodeId,
+          name: String(n.name || n.id),
+          platform: String(n.platform || "unknown"),
+          daemonVersion: version,
+          status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
+          transport: typeof n.transport === "string" ? n.transport : "relay",
+          lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+          pairingTokenExpiresAt:
+            typeof n.pairing_token_expires_at === "string" ? n.pairing_token_expires_at : null,
+          keepAwake: n.keep_awake === true,
+          ...(priority !== undefined ? { priority } : {}),
+        };
+      })
+      .sort((a, b) => (a.priority ?? 1000) - (b.priority ?? 1000));
     const email = authUser?.email ?? this.session.user?.email ?? null;
     const identityProviders = Array.from(
       new Set([
@@ -3037,6 +3066,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_keep_awake: keepAwake,
       }),
     });
+  }
+
+  public async setNodePriorities(nodeIds: string[]): Promise<void> {
+    await this.supa("/rest/v1/rpc/set_node_priorities", {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_ids: nodeIds,
+      }),
+    });
+    this.snapshotRpcCache = null;
   }
 
   public async exportPrivacyData(): Promise<unknown> {

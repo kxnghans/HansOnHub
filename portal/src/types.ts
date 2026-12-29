@@ -156,6 +156,8 @@ export interface PortalNode {
   daemonVersion: string;
   status: string;
   transport: string;
+  /** Operator-defined device routing priority (1 = highest). */
+  priority?: number;
   lastSeenAt: string | null;
   pairingTokenExpiresAt?: string | null;
   keepAwake?: boolean;
@@ -510,6 +512,8 @@ export interface TakeoverFrameSnapshot {
   profileId: string;
   mimeType: "image/jpeg";
   base64: string;
+  /** Optional browser Blob URL populated from zero-base64 binary WebSocket push frames. */
+  objectUrl?: string;
   width: number;
   height: number;
   url: string;
@@ -604,6 +608,8 @@ export type TakeoverCallResult =
         | null;
       copiedText?: string;
       redacted?: boolean;
+      streamTicket?: string;
+      streamPath?: string;
       ok?: boolean;
     }
   | void;
@@ -768,6 +774,8 @@ export interface PortalAdapter {
     patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
   ): Promise<void>;
   setNodeKeepAwake(nodeId: string, keepAwake: boolean): Promise<void>;
+  setNodePriorities?(nodeIds: string[]): Promise<void>;
+  resolveTakeoverStreamUrl?(streamPath: string, streamTicket: string): string | null;
   exportPrivacyData(): Promise<unknown>;
   purgeOrResetData(): Promise<void>;
   // Cloud-only account, waitlist, auth, and billing hooks

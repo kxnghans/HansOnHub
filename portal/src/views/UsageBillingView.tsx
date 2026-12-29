@@ -132,10 +132,7 @@ export function UsageBillingView({
 
   return (
     <div className="page-stack">
-      <PageHeading
-        title="Usage &amp; Billing"
-        subtitle="Relay activity, policy gate outcomes, and plan settings."
-      />
+      <PageHeading title="Usage &amp; Billing" />
 
       {mode === "local" ? (
         <Card heroGrid className="plan-hero gap-3.5">
@@ -328,6 +325,28 @@ export function UsageBillingView({
           );
         })}
       </section>
+
+      <Card className="gap-3 min-w-0">
+        <div className="line-row">
+          <div className="inline-flex items-center gap-2.5 min-w-0">
+            <span className="icon-bay" aria-hidden="true">
+              <PortalIcon name="star" size={16} />
+            </span>
+            <div className="min-w-0">
+              <strong>Support HansOnHub</strong>
+              <p className="card-sub">Core stays free &amp; MIT. Optional donations help fund development.</p>
+            </div>
+          </div>
+          <a
+            className="btn-secondary btn-sm shrink-0"
+            href="https://hansonhub.dev/support"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Donate
+          </a>
+        </div>
+      </Card>
       {cancelOpen && onManageSubscription && (
         <CancelPauseModal
           onClose={() => setCancelOpen(false)}

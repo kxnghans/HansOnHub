@@ -38,7 +38,7 @@ Check `connection` in `list_profiles` or `read_daemon_logs`. Match the paired re
 
 ### 2. Orient, Research & Investigate
 
-1. Discover the connected tool catalog through your client (`tools/list` if exposed). Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop.
+1. Discover the connected tool catalog through your client (`tools/list` if exposed). Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop. When multiple devices are paired, follow the operator's device priority order (`#1`, `#2`, `#3`… in **Account & Devices**) — run on the highest-priority online device first and fall back to the next device only if higher-priority nodes are offline or unavailable.
 2. Open targets with `navigate` (`action: "goto" | "back" | "forward" | "reload"`), then inspect with `read_page` (supports `query` search, `selector` scoping, `activeDialog`, `recentConsoleErrors`; use `includeSnapshot: true` only when structure is needed; use `set_viewport` with `color_scheme`/`reducedMotion`/`offline`/`timezoneId`/`locale` + `screenshot` with `fullPage`/`ref`/`selector` only for visual checks).
 3. Use `inspect_page` for declarative DOM/style inspection (`selector` or `@e...` `ref` -> tag, role, visibility, rect, safe computed styles, non-secret attributes), sanitized bounded console errors/warnings/logs, and origin+pathname-only network requests (zero arbitrary JS, headers, cookies, query strings, or bodies).
 4. **Tab collaboration & mode switching (`manage_tabs` + `restart_profile`):**

@@ -264,7 +264,7 @@ test("AddSitePolicy renders inline SSRF validation errors for blocked origins", 
   expect(win.document.body.textContent).not.toContain("Enter a site domain");
 }));
 
-test("SessionIcons renders visible label and named chips when showNames is enabled", () => withPortal(async (win, root) => {
+test("SessionIcons renders Watch active sessions icon carousel with clean accessibility labels", () => withPortal(async (win, root) => {
   const snapshot = createInitialSnapshot("cloud");
   snapshot.auth.requiresSignIn = false;
   snapshot.nodes = [{ id: "mac", name: "Mac Studio", status: "online", platform: "macos", transport: "relay",
@@ -275,15 +275,15 @@ test("SessionIcons renders visible label and named chips when showNames is enabl
   ];
   await act(async () => root.render(
     h(LiveSessions, { snapshot, adapter: { mode: "cloud", takeover: async () => ({}) }, offline: false, refresh() {} },
-      h(SessionIcons, { label: "Active sessions", showNames: true }))
+      h(SessionIcons, { label: "Watch active sessions" }))
   ));
-  expect(win.document.querySelector(".session-icons-label")?.textContent).toContain("Active sessions");
-  const chips = Array.from(win.document.querySelectorAll("button.session-icon.is-named"));
+  expect(win.document.querySelector(".session-icons-label")?.textContent).toContain("Watch active sessions");
+  const chips = Array.from(win.document.querySelectorAll("button.session-icon"));
   expect(chips).toHaveLength(2);
-  expect(chips[0]?.textContent).toContain("Beta Dev Profile");
-  expect(chips[0]?.textContent).toContain("Watch");
-  expect(chips[1]?.textContent).toContain("Takeover Profile");
-  expect(chips[1]?.textContent).toContain("In control");
+  expect(chips[0]?.getAttribute("aria-label")).toContain("Beta Dev Profile");
+  expect(chips[0]?.querySelector(".session-live-aura")).not.toBeNull();
+  expect(chips[1]?.getAttribute("aria-label")).toContain("Takeover Profile");
+  expect(chips[1]?.classList.contains("is-controlled")).toBe(true);
 }));
 
 test("Account opens the selected remote vault and mounts the import guide only while open", () => withPortal(async (win, root) => {

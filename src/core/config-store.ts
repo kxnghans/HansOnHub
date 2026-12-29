@@ -249,6 +249,7 @@ export const LocalConfigSchema = z
     approvalWebhookUrl: ApprovalWebhookUrlSchema.optional(),
     allowedHosts: AllowedHostsSchema.optional(),
     peerNodes: z.array(LocalPeerNodeSchema).max(16).optional(),
+    nodeOrder: z.array(z.string().trim().min(1).max(80)).max(32).optional(),
   })
   .strict();
 
@@ -450,6 +451,27 @@ export function writeLocalConfig(homeDir: string, config: LocalConfig): void {
 /** List persisted off-the-grid peer nodes from `HANSONHUB_HOME/config.json`. */
 export function listLocalPeerNodes(homeDir: string): LocalPeerNodeConfig[] {
   return readLocalConfig(homeDir).peerNodes ?? [];
+}
+
+/** Persist operator-defined device priority order in `HANSONHUB_HOME/config.json`. */
+export function saveLocalNodeOrder(homeDir: string, nodeIds: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of nodeIds) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 80 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+    if (normalized.length >= 32) break;
+  }
+  const config = readLocalConfig(homeDir);
+  if (normalized.length === 0) {
+    const { nodeOrder: _removed, ...rest } = config;
+    writeLocalConfig(homeDir, rest);
+  } else {
+    writeLocalConfig(homeDir, { ...config, nodeOrder: normalized });
+  }
+  return normalized;
 }
 
 /** Derive a safe, deterministic, endpoint-scoped identifier for an off-the-grid peer node. */
