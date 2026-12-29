@@ -50,6 +50,8 @@ export type IconName =
   | "bell"
   | "bellOff"
   | "hand"
+  | "takeControl"
+  | "handBack"
   | "mousePointer"
   | "mousePointerFilled"
   | "touchPointer"
@@ -652,6 +654,10 @@ function Glyph({
       return <svg {...common}><path d="M13.73 21a2 2 0 0 1-3.46 0" /><path d="M18.63 13A17.89 17.89 0 0 1 18 8" /><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" /><path d="M18 8a6 6 0 0 0-9.33-5" /><line x1="2" y1="2" x2="22" y2="22" /></svg>;
     case "hand":
       return <svg {...common}><path d="M18 11V6a2 2 0 0 0-4 0v4" /><path d="M14 10V4a2 2 0 0 0-4 0v6" /><path d="M10 10.5V6a2 2 0 0 0-4 0v8" /><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>;
+    case "takeControl":
+      return <svg {...common}><path d="M5 3.5 11.2 19l2.3-5.5 5.5-2.3L5 3.5Z" /><path d="m14 14 5.5 5.5" /></svg>;
+    case "handBack":
+      return <svg {...common}><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></svg>;
     case "mousePointer":
       return <svg {...common}><path d="M5 3.5 11.2 20l2.5-6 6-2.5L5 3.5Z" /></svg>;
     case "mousePointerFilled":

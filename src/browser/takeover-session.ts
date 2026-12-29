@@ -2254,14 +2254,13 @@ export class TakeoverSessionManager {
     session.latestFrame = null;
     session.lastActivityAt = Date.now();
 
-    if (event.type === "move") {
+    if (event.type === "move" || event.type === "mouse_down") {
       return null;
     }
     const isRapidInput =
       event.type === "type" ||
       event.type === "key" ||
       event.type === "scroll" ||
-      event.type === "mouse_down" ||
       event.type === "mouse_up";
     const settleMs =
       options?.settleMs ?? (isRapidInput ? DEFAULT_FAST_INPUT_SETTLE_MS : DEFAULT_INPUT_SETTLE_MS);

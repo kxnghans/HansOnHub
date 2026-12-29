@@ -15,14 +15,20 @@ async function inspect(target: AuthEvalTarget, origin: string, focus: boolean) {
       el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
       el.getBoundingClientRect().width > 1 && el.getBoundingClientRect().height > 1;
     for (const root of roots) {
-      for (const el of Array.from(root.querySelectorAll("*"))) {
-        if (el.shadowRoot) roots.push(el.shadowRoot);
-        if (!(el instanceof HTMLInputElement || el instanceof HTMLButtonElement) || !visible(el)) continue;
+      const controls = root.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button");
+      for (let i = 0; i < controls.length; i += 1) {
+        const el = controls[i]!;
+        if (!visible(el)) continue;
         if (el instanceof HTMLInputElement && !el.readOnly && /^(text|email|tel|password)$/.test(el.type)) {
           fields.push(el);
         } else if (/^(sign in|log in|login|log on|submit)$/i.test((el.getAttribute("aria-label") || el.textContent || el.value).trim())) {
           buttons.push(el);
         }
+      }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const sr = (node as Element).shadowRoot;
+        if (sr) roots.push(sr);
       }
     }
     const hostForm = (el: Element): HTMLFormElement | null => {

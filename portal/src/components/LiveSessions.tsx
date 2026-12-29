@@ -31,10 +31,6 @@ export function sessionAvailability(snapshot: PortalSnapshot, offline = false, t
   return { sessions, unavailable };
 }
 
-export function liveSessions(snapshot: PortalSnapshot): Session[] {
-  return sessionAvailability(snapshot).sessions;
-}
-
 const WatchContext = createContext<(ReturnType<typeof sessionAvailability> & {
   mode: PortalAdapter["mode"]; open: (key: string) => void;
 }) | null>(null);

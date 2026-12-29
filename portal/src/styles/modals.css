@@ -1373,17 +1373,6 @@
   }
 }
 
-.vault-import-method-switch {
-  margin-top: 2px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink-muted);
-}
-
-.vault-import-method-switch:hover {
-  color: var(--accent);
-}
-
 .vault-import-progress-row {
   display: flex;
   align-items: center;

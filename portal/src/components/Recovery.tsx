@@ -1,6 +1,6 @@
 import { NotificationAge } from "./NotificationAge";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@hansonhub/ui";
 import type {
   PortalSnapshot,
@@ -1273,18 +1273,24 @@ export function Recovery({
   const pending = remoteRecovery?.pending ?? p?.recovery?.pending;
   const optional =
     !handoffId && !pending && !p?.recovery?.paused && !["waiting_for_login", "needs_reauth"].includes(p?.healthStatus ?? "");
-  const readable = policies.filter(
-    (r) =>
-      r.profileId === p?.id &&
-      r.nodeId === p?.nodeId &&
-      r.readAllowed &&
-      !r.revokedAt &&
-      (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()) &&
-      r.origin.startsWith("https://") &&
-      r.actionRules?.read !== "block"
-  );
-  const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))].sort();
-  const wildcard = readable.some((r) => r.origin.includes("*"));
+  const { readable, sites, wildcard } = useMemo(() => {
+    const now = Date.now();
+    const list = policies.filter(
+      (r) =>
+        r.profileId === p?.id &&
+        r.nodeId === p?.nodeId &&
+        r.readAllowed &&
+        !r.revokedAt &&
+        (!r.expiresAt || Date.parse(r.expiresAt) > now) &&
+        r.origin.startsWith("https://") &&
+        r.actionRules?.read !== "block"
+    );
+    return {
+      readable: list,
+      sites: [...new Set(list.filter((r) => !r.origin.includes("*")).map((r) => r.origin))].sort(),
+      wildcard: list.some((r) => r.origin.includes("*")),
+    };
+  }, [policies, p?.id, p?.nodeId]);
   const needsHost = wildcard || sites.length === 0;
   const fixedOrigin = remoteRecovery?.origin ?? (pending || p?.recovery?.paused ? p?.recovery?.origin : undefined);
   const parsed = normalizeSiteOriginInput(destination);
@@ -1297,14 +1303,15 @@ export function Recovery({
     fixedOrigin ??
     (destination ? selected : p?.loginOrigin ?? (sites.length === 1 ? sites[0] : undefined));
   const invalidSite = !fixedOrigin && !!destination && !selected;
-  const device = nodes.find((n) => n.id === p?.nodeId);
-  const matches = policies.filter(
-    (r) => r.nodeId === p?.nodeId && r.profileId === p?.id && r.origin === origin && !r.revokedAt
-  );
-  const client =
-    matches.length === 1
+  const device = useMemo(() => nodes.find((n) => n.id === p?.nodeId), [nodes, p?.nodeId]);
+  const client = useMemo(() => {
+    const matches = policies.filter(
+      (r) => r.nodeId === p?.nodeId && r.profileId === p?.id && r.origin === origin && !r.revokedAt
+    );
+    return matches.length === 1
       ? clients.find((c) => c.nodeId === p?.nodeId && c.id === matches[0]?.clientId)
       : undefined;
+  }, [policies, clients, p?.nodeId, p?.id, origin]);
   const canTakeover = Boolean(adapter.takeover);
 
   const clearTrackpadHoldTimer = () => {
@@ -2566,7 +2573,7 @@ export function Recovery({
                       aria-hidden="true"
                     >
                       {cursorDragging && <span className="takeover-cursor-ring" />}
-                      <PortalIcon name="mousePointerFilled" size={22} className="takeover-cursor-arrow" />
+                      <PortalIcon name="mousePointerFilled" size={19} className="takeover-cursor-arrow" />
                     </div>
                   )}
                   {takeover && !isWatchMode && (
@@ -2757,7 +2764,7 @@ export function Recovery({
                       disabled={busy || switchingMode || !takeover || !canTakeover}
                       onClick={() => void switchStreamMode("control")}
                     >
-                      <PortalIcon name="hand" size={15} />
+                      <PortalIcon name="takeControl" size={15} />
                       <span>Take over</span>
                     </button>
                   </div>
@@ -2845,7 +2852,7 @@ export function Recovery({
                         disabled={busy || switchingMode || !takeover || !canTakeover}
                         onClick={() => void switchStreamMode("watch")}
                       >
-                        <PortalIcon name="radio" size={15} />
+                        <PortalIcon name="handBack" size={15} />
                         <span>Hand back</span>
                       </button>
                     ) : (
@@ -2859,7 +2866,7 @@ export function Recovery({
                             disabled={busy || switchingMode || !takeover || !canTakeover}
                             onClick={() => void switchStreamMode("watch")}
                           >
-                            <PortalIcon name="radio" size={15} />
+                            <PortalIcon name="handBack" size={15} />
                           </button>
                         )}
                         <button

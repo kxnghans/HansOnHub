@@ -3831,61 +3831,6 @@ body:has(.modal-backdrop) {
   flex-shrink: 0;
 }
 
-.takeover-mode-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--line-strong) 82%, transparent);
-  background: color-mix(in srgb, var(--well-bg) 88%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  box-shadow: var(--shadow-sm);
-}
-
-.takeover-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: var(--touch-min);
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ink-muted);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-spring);
-}
-
-.takeover-mode-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.takeover-mode-btn.is-watch.is-active,
-.takeover-mode-btn.is-control.is-active {
-  background: var(--surface-elevated);
-  border-color: var(--line-strong);
-  color: var(--ink);
-  box-shadow: var(--specular-inset);
-}
-
-.takeover-mode-btn.is-watch.is-active svg {
-  color: var(--good);
-}
-
-.takeover-mode-btn.is-control.is-active svg {
-  color: var(--ink);
-}
-
 .takeover-glass-badge {
   display: inline-flex;
   align-items: center;
@@ -4027,11 +3972,11 @@ body:has(.modal-backdrop) {
   left: 0;
   z-index: 4;
   pointer-events: none;
-  margin-left: -4px;
-  margin-top: -3px;
+  margin-left: -3px;
+  margin-top: -2px;
   will-change: transform;
   color: var(--ink);
-  filter: drop-shadow(0 2px 6px color-mix(in srgb, var(--bg) 68%, transparent));
+  filter: drop-shadow(0 2px 5px color-mix(in srgb, var(--bg) 68%, transparent));
 }
 
 .takeover-cursor-arrow {
@@ -4044,14 +3989,14 @@ body:has(.modal-backdrop) {
 
 .takeover-cursor-ring {
   position: absolute;
-  top: -7px;
-  left: -7px;
-  width: 22px;
-  height: 22px;
+  top: -6px;
+  left: -6px;
+  width: 18px;
+  height: 18px;
   border-radius: 999px;
   border: 2px solid color-mix(in srgb, var(--accent) 82%, transparent);
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .takeover-canvas-stage.is-watching {
@@ -4442,7 +4387,6 @@ body:has(.modal-backdrop) {
   background: var(--surface-hover);
 }
 
-.takeover-dock-secondary,
 .takeover-dock-primary {
   display: inline-flex;
   align-items: center;
@@ -4451,13 +4395,18 @@ body:has(.modal-backdrop) {
   min-width: 44px;
   min-height: 44px;
   height: 44px;
-  padding: 0 14px;
+  padding: 0 18px;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  border: 1px solid transparent;
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
+  background: color-mix(in srgb, var(--accent) 84%, transparent);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  color: var(--accent-ink);
+  box-shadow: var(--btn-primary-shadow), inset 0 1px 0 color-mix(in srgb, var(--ink) 22%, transparent);
   transition:
     background-color var(--dur-fast) var(--ease-silk),
     border-color var(--dur-fast) var(--ease-silk),
@@ -4465,37 +4414,15 @@ body:has(.modal-backdrop) {
     transform var(--dur-fast) var(--ease-silk);
 }
 
-.takeover-dock-secondary {
-  background: transparent;
-  color: var(--ink);
-  border-color: transparent;
-}
-
-.takeover-dock-secondary:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.takeover-dock-primary {
-  background: color-mix(in srgb, var(--accent) 84%, transparent);
-  border-color: color-mix(in srgb, var(--ink) 18%, transparent);
-  backdrop-filter: blur(18px) saturate(170%);
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
-  color: var(--accent-ink);
-  padding: 0 18px;
-  box-shadow: var(--btn-primary-shadow), inset 0 1px 0 color-mix(in srgb, var(--ink) 22%, transparent);
-}
-
 .takeover-dock-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 92%, var(--ink));
 }
 
-.takeover-dock-secondary:disabled,
 .takeover-dock-primary:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
-.takeover-dock-secondary:active:not(:disabled),
 .takeover-dock-primary:active:not(:disabled) {
   transform: scale(0.97);
 }
@@ -4601,20 +4528,13 @@ body:has(.modal-backdrop) {
   .takeover-pill-sub,
   .takeover-pill-state,
   .takeover-expand-btn,
-  .takeover-desktop-only,
-  .takeover-mode-btn span {
+  .takeover-desktop-only {
     display: none;
   }
 
   .takeover-top-actions {
     min-width: 40px;
     justify-content: flex-end;
-  }
-
-  .takeover-mode-btn {
-    min-height: 40px;
-    min-width: 40px;
-    padding: 0 11px;
   }
 
   .takeover-dock-pill {

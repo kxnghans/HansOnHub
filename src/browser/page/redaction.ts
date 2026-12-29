@@ -60,43 +60,79 @@ export async function installScreenshotEvidenceMasks(page: Page): Promise<void> 
       }
     };
     const marked = new Set<Element>();
+    const observedRoots = new WeakSet<Document | ShadowRoot>();
     let failed = false;
-    const check = (element: Element) => {
-      const href = element.matches("a[href],area[href]") ? element.getAttribute("href") : null;
-      const field = element.matches("input,textarea,[contenteditable]") &&
-        ["type", "name", "id", "autocomplete", "aria-label", "placeholder"]
-          .some((attr) => sensitiveField.test(element.getAttribute(attr) ?? ""));
-      const containsSensitiveText = !element.matches("script,style,noscript,template") &&
-        Array.from(element.childNodes).some((node) => {
-          if (node.nodeType !== Node.TEXT_NODE) return false;
-          const text = node.textContent ?? "";
-          return token.test(text) ||
-            (text.match(/https?:\/\/[^\s"'<>]+/gi) ?? []).some(sensitiveUrl);
-        });
-      if (field || href && sensitiveUrl(href) || containsSensitiveText || element.hasAttribute("data-sensitive")) {
-        element.setAttribute(marker, "1");
-        marked.add(element);
+    const mark = (element: Element) => {
+      if (marked.has(element)) return;
+      element.setAttribute(marker, "1");
+      marked.add(element);
+    };
+    const isIgnoredTextParent = (el: Element | null) =>
+      !el || el.tagName === "SCRIPT" || el.tagName === "STYLE" || el.tagName === "NOSCRIPT" || el.tagName === "TEMPLATE";
+    const checkText = (node: Text) => {
+      const parent = node.parentElement;
+      if (isIgnoredTextParent(parent) || marked.has(parent!)) return;
+      const text = node.nodeValue ?? "";
+      if (text.length < 8) return;
+      if (token.test(text) || (text.includes("://") && (text.match(/https?:\/\/[^\s"'<>]+/gi) ?? []).some(sensitiveUrl))) {
+        mark(parent!);
+      }
+    };
+    const checkElementAttrs = (element: Element) => {
+      if (marked.has(element)) return;
+      if (element.hasAttribute("data-sensitive")) return mark(element);
+      const tag = element.tagName;
+      if ((tag === "A" || tag === "AREA") && element.hasAttribute("href")) {
+        const href = element.getAttribute("href");
+        if (href && sensitiveUrl(href)) return mark(element);
+      }
+      if (tag === "INPUT" || tag === "TEXTAREA" || element.hasAttribute("contenteditable")) {
+        for (const attr of ["type", "name", "id", "autocomplete", "aria-label", "placeholder"]) {
+          const val = element.getAttribute(attr);
+          if (val && sensitiveField.test(val)) return mark(element);
+        }
+      }
+    };
+    const scanSubtree = (root: Document | ShadowRoot | Element) => {
+      if (root instanceof Element) {
+        checkElementAttrs(root);
+        if (root.shadowRoot) observe(root.shadowRoot);
+      }
+      const candidates = root.querySelectorAll("a[href],area[href],input,textarea,[contenteditable],[data-sensitive]");
+      for (let i = 0; i < candidates.length; i += 1) {
+        checkElementAttrs(candidates[i]!);
+      }
+      const textWalker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let t = textWalker.nextNode(); t; t = textWalker.nextNode()) {
+        checkText(t as Text);
+      }
+      const elWalker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let n = elWalker.nextNode(); n; n = elWalker.nextNode()) {
+        const el = n as Element;
+        if (el.shadowRoot) observe(el.shadowRoot);
       }
     };
     const observe = (root: Document | ShadowRoot) => {
+      if (observedRoots.has(root)) return;
+      observedRoots.add(root);
       observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true,
         attributeFilter: ["href", "type", "name", "id", "autocomplete", "aria-label", "placeholder",
           "contenteditable", "data-sensitive"] });
-      for (const element of Array.from(root.querySelectorAll("*"))) scan(element);
-    };
-    const scan = (element: Element) => {
-      check(element);
-      if (element.shadowRoot) observe(element.shadowRoot);
+      scanSubtree(root);
     };
     const observer = new MutationObserver((records) => {
       try {
         for (const record of records) {
-          if (record.target instanceof Element) check(record.target);
-          else if (record.target.parentElement) check(record.target.parentElement);
-          for (const node of Array.from(record.addedNodes)) {
-            if (!(node instanceof Element)) continue;
-            scan(node);
-            for (const child of Array.from(node.querySelectorAll("*"))) scan(child);
+          if (record.type === "characterData") {
+            if (record.target.nodeType === Node.TEXT_NODE) checkText(record.target as Text);
+          } else if (record.type === "attributes" && record.target instanceof Element) {
+            checkElementAttrs(record.target);
+          } else {
+            for (let i = 0; i < record.addedNodes.length; i += 1) {
+              const node = record.addedNodes[i]!;
+              if (node instanceof Element) scanSubtree(node);
+              else if (node.nodeType === Node.TEXT_NODE) checkText(node as Text);
+            }
           }
         }
       } catch {

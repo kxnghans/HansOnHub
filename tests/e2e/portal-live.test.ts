@@ -96,10 +96,12 @@ test("Portal watches a repaint without input and refreshes without shifting the 
         await viewer.waitForFunction(() => {
           const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
           const img = rect(".takeover-canvas-stage img");
-          const clear = (bar: DOMRect) => bar.bottom <= img.top || bar.top >= img.bottom || bar.left >= img.right;
+          const top = rect(".takeover-floating-top");
+          const bottom = rect(".takeover-floating-bottom");
+          const inside = (r: DOMRect) =>
+            r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
           return img.width >= innerWidth * 0.55 && img.height >= innerHeight * 0.55 &&
-            img.left >= 0 && img.right <= innerWidth && img.bottom <= innerHeight &&
-            clear(rect(".takeover-floating-top")) && clear(rect(".takeover-floating-bottom"));
+            inside(img) && inside(top) && inside(bottom) && top.bottom < bottom.top;
         });
         expect(await image.evaluate(el => getComputedStyle(el).objectFit)).toBe("contain");
         if (width !== 390) await evidence("watch-" + width + "x" + height);
