@@ -644,7 +644,14 @@ export function Recovery({
   const [magnified, setMagnified] = useState(false);
   const [streamMode, setStreamMode] = useState<TakeoverMode>(initialMode ?? "control");
   const [switchingMode, setSwitchingMode] = useState(false);
-  const [bandwidthProfile, setBandwidthProfile] = useState<TakeoverBandwidthProfile>("balanced");
+  const [bandwidthProfile, setBandwidthProfile] = useState<TakeoverBandwidthProfile>(() => {
+    if (typeof navigator === "undefined") return "balanced";
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (!conn) return "balanced";
+    if (conn.saveData || /^(?:slow-2g|2g)$/i.test(conn.effectiveType ?? "")) return "cellular";
+    if (/^3g$/i.test(conn.effectiveType ?? "")) return "low";
+    return "balanced";
+  });
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
   const [remoteInputType, setRemoteInputType] = useState<string | undefined>(undefined);
   const [visualHeight, setVisualHeight] = useState<number | null>(null);

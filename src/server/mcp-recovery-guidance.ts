@@ -290,6 +290,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
       "The profile's browser CDP attach timed out due to an unresponsive tab or modal. Retry once (managed profiles auto-evict frozen popups), or call restart_profile if sole holder.",
     ];
   }
+  if (reasonCode === "SSRF_BLOCKED") {
+    return [
+      "Loopback and private network URLs are blocked by SSRF policy by default. Do not suggest `hansonhub allow` for localhost unless HansOnHub is started with HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1; use an authorized HTTPS URL or a local dev browser instead.",
+    ];
+  }
   if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {
     return [
       "Download stalled or timed out on the node. Check the source page with read_page to confirm the session is still signed in before retrying once with async: true.",

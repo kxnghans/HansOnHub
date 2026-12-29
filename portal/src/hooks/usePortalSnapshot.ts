@@ -70,11 +70,25 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
     clients: [],
     policies: [],
     approvals: [],
+    ownedDevicePairings: [],
     proposals: [],
     settingProposals: [],
     blockedOrigins: [],
     audit: [],
   };
+}
+
+type NetworkInformationLike = {
+  saveData?: boolean;
+  effectiveType?: string;
+};
+
+function isConstrainedNetwork(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const conn = (navigator as Navigator & { connection?: NetworkInformationLike }).connection;
+  if (!conn) return false;
+  if (conn.saveData === true) return true;
+  return /^(?:slow-2g|2g|3g)$/i.test(conn.effectiveType ?? "");
 }
 
 export function usePortalSnapshot(
@@ -92,6 +106,7 @@ export function usePortalSnapshot(
 
   const lastToastedErrorRef = useRef<string | null>(null);
   const forceNextRef = useRef(true);
+  const consecutiveErrorsRef = useRef(0);
   const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
   const queryKey = useMemo(() => portalKeys.snapshot(adapter.mode), [adapter.mode]);
 
@@ -102,13 +117,21 @@ export function usePortalSnapshot(
     queryFn: async () => {
       const force = forceNextRef.current;
       forceNextRef.current = false;
-      const next = await adapter.loadSnapshot({ force });
-      if (!force && snapshotsEqual(snapshotRef.current, next)) {
-        return snapshotRef.current;
+      try {
+        const next = await adapter.loadSnapshot({ force });
+        consecutiveErrorsRef.current = 0;
+        if (!force && snapshotsEqual(snapshotRef.current, next)) {
+          return snapshotRef.current;
+        }
+        snapshotRef.current = next;
+        setNowTick(Date.now());
+        return next;
+      } catch (err) {
+        if (!(err instanceof Error && err.name === "StaleSessionError")) {
+          consecutiveErrorsRef.current = Math.min(consecutiveErrorsRef.current + 1, 6);
+        }
+        throw err;
       }
-      snapshotRef.current = next;
-      setNowTick(Date.now());
-      return next;
     },
     retry: (failureCount, error) => {
       // Silently absorb a single transient background refresh hiccup (e.g., phone unlock /
@@ -123,17 +146,18 @@ export function usePortalSnapshot(
     refetchInterval: (q) => {
       // Pause cloud polling while the browser reports offline; local Guest Mode still works over loopback.
       if (adapter.mode === "cloud" && browserOffline) return false;
-      // Recover quickly on transient outages while still backing off when hidden.
+      const constrained = adapter.mode === "cloud" && isConstrainedNetwork();
+      // Back off exponentially on sustained outages so weak links aren't hammered while still recovering briskly.
       if (q.state.status === "error") {
-        if (typeof document !== "undefined" && document.hidden) return 15_000;
-        return 5_000;
+        if (typeof document !== "undefined" && document.hidden) return constrained ? 30_000 : 15_000;
+        const failures = Math.max(0, consecutiveErrorsRef.current - 1);
+        return Math.min(30_000, (constrained ? 8_000 : 5_000) * Math.pow(2, Math.min(failures, 3)));
       }
       if (q.state.data?.auth.requiresSignIn) return false;
       if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
-        return 15_000;
+        return constrained ? 30_000 : 15_000;
       }
-      // Keep crisp 4s polling whenever actionable items or live challenges are pending;
-      // step down to 8s when the workspace is quiet (cuts steady-state Cloud & Local polls in half).
+      // Keep crisp polling when actionable work is pending, and adapt gently on constrained cellular links.
       const snap = q.state.data;
       const hasActiveWork = Boolean(
         snap &&
@@ -141,8 +165,10 @@ export function usePortalSnapshot(
           snap.proposals.some((p) => p.status === "pending") ||
           snap.settingProposals.some((p) => p.status === "pending") ||
           (snap.challenges?.length ?? 0) > 0 ||
-          (snap.vaultPluginProposals?.length ?? 0) > 0)
+          (snap.vaultPluginProposals?.length ?? 0) > 0 ||
+          (snap.ownedDevicePairings?.length ?? 0) > 0)
       );
+      if (constrained) return hasActiveWork ? 7_000 : 16_000;
       return hasActiveWork ? 4_000 : 8_000;
     },
     refetchIntervalInBackground: browserAlertsEnabled,
@@ -154,6 +180,7 @@ export function usePortalSnapshot(
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleOnline = () => {
+      consecutiveErrorsRef.current = 0;
       setBrowserOffline(false);
     };
     const handleOffline = () => {

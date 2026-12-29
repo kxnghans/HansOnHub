@@ -155,6 +155,7 @@ export interface PortalNode {
   status: string;
   transport: string;
   lastSeenAt: string | null;
+  pairingTokenExpiresAt?: string | null;
   keepAwake?: boolean;
   /** True when this device is an off-the-grid peer monitored by the local daemon. */
   isPeer?: boolean;
@@ -411,6 +412,20 @@ export interface PortalAuthState {
   githubEnabled: boolean;
 }
 
+export interface PortalOwnedDevicePairing {
+  id: string;
+  nodeId: string;
+  nodeName: string;
+  requestedNodeName?: string;
+  platform: string;
+  daemonVersion: string;
+  clientIp: string | null;
+  clientGeo: string | null;
+  codeHint: string | null;
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface PortalSnapshot {
   status: PortalStatusSummary;
   hubControls: PortalHubControls;
@@ -427,6 +442,7 @@ export interface PortalSnapshot {
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
   vaultPluginProposals?: PortalVaultPluginProposal[];
+  ownedDevicePairings?: PortalOwnedDevicePairing[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
@@ -636,6 +652,7 @@ export interface PortalAdapter {
   lookupDevicePair?(userCode: string): Promise<DevicePairingDetails>;
   approveDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   denyDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
+  denyOwnedDevicePairing?(pairingId: string): Promise<{ status: string }>;
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny", nodeId?: string): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;

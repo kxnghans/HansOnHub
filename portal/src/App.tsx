@@ -50,6 +50,7 @@ import {
   derivePortalNotifications,
   fireBrowserNotification,
   getBrowserNotificationPermission,
+  loadDismissedAdvisoryIds,
   loadDismissedNotificationSignatures,
   playNotificationChime,
   readBrowserAlertsEnabled,
@@ -135,8 +136,12 @@ function PortalAppContent({
   );
 
   const [dismissedPluginIds, setDismissedPluginIds] = useState<Record<string, true>>({});
+  const [dismissedPairingIds, setDismissedPairingIds] = useState<Record<string, true>>({});
   const [dismissedRecoverySignatures, setDismissedRecoverySignatures] = useState<Set<string>>(() =>
     loadDismissedNotificationSignatures()
+  );
+  const [dismissedAdvisoryIds, setDismissedAdvisoryIds] = useState<Set<string>>(() =>
+    loadDismissedAdvisoryIds()
   );
   const [resolvedChallengeIds, setResolvedChallengeIds] = useState<Record<string, true>>({});
 
@@ -165,6 +170,19 @@ function PortalAppContent({
       return changed ? next : prev;
     });
   }, [snapshot.vaultPluginProposals]);
+
+  useEffect(() => {
+    const present = new Set((snapshot.ownedDevicePairings ?? []).map((item) => item.id));
+    setDismissedPairingIds((prev) => {
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const id of Object.keys(prev)) {
+        if (present.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [snapshot.ownedDevicePairings]);
 
   // Vault plugin proposals now load in parallel inside local.ts:loadSnapshot() (zero sequential poll storms).
   const vaultPluginProposals = useMemo(
@@ -541,11 +559,16 @@ function PortalAppContent({
         challenges: snapshot.challenges ?? [],
         profiles: snapshot.profiles,
         nodes: snapshot.nodes,
+        status: snapshot.status,
+        env: snapshot.auth.env,
+        ownedDevicePairings: snapshot.ownedDevicePairings ?? [],
         vaultPluginProposals,
         resolvedProposalIds: actions.resolvedProposalIds,
         resolvedSettingIds: actions.resolvedSettingIds,
         resolvedChallengeIds,
+        dismissedPairingIds,
         dismissedRecoverySignatures,
+        dismissedAdvisoryIds,
         nowMs: nowTick,
       }),
     [
@@ -555,11 +578,16 @@ function PortalAppContent({
       snapshot.challenges,
       snapshot.profiles,
       snapshot.nodes,
+      snapshot.status,
+      snapshot.auth.env,
+      snapshot.ownedDevicePairings,
       vaultPluginProposals,
       actions.resolvedProposalIds,
       actions.resolvedSettingIds,
       resolvedChallengeIds,
+      dismissedPairingIds,
       dismissedRecoverySignatures,
+      dismissedAdvisoryIds,
       nowTick,
     ]
   );
@@ -658,6 +686,10 @@ function PortalAppContent({
         tag: alert.focusId ?? "hansonhub-alert",
         onClick: () => {
           if (alert.focusId && openVaultFocus(alert.focusId)) return;
+          if (alert.focusId?.startsWith("device-pair:")) {
+            selectPage("pair");
+            return;
+          }
           if (alert.focusId?.startsWith("takeover:")) {
             const takeover = parseTakeoverFocus(alert.focusId);
             selectPage("workspace");
@@ -810,6 +842,23 @@ function PortalAppContent({
 
   const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
   const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
+  const handlePairRefresh = useCallback(() => {
+    void refresh(true);
+  }, [refresh]);
+
+  const handleOpenDeviceFromPair = useCallback(
+    (nodeId: string) => {
+      void refresh(true);
+      navigate("account", "devices", nodeId);
+    },
+    [refresh, navigate]
+  );
+
+  const handlePairDone = useCallback(() => {
+    void refresh(true);
+    selectPage("workspace");
+  }, [refresh, selectPage]);
+
   const signInProps: SignInFormProps = {
     adapter,
     auth: snapshot.auth,
@@ -919,6 +968,7 @@ function PortalAppContent({
             {activePage === "pair" && (
               <LazyDevicePairView
                 adapter={adapter}
+                nodes={snapshot.nodes}
                 initialCode={
                   typeof window !== "undefined"
                     ? new URLSearchParams(window.location.search).get("code") ?? undefined
@@ -926,10 +976,9 @@ function PortalAppContent({
                 }
                 requiresSignIn={snapshot.auth.requiresSignIn}
                 signInProps={signInProps}
-                onDone={() => {
-                  void refresh(true);
-                  selectPage("workspace");
-                }}
+                onRefresh={handlePairRefresh}
+                onOpenDevice={handleOpenDeviceFromPair}
+                onDone={handlePairDone}
               />
             )}
 
@@ -1002,6 +1051,12 @@ function PortalAppContent({
                 }}
                 dismissedRecoverySignatures={dismissedRecoverySignatures}
                 onDismissedRecoverySignaturesChange={setDismissedRecoverySignatures}
+                dismissedAdvisoryIds={dismissedAdvisoryIds}
+                onDismissedAdvisoryIdsChange={setDismissedAdvisoryIds}
+                ownedDevicePairings={snapshot.ownedDevicePairings ?? []}
+                onDismissOwnedPairing={(id) =>
+                  setDismissedPairingIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }))
+                }
                 resolvedChallengeIds={resolvedChallengeIds}
                 onChallengeResolved={(id) =>
                   setResolvedChallengeIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }))

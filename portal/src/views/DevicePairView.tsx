@@ -1,12 +1,12 @@
 import { loginCommand } from "../data/catalog";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Badge } from "@hansonhub/ui/components/Badge";
 import { Button } from "@hansonhub/ui/components/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
 import { Input } from "@hansonhub/ui/components/Input";
 import { OsIdentityIcon, PortalIcon, resolveOsIdentity } from "../components/Icons";
 import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
-import type { DevicePairingDetails, PortalAdapter } from "../types";
+import type { DevicePairingDetails, PortalAdapter, PortalNode } from "../types";
 import {
   clearPendingDevicePairCode,
   loadPendingDevicePairCode,
@@ -18,10 +18,13 @@ import {
 
 export interface DevicePairViewProps {
   adapter: PortalAdapter;
+  nodes?: PortalNode[];
   initialCode?: string;
   requiresSignIn: boolean;
   signInProps?: SignInFormProps;
   onRequireSignIn?: () => void;
+  onRefresh?: () => void;
+  onOpenDevice?: (nodeId: string) => void;
   onDone?: () => void;
 }
 
@@ -37,10 +40,13 @@ function formatExpiryCountdown(expiresAt: string, nowMs: number): string {
 
 export function DevicePairView({
   adapter,
+  nodes = [],
   initialCode,
   requiresSignIn,
   signInProps,
   onRequireSignIn,
+  onRefresh,
+  onOpenDevice,
   onDone,
 }: DevicePairViewProps) {
   const strictInitialCode = parseStrictDeviceUserCode(initialCode);
@@ -92,6 +98,44 @@ export function DevicePairView({
     return () => window.clearInterval(timer);
   }, [details, decision]);
 
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const approvalBaselineRef = useRef<{
+    nodeId: string;
+    wasOnline: boolean;
+    lastSeenAt: string | null;
+    pairingTokenExpiresAt: string | null;
+  } | null>(null);
+
+  const matchedNode = details ? nodes.find((n) => n.id === details.node_id && n.status !== "revoked") : undefined;
+  const baseline =
+    details && approvalBaselineRef.current?.nodeId === details.node_id ? approvalBaselineRef.current : null;
+  const claimObserved = Boolean(
+    matchedNode &&
+      matchedNode.status === "online" &&
+      (!baseline?.wasOnline ||
+        (matchedNode.lastSeenAt && matchedNode.lastSeenAt !== baseline.lastSeenAt) ||
+        (matchedNode.pairingTokenExpiresAt &&
+          matchedNode.pairingTokenExpiresAt !== baseline.pairingTokenExpiresAt))
+  );
+  const approvedNodeOnline = claimObserved;
+
+  // Poll Portal snapshot briefly after approval so the user sees the CLI claim & come online live.
+  useEffect(() => {
+    if (decision !== "approved" || !details || !onRefreshRef.current || approvedNodeOnline) return;
+    let ticks = 0;
+    onRefreshRef.current();
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 18) {
+        window.clearInterval(timer);
+        return;
+      }
+      onRefreshRef.current?.();
+    }, 2_500);
+    return () => window.clearInterval(timer);
+  }, [decision, details?.node_id, approvedNodeOnline]);
+
   const performLookup = useCallback(
     async (rawCode: string) => {
       const normalized = parseStrictDeviceUserCode(rawCode);
@@ -139,6 +183,13 @@ export function DevicePairView({
     setDeciding(true);
     setError(null);
     try {
+      const existing = nodes.find((n) => n.id === details.node_id && n.status !== "revoked");
+      approvalBaselineRef.current = {
+        nodeId: details.node_id,
+        wasOnline: existing?.status === "online",
+        lastSeenAt: existing?.lastSeenAt ?? null,
+        pairingTokenExpiresAt: existing?.pairingTokenExpiresAt ?? null,
+      };
       await adapter.approveDevicePair(details.user_code);
       clearPendingDevicePairCode();
       setDecision("approved");
@@ -300,20 +351,58 @@ export function DevicePairView({
           <CardContent className="gap-4">
             {decision === "approved" && details ? (
               <div className="flex flex-col gap-3.5 rounded-[var(--radius-sm)] border border-good/40 bg-good-wash p-5 text-[14px] text-ink">
-                <div className="flex items-center gap-2 font-semibold text-good">
-                  <PortalIcon name="check" size={16} />
-                  <span>Device approved</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-good">
+                    <PortalIcon name="check" size={16} />
+                    <span>{approvedNodeOnline ? "Device paired & online" : "Device approved"}</span>
+                  </div>
+                  <Badge tone={approvedNodeOnline ? "good" : matchedNode ? "neutral" : "warm"}>
+                    <PortalIcon name={approvedNodeOnline ? "check" : "clock"} size={12} />
+                    <span>
+                      {approvedNodeOnline
+                        ? "Online"
+                        : matchedNode
+                          ? "Registered · offline"
+                          : "Waiting for CLI…"}
+                    </span>
+                  </Badge>
                 </div>
                 <p className="m-0 text-[13.5px] leading-relaxed text-ink-muted">
-                  <strong className="text-ink">{details.node_name}</strong>{" "}
-                  (<code className="font-mono text-ink">{details.node_id}</code>) is now paired to
-                  your account. Return to your terminal to finish setup.
+                  {approvedNodeOnline ? (
+                    <>
+                      <strong className="text-ink">{matchedNode?.name || details.node_name}</strong>{" "}
+                      (<code className="font-mono text-ink">{details.node_id}</code>) claimed its
+                      credential and is live in your Control Portal.
+                    </>
+                  ) : matchedNode ? (
+                    <>
+                      <strong className="text-ink">{matchedNode.name || details.node_name}</strong>{" "}
+                      (<code className="font-mono text-ink">{details.node_id}</code>) is paired to
+                      your account. Run <code className="font-mono text-ink">hansonhub up</code> on
+                      that device if it isn’t running yet.
+                    </>
+                  ) : (
+                    <>
+                      Approval recorded for <strong className="text-ink">{details.node_name}</strong>{" "}
+                      (<code className="font-mono text-ink">{details.node_id}</code>). Waiting for
+                      the terminal running{" "}
+                      <code className="font-mono text-ink">{loginCommand(signInProps?.auth.env ?? "prod")}</code>{" "}
+                      to claim its pairing token…
+                    </>
+                  )}
                 </p>
-                {onDone && (
-                  <div className="pt-1">
-                    <Button variant="primary" onClick={onDone}>
-                      <span>Open Workspace</span>
-                    </Button>
+                {(onOpenDevice || onDone) && (
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    {onOpenDevice && (
+                      <Button variant="primary" onClick={() => onOpenDevice(details.node_id)}>
+                        <span>View in Devices</span>
+                      </Button>
+                    )}
+                    {onDone && (
+                      <Button variant={onOpenDevice ? "secondary" : "primary"} onClick={onDone}>
+                        <span>Open Workspace</span>
+                      </Button>
+                    )}
                   </div>
                 )}
               </div>

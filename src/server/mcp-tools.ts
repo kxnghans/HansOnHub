@@ -328,7 +328,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       browserKind: state.runtime?.browserKind ?? profile?.browserKind ?? "unknown",
       headless: state.runtime?.headless ?? null, runtimeStateReason,
       authPromptDetected, challengeDetected:challenge, blockedCompanions: [...new Set(blocked)],
-      canRequestAccess: !!blocked.length && !profile?.isProtected && !store.getPaused(),
+      ...(blocked.length ? { canRequestAccess: !profile?.isProtected && !store.getPaused() } : {}),
     };
   };
   const hostedPortal = () => {
@@ -491,6 +491,48 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
 
     return { profile, activePolicies };
+  };
+
+  const throwNavigationDenied = (
+    profile: { id: string; isProtected?: boolean },
+    rawUrl: string,
+    decision: { reasonCode: string; origin: string | null },
+    defaultMessage: string,
+  ): never => {
+    const targetOrigin = decision.origin ?? (rawUrl ? safeOriginFromUrl(rawUrl) : null);
+    if (decision.reasonCode === "SSRF_BLOCKED") {
+      throw new HansonError(
+        "ORIGIN_NOT_ALLOWED",
+        "Loopback and private network URLs are blocked by SSRF policy by default.",
+        {
+          reasonCode: "SSRF_BLOCKED",
+          origin: targetOrigin,
+          canRequestAccess: false,
+        },
+      );
+    }
+    // Offer a review link for a missing grant only. A pause, explicit block or
+    // protected profile must never be presented as a request to expand access.
+    const nodeId = reviewNodeId();
+    const review =
+      decision.reasonCode === "ORIGIN_NOT_ALLOWED" &&
+      !profile.isProtected &&
+      nodeId &&
+      targetOrigin?.startsWith("https://")
+        ? portalUrl("add-site", JSON.stringify([nodeId, profile.id, clientId, targetOrigin]))
+        : undefined;
+    throw new HansonError("ORIGIN_NOT_ALLOWED", defaultMessage, {
+      reasonCode: decision.reasonCode,
+      origin: targetOrigin,
+      canRequestAccess: !!review,
+      ...(review
+        ? {
+            portalUrl: review,
+            retry: false,
+            hint: "Ask the operator to review this site in Policies. Retry only after list_profiles confirms read access.",
+          }
+        : {}),
+    });
   };
 
   const folderKey = (profileId: string, origin: string) =>
@@ -942,26 +984,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           }
           const decision = policy.evaluateNavigation(clientId, args.profileId, rawUrl);
           if (!decision.allowed) {
-            // Offer a review link for a missing grant only. A pause, explicit block or
-            // protected profile must never be presented as a request to expand access.
-            const nodeId = reviewNodeId();
-            const review = decision.reasonCode === "ORIGIN_NOT_ALLOWED" && !profile.isProtected &&
-              nodeId && targetOrigin?.startsWith("https://")
-              ? portalUrl("add-site", JSON.stringify([nodeId, args.profileId, clientId, targetOrigin]))
-              : undefined;
-            throw new HansonError(
-              "ORIGIN_NOT_ALLOWED",
-              "Navigation target origin is not allowed by policy",
-              {
-                reasonCode: decision.reasonCode,
-                origin: decision.origin ?? targetOrigin,
-                canRequestAccess: !!review,
-                ...(review ? {
-                  portalUrl: review, retry: false,
-                  hint: "Ask the operator to review this site in Policies. Retry only after list_profiles confirms read access.",
-                } : {}),
-              }
-            );
+            throwNavigationDenied(profile, rawUrl, decision, "Navigation target origin is not allowed by policy");
           }
           decisionReasonCode = decision.reasonCode;
         }
@@ -2315,7 +2338,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             case "open": {
               const decision = policy.evaluateNavigation(clientId, profile.id, args.url!);
               if (!decision.allowed) {
-                throw new HansonError("ORIGIN_NOT_ALLOWED", "Destination is not authorized for tab navigation.");
+                throwNavigationDenied(profile, args.url!, decision, "Destination is not authorized for tab navigation.");
               }
               result = await browser.openTab!(
                 clientId,

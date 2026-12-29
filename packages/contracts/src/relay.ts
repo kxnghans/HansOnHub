@@ -164,6 +164,7 @@ export const RelayPingFrameSchema = z.object({
 export const RelayPongFrameSchema = z.object({
   type: z.literal("pong"),
   ts: z.number().finite().nonnegative(),
+  capabilities: z.array(z.string().min(1).max(64)).max(32).optional(),
 });
 
 export const RelayTakeoverActionSchema = z.enum(RELAY_TAKEOVER_ACTIONS);

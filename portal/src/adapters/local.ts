@@ -328,6 +328,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
       }>;
       runtimeWarning?: string;
+      loginService?: import("../types").PortalNode["loginService"];
       update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
     };
     type LocalHubControlsRes = Pick<
@@ -576,6 +577,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",
           transport: statusRes.transport || "local",
           lastSeenAt: new Date().toISOString(),
+          ...(statusRes.loginService ? { loginService: statusRes.loginService } : {}),
           keepAwake,
           profilesCount: profiles.length,
           clientsCount: activeClientIds.size,

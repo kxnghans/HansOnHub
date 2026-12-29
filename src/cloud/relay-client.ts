@@ -1,5 +1,11 @@
+import {
+  PROTOCOL_VERSION,
+  PROTOCOL_VERSION_HEADER,
+} from "@hansonhub/contracts/protocol-version";
 import { mcpRequestSignal, relayCompletion } from "../core/recovery";
 import {
+  RELAY_BINARY_COMPRESS_THRESHOLD_BYTES,
+  RELAY_BINARY_DEFLATE_CAPABILITY,
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_MAX_BASE64_CHARS,
   RELAY_MAX_BODY_BYTES,
@@ -9,6 +15,11 @@ import {
   RelayFrameSchema,
   buildRelayWebSocketUrl,
   buildRemoteMcpUrl,
+  decodeBinaryRelayFrame,
+  encodeBinaryRelayFrame,
+  isAllowedMcpMethod,
+  isBinaryRelayFrame,
+  isStringRecord,
   type RelayConfig,
   type RelayConnectionState,
   type RelayMcpRequestFrame,
@@ -17,6 +28,7 @@ import {
   type RelayTakeoverResponseFrame,
   type RelayStatusSummary,
 } from "../contracts/relay";
+const RELAY_PROTOCOL_CAPABILITIES_HEADER = "x-hansonhub-protocol-capabilities";
 import { redactSensitiveValue } from "../core/redaction";
 
 const DEFAULT_PING_INTERVAL_MS = 25_000;
@@ -307,6 +319,7 @@ export class NodeRelayClient {
   private socket: WebSocket | null = null;
   private readonly catalogGeneration = new WeakMap<WebSocket, symbol>();
   private readonly wsConnGen = new WeakMap<WebSocket, number>();
+  private readonly wsBinaryDeflate = new WeakSet<WebSocket>();
   private currentConnGen = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -318,11 +331,13 @@ export class NodeRelayClient {
   private readonly waiting: Array<{
     ws: WebSocket;
     frame: RelayMcpRequestFrame;
+    preDecodedBody?: Uint8Array<ArrayBuffer>;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
   private readonly waitingControl: Array<{
     ws: WebSocket;
     frame: RelayMcpRequestFrame;
+    preDecodedBody?: Uint8Array<ArrayBuffer>;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
   private readonly activeDispatches = new Set<AbortController>();
@@ -504,6 +519,8 @@ export class NodeRelayClient {
         headers: {
           [RELAY_SECRET_HEADER]: this.relaySecret,
           [RELAY_CATALOG_CAPABILITY_HEADER]: "1",
+          [PROTOCOL_VERSION_HEADER]: String(PROTOCOL_VERSION),
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY}`,
         },
       });
     } catch (err) {
@@ -606,10 +623,15 @@ export class NodeRelayClient {
     if (this.stopped || this.socket !== null || this.reconnectTimer !== null) {
       return;
     }
-    const delayMs = Math.min(
+    const maxExpDelay = Math.min(
       this.reconnectMaxMs,
       this.reconnectBaseMs * Math.pow(2, this.reconnectAttempt)
     );
+    // Equal-jitter backoff avoids synchronized reconnect storms over weak/flaky links.
+    const delayMs =
+      this.reconnectAttempt === 0
+        ? maxExpDelay
+        : Math.max(this.reconnectBaseMs, Math.round(maxExpDelay * (0.5 + Math.random() * 0.5)));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -623,7 +645,7 @@ export class NodeRelayClient {
       return false;
     }
     try {
-      ws.send(JSON.stringify(payload));
+      ws.send(payload instanceof Uint8Array ? payload : JSON.stringify(payload));
       return true;
     } catch {
       return false;
@@ -631,6 +653,56 @@ export class NodeRelayClient {
   }
 
   private async handleMessageEvent(ws: WebSocket, rawData: unknown): Promise<void> {
+    if (typeof rawData !== "string") {
+      let binaryBytes: Uint8Array | null = null;
+      if (rawData instanceof ArrayBuffer) binaryBytes = new Uint8Array(rawData);
+      else if (ArrayBuffer.isView(rawData)) {
+        binaryBytes = new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+      } else if (rawData instanceof Blob) {
+        binaryBytes = new Uint8Array(await rawData.arrayBuffer());
+      }
+      if (binaryBytes && isBinaryRelayFrame(binaryBytes)) {
+        if (this.stopped || this.socket !== ws) return;
+        this.wsBinaryDeflate.add(ws);
+        let decoded: { header: Record<string, unknown>; body: Uint8Array } | null;
+        try {
+          decoded = await decodeBinaryRelayFrame(binaryBytes, RELAY_MAX_BODY_BYTES);
+        } catch {
+          return;
+        }
+        // Recheck socket freshness after async decompression so a superseded socket never dispatches.
+        if (!decoded || this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        const { header, body } = decoded;
+        if (
+          header.type === "mcp_request" &&
+          typeof header.id === "string" &&
+          header.id.length > 0 &&
+          header.id.length <= 128 &&
+          typeof header.method === "string" &&
+          isAllowedMcpMethod(header.method) &&
+          isStringRecord(header.headers)
+        ) {
+          const buf = new ArrayBuffer(body.byteLength);
+          const rawBody = new Uint8Array(buf);
+          rawBody.set(body);
+          await this.handleMcpRequest(
+            ws,
+            {
+              type: "mcp_request",
+              id: header.id,
+              method: header.method,
+              headers: header.headers,
+              bodyBase64: null,
+            },
+            rawBody
+          );
+        }
+        return;
+      }
+    }
+
     const text = await messageDataToText(rawData);
     if (!text || this.stopped || this.socket !== ws) {
       return;
@@ -655,6 +727,9 @@ export class NodeRelayClient {
     }
 
     if (frame.type === "pong") {
+      if (frame.capabilities?.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
+        this.wsBinaryDeflate.add(ws);
+      }
       if (this.pendingPingTs === frame.ts) {
         this.pendingPingTs = null;
       }
@@ -729,6 +804,24 @@ export class NodeRelayClient {
         deadlineMs: localDeadlineMs,
         isConnectionFresh,
       });
+      if (this.wsBinaryDeflate.has(ws) && result.data !== undefined) {
+        const dataBytes = new TextEncoder().encode(JSON.stringify(result.data));
+        if (dataBytes.byteLength >= RELAY_BINARY_COMPRESS_THRESHOLD_BYTES) {
+          const packet = await encodeBinaryRelayFrame(
+            {
+              type: "takeover_response",
+              id: frame.id,
+              status: result.status,
+              ok: result.ok,
+              ...(result.error ? { error: result.error } : {}),
+            },
+            dataBytes,
+            { compress: true }
+          );
+          this.safeSend(ws, packet);
+          return;
+        }
+      }
       this.safeSend(ws, {
         type: "takeover_response",
         id: frame.id,
@@ -775,11 +868,15 @@ export class NodeRelayClient {
     }
   }
 
-  private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
+  private async handleMcpRequest(
+    ws: WebSocket,
+    frame: RelayMcpRequestFrame,
+    preDecodedBody?: Uint8Array<ArrayBuffer>
+  ): Promise<void> {
     if (frame.method === "GET") return this.handleCatalogListen(ws, frame);
 
-    let decodedBody: Uint8Array<ArrayBuffer> | undefined;
-    if (frame.method === "POST" && frame.bodyBase64 !== null) {
+    let decodedBody: Uint8Array<ArrayBuffer> | undefined = preDecodedBody;
+    if (decodedBody === undefined && frame.method === "POST" && frame.bodyBase64 !== null) {
       try {
         decodedBody = decodeBase64Payload(frame.bodyBase64);
       } catch (err) {
@@ -815,7 +912,7 @@ export class NodeRelayClient {
         queue.splice(index, 1);
         if (this.socket === ws) busy();
       }, 2500);
-      queue.push({ ws, frame, timer });
+      queue.push({ ws, frame, ...(decodedBody ? { preDecodedBody: decodedBody } : {}), timer });
       return;
     }
 
@@ -864,14 +961,32 @@ export class NodeRelayClient {
           responseData.localResponse.headers,
           RESPONSE_HEADER_ALLOWLIST
         );
-        const responseFrame: RelayMcpResponseFrame = {
-          type: "mcp_response",
-          id: frame.id,
-          status: responseData.localResponse.status,
-          headers: responseHeaders,
-          bodyBase64: Buffer.from(responseData.responseBytes).toString("base64"),
-        };
-        if (this.safeSend(ws, responseFrame)) for (const finish of delivered) finish();
+        let sent: boolean;
+        if (this.wsBinaryDeflate.has(ws)) {
+          const contentType = responseHeaders["content-type"] ?? "";
+          const skipCompress = /^(?:image|video|audio)\//i.test(contentType);
+          const packet = await encodeBinaryRelayFrame(
+            {
+              type: "mcp_response",
+              id: frame.id,
+              status: responseData.localResponse.status,
+              headers: responseHeaders,
+            },
+            responseData.responseBytes,
+            { compress: !skipCompress }
+          );
+          sent = this.safeSend(ws, packet);
+        } else {
+          const responseFrame: RelayMcpResponseFrame = {
+            type: "mcp_response",
+            id: frame.id,
+            status: responseData.localResponse.status,
+            headers: responseHeaders,
+            bodyBase64: Buffer.from(responseData.responseBytes).toString("base64"),
+          };
+          sent = this.safeSend(ws, responseFrame);
+        }
+        if (sent) for (const finish of delivered) finish();
       } catch (err) {
         if (err instanceof RelayBodyLimitError) {
           this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
@@ -927,7 +1042,9 @@ export class NodeRelayClient {
       const next = queue.shift();
       if (next) {
         clearTimeout(next.timer);
-        if (this.socket === next.ws && !this.stopped) void this.handleMcpRequest(next.ws, next.frame);
+        if (this.socket === next.ws && !this.stopped) {
+          void this.handleMcpRequest(next.ws, next.frame, next.preDecodedBody);
+        }
       }
     }
   }

@@ -1,7 +1,55 @@
 import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
-import { DetectedPaymentHealthSummarySchema } from "@hansonhub/contracts";
 import { RELAY_MAX } from "../data/catalog";
+
+const PAYMENT_PROVIDER_IDS = new Set(["bitwarden", "1password", "stripe_link", "custom"]);
+const VAULT_HEALTH_STATES = new Set(["not_installed", "needs_setup", "locked", "ready"]);
+const PAYMENT_VERIFICATIONS = new Set(["verified", "locked", "disconnected", "unverified"]);
+const PAYMENT_ALLOWED_KEYS = new Set(["id", "state", "configured", "cardCount", "verification"]);
+
+function parseDetectedPaymentHealthSummary(entry: unknown): {
+  id: "bitwarden" | "1password" | "stripe_link" | "custom";
+  state: "not_installed" | "needs_setup" | "locked" | "ready";
+  configured: boolean;
+  cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
+} | null {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const rec = entry as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!PAYMENT_ALLOWED_KEYS.has(key)) return null;
+  }
+  if (
+    typeof rec.id !== "string" ||
+    !PAYMENT_PROVIDER_IDS.has(rec.id) ||
+    typeof rec.state !== "string" ||
+    !VAULT_HEALTH_STATES.has(rec.state) ||
+    typeof rec.configured !== "boolean"
+  ) {
+    return null;
+  }
+  if (
+    rec.cardCount !== undefined &&
+    (typeof rec.cardCount !== "number" || !Number.isInteger(rec.cardCount) || rec.cardCount < 0 || rec.cardCount > 10_000)
+  ) {
+    return null;
+  }
+  if (
+    rec.verification !== undefined &&
+    (typeof rec.verification !== "string" || !PAYMENT_VERIFICATIONS.has(rec.verification))
+  ) {
+    return null;
+  }
+  return {
+    id: rec.id as "bitwarden" | "1password" | "stripe_link" | "custom",
+    state: rec.state as "not_installed" | "needs_setup" | "locked" | "ready",
+    configured: rec.configured,
+    ...(rec.cardCount !== undefined ? { cardCount: rec.cardCount } : {}),
+    ...(rec.verification !== undefined
+      ? { verification: rec.verification as "verified" | "locked" | "disconnected" | "unverified" }
+      : {}),
+  };
+}
 import { isDevicePairLocation, savePendingAuthReturn } from "../utils/auth-handoff";
 import { bytesToBase64Url } from "../utils/challenge-e2ee";
 import { sanitizeControlsForDaemon } from "../utils/controls-compat";
@@ -537,7 +585,30 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
   private accountHubColumnsUnsupported = false;
   private profileStreamColumnsUnsupported = false;
+  private nodeExpiryColumnUnsupported = false;
+  private ownedPairingsRpcUnsupported = false;
+  private snapshotRpcUnsupported = false;
   private billingUnavailableUntil = 0;
+
+  private async supaFallback<T>(
+    paths: readonly string[],
+    onUnsupported?: { match: RegExp; mark: () => void },
+    fallback?: () => T
+  ): Promise<T> {
+    let lastErr: unknown;
+    for (let i = 0; i < paths.length; i += 1) {
+      try {
+        return await this.supa<T>(paths[i]!);
+      } catch (err) {
+        lastErr = err;
+        if (i === 0 && onUnsupported && onUnsupported.match.test(String(err))) {
+          onUnsupported.mark();
+        }
+      }
+    }
+    if (fallback) return fallback();
+    throw lastErr;
+  }
 
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
@@ -574,6 +645,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       p_node:node,p_revision:state.revision,p_controls:safeControls
     })});
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     return result;
   }
   async saveHubControls(
@@ -594,6 +666,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         },
       );
       this.historyCache = null;
+      this.snapshotRpcCache = null;
       return {
         ...(typeof res?.hub_revision === "number" ? { hubRevision: res.hub_revision } : {}),
         ...(typeof res?.updated_nodes === "number" ? { updatedNodes: res.updated_nodes } : {}),
@@ -892,6 +965,23 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     subRaw: PortalSubscriptionInfo | null;
     authUser?: StoredSession["user"];
   } | null = null;
+  // Cache raw DB rows by conditional RPC hash so unchanged polls transfer ~55 bytes while still running live relay/presence checks.
+  private snapshotRpcCache: {
+    gen: number;
+    coreHash?: string;
+    fullHash?: string;
+    raw: {
+      accounts: Array<Record<string, unknown>>;
+      nodes: Array<Record<string, unknown>>;
+      profiles: Array<Record<string, unknown>>;
+      clients: Array<Record<string, unknown>>;
+      policies: Array<Record<string, unknown>>;
+      pending_approvals: Array<Record<string, unknown>>;
+      pending_proposals: Array<Record<string, unknown>>;
+      pending_setting_proposals: Array<Record<string, unknown>>;
+      owned_device_pairings: Array<Record<string, unknown>>;
+    };
+  } | null = null;
   // Cache non-pending history and observed profile domains across fast background polls (30s TTL; bypassed on force refresh).
   private historyCache: {
     gen: number;
@@ -1077,6 +1167,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return data;
   }
 
+  public async denyOwnedDevicePairing(pairingId: string): Promise<{ status: string }> {
+    if (!this.session?.access_token) throw new Error("Sign in to deny this device pairing request.");
+    const res = await this.supa<{ status?: string }>("/rest/v1/rpc/deny_owned_device_pairing_request", {
+      method: "POST",
+      body: JSON.stringify({ p_pairing_id: pairingId }),
+    });
+    this.snapshotRpcCache = null;
+    return { status: typeof res?.status === "string" ? res.status : "denied" };
+  }
+
   private emitEvent(
     event: PortalTelemetryEvent,
     properties: Record<string, string | boolean>
@@ -1098,6 +1198,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       this.refreshPromises.clear();
       this.slowCache = null;
       this.historyCache = null;
+      this.snapshotRpcCache = null;
       this.accountTelemetryEnabled = null;
       this.session = null;
       saveStoredSession(this.env, null);
@@ -1371,6 +1472,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.takeoverE2eeKeys.clear();
     this.slowCache = null;
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.accountTelemetryEnabled = null;
     this.explicitEnvOverride = true;
     this.env = env;
@@ -1445,6 +1547,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.prefillEmail = null;
     this.slowCache = null;
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.session = null;
     saveStoredSession(env, null);
     try {
@@ -1568,186 +1671,95 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     };
 
+    const includeHistory = !reuseHistory;
+    const canReuseRpcRows =
+      options?.force !== true &&
+      this.snapshotRpcCache !== null &&
+      this.snapshotRpcCache.gen === gen &&
+      (!includeHistory || this.historyCache !== null && this.historyCache.gen === gen);
+    const sinceHash = canReuseRpcRows
+      ? includeHistory
+        ? this.snapshotRpcCache!.fullHash ?? null
+        : this.snapshotRpcCache!.coreHash ?? null
+      : null;
+
+    type BundledPortalSnapshotRpc = {
+      unchanged?: boolean;
+      version_hash?: string;
+      accounts?: Array<Record<string, unknown>>;
+      nodes?: Array<Record<string, unknown>>;
+      profiles?: Array<Record<string, unknown>>;
+      clients?: Array<Record<string, unknown>>;
+      policies?: Array<Record<string, unknown>>;
+      pending_approvals?: Array<Record<string, unknown>>;
+      pending_proposals?: Array<Record<string, unknown>>;
+      pending_setting_proposals?: Array<Record<string, unknown>>;
+      owned_device_pairings?: Array<Record<string, unknown>>;
+      profile_domains?: Array<Record<string, unknown>>;
+      reviewed_approvals?: Array<Record<string, unknown>>;
+      reviewed_proposals?: Array<Record<string, unknown>>;
+      reviewed_setting_proposals?: Array<Record<string, unknown>>;
+      blocked_origins?: Array<Record<string, unknown>>;
+      audit?: Array<Record<string, unknown>>;
+    };
+
+    let bundledRpc: BundledPortalSnapshotRpc | null = null;
+    let bundledRpcUnchanged = false;
+    if (!this.snapshotRpcUnsupported) {
+      try {
+        const res = await this.supa<BundledPortalSnapshotRpc>("/rest/v1/rpc/get_portal_snapshot", {
+          method: "POST",
+          body: JSON.stringify({
+            p_include_history: includeHistory,
+            p_since_hash: sinceHash,
+          }),
+        });
+        if (res && typeof res === "object" && typeof res.version_hash === "string") {
+          if (res.unchanged === true && canReuseRpcRows) {
+            bundledRpcUnchanged = true;
+            if (includeHistory && this.historyCache && this.historyCache.gen === gen) {
+              this.historyCache.fetchedAt = Date.now();
+            }
+            bundledRpc = {
+              version_hash: res.version_hash,
+              ...this.snapshotRpcCache!.raw,
+              ...(includeHistory && this.historyCache
+                ? {
+                    profile_domains: this.historyCache.profileDomainsRaw,
+                    reviewed_approvals: this.historyCache.reviewedApprovalsRaw,
+                    reviewed_proposals: this.historyCache.reviewedProposalsRaw,
+                    reviewed_setting_proposals: this.historyCache.reviewedSettingProposalsRaw,
+                    blocked_origins: this.historyCache.blockedOriginsRaw,
+                    audit: this.historyCache.auditRaw,
+                  }
+                : {}),
+            };
+          } else if (Array.isArray(res.nodes) && Array.isArray(res.profiles)) {
+            bundledRpc = res;
+          }
+        }
+      } catch (err) {
+        if (/404|PGRST202|get_portal_snapshot|not found/i.test(String(err))) {
+          this.snapshotRpcUnsupported = true;
+        }
+      }
+    }
+
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    if (!this.session?.access_token) {
+      return this.signedOutSnapshot(env, providers);
+    }
+
     const [
       authUser,
-      accounts,
-      nodes,
-      profiles,
-      profileDomains,
-      clients,
-      policies,
-      pendingApprovalsRaw,
-      reviewedApprovalsRaw,
-      pendingProposalsRaw,
-      reviewedProposalsRaw,
-      pendingSettingProposalsRaw,
-      reviewedSettingProposalsRaw,
-      blocked,
-      audit,
       waitlistRaw,
       analyticsRaw,
     ] = await Promise.all([
       reuseSlow && this.slowCache!.authUser !== undefined
         ? Promise.resolve(this.slowCache!.authUser)
         : this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
-      (this.accountHubColumnsUnsupported
-        ? Promise.reject(new Error("hub_controls_cached_unsupported"))
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_controls,hub_controls_revision,stripe_subscription_status,created_at&limit=1"
-          ).catch((err) => {
-            if (/400|42703|hub_controls/i.test(String(err))) this.accountHubColumnsUnsupported = true;
-            throw err;
-          })
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
-        ).catch(() =>
-          this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
-            ).catch(failedInventory)
-          )
-        )
-      ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
-        ).catch(failedInventory)
-      ),
-      (this.profileStreamColumnsUnsupported
-        ? Promise.reject(new Error("profile_stream_cached_unsupported"))
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
-          ).catch((err) => {
-            if (/400|42703|browser_running|stream_mode/i.test(String(err))) {
-              this.profileStreamColumnsUnsupported = true;
-            }
-            throw err;
-          })
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
-        ).catch(failedInventory)
-      ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.profileDomainsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
-          ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
-      ).catch(failedInventory),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at&order=updated_at.desc&limit=500"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at&order=updated_at.desc&limit=500"
-        ).catch(() =>
-          this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500"
-          ).catch(failedInventory)
-        )
-      ),
-      // Query unexpired pending rows separately so newer reviewed history never crowds them out.
-      this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-        ).catch(() => {
-          recordNotificationFailure("approvals");
-          return [];
-        })
-      ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.reviewedApprovalsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-            ).catch(() => [])
-          ),
-      this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-        ).catch(() => {
-          recordNotificationFailure("policy requests");
-          return [];
-        })
-      ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.reviewedProposalsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-            ).catch(() => [])
-          ),
-      this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() => {
-        recordNotificationFailure("setting requests");
-        return [];
-      }),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.reviewedSettingProposalsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-          ).catch(() => []),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.blockedOriginsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-            ).catch(() =>
-              this.supa<Array<Record<string, unknown>>>(
-                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-              ).catch(() => [])
-            )
-          ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.auditRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
-          ).catch(() => []),
       reuseSlow
         ? Promise.resolve(this.slowCache!.waitlistRaw)
         : this.supa<Array<{ plan_tier?: string; created_at?: string }>>(
@@ -1773,6 +1785,196 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             body: JSON.stringify({ p_days: 14 }),
           }).catch(() => null),
     ]);
+
+    let accounts: Array<Record<string, unknown>>;
+    let nodes: Array<Record<string, unknown>>;
+    let profiles: Array<Record<string, unknown>>;
+    let profileDomains: Array<Record<string, unknown>>;
+    let clients: Array<Record<string, unknown>>;
+    let policies: Array<Record<string, unknown>>;
+    let pendingApprovalsRaw: Array<Record<string, unknown>>;
+    let reviewedApprovalsRaw: Array<Record<string, unknown>>;
+    let pendingProposalsRaw: Array<Record<string, unknown>>;
+    let reviewedProposalsRaw: Array<Record<string, unknown>>;
+    let pendingSettingProposalsRaw: Array<Record<string, unknown>>;
+    let reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
+    let blocked: Array<Record<string, unknown>>;
+    let audit: Array<Record<string, unknown>>;
+    let ownedPairingsRaw: Array<Record<string, unknown>>;
+
+    if (bundledRpc) {
+      accounts = bundledRpc.accounts ?? [];
+      nodes = bundledRpc.nodes ?? [];
+      profiles = bundledRpc.profiles ?? [];
+      clients = bundledRpc.clients ?? [];
+      policies = bundledRpc.policies ?? [];
+      pendingApprovalsRaw = bundledRpc.pending_approvals ?? [];
+      pendingProposalsRaw = bundledRpc.pending_proposals ?? [];
+      pendingSettingProposalsRaw = bundledRpc.pending_setting_proposals ?? [];
+      ownedPairingsRaw = bundledRpc.owned_device_pairings ?? [];
+      profileDomains = includeHistory ? (bundledRpc.profile_domains ?? []) : this.historyCache!.profileDomainsRaw;
+      reviewedApprovalsRaw = includeHistory ? (bundledRpc.reviewed_approvals ?? []) : this.historyCache!.reviewedApprovalsRaw;
+      reviewedProposalsRaw = includeHistory ? (bundledRpc.reviewed_proposals ?? []) : this.historyCache!.reviewedProposalsRaw;
+      reviewedSettingProposalsRaw = includeHistory
+        ? (bundledRpc.reviewed_setting_proposals ?? [])
+        : this.historyCache!.reviewedSettingProposalsRaw;
+      blocked = includeHistory ? (bundledRpc.blocked_origins ?? []) : this.historyCache!.blockedOriginsRaw;
+      audit = includeHistory ? (bundledRpc.audit ?? []) : this.historyCache!.auditRaw;
+    } else {
+      const accountPaths = [
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_controls,hub_controls_revision,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1",
+      ];
+      const nodePaths = [
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health,pairing_token_expires_at&order=created_at.desc",
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc",
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc",
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc",
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc",
+      ];
+      const profilePaths = [
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc",
+      ];
+
+      [
+        accounts,
+        nodes,
+        profiles,
+        profileDomains,
+        clients,
+        policies,
+        pendingApprovalsRaw,
+        reviewedApprovalsRaw,
+        pendingProposalsRaw,
+        reviewedProposalsRaw,
+        pendingSettingProposalsRaw,
+        reviewedSettingProposalsRaw,
+        blocked,
+        audit,
+        ownedPairingsRaw,
+      ] = await Promise.all([
+        this.supaFallback(
+          this.accountHubColumnsUnsupported ? accountPaths.slice(1) : accountPaths,
+          { match: /400|42703|hub_controls/i, mark: () => { this.accountHubColumnsUnsupported = true; } },
+          failedInventory
+        ),
+        this.supaFallback(
+          this.nodeExpiryColumnUnsupported ? nodePaths.slice(1) : nodePaths,
+          { match: /400|403|42501|42703|pairing_token_expires_at/i, mark: () => { this.nodeExpiryColumnUnsupported = true; } },
+          failedInventory
+        ),
+        this.supaFallback(
+          this.profileStreamColumnsUnsupported ? profilePaths.slice(1) : profilePaths,
+          { match: /400|42703|browser_running|stream_mode/i, mark: () => { this.profileStreamColumnsUnsupported = true; } },
+          failedInventory
+        ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.profileDomainsRaw)
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
+            ).catch(() => []),
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
+        ).catch(failedInventory),
+        this.supaFallback(
+          [
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at&order=updated_at.desc&limit=500",
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at&order=updated_at.desc&limit=500",
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500",
+          ],
+          undefined,
+          failedInventory
+        ),
+        this.supaFallback(
+          [
+            `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+            `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+          ],
+          undefined,
+          () => {
+            recordNotificationFailure("approvals");
+            return [];
+          }
+        ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.reviewedApprovalsRaw)
+          : this.supaFallback(
+              [
+                "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+                "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+              ],
+              undefined,
+              () => []
+            ),
+        this.supaFallback(
+          [
+            `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+            `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+          ],
+          undefined,
+          () => {
+            recordNotificationFailure("policy requests");
+            return [];
+          }
+        ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.reviewedProposalsRaw)
+          : this.supaFallback(
+              [
+                "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+                "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+              ],
+              undefined,
+              () => []
+            ),
+        this.supa<Array<Record<string, unknown>>>(
+          `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        ).catch(() => {
+          recordNotificationFailure("setting requests");
+          return [];
+        }),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.reviewedSettingProposalsRaw)
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+            ).catch(() => []),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.blockedOriginsRaw)
+          : this.supaFallback(
+              [
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100",
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50",
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50",
+              ],
+              undefined,
+              () => []
+            ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.auditRaw)
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+            ).catch(() => []),
+        this.ownedPairingsRpcUnsupported
+          ? Promise.resolve([])
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/rpc/list_owned_pending_device_pairings",
+              { method: "POST", body: JSON.stringify({}) }
+            ).catch((err) => {
+              if (/404|PGRST202|list_owned_pending_device_pairings|not found/i.test(String(err))) {
+                this.ownedPairingsRpcUnsupported = true;
+              }
+              return [];
+            }),
+      ]);
+    }
 
     if (this.sessionGeneration !== gen) {
       throw new StaleSessionError();
@@ -1871,6 +2073,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
         transport: typeof n.transport === "string" ? n.transport : "relay",
         lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+        pairingTokenExpiresAt:
+          typeof n.pairing_token_expires_at === "string" ? n.pairing_token_expires_at : null,
         keepAwake: n.keep_awake === true,
       };
     });
@@ -2149,12 +2353,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
       if (online && Array.isArray(rawVaultHealth.detected_payments)) {
         for (const entry of rawVaultHealth.detected_payments) {
-          const parsed = DetectedPaymentHealthSummarySchema.safeParse(entry);
-          if (!parsed.success) continue;
-          const { id, state, configured } = parsed.data;
-          const cardCount = state === "ready" ? parsed.data.cardCount : undefined;
+          const parsed = parseDetectedPaymentHealthSummary(entry);
+          if (!parsed) continue;
+          const { id, state, configured } = parsed;
+          const cardCount = state === "ready" ? parsed.cardCount : undefined;
           // Backward-compatible honesty guard: custom bridges from older nodes without verification stay unverified.
-          const verification = id === "custom" ? "unverified" : parsed.data.verification;
+          const verification = id === "custom" ? "unverified" : parsed.verification;
           const prev = mergedPayments.get(id);
           if (!prev) {
             mergedPayments.set(id, {
@@ -2216,7 +2420,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           }))
         : undefined;
 
-    return {
+    const builtSnapshot: PortalSnapshot = {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
@@ -2304,6 +2508,29 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })(),
       usageAnalytics,
       nodes: portalNodes,
+      ownedDevicePairings: (Array.isArray(ownedPairingsRaw) ? ownedPairingsRaw : [])
+        .filter(
+          (row) =>
+            typeof row.id === "string" &&
+            typeof row.node_id === "string" &&
+            typeof row.expires_at === "string" &&
+            pairedIds.has(String(row.node_id))
+        )
+        .map((row) => ({
+          id: String(row.id),
+          nodeId: String(row.node_id),
+          nodeName: String(row.node_name || row.node_id),
+          ...(typeof row.requested_node_name === "string"
+            ? { requestedNodeName: row.requested_node_name }
+            : {}),
+          platform: String(row.platform || "unknown"),
+          daemonVersion: String(row.daemon_version || "0.1.0"),
+          clientIp: typeof row.client_ip === "string" ? row.client_ip : null,
+          clientGeo: typeof row.client_geo === "string" ? row.client_geo : null,
+          codeHint: typeof row.code_hint === "string" ? row.code_hint : null,
+          createdAt: typeof row.created_at === "string" ? row.created_at : new Date().toISOString(),
+          expiresAt: String(row.expires_at),
+        })),
       profiles: profiles.filter(p => pairedIds.has(String(p.node_id))).map((p) => {
         const nodeId = String(p.node_id);
         const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
@@ -2430,6 +2657,28 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })),
       audit: mappedAudit,
     };
+    if (bundledRpc?.version_hash && this.sessionGeneration === gen) {
+      if (!bundledRpcUnchanged) {
+        // Fresh DB rows invalidate the complementary hash so coreHash and fullHash never diverge.
+        this.snapshotRpcCache = {
+          gen,
+          coreHash: includeHistory ? undefined : bundledRpc.version_hash,
+          fullHash: includeHistory ? bundledRpc.version_hash : undefined,
+          raw: {
+            accounts,
+            nodes,
+            profiles,
+            clients,
+            policies,
+            pending_approvals: pendingApprovalsRaw,
+            pending_proposals: pendingProposalsRaw,
+            pending_setting_proposals: pendingSettingProposalsRaw,
+            owned_device_pairings: ownedPairingsRaw,
+          },
+        };
+      }
+    }
+    return builtSnapshot;
   }
 
   public async setPaused(paused: boolean): Promise<void> {
@@ -2437,6 +2686,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({ p_paused: paused }),
     });
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_pause_toggled", { paused });
   }
 
@@ -2679,6 +2929,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       throw new Error("This approval is no longer pending.");
     }
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_approval_decided", { decision });
   }
 
@@ -2696,6 +2947,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 
@@ -2711,6 +2963,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 

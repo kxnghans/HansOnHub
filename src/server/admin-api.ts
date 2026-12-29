@@ -567,6 +567,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
         const providerControls = store.controls?.read().controls;
         const detectedPayments: DetectedPaymentSummary[] = getPaymentHealth?.() ?? inspectPaymentHealth(homeDir);
+        const { loginServiceState } = await import("../cli/service");
+        const loginService = loginServiceState({ homeDir, port });
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -602,6 +604,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           detectedVaults,
           detectedPayments,
           peers,
+          loginService,
           issues: providerIssues(detectedVaults, providerControls?.vaults, detectedPayments, providerControls?.payments),
           update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),

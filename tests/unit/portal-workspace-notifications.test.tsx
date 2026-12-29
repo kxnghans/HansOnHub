@@ -5,6 +5,7 @@ import { loginCommand } from "../../portal/src/data/catalog";
 import { NotificationAge } from "../../portal/src/components/NotificationAge";
 import { OverrideBadge } from "../../portal/src/components/OverrideBadge";
 import { PolicyRequestActions, proposalApprovalMode } from "../../portal/src/components/PolicyRequestActions";
+import { PortalHeader } from "../../portal/src/components/PortalHeader";
 import { Recovery } from "../../portal/src/components/Recovery";
 import { SiteFavicon, extractFaviconHost } from "../../portal/src/components/SiteFavicon";
 import { WorkspaceView } from "../../portal/src/views/WorkspaceView";
@@ -332,5 +333,145 @@ describe("Portal policy notifications", () => {
     expect(resolveProfileFromIndex(index, "node-a", "solo")?.isProtected).toBe(true);
     expect(resolveProfileFromIndex(index, "node-b", "solo")).toBeNull();
     expect(resolveProfileFromIndex(index, "node-a", "missing")).toBeNull();
+  });
+
+  test("PortalHeader keeps navigation tabs and notification bell visible on /pair and /oauth when signed in", () => {
+    const html = renderToStaticMarkup(
+      createElement(PortalHeader, {
+        mode: "cloud",
+        env: "qa",
+        resolvedTheme: "dark",
+        requiresSignIn: false,
+        activePage: "pair",
+        onSelectPage: () => {},
+        onBrandClick: () => {},
+        status: {
+          connected: true,
+          mode: "cloud",
+          version: "0.1.0-beta.21",
+          endpoint: "https://beta-relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: true,
+        },
+        nodes: [],
+        pendingCount: 2,
+        refreshing: false,
+        onRefresh: () => {},
+        drawerOpen: false,
+        onToggleDrawer: () => {},
+      })
+    );
+    expect(html).toContain("Workspace &amp; Policies");
+    expect(html).toContain("Account &amp; Devices");
+    expect(html).toContain("Usage &amp; Billing");
+    expect(html).toContain("2 pending notifications");
+  });
+
+  test("WorkspaceView renders owned device re-pair requests and system/device advisories inside Notifications", () => {
+    const adapter = {
+      mode: "cloud",
+      denyOwnedDevicePairing: async () => {},
+    } as unknown as PortalAdapter;
+    const now = Date.now();
+    const html = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        env: "qa",
+        navigate: () => {},
+        target: {},
+        adapter,
+        mode: "cloud",
+        account: {
+          id: "u1",
+          email: "op@example.com",
+          displayName: "Operator",
+          username: "op",
+          providers: ["email"],
+          hasPassword: true,
+          createdAt: new Date(now).toISOString(),
+        },
+        status: {
+          connected: true,
+          mode: "cloud",
+          version: "0.1.0-beta.21",
+          endpoint: "https://beta-relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: true,
+          stripeStatus: "past_due",
+          update: {
+            latestVersion: "0.1.0-beta.22",
+            updateAvailable: true,
+            releaseUrl: "https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0-beta.22",
+          },
+        },
+        nodes: [
+          {
+            id: "asus-zenbook-beta",
+            name: "Asus ZenBook (Beta)",
+            platform: "win32",
+            daemonVersion: "0.1.0-beta.21",
+            status: "online",
+            transport: "relay",
+            lastSeenAt: new Date(now).toISOString(),
+            loginService: "missing",
+          },
+        ],
+        profiles: [],
+        profileDomains: [],
+        clients: [],
+        policies: [],
+        approvals: [],
+        proposals: [],
+        settingProposals: [],
+        blockedOrigins: [],
+        audit: [],
+        ownedDevicePairings: [
+          {
+            id: "pair-1",
+            nodeId: "asus-zenbook-beta",
+            nodeName: "Asus ZenBook (Beta)",
+            platform: "win32",
+            daemonVersion: "0.1.0-beta.21",
+            clientIp: "203.0.113.5",
+            clientGeo: "Denver, US",
+            codeHint: "C6**-****",
+            createdAt: new Date(now - 60_000).toISOString(),
+            expiresAt: new Date(now + 9 * 60_000).toISOString(),
+          },
+        ],
+        busy: false,
+        selectedProfileKey: "",
+        onSelectProfileKey: () => {},
+        activeTab: "pending",
+        onSelectTab: () => {},
+        nowTick: now,
+        highlightId: null,
+        optimisticSiteModes: {},
+        rowSaveStates: {},
+        resolvedProposals: {},
+        resolvedSettings: {},
+        resolvedBlocked: {},
+        decidingApprovals: {},
+        onClearResolved: () => {},
+        onSelectSiteMode: () => {},
+        onCustomizeSite: () => {},
+        onDecideProposalTier: () => {},
+        onDecideSettingProposal: () => {},
+        onDecideBlockedOrigin: () => {},
+        onDecideApproval: async () => {},
+        onOpenAddSite: () => {},
+        onOpenConnectClient: () => {},
+        onOpenAccount: () => {},
+        onCopyCommand: () => {},
+        onRefresh: () => {},
+      })
+    );
+    expect(html).toContain("Re-pair request · Asus ZenBook (Beta)");
+    expect(html).toContain("C6**-****");
+    expect(html).toContain("Enter code");
+    expect(html).toContain("Billing attention needed");
+    expect(html).toContain("Manage billing");
+    expect(html).toContain("System &amp; devices");
+    expect(html).toContain("HansOnHub v0.1.0-beta.22 available");
+    expect(html).toContain("Startup at login off · Asus ZenBook (Beta)");
   });
 });
