@@ -132,7 +132,7 @@ export const RelayStatusSummarySchema = z.object({
   state: RelayConnectionStateSchema,
   relayOrigin: z.string().nullable(),
   /** Absent before a pong or on older daemons. An empty list means JSON fallback. */
-  negotiatedRelayCapabilities: z.array(z.enum(["catalog_listen", "binary_deflate_v1"])).optional(),
+  negotiatedRelayCapabilities: z.array(z.enum(["catalog_listen", "binary_deflate_v1", "takeover_ws_v1"])).optional(),
   nodeId: z.string().nullable(),
   remoteMcpUrl: z.string().nullable(),
   lastConnectedAt: z.string().nullable(),
@@ -199,12 +199,20 @@ export const RelayTakeoverResponseFrameSchema = z.object({
     .optional(),
 });
 
+export const RelayTakeoverSubscribeFrameSchema = z.object({
+  type: z.literal("takeover_subscribe"),
+  profileId: z.string().min(1).max(128),
+  active: z.boolean(),
+  rttMs: z.number().finite().min(0).max(60_000).optional(),
+});
+
 /** Discriminated union of every valid framed WebSocket control/data message. */
 export const RelayFrameSchema = z.discriminatedUnion("type", [
   RelayMcpRequestFrameSchema,
   RelayMcpResponseFrameSchema,
   RelayTakeoverRequestFrameSchema,
   RelayTakeoverResponseFrameSchema,
+  RelayTakeoverSubscribeFrameSchema,
   RelayPingFrameSchema,
   RelayPongFrameSchema,
 ]);

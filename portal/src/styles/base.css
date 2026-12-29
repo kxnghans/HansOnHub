@@ -1040,23 +1040,24 @@ summary:focus-visible {
   display: inline-flex;
   align-items: center;
   align-self: center;
-  gap: 6px;
+  gap: 8px;
   max-width: 100%;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
   border-radius: var(--radius-pill);
-  padding: 2px 3px 2px 10px;
+  padding: 4px 6px 4px 12px;
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--line);
 }
 
-.session-icons.is-labeled {
+.session-icons.is-carousel {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
   border-radius: var(--radius-md);
-  padding: 6px 10px;
+  padding: 10px 12px;
   background: var(--surface-alt);
+  overflow: hidden;
 }
 
 .session-icons-label {
@@ -1064,9 +1065,9 @@ summary:focus-visible {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.015em;
   color: var(--ink-muted);
   white-space: nowrap;
 }
@@ -1081,16 +1082,33 @@ summary:focus-visible {
 }
 
 .session-icons-list {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: var(--s-1);
+  gap: 8px;
   min-width: 0;
+  width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  padding: 4px 2px 2px;
+  -webkit-overflow-scrolling: touch;
 }
 
-.session-icons.is-labeled .session-icons-list {
+.session-icons-list::-webkit-scrollbar {
+  display: none;
+}
+
+.session-icons-list.is-unavailable-list {
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 6px 10px;
+}
+
+.session-carousel-item {
+  display: inline-flex;
+  flex: none;
+  scroll-snap-align: start;
 }
 
 .session-unavailable {
@@ -1101,91 +1119,96 @@ summary:focus-visible {
 .session-icons .session-icon {
   position: relative;
   flex: none;
-  width: var(--touch-min);
-  height: var(--touch-min);
-  border-radius: 50%;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
   outline-offset: -2px;
+  overflow: visible;
+  transition:
+    transform var(--dur-fast) var(--ease-silk),
+    background-color var(--dur-fast) var(--ease-silk);
 }
 
-.session-icons .session-icon.is-named {
-  width: auto;
-  height: auto;
-  min-height: 32px;
-  padding: 4px 10px 4px 7px;
-  gap: 7px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--line);
-  background: var(--surface);
+.session-icons .session-icon:hover:not([aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--surface-hover) 68%, transparent);
+  transform: translateY(-1px);
 }
 
-.session-icons .session-icon.is-named:hover:not([aria-disabled="true"]) {
-  border-color: var(--line-strong);
-  background: var(--surface-hover);
+.session-icons .session-icon:active:not([aria-disabled="true"]) {
+  transform: scale(0.95);
+}
+
+.session-icons .session-icon.is-controlled {
+  color: var(--warm);
+}
+
+.session-live-aura {
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--good) 28%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 14%, transparent) 46%,
+    transparent 74%
+  );
+  opacity: 0.78;
+}
+
+@keyframes sessionAuraBreath {
+  0%, 100% {
+    transform: scale(0.94);
+    opacity: 0.56;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.92;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .session-live-aura {
+    animation: sessionAuraBreath 3.4s ease-in-out infinite;
+  }
 }
 
 .session-icon-media {
   position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   flex-shrink: 0;
-}
-
-.session-icon-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.session-icon-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.session-icon-host {
-  font-size: 11px;
-  color: var(--ink-muted);
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.session-icon-cue {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--accent);
-  white-space: nowrap;
-}
-
-.session-icon[aria-disabled="true"] .session-icon-cue {
-  color: var(--warm);
 }
 
 .session-site {
   position: absolute;
-  top: -3px;
-  right: -4px;
+  top: -4px;
+  right: -5px;
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   border-radius: 5px;
   background: var(--surface-elevated);
-  box-shadow: 0 0 0 1px var(--line-strong);
+  box-shadow:
+    0 1px 4px color-mix(in srgb, var(--bg) 55%, transparent),
+    0 0 0 1px var(--line-strong);
 }
 
 .session-site:has(.is-loading) { visibility: hidden; }
 
 .session-glint {
   position: absolute;
-  inset: 2px;
-  border: 2px solid transparent;
+  inset: 4px;
+  z-index: 1;
+  border: 1.5px solid transparent;
   border-top-color: var(--accent);
   border-radius: 50%;
   opacity: 0;
@@ -1214,16 +1237,4 @@ summary:focus-visible {
   color: var(--warm);
   border-radius: 50%;
   box-shadow: 0 0 0 1px var(--line);
-}
-
-.session-icon:not(.is-named):not([aria-disabled="true"])::after {
-  content: "";
-  position: absolute;
-  right: 16%;
-  bottom: 16%;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--good);
-  box-shadow: 0 0 0 2px var(--surface);
 }

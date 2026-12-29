@@ -87,6 +87,7 @@ const BASE64_ENCODE_CHUNK_BYTES = 32 * 1024;
 export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE", "GET"]);
 export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
 export const RELAY_BINARY_DEFLATE_CAPABILITY = "binary_deflate_v1";
+export const RELAY_TAKEOVER_WS_CAPABILITY = "takeover_ws_v1";
 export const RELAY_BINARY_COMPRESS_THRESHOLD_BYTES = 1024;
 const RELAY_BINARY_MAGIC_0 = 0x48; // 'H'
 const RELAY_BINARY_MAGIC_1 = 0x48; // 'H'
@@ -223,11 +224,27 @@ export interface RelayTakeoverResponseFrame {
   error?: { code: string; message: string };
 }
 
+export interface RelayTakeoverSubscribeFrame {
+  type: "takeover_subscribe";
+  profileId: string;
+  active: boolean;
+  /** Optional measured viewer RTT (ms) used by the node for adaptive quality stepping. */
+  rttMs?: number;
+}
+
+export interface RelayTakeoverStreamEndedFrame {
+  type: "takeover_stream_ended";
+  profileId: string;
+  reason?: string;
+}
+
 export type RelayFrame =
   | RelayMcpRequestFrame
   | RelayMcpResponseFrame
   | RelayTakeoverRequestFrame
   | RelayTakeoverResponseFrame
+  | RelayTakeoverSubscribeFrame
+  | RelayTakeoverStreamEndedFrame
   | RelayPingFrame
   | RelayPongFrame;
 
@@ -689,6 +706,42 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
     };
   }
 
+  if (frameType === "takeover_subscribe") {
+    if (
+      typeof record.profileId !== "string" ||
+      record.profileId.length === 0 ||
+      record.profileId.length > 128 ||
+      typeof record.active !== "boolean"
+    ) {
+      return null;
+    }
+    const rttMs =
+      typeof record.rttMs === "number" && Number.isFinite(record.rttMs) && record.rttMs >= 0 && record.rttMs <= 60_000
+        ? Math.round(record.rttMs)
+        : undefined;
+    return {
+      type: "takeover_subscribe",
+      profileId: record.profileId,
+      active: record.active,
+      ...(rttMs !== undefined ? { rttMs } : {}),
+    };
+  }
+
+  if (frameType === "takeover_stream_ended") {
+    if (typeof record.profileId !== "string" || record.profileId.length === 0 || record.profileId.length > 128) {
+      return null;
+    }
+    const reason =
+      typeof record.reason === "string" && record.reason.length > 0 && record.reason.length <= 128
+        ? record.reason
+        : undefined;
+    return {
+      type: "takeover_stream_ended",
+      profileId: record.profileId,
+      ...(reason ? { reason } : {}),
+    };
+  }
+
   return null;
 }
 
@@ -835,4 +888,58 @@ export async function decodeBinaryRelayFrame(
       ? await inflateRawBounded(rawBody, maxBodyBytes)
       : new Uint8Array(rawBody);
   return { header: parsedHeader as Record<string, unknown>, body };
+}
+
+/**
+ * Synchronously encode an uncompressed binary takeover push frame (`HH\x01\x00<u32BE headerLen><headerJson><rawImageBytes>`).
+ * JPEG/WebP images are already compressed, so skipping deflate achieves zero-copy pass-through in the Relay DO and sub-millisecond framing.
+ */
+export function encodeTakeoverStreamPacket(
+  header: Record<string, unknown>,
+  imageBytes: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  if (headerBytes.byteLength > RELAY_BINARY_MAX_HEADER_BYTES) {
+    throw new RelayProtocolError("Takeover stream frame header exceeds maximum size");
+  }
+  const packet = new Uint8Array(8 + headerBytes.byteLength + imageBytes.byteLength);
+  packet[0] = RELAY_BINARY_MAGIC_0;
+  packet[1] = RELAY_BINARY_MAGIC_1;
+  packet[2] = RELAY_BINARY_VERSION;
+  packet[3] = 0; // uncompressed raw image bytes
+  new DataView(packet.buffer, packet.byteOffset, 8).setUint32(4, headerBytes.byteLength, false);
+  packet.set(headerBytes, 8);
+  packet.set(imageBytes, 8 + headerBytes.byteLength);
+  return packet;
+}
+
+/**
+ * Synchronously decode an uncompressed binary takeover push frame in browser/Portal clients.
+ * Returns null if the packet is malformed or carries unexpected compression flags.
+ */
+export function decodeTakeoverStreamPacket(
+  raw: ArrayBuffer | Uint8Array,
+  maxImageBytes = RELAY_MAX_BODY_BYTES,
+): { header: Record<string, unknown>; imageBytes: Uint8Array<ArrayBuffer> } | null {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (!isBinaryRelayFrame(bytes) || (bytes[3] ?? 0) !== 0) return null;
+  const headerLen = new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(4, false);
+  if (headerLen === 0 || headerLen > RELAY_BINARY_MAX_HEADER_BYTES || 8 + headerLen > bytes.byteLength) {
+    return null;
+  }
+  const imageLen = bytes.byteLength - (8 + headerLen);
+  if (imageLen > maxImageBytes) return null;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + headerLen)));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const imageSlice = bytes.subarray(8 + headerLen);
+    const imageBytes = new Uint8Array(imageSlice.byteLength);
+    imageBytes.set(imageSlice);
+    return {
+      header: parsed as Record<string, unknown>,
+      imageBytes,
+    };
+  } catch {
+    return null;
+  }
 }

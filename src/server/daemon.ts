@@ -9,6 +9,7 @@ import { resolveControls } from "../contracts/controls";
 import { sweepAllExpiredStagingProfiles } from "../browser/staging";
 import {
   TakeoverInputEventSchema,
+  snapshotToStreamPacket,
   type TakeoverFrameQueryOptions,
   type TakeoverFrameSnapshot,
   type TakeoverUnchangedFrame,
@@ -163,6 +164,14 @@ function removeDaemonState(homeDir: string, instanceId: string): void {
   }
 }
 
+interface LocalTakeoverWsData {
+  profileId: string;
+  inFlight: boolean;
+  pendingPacket: Uint8Array | null;
+  lastSentAt: number;
+  unsub: (() => void) | null;
+}
+
 /**
  * Local loopback HTTP daemon hosting the Streamable HTTP MCP endpoint (/mcp),
  * Admin REST API (/api/*), and static local Guest Dashboard (/).
@@ -197,7 +206,11 @@ export class DaemonServer implements IDaemonServer {
 
   private boundPort: number;
   private startedAt: string | null = null;
-  private bunServer: ReturnType<typeof Bun.serve> | null = null;
+  private bunServer: ReturnType<typeof Bun.serve<LocalTakeoverWsData>> | null = null;
+  private readonly takeoverStreamTickets = new Map<
+    string,
+    { profileId: string; sessionGen: number; expiresAt: number }
+  >();
   private mcpHandler: McpHttpHandler | null = null;
   private adminHandler: AdminApiHandler | null = null;
   private relayClient: NodeRelayClient | null = null;
@@ -411,13 +424,104 @@ export class DaemonServer implements IDaemonServer {
     }
     this.syncKeepAwake();
 
-    this.bunServer = Bun.serve({
+    this.bunServer = Bun.serve<LocalTakeoverWsData>({
       hostname: this.host,
       port: this.configuredPort,
       // Prevent Bun's 10s default idleTimeout from prematurely aborting SSE `/api/events`
       // or long-running local MCP calls (e.g. 15s navigate / 30s wait).
       idleTimeout: 120,
-      fetch: (request) => this.handleFetch(request),
+      fetch: (request, server) => this.handleServerFetch(request, server),
+      websocket: {
+        open: (ws) => {
+          const { profileId } = ws.data;
+          const browserExt = this.browser as typeof this.browser & {
+            subscribeTakeoverFrames?: (
+              id: string,
+              listener: (frame: TakeoverFrameSnapshot) => void,
+              options?: { onClose?: () => void },
+            ) => () => void;
+          };
+          if (!browserExt.subscribeTakeoverFrames) {
+            ws.close(1011, "Streaming unavailable");
+            return;
+          }
+          const sendOrQueue = (packet: Uint8Array) => {
+            if (ws.data.inFlight) {
+              ws.data.pendingPacket = packet;
+              return;
+            }
+            ws.data.inFlight = true;
+            ws.data.lastSentAt = Date.now();
+            try {
+              ws.sendBinary(packet);
+            } catch {
+              ws.data.inFlight = false;
+            }
+          };
+          try {
+            ws.data.unsub = browserExt.subscribeTakeoverFrames(
+              profileId,
+              (snap) => {
+                sendOrQueue(snapshotToStreamPacket(snap));
+              },
+              {
+                onClose: () => {
+                  ws.data.pendingPacket = null;
+                  try {
+                    ws.close(1000, "Session ended");
+                  } catch {
+                    // Ignore already-closed WebSocket.
+                  }
+                },
+              },
+            );
+          } catch {
+            ws.close(1008, "Takeover stream forbidden");
+          }
+        },
+        message: (ws, message) => {
+          const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            return;
+          }
+          if (!parsed || typeof parsed !== "object" || (parsed as { type?: unknown }).type !== "ack") {
+            return;
+          }
+          const browserExt = this.browser as typeof this.browser & {
+            touchTakeoverViewer?: (id: string) => boolean;
+            reportTakeoverViewerRtt?: (id: string, rttMs: number) => void;
+          };
+          const alive = browserExt.touchTakeoverViewer?.(ws.data.profileId) ?? true;
+          if (!alive) {
+            ws.close(1000, "Session ended");
+            return;
+          }
+          if (ws.data.lastSentAt > 0) {
+            const rttMs = Math.max(0, Date.now() - ws.data.lastSentAt);
+            browserExt.reportTakeoverViewerRtt?.(ws.data.profileId, rttMs);
+          }
+          ws.data.inFlight = false;
+          const next = ws.data.pendingPacket;
+          ws.data.pendingPacket = null;
+          if (next) {
+            ws.data.inFlight = true;
+            ws.data.lastSentAt = Date.now();
+            try {
+              ws.sendBinary(next);
+            } catch {
+              ws.data.inFlight = false;
+            }
+          }
+        },
+        close: (ws) => {
+          ws.data.pendingPacket = null;
+          ws.data.unsub?.();
+          ws.data.unsub = null;
+        },
+      },
     });
 
     this.boundPort = this.bunServer.port ?? this.configuredPort;
@@ -1068,6 +1172,39 @@ export class DaemonServer implements IDaemonServer {
               return { status, ok: false, error: { code, message } };
             }
           }, { countsAsActivity: frame.action !== "challenges_list" }),
+        subscribeTakeoverStream: (profileId, onPacket, onClose) => {
+          const browserExt = this.browser as typeof this.browser & {
+            subscribeTakeoverFrames?: (
+              id: string,
+              listener: (frame: TakeoverFrameSnapshot) => void,
+              options?: { onClose?: () => void },
+            ) => () => void;
+          };
+          if (!browserExt.subscribeTakeoverFrames) {
+            onClose?.();
+            return () => {};
+          }
+          try {
+            return browserExt.subscribeTakeoverFrames(
+              profileId,
+              (snap) => {
+                onPacket(snapshotToStreamPacket(snap));
+              },
+              { onClose },
+            );
+          } catch {
+            onClose?.();
+            return () => {};
+          }
+        },
+        onTakeoverViewerRtt: (profileId, rttMs) => {
+          const browserExt = this.browser as typeof this.browser & {
+            touchTakeoverViewer?: (id: string) => boolean;
+            reportTakeoverViewerRtt?: (id: string, rttMs: number) => void;
+          };
+          browserExt.touchTakeoverViewer?.(profileId);
+          browserExt.reportTakeoverViewerRtt?.(profileId, rttMs);
+        },
       });
       this.relayClient.start();
     }
@@ -1138,6 +1275,7 @@ export class DaemonServer implements IDaemonServer {
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
       eventBus: this.eventBus,
+      issueTakeoverStreamTicket: (profileId) => this.issueTakeoverStreamTicket(profileId),
       onPendingRequestCreated: () => {
         this.cloudSyncCoordinator?.nudgeSync();
       },
@@ -1356,6 +1494,89 @@ export class DaemonServer implements IDaemonServer {
     } catch {
       return false;
     }
+  }
+
+  private issueTakeoverStreamTicket(profileId: string): { streamTicket: string; streamPath: string } {
+    const now = Date.now();
+    const browserExt = this.browser as typeof this.browser & {
+      getTakeoverSessionGeneration?: (id: string) => number | null;
+    };
+    const sessionGen = browserExt.getTakeoverSessionGeneration?.(profileId) ?? 0;
+    for (const [k, entry] of this.takeoverStreamTickets.entries()) {
+      if (entry.expiresAt <= now || (entry.profileId === profileId && entry.sessionGen !== sessionGen)) {
+        this.takeoverStreamTickets.delete(k);
+      }
+    }
+    while (this.takeoverStreamTickets.size >= 64) {
+      const oldest = this.takeoverStreamTickets.keys().next().value;
+      if (oldest === undefined) break;
+      this.takeoverStreamTickets.delete(oldest);
+    }
+    const streamTicket = crypto.randomBytes(24).toString("hex");
+    this.takeoverStreamTickets.set(streamTicket, { profileId, sessionGen, expiresAt: now + 30_000 });
+    return {
+      streamTicket,
+      streamPath: `/api/profiles/${encodeURIComponent(profileId)}/takeover/stream`,
+    };
+  }
+
+  private consumeTakeoverStreamTicket(ticket: string, profileId: string): boolean {
+    const now = Date.now();
+    const entry = this.takeoverStreamTickets.get(ticket);
+    if (!entry) return false;
+    this.takeoverStreamTickets.delete(ticket);
+    if (entry.expiresAt <= now || entry.profileId !== profileId) return false;
+    if (this.store.getPaused() || this.store.getProfile(profileId)?.isProtected) return false;
+    const browserExt = this.browser as typeof this.browser & {
+      getTakeoverSessionGeneration?: (id: string) => number | null;
+    };
+    if (typeof browserExt.getTakeoverSessionGeneration === "function") {
+      const currentGen = browserExt.getTakeoverSessionGeneration(profileId);
+      if (currentGen === null || currentGen !== entry.sessionGen) return false;
+    }
+    return true;
+  }
+
+  private async handleServerFetch(
+    request: Request,
+    server: { upgrade: (req: Request, opts: { data: LocalTakeoverWsData }) => boolean },
+  ): Promise<Response | undefined> {
+    if (
+      request.method.toUpperCase() === "GET" &&
+      request.headers.get("upgrade")?.toLowerCase() === "websocket"
+    ) {
+      const hostHeader = request.headers.get("host");
+      if (!isAllowedLoopbackHostHeader(hostHeader, this.allowedHosts)) {
+        return jsonResponse({ error: { code: "FORBIDDEN", message: "Forbidden Host header" } }, 403);
+      }
+      let url: URL;
+      try {
+        url = new URL(request.url);
+      } catch {
+        return jsonResponse({ error: { code: "VALIDATION_ERROR", message: "Invalid URL" } }, 400);
+      }
+      const match = /^\/api\/profiles\/([^/]+)\/takeover\/stream$/.exec(url.pathname);
+      if (!match) {
+        return jsonResponse({ error: { code: "VALIDATION_ERROR", message: "Not found" } }, 404);
+      }
+      const decoded = SafeIdentifierSchema.safeParse(decodeURIComponent(match[1]!));
+      const ticket = url.searchParams.get("ticket")?.trim() ?? "";
+      if (!decoded.success || !ticket || !this.consumeTakeoverStreamTicket(ticket, decoded.data)) {
+        return jsonResponse({ error: { code: "UNAUTHORIZED", message: "Invalid or expired stream ticket" } }, 401);
+      }
+      const upgraded = server.upgrade(request, {
+        data: {
+          profileId: decoded.data,
+          inFlight: false,
+          pendingPacket: null,
+          lastSentAt: 0,
+          unsub: null,
+        },
+      });
+      if (upgraded) return undefined;
+      return jsonResponse({ error: { code: "INTERNAL_ERROR", message: "WebSocket upgrade failed" } }, 500);
+    }
+    return this.handleFetch(request);
   }
 
   private async handleFetch(request: Request): Promise<Response> {

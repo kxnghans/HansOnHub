@@ -397,7 +397,7 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
         kind: "login_service_missing",
         severity: "info",
         title: `Startup at login off · ${nodeLabel}`,
-        message: "This device won't reconnect automatically after a reboot or sleep until startup is installed.",
+        message: "Won't auto-reconnect after reboot.",
         dismissible: true,
         nodeId: node.id,
         actionLabel: "Devices",

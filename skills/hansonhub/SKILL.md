@@ -38,7 +38,7 @@ Check `connection` in `list_profiles` or `read_daemon_logs`. Match the paired re
 
 ### 2. Orient, Research & Investigate
 
-1. Discover the connected tool catalog through your client (`tools/list` if exposed). Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop.
+1. Discover the connected tool catalog through your client (`tools/list` if exposed). Start with `list_profiles` to discover visible `profileId` values, granted origins, `fileTransfer` limits, and `nodeCapabilities`. If empty, share the returned grant hint/URL and stop. When connecting a new OAuth client, HansOnHub defaults to the operator's highest-priority online device (`#1`, `#2`, `#3`… in **Account & Devices**).
 2. Open targets with `navigate` (`action: "goto" | "back" | "forward" | "reload"`), then inspect with `read_page` (supports `query` search, `selector` scoping, `activeDialog`, `recentConsoleErrors`; use `includeSnapshot: true` only when structure is needed; use `set_viewport` with `color_scheme`/`reducedMotion`/`offline`/`timezoneId`/`locale` + `screenshot` with `fullPage`/`ref`/`selector` only for visual checks).
 3. Use `inspect_page` for declarative DOM/style inspection (`selector` or `@e...` `ref` -> tag, role, visibility, rect, safe computed styles, non-secret attributes), sanitized bounded console errors/warnings/logs, and origin+pathname-only network requests (zero arbitrary JS, headers, cookies, query strings, or bodies).
 4. **Tab collaboration & mode switching (`manage_tabs` + `restart_profile`):**
@@ -58,7 +58,7 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 ### 4. Sign-In, Google & Local Vaults
 
-1. **Origin & non-domain-bound discovery first:** On `needs_reauth`, call `list_vault_accounts(profileId, origin, query?)` (Bitwarden discovers exact-origin, safe same-site base-domain, trusted first-party auth-frame, and non-URI logins/notes; 1Password and Infisical CLI/Direct API surface bound and non-domain-bound keys/notes). Pass optional `tabId` on `sign_in`, `insert_secret`, and `fill_payment_method` when operating across multiple parallel tabs. Once identified, pass any `account_handle` or `vault_folder` handle to `sign_in` (with optional `username`) or `insert_secret` (with optional `ref`/`selector`)—governed by your `Secrets & sign-in` control (`Allow` fills directly; `Ask` confirms in Portal; values never leave the host).
+1. **Origin & non-domain-bound discovery first:** On `needs_reauth`, call `list_vault_accounts(profileId, origin, query?)` (Bitwarden, 1Password, and Infisical official CLIs/APIs discover exact-origin, safe same-site, trusted auth-frame, and non-domain items). Pass optional `tabId` on `sign_in`, `insert_secret`, and `fill_payment_method` across parallel tabs. Headless managed profiles rely on official vault CLIs/APIs rather than browser extension popups (Principle #10); if the operator wants pre-authenticated browser extensions (Bitwarden/1Password/Chrome autofill), they can attach their everyday headed browser (`hansonhub attach`) and use inline extension autofill during Take Over.
 2. **Federated & Google login:** Click `"Continue with Google"` (or other SSO button) via `interact` first so the tab lands on the IdP origin (`https://accounts.google.com`). Because Google and Apple frequently reject headless browsers (`headless_rejected`), switch to visible mode with `restart_profile(profileId, mode: "headed")` when you are the sole holder and Hub Controls allow it, then call `list_vault_accounts` and `sign_in` on the IdP origin.
 3. **Agent-driven sign-in & structured statuses:** Read factual browser state and `[TRUSTED HANSONHUB GUIDANCE]` instead of assuming failure on multi-step transitions. Normal 2FA/SSO handoffs and pre-submit vault misses do not lock you out; the daemon only hard-blocks explicit IdP `invalid_credentials` / `rate_limited` rejections or runaway retry loops (3 submissions in 5 min):
    - `consent_required`: ask operator to approve `challenge_id` in Portal Notifications, then retry once with `challenge_id`.
@@ -78,5 +78,6 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 ## Closeout
 
+- Close temporary tabs or popups you opened via `manage_tabs(action: "close")` once the task is complete; idle managed browsers also prune stray blank tabs and auto-hibernate after inactivity while keeping persistent cookies intact.
 - When handing off to the operator, give the exact clickable `portalUrl` or `takeoverUrl` and the single action needed.
 - Report verified page/receipt facts separately from pending, unconfirmed, or blocked steps; never invent tool outcomes.

@@ -8,7 +8,7 @@ import type {
 } from "../types";
 import { ClientBadge } from "./ClientBadge";
 import { NotificationAge } from "./NotificationAge";
-import { PortalIcon } from "./Icons";
+import { PortalIcon, VaultIdentityIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
 import { PortalModal } from "./Modals";
 import { encryptChallengeSecret } from "../utils/challenge-e2ee";
@@ -59,21 +59,36 @@ function extractUrlHost(rawUrl: string, fallbackHost?: string): string {
   }
 }
 
+function resolveSourceVaultId(source?: string | null): string | null {
+  const normalized = (source ?? "").trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized.includes("bitwarden")) return "bitwarden";
+  if (normalized.includes("1password")) return "1password";
+  if (normalized.includes("infisical")) return "infisical";
+  if (normalized.includes("keepass")) return "keepassxc";
+  return null;
+}
+
+function formatExpiryClock(expiresAt?: string | null): string | null {
+  if (!expiresAt) return null;
+  const parsed = Date.parse(expiresAt);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 function VerificationDetails({ challenge }: {
   challenge: Extract<PortalLiveChallenge, { kind: "otp" | "phone_push" }>;
 }) {
-  const otp = challenge.kind === "otp";
+  const parts: string[] = [];
+  if (challenge.source) parts.push(challenge.source);
+  if (challenge.account) parts.push(challenge.account);
+  const expiry = formatExpiryClock(challenge.expiresAt);
+  if (expiry) parts.push(`Expires ${expiry}`);
+  if (!challenge.returnHost && parts.length === 0) return null;
   return (
     <div className="needs-you-detail">
-      {challenge.returnHost && <div>First verify {challenge.domain}, then return to {challenge.returnHost}.</div>}
-      <strong>{challenge.source ?? (otp ? "Code source unknown" : "Trusted device")}</strong>
-      {" · "}{challenge.account ?? "Account unconfirmed"}
-      {challenge.expiresAt && <> · Request expires {new Date(challenge.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</>}
-      {otp && <>
-        <div>{challenge.action ?? "Check the site’s instructions in Take Over."}</div>
-        <small>Code rejected? Check the site and account. For rotating codes, wait for a fresh 30-second window.
-          Don’t repeat submissions or share codes in chat.</small>
-      </>}
+      {challenge.returnHost && <div>{challenge.domain} → {challenge.returnHost}</div>}
+      {parts.length > 0 && <span>{parts.join(" · ")}</span>}
     </div>
   );
 }
@@ -197,6 +212,8 @@ function ChallengeCard({
       otpInput.current?.focus();
     };
     const cleanCode = otpCode.replace(/\s+/g, "");
+    const vaultId = resolveSourceVaultId(challenge.source);
+    const expiryClock = formatExpiryClock(challenge.expiresAt);
     return (
       <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in code challenge">
         <div className="needs-you-head">
@@ -208,22 +225,46 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
-          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-          <span className="badge is-warn">OTP</span>
-        </div>
-
-        <div className="needs-you-meta-line">
-          <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
-          {challenge.hint && (
-            <>
-              <span className="needs-you-vdivider" aria-hidden="true" />
-              <span className="needs-you-hint">{challenge.hint}</span>
-            </>
+          {expiryClock ? (
+            <span className="badge is-warn needs-you-expiry-badge" title={`Expires ${expiryClock}`}>
+              <PortalIcon name="clock" size={11} />
+              <span>{expiryClock}</span>
+            </span>
+          ) : (
+            <span className="badge is-warn">OTP</span>
           )}
         </div>
 
-        <VerificationDetails challenge={challenge} />
+        <div className="needs-you-chip-row">
+          <span className="needs-you-chip">
+            <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
+            <span className="mono">
+              {formatHost(challenge.domain)}
+              {challenge.returnHost ? ` → ${formatHost(challenge.returnHost)}` : ""}
+            </span>
+          </span>
+          {challenge.account ? (
+            <span className="needs-you-chip" title={challenge.source ? `${challenge.source} · ${challenge.account}` : challenge.account}>
+              {vaultId ? <VaultIdentityIcon vaultId={vaultId} size={13} decorative /> : <PortalIcon name="user" size={12} />}
+              <span>{challenge.account}</span>
+            </span>
+          ) : vaultId ? (
+            <span className="needs-you-chip" title={challenge.source ?? undefined}>
+              <VaultIdentityIcon vaultId={vaultId} size={13} decorative />
+              <span>{challenge.source}</span>
+            </span>
+          ) : challenge.source ? (
+            <span className="needs-you-chip">
+              <span>{challenge.source}</span>
+            </span>
+          ) : null}
+          {challenge.hint && (
+            <span className="needs-you-chip is-muted">
+              <span>{challenge.hint}</span>
+            </span>
+          )}
+        </div>
+
         <form
           className="needs-you-otp-row"
           onSubmit={(e) => {

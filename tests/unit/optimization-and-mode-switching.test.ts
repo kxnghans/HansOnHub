@@ -568,6 +568,22 @@ describe("Real Chromium cross-mode persistence, multi-tab restoration & target-s
         if (afterStepDown.runtime?.pid) trackedPids.add(afterStepDown.runtime.pid);
         expect((await runtime.readPage(client.id, "main")).text).toContain("hh_persist=persist_ok");
         expect(store.listAudit(15).some((a) => a.reasonCode === "AUTO_IDLE_STEPDOWN")).toBe(true);
+
+        // 4. Test Two-Tier Idle Hygiene: prunes stray unowned about:blank tabs and hibernates idle managed browser.
+        const mainHandle = (runtime as unknown as {
+          launcher: { getAttachedHandle: (id: string) => { context: { newPage: () => Promise<unknown> } } | null };
+          profileLastActivityAt: Map<string, number>;
+        });
+        await mainHandle.launcher.getAttachedHandle("main")?.context.newPage();
+        mainHandle.profileLastActivityAt.set("main", Date.now() - 31 * 60_000);
+        mainHandle.profileLastActivityAt.set("bg-sibling", Date.now());
+        const hygiene = await runtime.sweepIdleBrowsers(Date.now());
+        expect(hygiene.prunedBlankTabs).toBeGreaterThanOrEqual(1);
+        expect(hygiene.hibernated).toContain("main");
+        expect(hygiene.hibernated).not.toContain("bg-sibling");
+        expect((await runtime.getProfileRuntimeStatus("main")).running).toBe(false);
+        expect((await runtime.getProfileRuntimeStatus("bg-sibling")).running).toBe(true);
+        expect(store.listAudit(15).some((a) => a.reasonCode === "AUTO_IDLE_HIBERNATE")).toBe(true);
       } finally {
         await runtime.stopProfileBrowser("main").catch(() => {});
         await runtime.stopProfileBrowser("bg-sibling").catch(() => {});

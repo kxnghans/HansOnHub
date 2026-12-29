@@ -1,9 +1,12 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import {
   RELAY_BINARY_DEFLATE_CAPABILITY,
+  RELAY_TAKEOVER_WS_CAPABILITY,
   RelayPayloadTooLargeError,
   decodeBinaryRelayFrame,
+  decodeTakeoverStreamPacket,
   encodeBinaryRelayFrame,
+  encodeTakeoverStreamPacket,
   isBinaryRelayFrame,
 } from "@hansonhub/contracts/relay";
 import { NodeRelayDO, RELAY_PROTOCOL_CAPABILITIES_HEADER } from "../../../relay/src/node-relay-do";
@@ -299,5 +302,228 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
       {} as never
     );
     expect(prodTsPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+
+  test("encodeTakeoverStreamPacket / decodeTakeoverStreamPacket roundtrips uncompressed raw JPEG bytes and rejects malformed packets", () => {
+    const rawJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const packet = encodeTakeoverStreamPacket(
+      { type: "takeover_frame_push", profileId: "work", seq: 42, width: 1280, height: 800, mimeType: "image/jpeg" },
+      rawJpeg,
+    );
+    expect(isBinaryRelayFrame(packet)).toBe(true);
+    expect(packet[3]).toBe(0); // raw uncompressed flag
+    const decoded = decodeTakeoverStreamPacket(packet);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.header.profileId).toBe("work");
+    expect(decoded!.header.seq).toBe(42);
+    expect(Array.from(decoded!.imageBytes)).toEqual(Array.from(rawJpeg));
+
+    // Reject compressed flag (1), truncated header, and oversize image ceiling.
+    const compressed = new Uint8Array(packet);
+    compressed[3] = 1;
+    expect(decodeTakeoverStreamPacket(compressed)).toBeNull();
+    expect(decodeTakeoverStreamPacket(packet.subarray(0, 6))).toBeNull();
+    expect(decodeTakeoverStreamPacket(packet, 4)).toBeNull();
+  });
+
+  test("NodeRelayDO viewer WS Hibernation: single-use ticket, zero-copy fanout, 1-slot backpressure, RTT ACK, and clean unsubscribe", async () => {
+    const allSockets: Array<{ ws: ReturnType<typeof createMockWebSocketPair>["serverSocket"]; tags: string[] }> = [];
+    const pairs: Array<ReturnType<typeof createMockWebSocketPair>> = [];
+    let nowMs = 10_000;
+    const relayDo = new NodeRelayDO(
+      {
+        acceptWebSocket(ws, tags = []) {
+          allSockets.push({ ws: ws as ReturnType<typeof createMockWebSocketPair>["serverSocket"], tags });
+        },
+        getWebSockets(tag) {
+          return allSockets
+            .filter((entry) => !tag || entry.tags.includes(tag))
+            .map((entry) => entry.ws);
+        },
+      },
+      {} as never,
+      {
+        now: () => nowMs,
+        createWebSocketPair() {
+          const pair = createMockWebSocketPair();
+          pairs.push(pair);
+          return [pair.clientSocket, pair.serverSocket];
+        },
+        createUpgradeResponse(_client, extraHeaders) {
+          return new Response(null, { status: 200, headers: extraHeaders });
+        },
+      },
+    );
+
+    // 1. Connect daemon advertising takeover_ws_v1.
+    await relayDo.fetch(
+      new Request("https://node-relay.internal/connect", {
+        headers: {
+          Upgrade: "websocket",
+          [PROTOCOL_VERSION_HEADER]: "1",
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY}`,
+        },
+      }),
+    );
+    const daemonPair = pairs[0]!;
+
+    // 2. Operator starts takeover -> DO mints single-use streamTicket + streamPath.
+    const startPromise = relayDo.fetch(
+      new Request("https://node-relay.internal/takeover", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-hansonhub-node-id": "node-mac",
+        },
+        body: JSON.stringify({ profileId: "work", action: "start", payload: { mode: "watch" } }),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const startReqFrame = JSON.parse(String(daemonPair.sentToClient[1])) as { type: string; id: string };
+    expect(startReqFrame.type).toBe("takeover_request");
+
+    const startResp = await encodeBinaryRelayFrame(
+      {
+        type: "takeover_response",
+        id: startReqFrame.id,
+        status: 200,
+        ok: true,
+      },
+      new TextEncoder().encode(JSON.stringify({ ok: true, mode: "watch" })),
+    );
+    relayDo.webSocketMessage(
+      daemonPair.serverSocket,
+      startResp.buffer.slice(startResp.byteOffset, startResp.byteOffset + startResp.byteLength) as ArrayBuffer,
+    );
+
+    const startHttp = await startPromise;
+    expect(startHttp.status).toBe(200);
+    const startJson = (await startHttp.json()) as { streamTicket?: string; streamPath?: string };
+    expect(typeof startJson.streamTicket).toBe("string");
+    expect(startJson.streamPath).toBe("/nodes/node-mac/takeover/stream");
+
+    // 3. Viewer upgrades WS using single-use ticket -> daemon receives takeover_subscribe(true).
+    const upgradeRes = await relayDo.fetch(
+      new Request(`https://node-relay.internal/takeover-stream?ticket=${encodeURIComponent(startJson.streamTicket!)}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    expect(upgradeRes.status).toBe(200);
+    const viewerPair = pairs[1]!;
+
+    // Reusing the same single-use ticket must be rejected with 401!
+    const replayRes = await relayDo.fetch(
+      new Request(`https://node-relay.internal/takeover-stream?ticket=${encodeURIComponent(startJson.streamTicket!)}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    expect(replayRes.status).toBe(401);
+
+    const subMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+    expect(subMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true });
+
+    // 4. Daemon pushes 3 binary frames before viewer ACKs -> frame 1 sent immediately, frame 2 overwritten by frame 3.
+    const makeFrame = (seq: number) => {
+      const pkt = encodeTakeoverStreamPacket(
+        { type: "takeover_frame_push", profileId: "work", seq, width: 1280, height: 800, mimeType: "image/jpeg" },
+        new Uint8Array([0xff, 0xd8, seq]),
+      );
+      return pkt.buffer.slice(pkt.byteOffset, pkt.byteOffset + pkt.byteLength) as ArrayBuffer;
+    };
+    relayDo.webSocketMessage(daemonPair.serverSocket, makeFrame(1));
+    relayDo.webSocketMessage(daemonPair.serverSocket, makeFrame(2));
+    relayDo.webSocketMessage(daemonPair.serverSocket, makeFrame(3));
+    expect(viewerPair.sentToClient).toHaveLength(1);
+    expect(decodeTakeoverStreamPacket(viewerPair.sentToClient[0] as ArrayBuffer)!.header.seq).toBe(1);
+
+    // Viewer sends ACK after 2100ms -> flushes frame 3 (skipping stale frame 2) AND forwards RTT to daemon!
+    nowMs += 2_100;
+    relayDo.webSocketMessage(viewerPair.serverSocket, JSON.stringify({ type: "ack", seq: 1 }));
+    expect(viewerPair.sentToClient).toHaveLength(2);
+    expect(decodeTakeoverStreamPacket(viewerPair.sentToClient[1] as ArrayBuffer)!.header.seq).toBe(3);
+
+    const rttMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+    expect(rttMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, rttMs: 2100 });
+
+    // 5. Closing viewer WS notifies daemon to stop pushing frames.
+    viewerPair.serverSocket.readyState = 3;
+    relayDo.webSocketClose(viewerPair.serverSocket);
+    const unsubMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+    expect(unsubMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: false });
+  });
+
+  test("authenticateTakeoverWithSupabaseJwt absorbs one transient 503 blip on ownership check while failing closed on 401", async () => {
+    let nodesCalls = 0;
+    let userCalls = 0;
+    const worker = createRelayWorker({
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/auth/v1/user")) {
+          userCalls += 1;
+          return new Response(JSON.stringify({ id: "user-1" }), { status: 200 });
+        }
+        if (url.includes("/rest/v1/nodes")) {
+          nodesCalls += 1;
+          if (nodesCalls === 1) {
+            return new Response("upstream timeout", { status: 503 });
+          }
+          return new Response(JSON.stringify([{ id: "node-1", relay_tier: "pro" }]), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const stubFetchCalls: string[] = [];
+    const env = {
+      SUPABASE_URL: "https://example.supabase.co",
+      SUPABASE_SERVICE_ROLE_KEY: "service-role-secret",
+      NODE_RELAY: {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: async (req: Request) => {
+            stubFetchCalls.push(req.url);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
+        }),
+      },
+    } as never;
+
+    const res = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer valid-operator-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ profileId: "work", action: "start", payload: {} }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(userCalls).toBe(1);
+    expect(nodesCalls).toBe(2); // absorbed single transient 503!
+    expect(stubFetchCalls).toHaveLength(1);
+
+    // 401 from /auth/v1/user must fail closed immediately without retrying!
+    let unauthCalls = 0;
+    const unauthWorker = createRelayWorker({
+      fetchImpl: (async () => {
+        unauthCalls += 1;
+        return new Response(JSON.stringify({ message: "invalid jwt" }), { status: 401 });
+      }) as unknown as typeof fetch,
+    });
+    const unauthRes = await unauthWorker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer expired-jwt",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ profileId: "work", action: "start", payload: {} }),
+      }),
+      env,
+    );
+    expect(unauthRes.status).toBe(401);
+    expect(unauthCalls).toBe(1);
   });
 });

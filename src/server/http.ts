@@ -17,10 +17,11 @@ const EXTRA_HOST_HEADER_PATTERN = /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a
 const DEFAULT_MAX_JSON_BODY_BYTES = 256 * 1024;
 
 export const DASHBOARD_CSP =
-  "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
+  "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const embeddedGzipCache = new Map<EmbeddedDashboardAssetName, Uint8Array<ArrayBuffer>>();
 const embeddedRawCache = new Map<EmbeddedDashboardAssetName, Uint8Array<ArrayBuffer>>();
+const diskGzipCache = new Map<string, { mtimeMs: number; size: number; gzip: Uint8Array<ArrayBuffer> }>();
 
 function toOwnedUint8Array(buf: Buffer): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(buf.byteLength));
@@ -429,6 +430,23 @@ export function serveDashboardStatic(
   });
 
   if (fs.existsSync(fullPath)) {
+    if (acceptsGzip(acceptEncoding)) {
+      const stat = fs.statSync(fullPath);
+      if (stat.size >= 1024) {
+        let cached = diskGzipCache.get(fullPath);
+        if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+          cached = {
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            gzip: toOwnedUint8Array(zlib.gzipSync(fs.readFileSync(fullPath), { level: 6 })),
+          };
+          diskGzipCache.set(fullPath, cached);
+        }
+        headers.set("Vary", "Accept-Encoding");
+        headers.set("Content-Encoding", "gzip");
+        return new Response(cached.gzip, { status: 200, headers });
+      }
+    }
     return new Response(fs.readFileSync(fullPath, "utf8"), { status: 200, headers });
   }
 

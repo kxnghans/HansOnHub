@@ -1023,7 +1023,7 @@ export function WorkspaceView({
           )}
         </div>
       </div>
-      <SessionIcons label="Active sessions" showNames />
+      <SessionIcons label="Watch active sessions" />
       <div id={notificationListId} hidden={!notificationsOpen}>
         <fieldset disabled={readOnly} className="workspace-guard disclosure-body">
           {vaultPluginError && (
