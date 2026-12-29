@@ -1,11 +1,16 @@
 import { providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
+import { loginCommand } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PortalApproval,
   PortalLiveChallenge,
   PortalNode,
+  PortalOwnedDevicePairing,
+  PortalPage,
   PortalPolicyProposal,
   PortalProfile,
   PortalSettingProposal,
+  PortalStatusSummary,
   PortalVaultPluginProposal,
 } from "../types";
 import {
@@ -18,7 +23,63 @@ import {
 } from "./workspace";
 
 export const DISMISSED_NOTIFICATIONS_KEY = "hansonhub.portal.dismissedNotifications";
+export const DISMISSED_ADVISORIES_KEY = "hansonhub.portal.dismissedAdvisories";
 export const BROWSER_ALERTS_STORAGE_KEY = "hansonhub.portal.browserAlerts.v1";
+export const PAIRING_TOKEN_EXPIRY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+export const RELAY_CAP_WARNING_RATIO = 0.85;
+
+export type PortalSystemAdvisoryKind =
+  | "billing_past_due"
+  | "relay_cap_reached"
+  | "relay_cap_warning"
+  | "sync_warning"
+  | "runtime_warning"
+  | "pairing_token_expiring"
+  | "update_available"
+  | "login_service_missing";
+
+export interface PortalSystemAdvisory {
+  id: string;
+  kind: PortalSystemAdvisoryKind;
+  severity: "action" | "info";
+  title: string;
+  message: string;
+  dismissible: boolean;
+  nodeId?: string;
+  actionLabel?: string;
+  actionTarget?: { page: PortalPage; section?: string; device?: string };
+  copyCommand?: string;
+  copyLabel?: string;
+  externalUrl?: string;
+}
+
+function readStoredSet(key: string): Set<string> {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writeStoredSet(key: string, next: Set<string>): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(key, JSON.stringify([...next].slice(-64)));
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+export const loadDismissedAdvisoryIds = (): Set<string> => readStoredSet(DISMISSED_ADVISORIES_KEY);
+export const saveDismissedAdvisoryIds = (next: Set<string>): void => writeStoredSet(DISMISSED_ADVISORIES_KEY, next);
+export const loadDismissedNotificationSignatures = (): Set<string> => readStoredSet(DISMISSED_NOTIFICATIONS_KEY);
+export const saveDismissedNotificationSignatures = (next: Set<string>): void =>
+  writeStoredSet(DISMISSED_NOTIFICATIONS_KEY, next);
 
 export function recoverySignature(profile: PortalProfile): string {
   return [
@@ -30,33 +91,9 @@ export function recoverySignature(profile: PortalProfile): string {
   ].join("|");
 }
 
-export function loadDismissedNotificationSignatures(): Set<string> {
-  try {
-    if (typeof window === "undefined") return new Set();
-    const raw = window.localStorage.getItem(DISMISSED_NOTIFICATIONS_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
-      : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-export function saveDismissedNotificationSignatures(next: Set<string>): void {
-  try {
-    if (typeof window === "undefined") return;
-    window.localStorage.setItem(DISMISSED_NOTIFICATIONS_KEY, JSON.stringify([...next].slice(-64)));
-  } catch {
-    // Ignore storage restrictions.
-  }
-}
-
 export function readBrowserAlertsEnabled(): boolean {
   try {
-    if (typeof window === "undefined") return false;
-    return window.localStorage.getItem(BROWSER_ALERTS_STORAGE_KEY) === "1";
+    return typeof window !== "undefined" && window.localStorage.getItem(BROWSER_ALERTS_STORAGE_KEY) === "1";
   } catch {
     return false;
   }
@@ -73,10 +110,9 @@ export function writeBrowserAlertsEnabled(enabled: boolean): void {
 }
 
 export function getBrowserNotificationPermission(): NotificationPermission | "unsupported" {
-  if (typeof window === "undefined" || typeof Notification === "undefined") {
-    return "unsupported";
-  }
-  return Notification.permission;
+  return typeof window === "undefined" || typeof Notification === "undefined"
+    ? "unsupported"
+    : Notification.permission;
 }
 
 /** Fire an opt-in OS/Browser notification safely (no-op when unsupported or denied). */
@@ -86,12 +122,10 @@ export function fireBrowserNotification(
   options?: { tag?: string; onClick?: () => void }
 ): void {
   try {
-    if (typeof window === "undefined" || typeof Notification === "undefined") return;
-    if (Notification.permission !== "granted") return;
-    const note = new Notification(title, {
-      body,
-      ...(options?.tag ? { tag: options.tag } : {}),
-    });
+    if (typeof window === "undefined" || typeof Notification === "undefined" || Notification.permission !== "granted") {
+      return;
+    }
+    const note = new Notification(title, { body, ...(options?.tag ? { tag: options.tag } : {}) });
     if (options?.onClick) {
       note.onclick = () => {
         try {
@@ -118,42 +152,33 @@ export function playNotificationChime(urgent = false): void {
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const notes = urgent ? [659.25, 880] : [587.33];
-    notes.forEach((freq, idx) => {
+    (urgent ? [659.25, 880] : [587.33]).forEach((freq, idx) => {
+      const start = now + idx * 0.11;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
-      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
-      gain.gain.setValueAtTime(0.0001, now + idx * 0.11);
-      gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.11 + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.18);
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.06, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.18);
       osc.connect(gain);
       gain.connect(ctx.destination);
-      osc.start(now + idx * 0.11);
-      osc.stop(now + idx * 0.11 + 0.2);
+      osc.start(start);
+      osc.stop(start + 0.2);
     });
-    window.setTimeout(() => {
-      void ctx.close().catch(() => undefined);
-    }, 600);
+    window.setTimeout(() => void ctx.close().catch(() => undefined), 600);
   } catch {
     // Ignore autoplay/AudioContext restrictions.
   }
 }
 
-function isNotExpiredAt(iso: string, nowMs: number): boolean {
+const isNotExpiredAt = (iso: string, nowMs: number): boolean => {
   const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return true;
-  return ts > nowMs;
-}
+  return !Number.isFinite(ts) || ts > nowMs;
+};
 
-function hasId(
-  collection: ReadonlySet<string> | Record<string, unknown> | undefined,
-  id: string
-): boolean {
-  if (!collection) return false;
-  if (collection instanceof Set) return collection.has(id);
-  return Object.prototype.hasOwnProperty.call(collection, id);
-}
+const hasId = (collection: ReadonlySet<string> | Record<string, unknown> | undefined, id: string): boolean =>
+  !collection ? false : collection instanceof Set ? collection.has(id) : Object.prototype.hasOwnProperty.call(collection, id);
 
 export interface DerivePortalNotificationsInput {
   approvals: readonly PortalApproval[];
@@ -161,12 +186,29 @@ export interface DerivePortalNotificationsInput {
   settingProposals: readonly PortalSettingProposal[];
   challenges?: readonly PortalLiveChallenge[];
   profiles: readonly PortalProfile[];
-  nodes?: readonly Pick<PortalNode, "id" | "status" | "issues">[];
+  nodes?: readonly (Pick<
+    PortalNode,
+    "id" | "status" | "issues" | "loginService" | "pairingTokenExpiresAt"
+  > & { name?: string })[];
+  status?: Pick<
+    PortalStatusSummary,
+    | "stripeStatus"
+    | "monthlyCallsUsed"
+    | "monthlyCallCap"
+    | "relayPeriodStart"
+    | "notificationSyncWarning"
+    | "runtimeWarning"
+    | "update"
+  >;
+  env?: CloudEnvKey;
+  ownedDevicePairings?: readonly PortalOwnedDevicePairing[];
   vaultPluginProposals?: readonly PortalVaultPluginProposal[];
   resolvedProposalIds?: ReadonlySet<string> | Record<string, unknown>;
   resolvedSettingIds?: ReadonlySet<string> | Record<string, unknown>;
   resolvedChallengeIds?: ReadonlySet<string> | Record<string, unknown>;
+  dismissedPairingIds?: ReadonlySet<string> | Record<string, unknown>;
   dismissedRecoverySignatures?: ReadonlySet<string>;
+  dismissedAdvisoryIds?: ReadonlySet<string>;
   manualTakeoverProfile?: PortalProfile;
   nowMs?: number;
 }
@@ -179,9 +221,12 @@ export interface PortalNotificationCounts {
   liveRecoveries: number;
   clearableRecoveries: number;
   vaultPluginProposals: number;
+  ownedDevicePairings: number;
+  actionAdvisories: number;
+  infoAdvisories: number;
   /** Exact actionable count shared across header badge, document title, toasts, and Notifications pill. */
   total: number;
-  /** Total visible items in Notifications drawer including clearable expired/offline recoveries. */
+  /** Total visible items in Notifications drawer including clearable expired/offline recoveries and quiet advisories. */
   visibleTotal: number;
   hasUrgent: boolean;
 }
@@ -204,72 +249,196 @@ export interface DerivedPortalNotifications {
   liveRecoveries: PortalProfile[];
   clearableRecoveries: PortalProfile[];
   vaultPluginProposals: PortalVaultPluginProposal[];
-  /** Actionable notification IDs (excludes clearable expired/offline/informational recoveries). */
+  ownedDevicePairings: PortalOwnedDevicePairing[];
+  systemAdvisories: PortalSystemAdvisory[];
+  actionAdvisories: PortalSystemAdvisory[];
+  infoAdvisories: PortalSystemAdvisory[];
+  /** Actionable notification IDs (excludes clearable expired/offline/informational recoveries and quiet info advisories). */
   actionableIds: string[];
-  /** All visible notification IDs (includes clearable recoveries shown until dismissed). */
+  /** All visible notification IDs (includes clearable recoveries and quiet advisories shown until dismissed). */
   visibleIds: string[];
   counts: PortalNotificationCounts;
   describeNewItems: (previousActionableIds: ReadonlySet<string>) => NewNotificationAlert | null;
 }
 
-function describeChallenge(challenge: PortalLiveChallenge): { title: string; message: string; urgent: boolean } {
-  switch (challenge.kind) {
+function describeChallenge(ch: PortalLiveChallenge): { title: string; message: string; urgent: boolean } {
+  const host = (fallback = "site") =>
+    formatHost(("domain" in ch && ch.domain) || ("origin" in ch && ch.origin) || fallback);
+  switch (ch.kind) {
     case "takeover_handoff":
-      return {
-        title: "Sign-in takeover needed",
-        message: `Continue sign-in on ${formatHost(challenge.origin)}`,
-        urgent: true,
-      };
+      return { title: "Sign-in takeover needed", message: `Continue sign-in on ${formatHost(ch.origin)}`, urgent: true };
     case "payment_fill":
-      return {
-        title: "Payment approval needed",
-        message: `Payment approval needed on ${formatHost(challenge.domain || challenge.origin || "site")}`,
-        urgent: true,
-      };
+      return { title: "Payment approval needed", message: `Payment approval needed on ${host()}`, urgent: true };
     case "otp":
-      return {
-        title: "2FA code needed",
-        message: `2FA code needed on ${formatHost(challenge.domain || challenge.origin || "site")}`,
-        urgent: true,
-      };
+      return { title: "2FA code needed", message: `2FA code needed on ${host()}`, urgent: true };
     case "phone_push":
-      return {
-        title: "Phone approval needed",
-        message: `Approve push prompt on ${formatHost(challenge.domain || challenge.origin || "your phone")}`,
-        urgent: true,
-      };
+      return { title: "Phone approval needed", message: `Approve push prompt on ${host("your phone")}`, urgent: true };
     case "qr_link":
     case "qr_opaque":
       return {
         title: "QR scan needed",
-        message: `Scan QR code for ${formatHost(challenge.kind === "qr_link" ? challenge.host || challenge.url : challenge.host)}`,
+        message: `Scan QR code for ${formatHost(ch.kind === "qr_link" ? ch.host || ch.url : ch.host)}`,
         urgent: true,
       };
     case "account_select":
-      return {
-        title: "Choose an account",
-        message: `Select an account for ${formatHost(challenge.domain || challenge.origin || "site")}`,
-        urgent: true,
-      };
+      return { title: "Choose an account", message: `Select an account for ${host()}`, urgent: true };
     case "secret_select":
-      return {
-        title: "Choose a secret",
-        message: `Select a vault secret for ${formatHost(challenge.domain || challenge.origin || "site")}`,
-        urgent: true,
-      };
+      return { title: "Choose a secret", message: `Select a vault secret for ${host()}`, urgent: true };
     case "secret_insert":
-      return {
-        title: "Secret fill approval",
-        message: `Approve secret fill on ${formatHost(challenge.domain || challenge.origin || "site")}`,
-        urgent: true,
-      };
+      return { title: "Secret fill approval", message: `Approve secret fill on ${host()}`, urgent: true };
     case "auto_launch":
-      return {
-        title: "Browser launch needed",
-        message: `Start ${challenge.browserName} for ${challenge.profileName}`,
-        urgent: false,
-      };
+      return { title: "Browser launch needed", message: `Start ${ch.browserName} for ${ch.profileName}`, urgent: false };
   }
+}
+
+function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: number): PortalSystemAdvisory[] {
+  const out: PortalSystemAdvisory[] = [];
+  const status = input.status;
+
+  if (status?.stripeStatus === "past_due" || status?.stripeStatus === "unpaid") {
+    out.push({
+      id: `advisory:billing:${status.stripeStatus}`,
+      kind: "billing_past_due",
+      severity: "action",
+      title: "Billing attention needed",
+      message:
+        status.stripeStatus === "past_due"
+          ? "Your subscription payment is past due. Update your payment method to avoid relay interruption."
+          : "Your subscription is unpaid. Update billing to keep remote relay active.",
+      dismissible: false,
+      actionLabel: "Manage billing",
+      actionTarget: { page: "billing" },
+    });
+  }
+
+  const cap = status?.monthlyCallCap;
+  const used = status?.monthlyCallsUsed;
+  if (typeof cap === "number" && cap > 0 && typeof used === "number" && used > 0) {
+    const ratio = used / cap;
+    const periodKey = status?.relayPeriodStart ?? "current";
+    if (used >= cap) {
+      out.push({
+        id: `advisory:relay-cap-reached:${periodKey}`,
+        kind: "relay_cap_reached",
+        severity: "action",
+        title: "Monthly relay limit reached",
+        message: `Used ${used.toLocaleString()} of ${cap.toLocaleString()} monthly relay calls. Local mode still works; upgrade to restore cloud relay.`,
+        dismissible: false,
+        actionLabel: "View usage",
+        actionTarget: { page: "billing" },
+      });
+    } else if (ratio >= RELAY_CAP_WARNING_RATIO) {
+      out.push({
+        id: `advisory:relay-cap-warning:${periodKey}`,
+        kind: "relay_cap_warning",
+        severity: "action",
+        title: `Relay usage at ${Math.min(99, Math.round(ratio * 100))}%`,
+        message: `${used.toLocaleString()} of ${cap.toLocaleString()} monthly relay calls used in the current cycle.`,
+        dismissible: true,
+        actionLabel: "View usage",
+        actionTarget: { page: "billing" },
+      });
+    }
+  }
+
+  if (status?.notificationSyncWarning) {
+    const isRelayAlertsOnly = /^live alerts\b/i.test(status.notificationSyncWarning);
+    out.push({
+      id: "advisory:sync-warning",
+      kind: "sync_warning",
+      severity: "action",
+      title: isRelayAlertsOnly ? "Live relay alerts paused" : "Some alerts delayed",
+      message: isRelayAlertsOnly
+        ? "Relay is unreachable for live challenges. Policies and approvals are current, and sync will retry."
+        : "Part of the alert feed couldn't sync. Retrying automatically.",
+      dismissible: false,
+    });
+  }
+  if (status?.runtimeWarning) {
+    out.push({
+      id: "advisory:runtime-warning",
+      kind: "runtime_warning",
+      severity: "action",
+      title: "Daemon warning",
+      message: status.runtimeWarning,
+      dismissible: false,
+    });
+  }
+
+  for (const node of input.nodes ?? []) {
+    if (node.status === "revoked") continue;
+    const nodeLabel = node.name?.trim() || node.id;
+    const expMs = node.pairingTokenExpiresAt ? Date.parse(node.pairingTokenExpiresAt) : NaN;
+    if (Number.isFinite(expMs) && expMs - nowMs <= PAIRING_TOKEN_EXPIRY_WINDOW_MS) {
+      const remainingMs = expMs - nowMs;
+      const days = Math.max(0, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+      const expired = remainingMs <= 0;
+      out.push({
+        id: `advisory:token-expiring:${node.id}:${node.pairingTokenExpiresAt!.slice(0, 10)}`,
+        kind: "pairing_token_expiring",
+        severity: "action",
+        title: expired
+          ? `${nodeLabel} pairing token expired`
+          : `${nodeLabel} pairing expires ${days <= 1 ? "soon" : `in ${days}d`}`,
+        message: expired
+          ? "Re-pair this device to restore cloud relay connectivity."
+          : "Re-run login on this device before expiry so remote relay stays connected.",
+        dismissible: !expired,
+        nodeId: node.id,
+        actionLabel: "Devices",
+        actionTarget: { page: "account", section: "devices", device: node.id },
+        copyCommand: loginCommand(input.env ?? "prod"),
+        copyLabel: "login command",
+      });
+    }
+    if (node.loginService === "missing") {
+      out.push({
+        id: `advisory:login-service:${node.id}`,
+        kind: "login_service_missing",
+        severity: "info",
+        title: `Startup at login off · ${nodeLabel}`,
+        message: "This device won't reconnect automatically after a reboot or sleep until startup is installed.",
+        dismissible: true,
+        nodeId: node.id,
+        actionLabel: "Devices",
+        actionTarget: { page: "account", section: "devices", device: node.id },
+        copyCommand: "hansonhub service install",
+        copyLabel: "service install command",
+      });
+    }
+  }
+
+  if (status?.update?.updateAvailable && status.update.latestVersion) {
+    out.push({
+      id: `advisory:update:${status.update.latestVersion}`,
+      kind: "update_available",
+      severity: "info",
+      title: `HansOnHub v${status.update.latestVersion} available`,
+      message: "A newer CLI & daemon release is ready to install.",
+      dismissible: true,
+      copyCommand: "hansonhub update",
+      copyLabel: "update command",
+      externalUrl: status.update.releaseUrl ?? undefined,
+    });
+  }
+
+  const dismissed = input.dismissedAdvisoryIds ?? new Set<string>();
+  return out.filter((item) => !item.dismissible || !dismissed.has(item.id));
+}
+
+function makeAlert(
+  count: number,
+  title: string,
+  message: string,
+  opts: { urgent?: boolean; focusId?: string; multiTitle?: string; multiMessage?: string } = {}
+): NewNotificationAlert {
+  return {
+    count,
+    title: count === 1 ? title : (opts.multiTitle ?? `${count} new notifications`),
+    message: count === 1 ? message : (opts.multiMessage ?? `${message} (+${count - 1} more)`),
+    urgent: opts.urgent ?? false,
+    ...(opts.focusId ? { focusId: opts.focusId } : {}),
+  };
 }
 
 /**
@@ -277,235 +446,197 @@ function describeChallenge(challenge: PortalLiveChallenge): { title: string; mes
  * Used identically by `App.tsx` (header badge, document title, toasts, browser alerts)
  * and `WorkspaceView.tsx` (Notifications pane pill, urgency sections, Clear all).
  */
-export function derivePortalNotifications(
-  input: DerivePortalNotificationsInput
-): DerivedPortalNotifications {
+export function derivePortalNotifications(input: DerivePortalNotificationsInput): DerivedPortalNotifications {
   const nowMs = input.nowMs ?? Date.now();
   const profileIndex = buildProfileLookupIndex(input.profiles as PortalProfile[]);
-  const dismissed = input.dismissedRecoverySignatures ?? new Set<string>();
-
   const isProtected = (item: { profileId?: string | null; nodeId?: string | null }) =>
     Boolean(resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.isProtected);
 
-  const pendingApprovals = sortByRecencyDesc(
+  const approvals = sortByRecencyDesc(
     input.approvals.filter((a) => a.status === "pending" && isNotExpiredAt(a.expiresAt, nowMs))
   );
-
-  const pendingProposals = sortByRecencyDesc(
+  const proposals = sortByRecencyDesc(
     input.proposals.filter(
-      (p) =>
-        !isProtected(p) &&
-        p.status === "pending" &&
-        isNotExpiredAt(p.expiresAt, nowMs) &&
-        !hasId(input.resolvedProposalIds, p.id)
+      (p) => !isProtected(p) && p.status === "pending" && isNotExpiredAt(p.expiresAt, nowMs) && !hasId(input.resolvedProposalIds, p.id)
     )
   );
-
-  const pendingSettings = sortByRecencyDesc(
+  const settingProposals = sortByRecencyDesc(
     input.settingProposals.filter(
-      (sp) =>
-        sp.status === "pending" &&
-        isNotExpiredAt(sp.expiresAt, nowMs) &&
-        !hasId(input.resolvedSettingIds, sp.id)
+      (sp) => sp.status === "pending" && isNotExpiredAt(sp.expiresAt, nowMs) && !hasId(input.resolvedSettingIds, sp.id)
     )
   );
-
-  const pendingChallenges = sortByRecencyDesc(
+  const challenges = sortByRecencyDesc(
     (input.challenges ?? []).filter(
       (ch) =>
         !hasId(input.resolvedChallengeIds, ch.id) &&
-        (ch.kind !== "takeover_handoff" || Boolean(ch.nodeId &&
-          profileIndex.byExactKey.get(makeProfileKey(ch.nodeId, ch.profileId))?.isProtected === false)) &&
+        (ch.kind !== "takeover_handoff" ||
+          Boolean(ch.nodeId && profileIndex.byExactKey.get(makeProfileKey(ch.nodeId, ch.profileId))?.isProtected === false)) &&
         (!ch.status || ch.status === "pending") &&
         (!ch.expiresAt || isNotExpiredAt(ch.expiresAt, nowMs))
     )
   );
-
-  const pendingVaultPlugins = sortByRecencyDesc(
+  const vaultPluginProposals = sortByRecencyDesc(
     (input.vaultPluginProposals ?? []).filter((item) => isNotExpiredAt(item.expiresAt, nowMs))
   );
-
-  const eligibleProfiles = input.profiles.filter((p) => !p.isProtected);
-  const recoveries = eligibleProfiles.filter(
-    (profile) =>
-      profile.recovery?.pending ||
-      profile.recovery?.paused ||
-      profile.healthStatus === "waiting_for_login" ||
-      profile.healthStatus === "needs_reauth"
+  const ownedDevicePairings = sortByRecencyDesc(
+    (input.ownedDevicePairings ?? []).filter(
+      (item) => isNotExpiredAt(item.expiresAt, nowMs) && !hasId(input.dismissedPairingIds, item.id)
+    )
   );
-  const unifiedRecoveryPool =
+
+  const systemAdvisories = buildSystemAdvisories(input, nowMs);
+  const actionAdvisories = systemAdvisories.filter((item) => item.severity === "action");
+  const infoAdvisories = systemAdvisories.filter((item) => item.severity === "info");
+
+  const recoveries = input.profiles.filter(
+    (p) =>
+      !p.isProtected &&
+      (p.recovery?.pending || p.recovery?.paused || p.healthStatus === "waiting_for_login" || p.healthStatus === "needs_reauth")
+  );
+  const recoveryPool =
     input.manualTakeoverProfile && !recoveries.includes(input.manualTakeoverProfile)
       ? [...recoveries, input.manualTakeoverProfile]
       : recoveries;
+  const { visible: visibleRecoveries, live: liveRecoveries, clearable: clearableRecoveries } =
+    partitionNotificationRecoveries(
+      recoveryPool,
+      input.dismissedRecoverySignatures ?? new Set<string>(),
+      recoverySignature,
+      input.nodes,
+      nowMs
+    );
 
-  const {
-    visible: visibleRecoveries,
-    live: liveRecoveries,
-    clearable: clearableRecoveries,
-  } = partitionNotificationRecoveries(
-    unifiedRecoveryPool,
-    dismissed,
-    recoverySignature,
-    input.nodes,
-    nowMs
+  const providerIssues = (input.nodes ?? []).flatMap((node) =>
+    node.status === "online"
+      ? (node.issues ?? []).map((issue) => ({ ...issue, nodeId: node.id, focusId: `vault:${node.id}:${issue.id}` }))
+      : []
   );
 
-  const liveRecoveryIds = liveRecoveries.map(
-    (profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`
-  );
-  const challengeIds = pendingChallenges.map((c) => `challenge:${c.id}`);
-  const vaultPluginIds = pendingVaultPlugins.map((item) => `vault-plugin:${item.id}`);
-  const approvalIds = pendingApprovals.map((a) => `approval:${a.id}`);
-  const proposalIds = pendingProposals.map((p) => `proposal:${p.id}`);
-  const settingIds = pendingSettings.map((sp) => `setting:${sp.id}`);
-
-  const providerIssues = (input.nodes ?? []).flatMap(node => node.status === "online"
-    ? (node.issues ?? []).map(issue => ({ ...issue, nodeId: node.id, focusId: `vault:${node.id}:${issue.id}` }))
-    : []);
-  const issueIds = providerIssues.map(issue => issue.focusId);
+  const commonIds = [
+    ...challenges.map((c) => `challenge:${c.id}`),
+    ...ownedDevicePairings.map((p) => `device-pair:${p.id}`),
+    ...vaultPluginProposals.map((item) => `vault-plugin:${item.id}`),
+    ...providerIssues.map((issue) => issue.focusId),
+    ...approvals.map((a) => `approval:${a.id}`),
+    ...proposals.map((p) => `proposal:${p.id}`),
+    ...settingProposals.map((sp) => `setting:${sp.id}`),
+    ...actionAdvisories.map((a) => a.id),
+  ];
   const actionableIds = [
-    ...liveRecoveryIds,
-    ...challengeIds,
-    ...vaultPluginIds,
-    ...issueIds,
-    ...approvalIds,
-    ...proposalIds,
-    ...settingIds,
+    ...liveRecoveries.map((p) => `recovery:${makeProfileKey(p.nodeId, p.id)}`),
+    ...commonIds,
   ];
   const visibleIds = [
-    ...visibleRecoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
-    ...challengeIds,
-    ...vaultPluginIds,
-    ...issueIds,
-    ...approvalIds,
-    ...proposalIds,
-    ...settingIds,
+    ...visibleRecoveries.map((p) => `recovery:${makeProfileKey(p.nodeId, p.id)}`),
+    ...commonIds,
+    ...infoAdvisories.map((a) => a.id),
   ];
 
   const counts: PortalNotificationCounts = {
-    approvals: pendingApprovals.length,
-    proposals: pendingProposals.length,
-    settingProposals: pendingSettings.length,
-    challenges: pendingChallenges.length,
+    approvals: approvals.length,
+    proposals: proposals.length,
+    settingProposals: settingProposals.length,
+    challenges: challenges.length,
     liveRecoveries: liveRecoveries.length,
     clearableRecoveries: clearableRecoveries.length,
-    vaultPluginProposals: pendingVaultPlugins.length,
+    vaultPluginProposals: vaultPluginProposals.length,
+    ownedDevicePairings: ownedDevicePairings.length,
+    actionAdvisories: actionAdvisories.length,
+    infoAdvisories: infoAdvisories.length,
     total: actionableIds.length,
     visibleTotal: visibleIds.length,
-    hasUrgent: liveRecoveries.length > 0 || pendingChallenges.some((c) => c.kind !== "auto_launch"),
+    hasUrgent: liveRecoveries.length > 0 || challenges.some((c) => c.kind !== "auto_launch"),
   };
 
-  const describeNewItems = (previousActionableIds: ReadonlySet<string>): NewNotificationAlert | null => {
-    const newChallenges = pendingChallenges.filter((c) => !previousActionableIds.has(`challenge:${c.id}`));
-    const newRecoveries = liveRecoveries.filter(
-      (p) => !previousActionableIds.has(`recovery:${makeProfileKey(p.nodeId, p.id)}`)
-    );
-    const newApprovals = pendingApprovals.filter((a) => !previousActionableIds.has(`approval:${a.id}`));
-    const newProposals = pendingProposals.filter((p) => !previousActionableIds.has(`proposal:${p.id}`));
-    const newSettings = pendingSettings.filter((sp) => !previousActionableIds.has(`setting:${sp.id}`));
-    const newIssues = providerIssues.filter(issue => !previousActionableIds.has(issue.focusId));
-    const newPlugins = pendingVaultPlugins.filter((v) => !previousActionableIds.has(`vault-plugin:${v.id}`));
+  const describeNewItems = (prev: ReadonlySet<string>): NewNotificationAlert | null => {
+    const newCh = challenges.filter((c) => !prev.has(`challenge:${c.id}`));
+    const newRec = liveRecoveries.filter((p) => !prev.has(`recovery:${makeProfileKey(p.nodeId, p.id)}`));
+    const newPair = ownedDevicePairings.filter((p) => !prev.has(`device-pair:${p.id}`));
+    const newApp = approvals.filter((a) => !prev.has(`approval:${a.id}`));
+    const newProp = proposals.filter((p) => !prev.has(`proposal:${p.id}`));
+    const newSet = settingProposals.filter((sp) => !prev.has(`setting:${sp.id}`));
+    const newIss = providerIssues.filter((issue) => !prev.has(issue.focusId));
+    const newPlug = vaultPluginProposals.filter((v) => !prev.has(`vault-plugin:${v.id}`));
+    const newAdv = actionAdvisories.filter((a) => !prev.has(a.id));
 
     const count =
-      newChallenges.length +
-      newRecoveries.length +
-      newApprovals.length +
-      newProposals.length +
-      newSettings.length +
-      newIssues.length + newPlugins.length;
+      newCh.length + newRec.length + newPair.length + newApp.length + newProp.length +
+      newSet.length + newIss.length + newPlug.length + newAdv.length;
     if (count === 0) return null;
 
-    const urgentChallenge = newChallenges.find((challenge) => challenge.kind !== "auto_launch");
-    const topChallenge = urgentChallenge ?? (newRecoveries.length === 0 ? newChallenges[0] : undefined);
-    if (topChallenge) {
-      const copy = describeChallenge(topChallenge);
-      return {
-        count,
-        title: count === 1 ? copy.title : `${count} new HansOnHub alerts`,
-        message: count === 1 ? copy.message : `${copy.message} (+${count - 1} more)`,
+    const topCh = newCh.find((c) => c.kind !== "auto_launch") ?? (newRec.length === 0 ? newCh[0] : undefined);
+    if (topCh) {
+      const copy = describeChallenge(topCh);
+      return makeAlert(count, copy.title, copy.message, {
         urgent: copy.urgent,
-        focusId: `challenge:${topChallenge.id}`,
-      };
+        focusId: `challenge:${topCh.id}`,
+        multiTitle: `${count} new HansOnHub alerts`,
+      });
     }
-
-    if (newRecoveries.length > 0) {
-      const top = newRecoveries[0]!;
+    if (newRec[0]) {
+      const top = newRec[0];
       const msg = top.recovery?.pending
         ? `Action paused on ${top.name} — takeover needed`
         : `Sign-in takeover needed on ${top.name}`;
-      return {
-        count,
-        title: count === 1 ? "Live takeover needed" : `${count} new HansOnHub alerts`,
-        message: count === 1 ? msg : `${msg} (+${count - 1} more)`,
+      return makeAlert(count, "Live takeover needed", msg, {
         urgent: true,
         focusId: `takeover:${top.nodeId ? `${top.nodeId}::` : ""}${top.id}`,
-      };
+        multiTitle: `${count} new HansOnHub alerts`,
+      });
     }
-
-    if (newApprovals.length > 0) {
-      const top = newApprovals[0]!;
-      const msg = `${(top.actionType || "action").replaceAll("_", " ")} approval needed on ${formatHost(top.origin)}`;
-      return {
-        count,
-        title: count === 1 ? "Approval needed" : `${count} new notifications`,
-        message: count === 1 ? msg : `${msg} (+${count - 1} more)`,
-        urgent: false,
+    if (newPair[0]) {
+      return makeAlert(count, "Device re-pair request", `Re-pair requested for ${newPair[0].nodeName}`, {
+        focusId: `device-pair:${newPair[0].id}`,
+      });
+    }
+    if (newApp[0]) {
+      const top = newApp[0];
+      return makeAlert(count, "Approval needed", `${(top.actionType || "action").replaceAll("_", " ")} approval needed on ${formatHost(top.origin)}`, {
         focusId: `approval:${top.id}`,
-      };
+      });
     }
-
-    if (newProposals.length > 0) {
-      const top = newProposals[0]!;
-      const msg = `Policy request for ${formatHost(top.origin)}`;
-      return {
+    if (newProp[0]) {
+      return makeAlert(count, "Policy request", `Policy request for ${formatHost(newProp[0].origin)}`, {
+        focusId: `proposal:${newProp[0].id}`,
+      });
+    }
+    if (newSet[0]) {
+      return makeAlert(count, "Setting request", `Setting change request (${newSet[0].setting})`, {
+        focusId: `setting:${newSet[0].id}`,
+      });
+    }
+    if (newIss[0]) {
+      const msg = `Review ${providerLabels[newIss[0].id]} in Account & Devices.`;
+      return makeAlert(count, "Vault needs attention", msg, { focusId: newIss[0].focusId, multiMessage: msg });
+    }
+    if (newPlug[0]) {
+      return makeAlert(
         count,
-        title: count === 1 ? "Policy request" : `${count} new notifications`,
-        message: count === 1 ? msg : `${msg} (+${count - 1} more)`,
-        urgent: false,
-        focusId: `proposal:${top.id}`,
-      };
+        "Local vault adapter request",
+        `Review local vault adapter request for ${formatHost(newPlug[0].origin)}`,
+        { multiMessage: `Review ${count} local notifications` }
+      );
     }
-
-    if (newSettings.length > 0) {
-      const top = newSettings[0]!;
-      const msg = `Setting change request (${top.setting})`;
-      return {
-        count,
-        title: count === 1 ? "Setting request" : `${count} new notifications`,
-        message: count === 1 ? msg : `${msg} (+${count - 1} more)`,
-        urgent: false,
-        focusId: `setting:${top.id}`,
-      };
-    }
-
-    const issue = newIssues[0];
-    if (issue) return {
-      count, urgent: false, focusId: issue.focusId,
-      title: count === 1 ? "Vault needs attention" : `${count} new notifications`,
-      message: `Review ${providerLabels[issue.id]} in Account & Devices.`,
-    };
-    const topPlugin = newPlugins[0]!;
-    return {
-      count,
-      title: count === 1 ? "Local vault adapter request" : `${count} new notifications`,
-      message:
-        count === 1
-          ? `Review local vault adapter request for ${formatHost(topPlugin.origin)}`
-          : `Review ${count} local notifications`,
-      urgent: false,
-    };
+    return makeAlert(count, newAdv[0]!.title, newAdv[0]!.message, {
+      focusId: newAdv[0]!.id,
+      multiMessage: `${newAdv[0]!.title} (+${count - 1} more)`,
+    });
   };
 
   return {
     providerIssues,
-    approvals: pendingApprovals,
-    proposals: pendingProposals,
-    settingProposals: pendingSettings,
-    challenges: pendingChallenges,
+    approvals,
+    proposals,
+    settingProposals,
+    challenges,
     visibleRecoveries,
     liveRecoveries,
     clearableRecoveries,
-    vaultPluginProposals: pendingVaultPlugins,
+    vaultPluginProposals,
+    ownedDevicePairings,
+    systemAdvisories,
+    actionAdvisories,
+    infoAdvisories,
     actionableIds,
     visibleIds,
     counts,

@@ -1,6 +1,7 @@
 import { PlanLockup } from "./PlanLockup";
 import { getActiveHubClients } from "../utils/workspace";
 import { locationOf } from "../utils/access";
+import { resolvePortalLaneLabel } from "../utils/runtime-config";
 import { RELAY_MAX } from "../data/catalog";
 import type { CloudEnvKey, PortalClient, Navigate } from "../types";
 import type { PortalAccountInfo, PortalMode, PortalNode, PortalStatusSummary } from "../types";
@@ -61,7 +62,7 @@ export function OperatorPassCard({
     <article className="panel-card identity-pass hoh-hero-grid" aria-label="Operator Pass">
       <div className="line-row">
         <PlanLockup status={status} onUpgrade={() => navigate("billing", "relay")} />
-        <small className="mono">{mode === "cloud" && env ? (env === "qa" ? "Beta · " : "Stable · ") : null}{shortId}</small>
+        <small className="mono">{mode === "cloud" && env ? `${resolvePortalLaneLabel(env)} · ` : null}{shortId}</small>
       </div>
       <div className="line-row">
         <span className="avatar-neutral">{deriveInitials(account, mode)}</span>

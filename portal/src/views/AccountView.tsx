@@ -4,13 +4,12 @@ import { OtherPortalLink } from "../components/OtherPortalLink";
 import { Button, Card, Input } from "@hansonhub/ui";
 import { PageHeading } from "../components/PageHeading";
 import { BitwardenSetup } from "../components/BitwardenSetup";
-import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
 import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, type ComponentProps } from "react";
 import { loginCommand } from "../data/catalog";
 import type {
   CloudEnvKey,
@@ -23,15 +22,42 @@ import type {
 } from "../types";
 import { PortalIcon, VaultIdentityIcon } from "../components/Icons";
 
-import { ImportPasswordsModal } from "../components/ImportPasswordsModal";
 import { VAULT_PROVIDER_RECOMMENDATIONS } from "../data/vault-import";
-import { ByoTunnelPanel } from "../components/Modals";
+import { ByoTunnelPanel, PortalModal } from "../components/Modals";
 import type { Navigate, PortalProfile, PortalAdapter } from "../types";
 import { Connections } from "../components/Connections";
 import { PlanLockup } from "../components/PlanLockup";
 import { deviceVault, hostedVault, setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
 import { isLoopbackHostname } from "../utils/runtime-config";
 import { getActiveHubClients } from "../utils/workspace";
+
+// Remote setup pulls in the full vault schemas and JWE implementation. Keep both
+// behind the vault disclosure in cloud builds. Guest builds inline dynamic imports.
+const LazyVaultRemoteSetup = lazy(() =>
+  import("../components/VaultRemoteSetup")
+    .then(({ VaultRemoteSetup }) => ({ default: VaultRemoteSetup }))
+    .catch(() => ({ default: () => <small role="alert">Device setup couldn’t load. Reload the Portal to try again.</small> }))
+);
+const ImportPasswordsModal = lazy(() =>
+  import("../components/ImportPasswordsModal")
+    .then(({ ImportPasswordsModal }) => ({ default: ImportPasswordsModal }))
+    .catch(() => ({
+      default: ({ onClose }: { onClose: () => void }) => (
+        <PortalModal open title="Import logins" icon="download" onClose={onClose}>
+          <div className="modal-body" role="alert">The import guide couldn’t load. Reload the Portal to try again.</div>
+        </PortalModal>
+      ),
+    }))
+);
+
+function VaultRemoteSetup(props: ComponentProps<typeof LazyVaultRemoteSetup>) {
+  if (!props.adapter.createVaultSetupTicket && !props.adapter.sendVaultSetupEnvelope) return null;
+  return (
+    <Suspense fallback={<small role="status">Loading device setup…</small>}>
+      <LazyVaultRemoteSetup {...props} />
+    </Suspense>
+  );
+}
 
 interface AccountViewProps {
   vaultProvider?: string;
@@ -1256,16 +1282,24 @@ export function AccountView({
         />
       </section>
       <ByoTunnelPanel onCopy={onCopy} />
-      <ImportPasswordsModal
-        open={importModalOpen}
-        mode={mode}
-        initialVaultId={importTargetVaultId}
-        customVaults={customDetectedVaults.map((cv) => ({ id: cv.id, name: cv.label }))}
-        verifying={verifyingVault}
-        onVerifyVault={() => verifyVault()}
-        onCopy={onCopy}
-        onClose={() => setImportModalOpen(false)}
-      />
+      {importModalOpen && (
+        <Suspense fallback={
+          <PortalModal open title="Import logins" icon="download" onClose={() => setImportModalOpen(false)}>
+            <div className="modal-body" role="status">Loading import guide…</div>
+          </PortalModal>
+        }>
+          <ImportPasswordsModal
+            open
+            mode={mode}
+            initialVaultId={importTargetVaultId}
+            customVaults={customDetectedVaults.map((cv) => ({ id: cv.id, name: cv.label }))}
+            verifying={verifyingVault}
+            onVerifyVault={() => verifyVault()}
+            onCopy={onCopy}
+            onClose={() => setImportModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

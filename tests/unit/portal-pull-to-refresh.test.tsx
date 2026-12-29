@@ -93,6 +93,40 @@ describe("pull-to-refresh Omni-Fluid + diamond-fold kinematics", () => {
     expect(foldedTL.scaleX).toBeLessThan(0.75);
   });
 
+  test("keeps the separated panels, ribs and bridges clear of the globe throughout orbit and fold", () => {
+    // The official paths use absolute M/L/Q coordinates. Check endpoints and
+    // control points in the same hinge space as the rendered SVG.
+    const points = HANSONHUB_SHARD_PATHS.map(({ d }) =>
+      Array.from(d.matchAll(/([\d.]+) ([\d.]+)/g), ([, x, y]) => [Number(x), Number(y)] as const),
+    );
+    const poses = PTR_SHARDS.map(shard => computeShardPose(shard, 1, 1, 0).svgTransform);
+    expect(new Set(poses).size).toBe(10);
+
+    for (let step = 0; step <= 32; step++) {
+      const t = step / 32;
+      for (const folding of [false, true]) {
+        const radius = folding ? 118 : 118 * 1.185;
+        let clearance = Infinity;
+        for (const [i, shard] of PTR_SHARDS.entries()) {
+          const pose = folding
+            ? computeShardPose(shard, 0, 0, 0, t)
+            : computeShardPose(shard, 1, 1, t * Math.PI * 2);
+          const angle = pose.rotDeg * Math.PI / 180;
+          const cos = Math.cos(angle);
+          const sin = Math.sin(angle);
+          for (const [x, y] of points[i]!) {
+            const dx = (x - shard.cx) * pose.scaleX;
+            const dy = (y - shard.cy) * pose.scaleY;
+            const px = shard.cx + pose.tx + dx * cos - dy * sin;
+            const py = shard.cy + pose.ty + dx * sin + dy * cos;
+            clearance = Math.min(clearance, Math.hypot(px - 512, py - 512) - radius);
+          }
+        }
+        expect(clearance).toBeGreaterThan(8);
+      }
+    }
+  });
+
   test("maintains C2 phase boundary continuity across programmatic entrance, orbit, snap-lock, and diamond fold", () => {
     const enterStart = computeEmblemPose({
       phase: "refreshing",

@@ -5,6 +5,7 @@ import recoveryAndWorkflowsSql from "./0003_recovery_and_workflows.sql" with { t
 import pausedAtAndIndexesSql from "./0004_paused_at_and_indexes.sql" with { type: "text" };
 import agentTabsSql from "./0005_agent_tabs.sql" with { type: "text" };
 import expandApprovalActionTypesSql from "./0006_expand_approval_action_types.sql" with { type: "text" };
+import dropDuplicateOriginIndexSql from "./0007_drop_duplicate_origin_index.sql" with { type: "text" };
 import {
   ensureWriteApprovalsCleanupCheck,
   reconcileLegacyCoreTables,
@@ -87,6 +88,11 @@ export const SCHEMA_MIGRATIONS: readonly SqlMigration[] = [
     version: 6,
     name: "0006_expand_approval_action_types",
     sql: expandApprovalActionTypesSql,
+  },
+  {
+    version: 7,
+    name: "0007_drop_duplicate_origin_index",
+    sql: dropDuplicateOriginIndexSql,
   },
 ];
 

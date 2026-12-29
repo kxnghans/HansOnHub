@@ -187,6 +187,8 @@ export class CloudSyncCoordinator {
   private lastPushedMetadataHash: string | null = null;
   private lastMetadataPushAt = 0;
   private lastHeartbeatAt = 0;
+  private consecutiveFailures = 0;
+  private nextBackgroundRetryAtMs = 0;
 
   constructor(options: CloudSyncCoordinatorOptions) {
     const trimmedToken = (options.accessToken ?? "").trim();
@@ -261,6 +263,9 @@ export class CloudSyncCoordinator {
     }
 
     this.timer = setInterval(() => {
+      if (this.nextBackgroundRetryAtMs > 0 && this.now() < this.nextBackgroundRetryAtMs) {
+        return;
+      }
       void this.syncOnce({ background: true });
     }, this.intervalMs);
 
@@ -292,6 +297,7 @@ export class CloudSyncCoordinator {
     if (!this.enabled || !this.running) {
       return;
     }
+    this.nextBackgroundRetryAtMs = 0;
     if (this.inFlight) {
       this.pendingNudge = true;
       return;
@@ -966,6 +972,8 @@ export class CloudSyncCoordinator {
       this.lastSyncedAt = pushResult.syncedAt ?? new Date(cycleNowMs).toISOString();
       this.lastError = partialErrors.join(" | ").slice(0, 480) || null;
       this.authRejected = proposalAuthError;
+      this.consecutiveFailures = 0;
+      this.nextBackgroundRetryAtMs = 0;
 
       return {
         synced: pushResult.synced,
@@ -984,6 +992,16 @@ export class CloudSyncCoordinator {
       }
       const safeError = scrubSyncError(err, secrets);
       this.lastError = safeError;
+      this.consecutiveFailures = Math.min(this.consecutiveFailures + 1, 6);
+      const maxBackoffMs = Math.min(
+        60_000,
+        this.intervalMs * Math.pow(2, Math.min(this.consecutiveFailures, 4))
+      );
+      const jitteredMs = Math.max(
+        this.intervalMs,
+        Math.round(maxBackoffMs * (0.5 + Math.random() * 0.5))
+      );
+      this.nextBackgroundRetryAtMs = this.now() + jitteredMs;
       return {
         synced: false,
         skipped: false,

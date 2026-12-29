@@ -1,47 +1,20 @@
-import type { Controls, SecurityConfigMode, TriStateControlMode } from "../../../src/contracts/controls";
+import type { Controls, PermissionsPreset } from "../../../src/contracts/controls";
+import {
+  AGENT_ACTIONS_PRESET_CONFIGS,
+  deriveAgentActionsPreset,
+  type AgentActionControlSet,
+} from "../../../src/contracts/resolve-controls";
 
-export type AgentActionsPreset = "block" | "ask" | "custom" | "allow";
-export type AgentActionSettings = {
-  allowAgentsToAddSites: boolean;
-  agentSecretsSignIn: TriStateControlMode;
-  systemManagement?: TriStateControlMode;
-  securityConfig?: SecurityConfigMode;
-};
-
-const settingsByPreset: Record<Exclude<AgentActionsPreset, "custom">, Required<AgentActionSettings>> = {
-  block: {
-    allowAgentsToAddSites: false,
-    agentSecretsSignIn: "block",
-    systemManagement: "block",
-    securityConfig: "block",
-  },
-  ask: {
-    allowAgentsToAddSites: true,
-    agentSecretsSignIn: "ask",
-    systemManagement: "ask",
-    securityConfig: "ask",
-  },
-  allow: {
-    allowAgentsToAddSites: true,
-    agentSecretsSignIn: "allow",
-    systemManagement: "allow",
-    securityConfig: "ask",
-  },
-};
+export type AgentActionsPreset = PermissionsPreset;
+export type AgentActionSettings = Pick<AgentActionControlSet, "allowAgentsToAddSites" | "agentSecretsSignIn"> &
+  Partial<Pick<AgentActionControlSet, "systemManagement" | "securityConfig">>;
 
 export function agentActionsPreset(settings: AgentActionSettings): AgentActionsPreset {
-  const sys = settings.systemManagement ?? "ask";
-  const sec = settings.securityConfig ?? "ask";
-  for (const preset of ["block", "ask", "allow"] as const) {
-    const target = settingsByPreset[preset];
-    if (
-      settings.allowAgentsToAddSites === target.allowAgentsToAddSites &&
-      settings.agentSecretsSignIn === target.agentSecretsSignIn &&
-      sys === target.systemManagement &&
-      sec === target.securityConfig
-    ) return preset;
-  }
-  return "custom";
+  return deriveAgentActionsPreset({
+    ...settings,
+    systemManagement: settings.systemManagement ?? "ask",
+    securityConfig: settings.securityConfig ?? "ask",
+  });
 }
 
 /** Write all 4 unified Agent Actions sub-controls; backend authorization remains authoritative. */
@@ -50,7 +23,7 @@ export function writeAgentActions(
   settings: AgentActionSettings | Exclude<AgentActionsPreset, "custom">,
 ): void {
   if (typeof settings === "string") {
-    const values = settingsByPreset[settings];
+    const values = AGENT_ACTIONS_PRESET_CONFIGS[settings];
     layer.agentActionsPreset = settings;
     layer.allowAgentsToAddSites = values.allowAgentsToAddSites;
     layer.agentSecretsSignIn = values.agentSecretsSignIn;

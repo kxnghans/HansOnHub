@@ -292,3 +292,142 @@ describe("resolvePortalFocus", () => {
     expect(resolvePortalFocus(snapshot, "challenge:missing")).toBeNull();
   });
 });
+
+describe("unified system advisories and owned device re-pair notifications", () => {
+  test("surfaces owned device re-pair requests, action advisories, and quiet info advisories with proper counts", () => {
+    const soonExpiry = new Date(NOW_MS + 3 * 24 * 60 * 60_000).toISOString();
+    const farExpiry = new Date(NOW_MS + 25 * 24 * 60 * 60_000).toISOString();
+
+    const derived = derivePortalNotifications({
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      profiles: [],
+      env: "qa",
+      nowMs: NOW_MS,
+      nodes: [
+        {
+          id: "asus-zenbook-beta",
+          name: "Asus ZenBook (Beta)",
+          status: "online",
+          loginService: "missing",
+          pairingTokenExpiresAt: soonExpiry,
+        },
+        {
+          id: "mac-studio-beta",
+          name: "Mac Studio (Beta)",
+          status: "online",
+          loginService: "installed",
+          pairingTokenExpiresAt: farExpiry,
+        },
+      ],
+      status: {
+        stripeStatus: "past_due",
+        monthlyCallsUsed: 2700,
+        monthlyCallCap: 3000,
+        relayPeriodStart: "2026-12-01",
+        notificationSyncWarning: "Live approvals could not be loaded.",
+        runtimeWarning: "Browser profile locked.",
+        update: {
+          latestVersion: "0.1.0-beta.22",
+          updateAvailable: true,
+          releaseUrl: "https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0-beta.22",
+        },
+      },
+      ownedDevicePairings: [
+        {
+          id: "pair-live-1",
+          nodeId: "asus-zenbook-beta",
+          nodeName: "Asus ZenBook (Beta)",
+          platform: "win32",
+          daemonVersion: "0.1.0-beta.21",
+          clientIp: "203.0.113.4",
+          clientGeo: "Denver, US",
+          codeHint: "C6**-****",
+          createdAt: NOW_ISO,
+          expiresAt: FUTURE_10M,
+        },
+        {
+          id: "pair-expired-2",
+          nodeId: "asus-zenbook-beta",
+          nodeName: "Asus ZenBook (Beta)",
+          platform: "win32",
+          daemonVersion: "0.1.0-beta.21",
+          clientIp: null,
+          clientGeo: null,
+          codeHint: "AA**-****",
+          createdAt: PAST_1M,
+          expiresAt: PAST_1M,
+        },
+      ],
+    });
+
+    // Actionable: 1 unexpired owned re-pair + 5 action advisories (billing past_due, relay cap 90%, sync warning, runtime warning, token expiring)
+    expect(derived.ownedDevicePairings.map((p) => p.id)).toEqual(["pair-live-1"]);
+    expect(derived.counts.ownedDevicePairings).toBe(1);
+    expect(derived.actionAdvisories.map((a) => a.kind)).toEqual([
+      "billing_past_due",
+      "relay_cap_warning",
+      "sync_warning",
+      "runtime_warning",
+      "pairing_token_expiring",
+    ]);
+    expect(derived.counts.actionAdvisories).toBe(5);
+    expect(derived.counts.total).toBe(6);
+
+    // Beta env propagates into pairing-token renewal copy command.
+    const tokenAdvisory = derived.actionAdvisories.find((a) => a.kind === "pairing_token_expiring");
+    expect(tokenAdvisory?.copyCommand).toBe("hansonhub login --console-url https://beta.hansonhub.dev");
+
+    // Quiet info advisories (login_service_missing + update_available) appear in visibleIds but do NOT inflate actionable bell count.
+    expect(derived.infoAdvisories.map((a) => a.kind)).toEqual([
+      "login_service_missing",
+      "update_available",
+    ]);
+    expect(derived.counts.infoAdvisories).toBe(2);
+    expect(derived.counts.visibleTotal).toBe(8);
+    expect(derived.counts.hasUrgent).toBe(false);
+
+    // Dismissing dismissible advisories removes them cleanly, while non-dismissible ones remain.
+    const afterDismiss = derivePortalNotifications({
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      profiles: [],
+      nowMs: NOW_MS,
+      nodes: [
+        {
+          id: "asus-zenbook-beta",
+          name: "Asus ZenBook (Beta)",
+          status: "online",
+          loginService: "missing",
+        },
+      ],
+      status: {
+        stripeStatus: "past_due",
+        monthlyCallsUsed: 2700,
+        monthlyCallCap: 3000,
+        relayPeriodStart: "2026-12-01",
+        update: { latestVersion: "0.1.0-beta.22", updateAvailable: true, releaseUrl: null },
+      },
+      dismissedAdvisoryIds: new Set([
+        "advisory:billing:past_due",
+        "advisory:relay-cap-warning:2026-12-01",
+        "advisory:login-service:asus-zenbook-beta",
+        "advisory:update:0.1.0-beta.22",
+      ]),
+    });
+    expect(afterDismiss.actionAdvisories.map((a) => a.kind)).toEqual(["billing_past_due"]);
+    expect(afterDismiss.infoAdvisories).toEqual([]);
+
+    // New owned re-pair triggers a clean non-urgent notification alert.
+    const alert = derived.describeNewItems(new Set(derived.actionAdvisories.map((a) => a.id)));
+    expect(alert).toEqual({
+      count: 1,
+      title: "Device re-pair request",
+      message: "Re-pair requested for Asus ZenBook (Beta)",
+      urgent: false,
+      focusId: "device-pair:pair-live-1",
+    });
+  });
+});

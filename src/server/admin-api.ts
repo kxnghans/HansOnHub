@@ -43,6 +43,9 @@ import {
 import { invalidatePeerProbeCache, PEER_PROBE_HEADER, probeLocalPeerNodes } from "./peer-probe";
 import {
   ApplyCompanionPresetInputSchema,
+  ApprovalStatusSchema,
+  CanonicalPermissionTierSchema,
+  ProposalStatusSchema,
   AttachProfileInputSchema,
   COMPANION_ORIGIN_PRESETS,
   ClearCookiesInputSchema,
@@ -96,7 +99,6 @@ import {
   readJsonBody,
 } from "./http.ts";
 
-const ApprovalStatusQuerySchema = z.enum(["pending", "approved", "denied", "consumed", "expired"]);
 const AuthSessionInputSchema = z.object({
   token: z.string().trim().min(1).optional(),
 });
@@ -121,7 +123,7 @@ const PrivacySettingsUpdateInputSchema = z
     "At least one setting (telemetryEnabled or keepAwake) must be provided"
   );
 const PolicyProposalDecisionInputSchema = z.object({
-  grantedTier: z.enum(["auto", "ask", "block"]).optional(),
+  grantedTier: CanonicalPermissionTierSchema.optional(),
 });
 const UpsertLocalPeerInputSchema = z.object({
   id: SafeIdentifierSchema.optional(),
@@ -567,6 +569,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
         const providerControls = store.controls?.read().controls;
         const detectedPayments: DetectedPaymentSummary[] = getPaymentHealth?.() ?? inspectPaymentHealth(homeDir);
+        const { loginServiceState } = await import("../cli/service");
+        const loginService = loginServiceState({ homeDir, port });
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -602,6 +606,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           detectedVaults,
           detectedPayments,
           peers,
+          loginService,
           issues: providerIssues(detectedVaults, providerControls?.vaults, detectedPayments, providerControls?.payments),
           update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),
@@ -1713,7 +1718,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const statusParam = url.searchParams.get("status")?.trim();
         let status: ApprovalStatus | undefined;
         if (statusParam) {
-          status = parseInput(ApprovalStatusQuerySchema, statusParam);
+          status = parseInput(ApprovalStatusSchema, statusParam);
         }
         const clientId = url.searchParams.get("clientId")?.trim() || undefined;
         const approvals = store.listApprovals({ status, clientId });
@@ -2113,14 +2118,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       // --- Out-of-Band `request_policy_change` Proposals ---
       if (pathname === "/api/policy-proposals" && method === "GET") {
-        const statusParam = url.searchParams.get("status");
+        const status = ProposalStatusSchema.safeParse(url.searchParams.get("status"));
         const proposals = store.listPolicyChangeRequests?.(
-          statusParam === "pending" ||
-            statusParam === "approved" ||
-            statusParam === "denied" ||
-            statusParam === "expired"
-            ? { status: statusParam }
-            : undefined
+          status.success ? { status: status.data } : undefined
         ) ?? [];
         return jsonResponse({ proposals });
       }
@@ -2197,14 +2197,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       // --- Out-of-Band `request_setting_change` Proposals ---
       if (pathname === "/api/setting-proposals" && method === "GET") {
-        const statusParam = url.searchParams.get("status");
+        const status = ProposalStatusSchema.safeParse(url.searchParams.get("status"));
         const proposals = store.listSettingChangeRequests?.(
-          statusParam === "pending" ||
-            statusParam === "approved" ||
-            statusParam === "denied" ||
-            statusParam === "expired"
-            ? { status: statusParam }
-            : undefined
+          status.success ? { status: status.data } : undefined
         ) ?? [];
         return jsonResponse({ proposals });
       }

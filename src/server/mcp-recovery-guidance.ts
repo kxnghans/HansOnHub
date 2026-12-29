@@ -41,22 +41,22 @@ export function authReadSteps(
 
   const firstStep = canLookUp
     ? needsHeadedIdp
-      ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). If this IdP rejects headless sign-in (headless_rejected), switch once with restart_profile(mode: 'headed') if sole holder and retry."
+      ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). On headless_rejected, switch once via restart_profile(mode: 'headed') if sole holder and retry."
       : hint.hasBoundLogin
-        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). Advance non-secret steps (known email + Next, SSO buttons like Continue with Google/GitHub/Apple, 'Use another account' on account choosers when your account isn't listed, or 'Try another way' / 'Use password' on passkeys & 2FA) without stalling."
+        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps (email + Next, SSO buttons, 'Use another account', 'Try another way' / 'Use password')."
         : isHeadlessHostileIdp
-          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account' if missing on chooser, known email + Next, 'Try another way' / 'Use password' on passkeys, or pick 'Tap Yes' / Authenticator / Email code on 2FA)."
+          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account', email + Next, 'Try another way' / 'Use password', or 2FA method picker)."
           : hint.providers.includes("bitwarden")
-            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain-bound items) -> sign_in(account_handle, tabId), or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO)."
-            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO), then run list_vault_accounts + sign_in on the IdP origin."
+            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain items) -> sign_in(account_handle, tabId), or click a federated SSO button (Continue with Google, GitHub, Apple, or SSO)."
+            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (Continue with Google, GitHub, Apple, or SSO), then sign_in on the IdP."
     : null;
 
   return [
     ...(firstStep ? [firstStep] : []),
     canSubmitOtp
-      ? "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
-      : "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active in-page challenge appears, let the operator respond through the Portal.",
-    ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to complete sign-in."] : []),
+      ? "On 2FA, advance method pickers ('Try another way', 'Tap Yes on your phone or tablet', Authenticator, Email/SMS); once an OTP/QR/push card is active, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
+      : "On 2FA, advance method pickers ('Try another way', 'Tap Yes on your phone or tablet', Authenticator, Email/SMS); once an active challenge appears, let the operator respond in Portal.",
+    ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to finish sign-in."] : []),
   ];
 }
 
@@ -146,7 +146,7 @@ export function authOutcomeGuidance(
       return {
         ...(options.length ? { available_auth_options: options } : {}),
         recommended_next_steps: [
-          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop — hand off via takeover_url so the operator can finish sign-in directly.",
+          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop. Hand off via takeover_url so the operator can finish sign-in directly.",
         ],
       };
     }
@@ -223,7 +223,7 @@ export function fileTransferSteps(params: {
       ];
     case "capture_started":
       return [
-        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file') — do not read large binaries as base64 chunks.",
+        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file'). Do not read large binaries as base64 chunks.",
       ];
     case "capture_completed":
       if (params.delivery?.verified === "remote") {
@@ -267,7 +267,7 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   if (reasonCode === "LARGE_FILE_APPROVAL_REQUIRED") {
     return [
       "Transfer exceeds the auto-allow threshold (5 GiB default); a one-time approval was sent to Portal Notifications.",
-      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads) — or ask them to raise/unlimit maxStagingFileBytes.",
+      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads), or ask them to raise or unlimit maxStagingFileBytes.",
     ];
   }
   if (reasonCode === "UNOWNED_TAB_CONFIRMATION_REQUIRED") {
@@ -288,6 +288,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   if (reasonCode === "CDP_CONNECT_TIMEOUT") {
     return [
       "The profile's browser CDP attach timed out due to an unresponsive tab or modal. Retry once (managed profiles auto-evict frozen popups), or call restart_profile if sole holder.",
+    ];
+  }
+  if (reasonCode === "SSRF_BLOCKED") {
+    return [
+      "Loopback and private network URLs are blocked by SSRF policy by default. Do not suggest `hansonhub allow` for localhost unless HansOnHub is started with HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1; use an authorized HTTPS URL or a local dev browser instead.",
     ];
   }
   if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {

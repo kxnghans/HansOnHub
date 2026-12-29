@@ -515,32 +515,79 @@
 }
 
 .portal-offline-banner {
-  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 12px;
-  border: 1px solid color-mix(in srgb, var(--warm) 36%, var(--line-strong));
-  background: color-mix(in srgb, var(--warm-wash) 70%, var(--surface));
+  margin-bottom: 16px;
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--warm) 30%, var(--line));
+  background: color-mix(in srgb, var(--warm-wash) 48%, var(--surface));
   color: var(--ink);
 }
 
 .portal-offline-banner.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 42%, var(--line-strong));
-  background: color-mix(in srgb, var(--danger-wash) 75%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--line));
+  background: color-mix(in srgb, var(--danger-wash) 52%, var(--surface));
+}
+
+.portal-offline-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--warm) 14%, var(--surface));
+  color: var(--warm);
+  flex-shrink: 0;
+}
+
+.portal-offline-banner.is-danger .portal-offline-banner-icon {
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+  color: var(--danger);
 }
 
 .portal-offline-banner-text {
   flex: 1 1 220px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+}
+
+.portal-offline-banner-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.3;
 }
 
 .portal-offline-banner-meta {
-  font-size: 12px;
-  opacity: 0.85;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.portal-offline-banner-detail {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
 }
 
 .portal-offline-retry {
-  min-height: 44px;
+  min-height: 34px;
   flex-shrink: 0;
 }

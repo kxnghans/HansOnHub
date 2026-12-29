@@ -6,6 +6,7 @@ import { callSupabaseRpc, resolveSupabaseConfig, type RelayFetchFn } from "./oau
 import {
   RELAY_INTERNAL_TIER_HEADER,
   RELAY_CATALOG_CAPABILITY_HEADER,
+  RELAY_BINARY_DEFLATE_CAPABILITY,
   RELAY_CATALOG_NOTIFY_SSE,
   RELAY_CATALOG_IDLE_SSE,
   isCatalogListen,
@@ -17,14 +18,19 @@ import {
   RelayRequestTimeoutError,
   applySecurityHeaders,
   decodeBase64ToBytes,
+  decodeBinaryRelayFrame,
+  encodeBinaryRelayFrame,
   encodeBytesToBase64,
   filterRequestHeaders,
   filterResponseHeaders,
   isAllowedMcpMethod,
   isAllowedTakeoverAction,
+  isBinaryRelayFrame,
+  isStringRecord,
   jsonSecurityResponse,
   normalizeRelayTier,
   parseRelayFrame,
+  peekBinaryRelayHeader,
   readBoundedBodyBytes,
   sha256Hex,
   type RelayMcpMethod,
@@ -134,13 +140,18 @@ interface CloudflareUpgradeResponseInit extends ResponseInit {
   webSocket: RelayDurableSocket;
 }
 
+interface ResolvedMcpResponse extends RelayMcpResponseFrame {
+  rawBodyBytes?: Uint8Array<ArrayBuffer>;
+}
+
 interface PendingRelayRequest {
   socket: RelayDurableSocket;
   requestId: string;
   deadlineMs: number;
+  maxBodyBytes: number;
   isMutating: boolean;
   connectionGeneration: number;
-  resolve: (frame: RelayMcpResponseFrame) => void;
+  resolve: (frame: ResolvedMcpResponse) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -603,12 +614,6 @@ export class NodeRelayDO {
    * replies to keepalive pings, and resolves matching in-flight MCP/takeover requests.
    */
   public webSocketMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
-    const raw =
-      typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
-    if (raw.length > MAX_INBOUND_WS_FRAME_CHARS) {
-      return;
-    }
-
     const activeGeneration = this.getActiveGeneration();
     const socketGeneration = this.getSocketGeneration(ws);
     const liveSockets = this.getLiveDaemonSockets();
@@ -622,6 +627,17 @@ export class NodeRelayDO {
       return;
     }
 
+    if (message instanceof ArrayBuffer && isBinaryRelayFrame(message)) {
+      void this.handleBinaryWebSocketMessage(ws, message, socketGeneration);
+      return;
+    }
+
+    const raw =
+      typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
+    if (raw.length > MAX_INBOUND_WS_FRAME_CHARS) {
+      return;
+    }
+
     const frame = parseRelayFrame(raw);
     if (!frame) {
       return;
@@ -629,7 +645,8 @@ export class NodeRelayDO {
 
     if (frame.type === "ping") {
       try {
-        ws.send(JSON.stringify({ type: "pong", ts: frame.ts }));
+        const caps = this.supportsBinaryDeflate(ws) ? [RELAY_BINARY_DEFLATE_CAPABILITY] : undefined;
+        ws.send(JSON.stringify({ type: "pong", ts: frame.ts, ...(caps ? { capabilities: caps } : {}) }));
       } catch {
         this.failPendingForSocket(ws, "Failed to write pong to local HansOnHub node");
       }
@@ -673,6 +690,125 @@ export class NodeRelayDO {
       clearTimeout(pendingEntry.timer);
       this.pendingTakeover.delete(frame.id);
       pendingEntry.resolve(frame);
+    }
+  }
+
+  private supportsBinaryDeflate(ws: RelayDurableSocket): boolean {
+    return this.getSocketProtocolInfo(ws).capabilities.includes(RELAY_BINARY_DEFLATE_CAPABILITY);
+  }
+
+  private async handleBinaryWebSocketMessage(
+    ws: RelayDurableSocket,
+    message: ArrayBuffer,
+    socketGeneration: number
+  ): Promise<void> {
+    const peeked = peekBinaryRelayHeader(message);
+    if (!peeked) return;
+    const peekType = peeked.type;
+    const peekId =
+      typeof peeked.id === "string" && peeked.id.length > 0 && peeked.id.length <= 128 ? peeked.id : null;
+    if (!peekId) return;
+
+    const matchedMcp = peekType === "mcp_response" ? this.pending.get(peekId) : undefined;
+    const matchedTakeover = peekType === "takeover_response" ? this.pendingTakeover.get(peekId) : undefined;
+    // Ignore unsolicited and stale frames before allocating a decompression stream.
+    // The pending request is checked again after the asynchronous decode below.
+    const matched = matchedMcp ?? matchedTakeover;
+    if (!matched || matched.socket !== ws || matched.connectionGeneration !== socketGeneration) return;
+    const effectiveMaxBodyBytes = matchedMcp?.maxBodyBytes ?? this.resolveTierLimits(ws).maxBodyBytes;
+
+    let decoded: Awaited<ReturnType<typeof decodeBinaryRelayFrame>>;
+    try {
+      decoded = await decodeBinaryRelayFrame(message, effectiveMaxBodyBytes);
+    } catch (err) {
+      if (
+        matchedMcp &&
+        matchedMcp.socket === ws &&
+        matchedMcp.connectionGeneration === socketGeneration &&
+        this.pending.get(peekId) === matchedMcp &&
+        err instanceof RelayPayloadTooLargeError
+      ) {
+        clearTimeout(matchedMcp.timer);
+        this.pending.delete(peekId);
+        matchedMcp.reject(err);
+      } else if (
+        matchedTakeover &&
+        matchedTakeover.socket === ws &&
+        matchedTakeover.connectionGeneration === socketGeneration &&
+        this.pendingTakeover.get(peekId) === matchedTakeover &&
+        err instanceof RelayPayloadTooLargeError
+      ) {
+        clearTimeout(matchedTakeover.timer);
+        this.pendingTakeover.delete(peekId);
+        matchedTakeover.reject(err);
+      }
+      return;
+    }
+    if (!decoded) return;
+    const { header, body } = decoded;
+    const frameType = header.type;
+    const id = typeof header.id === "string" && header.id.length > 0 && header.id.length <= 128 ? header.id : null;
+    const status =
+      typeof header.status === "number" && Number.isInteger(header.status) && header.status >= 100 && header.status <= 599
+        ? header.status
+        : null;
+    if (!id || status === null) return;
+
+    if (frameType === "mcp_response") {
+      const pendingEntry = this.pending.get(id);
+      if (!pendingEntry || pendingEntry.socket !== ws || pendingEntry.connectionGeneration !== socketGeneration) {
+        return;
+      }
+      if (this.now() > pendingEntry.deadlineMs) return;
+      if (!isStringRecord(header.headers)) return;
+      clearTimeout(pendingEntry.timer);
+      this.pending.delete(id);
+      pendingEntry.resolve({
+        type: "mcp_response",
+        id,
+        status,
+        headers: filterResponseHeaders(header.headers),
+        bodyBase64: "",
+        rawBodyBytes: body,
+      });
+      return;
+    }
+
+    if (frameType === "takeover_response" && typeof header.ok === "boolean") {
+      const pendingEntry = this.pendingTakeover.get(id);
+      if (!pendingEntry || pendingEntry.socket !== ws || pendingEntry.connectionGeneration !== socketGeneration) {
+        return;
+      }
+      if (this.now() > pendingEntry.deadlineMs) return;
+      let data: unknown;
+      if (body.byteLength > 0) {
+        try {
+          data = JSON.parse(new TextDecoder().decode(body));
+        } catch {
+          return;
+        }
+      }
+      const errObj =
+        typeof header.error === "object" &&
+        header.error !== null &&
+        !Array.isArray(header.error) &&
+        typeof (header.error as Record<string, unknown>).code === "string" &&
+        typeof (header.error as Record<string, unknown>).message === "string"
+          ? {
+              code: (header.error as { code: string }).code,
+              message: (header.error as { message: string }).message,
+            }
+          : undefined;
+      clearTimeout(pendingEntry.timer);
+      this.pendingTakeover.delete(id);
+      pendingEntry.resolve({
+        type: "takeover_response",
+        id,
+        status,
+        ok: header.ok,
+        ...(data !== undefined ? { data } : {}),
+        ...(errObj ? { error: errObj } : {}),
+      });
     }
   }
 
@@ -951,6 +1087,16 @@ export class NodeRelayDO {
       // Fall back to in-memory maps when running on a mock socket without attachment support.
     }
 
+    if (capabilities.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
+      try {
+        serverSocket.send(
+          JSON.stringify({ type: "pong", ts: 0, capabilities: [RELAY_BINARY_DEFLATE_CAPABILITY] })
+        );
+      } catch {
+        // Ignore if mock socket isn't ready for pre-upgrade writes; regular ping/pong also negotiates it.
+      }
+    }
+
     const upgradeHeaders: Record<string, string> = {
       [PROTOCOL_VERSION_HEADER]: String(protocolVersion),
     };
@@ -1039,11 +1185,14 @@ export class NodeRelayDO {
   ): Promise<Response> {
     const startedAt = this.now();
     let bodyBytes: Uint8Array<ArrayBuffer> | null = null;
+    const binaryCapable = this.supportsBinaryDeflate(daemonSocket);
     let bodyBase64: string | null = null;
     if (method === "POST") {
       try {
         bodyBytes = await readBoundedBodyBytes(request, maxBodyBytes, this.requestTimeoutMs);
-        bodyBase64 = bodyBytes.byteLength > 0 ? encodeBytesToBase64(bodyBytes, maxBodyBytes) : null;
+        if (!binaryCapable && bodyBytes.byteLength > 0) {
+          bodyBase64 = encodeBytesToBase64(bodyBytes, maxBodyBytes);
+        }
       } catch (err) {
         if (err instanceof RelayPayloadTooLargeError) {
           const limitMiB = Math.max(1, Math.round(maxBodyBytes / (1024 * 1024)));
@@ -1081,26 +1230,31 @@ export class NodeRelayDO {
     const remainingTimeoutMs = Math.max(1, this.requestTimeoutMs - (this.now() - startedAt));
     const deadlineMs = this.now() + remainingTimeoutMs;
 
-    const requestFrame: TaggedRelayMcpRequestFrame = {
-      type: "mcp_request",
+    const header = {
+      type: "mcp_request" as const,
       id: requestId,
       requestId,
       deadlineMs,
       connectionGeneration,
       method,
       headers: filterRequestHeaders(request.headers),
-      bodyBase64,
     };
+    const wirePayload = binaryCapable && bodyBytes?.byteLength
+      ? await encodeBinaryRelayFrame(header, bodyBytes)
+      : null;
+    const requestFrame: TaggedRelayMcpRequestFrame = { ...header, bodyBase64 };
 
     try {
       const responseFrame = await this.sendAndAwaitResponse(
         daemonSocket,
         requestFrame,
         remainingTimeoutMs,
-        { requestId, deadlineMs, isMutating, connectionGeneration }
+        { requestId, deadlineMs, maxBodyBytes, isMutating, connectionGeneration },
+        wirePayload,
       );
+      const decodedBytes = responseFrame.rawBodyBytes ?? decodeBase64ToBytes(responseFrame.bodyBase64, maxBodyBytes);
       if (method === "GET" && responseFrame.status === 200) {
-        const sse = new TextDecoder().decode(decodeBase64ToBytes(responseFrame.bodyBase64, 256));
+        const sse = new TextDecoder().decode(decodedBytes.byteLength <= 256 ? decodedBytes : new Uint8Array(0));
         if (sse !== RELAY_CATALOG_NOTIFY_SSE && sse !== RELAY_CATALOG_IDLE_SSE) {
           return jsonSecurityResponse(
             { error: { code: "BAD_GATEWAY", message: "Invalid catalog notification" } },
@@ -1123,7 +1277,6 @@ export class NodeRelayDO {
           status === 405 ? { Allow: "POST, DELETE" } : undefined
         );
       }
-      const decodedBody = decodeBase64ToBytes(responseFrame.bodyBase64, maxBodyBytes);
       const responseHeaders = new Headers(filterResponseHeaders(responseFrame.headers));
       applySecurityHeaders(responseHeaders);
 
@@ -1131,7 +1284,7 @@ export class NodeRelayDO {
         return new Response(null, { status: responseFrame.status, headers: responseHeaders });
       }
 
-      return new Response(decodedBody, {
+      return new Response(decodedBytes, {
         status: responseFrame.status,
         headers: responseHeaders,
       });
@@ -1201,9 +1354,10 @@ export class NodeRelayDO {
     socket: RelayDurableSocket,
     frame: TaggedRelayMcpRequestFrame,
     timeoutMs: number,
-    meta: { requestId: string; deadlineMs: number; isMutating: boolean; connectionGeneration: number }
-  ): Promise<RelayMcpResponseFrame> {
-    return new Promise<RelayMcpResponseFrame>((resolve, reject) => {
+    meta: { requestId: string; deadlineMs: number; maxBodyBytes: number; isMutating: boolean; connectionGeneration: number },
+    binaryWirePayload?: Uint8Array<ArrayBuffer> | null,
+  ): Promise<ResolvedMcpResponse> {
+    return new Promise<ResolvedMcpResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(frame.id);
         reject(new GatewayTimeoutError(meta.requestId));
@@ -1213,6 +1367,7 @@ export class NodeRelayDO {
         socket,
         requestId: meta.requestId,
         deadlineMs: meta.deadlineMs,
+        maxBodyBytes: meta.maxBodyBytes,
         isMutating: meta.isMutating,
         connectionGeneration: meta.connectionGeneration,
         resolve,
@@ -1221,7 +1376,14 @@ export class NodeRelayDO {
       });
 
       try {
-        socket.send(JSON.stringify(frame));
+        if (binaryWirePayload) {
+          const { buffer, byteOffset, byteLength } = binaryWirePayload;
+          socket.send(byteOffset === 0 && byteLength === buffer.byteLength
+            ? buffer
+            : buffer.slice(byteOffset, byteOffset + byteLength));
+        } else {
+          socket.send(JSON.stringify(frame));
+        }
       } catch {
         clearTimeout(timer);
         this.pending.delete(frame.id);

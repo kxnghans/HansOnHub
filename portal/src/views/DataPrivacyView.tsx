@@ -146,7 +146,7 @@ export function DataPrivacyView({
           <div className="privacy-ledger">
             {[
             ["Stays on device", "Cookies, secrets, profiles, HTML"],
-            ["Relay transit", "In-memory pass-through, never stored"],
+            ["Relay transit", "In-memory only, never stored"],
             ["Cloud sync", "Names, policies, audit metadata"],
             ["Analytics", "Optional usage counts"],
           ].map(([label, value]) => (
@@ -212,7 +212,7 @@ export function DataPrivacyView({
           <div className="export-row">
             <div>
               <h2 className="card-title">Export your data</h2>
-              <p className="card-sub">Download stored workspace metadata as JSON or CSV.</p>
+              <p className="card-sub">Download workspace metadata.</p>
             </div>
             <div className="export-controls">
               <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
@@ -236,7 +236,7 @@ export function DataPrivacyView({
             <h2 className="card-title">Danger Zone</h2>
             <p className="card-sub">
               {mode === "cloud"
-                ? "Deletes synced cloud metadata and audit rows. Local browser profiles stay untouched."
+                ? "Deletes cloud metadata and audit history. Local profiles stay intact."
                 : "Wipes local managed profiles, clients, policies, and audit history."}
             </p>
           </div>

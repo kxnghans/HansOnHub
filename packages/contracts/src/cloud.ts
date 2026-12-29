@@ -4,6 +4,10 @@ import { POLICY_CASCADE_LEVELS, SETTING_CHANGE_TARGETS } from "./policy-cascade"
 import {
   ActionRuleMapSchema,
   ActionCategorySchema,
+  ApprovalDecisionSchema,
+  ApprovalStatusSchema,
+  CanonicalPermissionTierSchema,
+  VaultHealthStateSchema,
   ProposableActionCategorySchema,
   ClientScopeModeSchema,
   DisplayNameSchema,
@@ -37,16 +41,22 @@ export const CLOUD_APPROVAL_ACTION_SUMMARIES = {
   right_click: "Right-click action on approved origin",
   drag: "Drag action on approved origin",
   fill: "Fill input action on approved origin",
+  fill_form: "Fill multiple form fields on approved origin",
+  paste: "Paste content on approved origin",
   type: "Type text action on approved origin",
   press: "Key press action on approved origin",
   select: "Select option action on approved origin",
+  check: "Check control on approved origin",
+  uncheck: "Uncheck control on approved origin",
   submit: "Submit action on approved origin",
+  wait: "Wait action on approved origin",
+  evaluate: "Evaluate page expression on approved origin",
   dialog: "Handle dialog action on approved origin",
   upload_file: "Upload file action on approved origin",
   capture_download: "Download file action on approved origin",
   cleanup_staged_file: "Clean up staged file action on approved origin",
   print_to_pdf: "Print page to PDF action on approved origin",
-} as const;
+} as const satisfies Record<ApprovalActionType, string>;
 
 /**
  * Accept both UTC `Z` and offset-bearing ISO timestamps (e.g. PostgREST `+00:00`)
@@ -207,6 +217,7 @@ export const CloudProfileHealthStatusSchema = z.enum([
 ]);
 export type CloudProfileHealthStatus = z.infer<typeof CloudProfileHealthStatusSchema>;
 
+/** Keep snapshots compatible with pre-0029 endpoints, including notifications_v2. */
 export const CloudActionTypeSchema = z.enum([
   "click",
   "double_click",
@@ -224,9 +235,20 @@ export const CloudActionTypeSchema = z.enum([
   "print_to_pdf",
 ]);
 export type CloudActionType = z.infer<typeof CloudActionTypeSchema>;
-export type ApprovalActionType = CloudActionType;
 
-export const VaultHealthStateSchema = z.enum(["not_installed", "needs_setup", "locked", "ready"]);
+/** Read SQLite v6 actions plus legacy Postgres "type" without widening uploads. */
+export const ApprovalActionTypeSchema = z.enum([
+  ...CloudActionTypeSchema.options,
+  "fill_form",
+  "paste",
+  "check",
+  "uncheck",
+  "evaluate",
+  "wait",
+]);
+export type ApprovalActionType = z.infer<typeof ApprovalActionTypeSchema>;
+
+export { VaultHealthStateSchema };
 
 export const DetectedVaultHealthSummarySchema = z
   .object({
@@ -249,13 +271,7 @@ export const DetectedPaymentHealthSummarySchema = z
   })
   .strict();
 
-export const CloudApprovalStatusSchema = z.enum([
-  "pending",
-  "approved",
-  "denied",
-  "consumed",
-  "expired",
-]);
+export const CloudApprovalStatusSchema = ApprovalStatusSchema;
 export type CloudApprovalStatus = z.infer<typeof CloudApprovalStatusSchema>;
 
 export const CloudAuditDecisionSchema = z.enum(["allow", "deny", "error", "pending_approval"]);
@@ -406,9 +422,9 @@ export const CloudApprovalDecisionSchema = z.object({
   clientId: z.string().trim().min(1).max(128),
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema,
-  actionType: CloudActionTypeSchema,
+  actionType: ApprovalActionTypeSchema,
   targetSummary: z.string().trim().min(1).max(CLOUD_TARGET_SUMMARY_MAX_CHARS),
-  status: z.enum(["approved", "denied"]),
+  status: ApprovalDecisionSchema,
   decidedAt: UtcIsoTimestampSchema,
   expiresAt: UtcIsoTimestampSchema,
 });
@@ -422,10 +438,10 @@ export const CloudPolicyProposalDecisionSchema = z.object({
   profileId: SafeIdentifierSchema,
   origin: PolicyOriginInputSchema,
   actionCategory: ProposableActionCategorySchema.nullable().optional(),
-  requestedTier: z.enum(["auto", "ask", "block"]),
-  decidedTier: z.enum(["auto", "ask", "block"]).nullable().optional(),
+  requestedTier: CanonicalPermissionTierSchema,
+  decidedTier: CanonicalPermissionTierSchema.nullable().optional(),
   reason: z.string().trim().min(1).max(240),
-  status: z.enum(["approved", "denied"]),
+  status: ApprovalDecisionSchema,
   decidedAt: UtcIsoTimestampSchema,
   expiresAt: UtcIsoTimestampSchema,
 });
@@ -440,7 +456,7 @@ export const CloudSettingProposalDecisionSchema = z.object({
   profileId: SafeIdentifierSchema.nullable(),
   requestedValue: z.boolean(),
   reason: z.string().trim().min(1).max(240),
-  status: z.enum(["approved", "denied"]),
+  status: ApprovalDecisionSchema,
   decidedAt: UtcIsoTimestampSchema,
   expiresAt: UtcIsoTimestampSchema,
 });
@@ -454,7 +470,7 @@ export const CloudCascadeRuleSchema = z.object({
   profileId: SafeIdentifierSchema.nullable(),
   origin: PolicyOriginInputSchema.nullable(),
   actionCategory: ActionCategorySchema.nullable(),
-  tier: z.enum(["auto", "ask", "block"]),
+  tier: CanonicalPermissionTierSchema,
   locked: z.boolean(),
   note: z.string().trim().max(200).nullable().optional(),
   updatedAt: UtcIsoTimestampSchema,

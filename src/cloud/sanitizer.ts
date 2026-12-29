@@ -3,11 +3,14 @@ import {
   CLOUD_DISPLAY_NAME_MAX_CHARS,
   CLOUD_NODE_NAME_MAX_CHARS,
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
+  CloudActionTypeSchema,
   CloudMetadataSnapshotSchema,
   CloudNodeClientSnapshotSchema,
   DetectedPaymentHealthSummarySchema,
   DetectedVaultHealthSummarySchema,
   SNAPSHOT_LIMITS,
+  VaultHealthStateSchema,
+  type ApprovalActionType,
   type CloudActionType,
   type CloudApprovalSnapshot,
   type CloudAuditEventSnapshot,
@@ -33,6 +36,7 @@ import type {
   AuditDecision,
   ClientScopeMode,
   DetectedPaymentSummary,
+  DetectedVaultHealthSummary,
   DetectedVaultSummary,
   InteractActionType,
   InteractMode,
@@ -220,22 +224,7 @@ export function sanitizeBoundedText(raw: string, maxChars: number, fallback: str
   return `${compact.slice(0, sliceLength).trimEnd()}...`;
 }
 
-const KNOWN_CLOUD_ACTION_TYPES = new Set<string>([
-  "click",
-  "double_click",
-  "right_click",
-  "drag",
-  "fill",
-  "type",
-  "press",
-  "select",
-  "submit",
-  "dialog",
-  "upload_file",
-  "capture_download",
-  "cleanup_staged_file",
-  "print_to_pdf",
-]);
+const KNOWN_CLOUD_ACTION_TYPES = new Set<string>(CloudActionTypeSchema.options);
 
 /** Preserve real `CloudActionType` values; map new interaction actions to migration-0028-compatible types. */
 export function normalizeCloudActionType(actionType: CloudActionType | InteractActionType): CloudActionType {
@@ -251,22 +240,15 @@ export function normalizeCloudActionType(actionType: CloudActionType | InteractA
 /** Strict non-secret allowlist for vault health summaries (`{ id, state, configured, mappedCount? }`). */
 export function sanitizeVaultHealthSummaries(
   entries: readonly Partial<DetectedVaultSummary>[] | undefined
-): Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; mappedCount?: number }> | undefined {
+): DetectedVaultHealthSummary[] | undefined {
   if (entries === undefined) {
     return undefined;
   }
-  const sanitized: Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; mappedCount?: number }> = [];
+  const sanitized: DetectedVaultHealthSummary[] = [];
   for (const entry of entries.slice(0, 32)) {
     if (!entry || typeof entry.id !== "string") continue;
-    const state =
-      entry.state === "not_installed" ||
-      entry.state === "needs_setup" ||
-      entry.state === "locked" ||
-      entry.state === "ready"
-        ? entry.state
-        : entry.installed
-          ? "needs_setup"
-          : "not_installed";
+    const state = VaultHealthStateSchema.safeParse(entry.state).data ??
+      (entry.installed ? "needs_setup" : "not_installed");
     const candidate: Record<string, unknown> = {
       id: entry.id.trim(),
       state: state === "ready" && entry.verification === "unverified" ? "needs_setup" : state,
@@ -294,15 +276,8 @@ export function sanitizePaymentHealthSummaries(
   for (const entry of entries.slice(0, 32)) {
     if (!entry || typeof entry.id !== "string") continue;
     const id = entry.id.trim();
-    const state =
-      entry.state === "not_installed" ||
-      entry.state === "needs_setup" ||
-      entry.state === "locked" ||
-      entry.state === "ready"
-        ? entry.state
-        : entry.installed
-          ? "needs_setup"
-          : "not_installed";
+    const state = VaultHealthStateSchema.safeParse(entry.state).data ??
+      (entry.installed ? "needs_setup" : "not_installed");
     const candidate: Record<string, unknown> = {
       id,
       state,
@@ -335,7 +310,7 @@ const LARGE_FILE_APPROVAL_SUMMARY_RE =
 
 /** Build a fixed, non-PII cloud approval summary preserving file transfer direction, size bounds, and validated dual origins. */
 export function buildCloudApprovalSummary(
-  actionType: CloudActionType,
+  actionType: ApprovalActionType,
   rawActionType?: CloudActionType | InteractActionType,
   rawTargetSummary?: string,
 ): string {
@@ -379,23 +354,9 @@ export function buildCloudApprovalSummary(
   if (rawActionType === "cleanup_staged_file") {
     return "Staged file cleanup on approved origin";
   }
-  if (rawActionType === "fill_form") {
-    return "Fill multiple form fields on approved origin";
-  }
-  if (rawActionType === "paste") {
-    return "Paste content on approved origin";
-  }
-  if (rawActionType === "check") {
-    return "Check control on approved origin";
-  }
-  if (rawActionType === "uncheck") {
-    return "Uncheck control on approved origin";
-  }
-  if (rawActionType === "wait") {
-    return "Wait action on approved origin";
-  }
-  if (rawActionType === "evaluate") {
-    return "Evaluate page expression on approved origin";
+  if (rawActionType && !KNOWN_CLOUD_ACTION_TYPES.has(rawActionType) &&
+      Object.hasOwn(CLOUD_APPROVAL_ACTION_SUMMARIES, rawActionType)) {
+    return CLOUD_APPROVAL_ACTION_SUMMARIES[rawActionType as ApprovalActionType];
   }
   return CLOUD_APPROVAL_ACTION_SUMMARIES[actionType];
 }

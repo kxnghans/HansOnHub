@@ -105,8 +105,20 @@ type Entry = {
   rowIdentity?: string;
 };
 const REF_TTL_MS = 90_000;
-const snapshots = new WeakMap<Page, { entries: Map<string, Entry>; expiresAt: number; timer?: ReturnType<typeof setTimeout> }>();
+interface RefSnapshot {
+  entries: Map<string, Entry>;
+  expiresAt: number;
+  dispose?: () => void;
+}
+const snapshots = new WeakMap<Page, RefSnapshot>();
 let sequence = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
+
+// Playwright serializes every property name on every candidate over CDP. Keep
+// this internal tuple local to the scan and unpack it before ranking or redaction.
+type RefMetadata = [
+  role: string, name: string, inMain: boolean, inViewport: boolean, isButtonLike: boolean,
+  inLiveRegion: boolean, matchesQuery: boolean, context?: string, rowIdentity?: string,
+];
 
 type FrameCandidate = PrioritizableRefCandidate & {
   handle: ElementHandle<HTMLElement | SVGElement>;
@@ -126,17 +138,9 @@ export async function snapshotRefs(
   const maxNameChars = options?.maxNameChars ?? 100;
   const scopeSelector = options?.scopeSelector?.trim() || undefined;
   const queryLower = options?.query?.trim().toLowerCase() || undefined;
-  const previous = snapshots.get(page);
-  if (previous) {
-    if (previous.timer) clearTimeout(previous.timer);
-    for (const { handle } of previous.entries.values()) void handle.dispose().catch(() => {});
-    previous.entries.clear();
-  }
+  snapshots.get(page)?.dispose?.();
   const entries = new Map<string, Entry>();
-  const snapshot: { entries: Map<string, Entry>; expiresAt: number; timer?: ReturnType<typeof setTimeout> } = {
-    entries,
-    expiresAt: Number.POSITIVE_INFINITY,
-  };
+  const snapshot: RefSnapshot = { entries, expiresAt: Number.POSITIVE_INFINITY };
   snapshots.set(page, snapshot);
 
   const allCandidates: FrameCandidate[] = [];
@@ -149,8 +153,7 @@ export async function snapshotRefs(
     const url = frame.url();
     if (!allowed(url)) continue;
 
-    // Fast single-round-trip CDP pass: scan, filter, and extract metadata inside the frame
-    // in ONE evaluateHandle + getProperties call (eliminates up to 320 N+1 IPC round trips/frame).
+    // Scan metadata in one pass and keep the original elements in the frame until selection.
     if (typeof frame.evaluateHandle === "function") {
       const scanHandle = await frame
         .evaluateHandle(
@@ -174,19 +177,9 @@ export async function snapshotRefs(
             qLower?: string;
           }) => {
             const root: ParentNode | null = scopeSel ? document.querySelector(scopeSel) : document;
-            if (!root) {
-              return { elements: [] as Element[], metas: [] as Array<{
-                role: string;
-                name: string;
-                context?: string;
-                rowIdentity?: string;
-                inMain: boolean;
-                inViewport: boolean;
-                isButtonLike: boolean;
-                inLiveRegion: boolean;
-                matchesQuery: boolean;
-              }> };
-            }
+            const elements: Element[] = [];
+            const metas: RefMetadata[] = [];
+            if (!root) return { elements, metas };
             const vw = window.innerWidth || document.documentElement.clientWidth || 0;
             const vh = window.innerHeight || document.documentElement.clientHeight || 0;
             const normalizeName = (value: string | null | undefined): string =>
@@ -206,19 +199,6 @@ export async function snapshotRefs(
             };
 
             const seen = new Set<Element>();
-            const elements: Element[] = [];
-            const metas: Array<{
-              role: string;
-              name: string;
-              context?: string;
-              rowIdentity?: string;
-              inMain: boolean;
-              inViewport: boolean;
-              isButtonLike: boolean;
-              inLiveRegion: boolean;
-              matchesQuery: boolean;
-            }> = [];
-
             const closestAcrossShadow = (el: Element, sel: string): Element | null => {
               let cur: Element | null = el;
               for (let d = 0; cur && d < 32; d += 1) {
@@ -309,15 +289,8 @@ export async function snapshotRefs(
                 const role = explicitRole || "row";
                 seen.add(el);
                 elements.push(el);
-                metas.push({
-                  role,
-                  name: rawRowText,
-                  inMain,
-                  inViewport,
-                  isButtonLike: false,
-                  inLiveRegion,
-                  matchesQuery: qLower ? rawRowText.toLowerCase().includes(qLower) || role.includes(qLower) : false,
-                });
+                const matchesQuery = qLower ? rawRowText.toLowerCase().includes(qLower) || role.includes(qLower) : false;
+                metas.push([role, rawRowText, inMain, inViewport, false, inLiveRegion, matchesQuery]);
                 return;
               }
 
@@ -356,19 +329,13 @@ export async function snapshotRefs(
               const isButtonLike = role === "button" || tag === "button";
               seen.add(el);
               elements.push(el);
-              metas.push({
-                role,
-                name: rawName,
-                context: context.slice(0, 2048),
-                rowIdentity,
-                inMain,
-                inViewport,
-                isButtonLike,
-                inLiveRegion,
-                matchesQuery: qLower
-                  ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) || context.toLowerCase().includes(qLower)
-                  : false,
-              });
+              const matchesQuery = qLower
+                ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) || context.toLowerCase().includes(qLower)
+                : false;
+              metas.push([
+                role, rawName, inMain, inViewport, isButtonLike, inLiveRegion, matchesQuery,
+                context.slice(0, 2048), rowIdentity,
+              ]);
             };
 
             const semanticNodes = collectDeep(root, semanticSel, maxScan * 2);
@@ -398,13 +365,29 @@ export async function snapshotRefs(
 
       if (scanHandle) {
         try {
-          const metas = await scanHandle.evaluate((r) => r.metas).catch(() => []);
+          const packed = await scanHandle.evaluate((r) => r.metas).catch(() => []);
+          const metas = packed.map(([role, name, inMain, inViewport, isButtonLike, inLiveRegion, matchesQuery, context, rowIdentity], index) => ({
+            index, frameIndex, role, name, inMain, inViewport, isButtonLike, inLiveRegion, matchesQuery, context, rowIdentity,
+          }));
           if (metas.length > 0 && frame.url() === url) {
-            const elementsHandle = await scanHandle.getProperty("elements").catch(() => null);
+            // Label caps are per frame, so no candidate beyond this frame's top 100
+            // can win the global pass. Project the original nodes by index, never by
+            // re-querying the DOM. This replaces getProperty with one evaluateHandle.
+            const selected = metas.length > MAX_SNAPSHOT_REFS ? selectPrioritizedRefCandidates(metas) : metas;
+            const elementsHandle = selected === metas
+              ? await scanHandle.getProperty("elements").catch(() => null)
+              : await scanHandle.evaluateHandle(
+                  (scan, indices) => {
+                    const nodes: Element[] = [];
+                    for (let i = 0; i < indices.length; i++) nodes[i] = scan.elements[indices[i]!]!;
+                    return nodes;
+                  },
+                  selected.map((item) => item.index),
+                ).catch(() => null);
             if (elementsHandle) {
               try {
                 const props = await elementsHandle.getProperties();
-                for (let i = 0; i < metas.length; i += 1) {
+                for (let i = 0; i < selected.length; i += 1) {
                   const propHandle = props.get(String(i));
                   const elHandle = propHandle?.asElement() as ElementHandle<HTMLElement | SVGElement> | null;
                   if (!elHandle) {
@@ -419,8 +402,7 @@ export async function snapshotRefs(
                     handle: elHandle,
                     frame,
                     url,
-                    frameIndex,
-                    ...metas[i]!,
+                    ...selected[i]!,
                   });
                 }
                 for (const [k, prop] of props.entries()) {
@@ -622,14 +604,21 @@ export async function snapshotRefs(
   }
 
   snapshot.expiresAt = Date.now() + REF_TTL_MS;
-  const timer = setTimeout(() => {
-    snapshot.timer = undefined;
-    if (snapshots.get(page) !== snapshot) return;
-    for (const { handle } of entries.values()) void handle.dispose().catch(() => {});
-    entries.clear();
-  }, REF_TTL_MS);
-  timer.unref();
-  snapshot.timer = timer;
+  // A TTL timer otherwise keeps a closed page and its remote handles alive for 90s.
+  if (entries.size > 0) {
+    const dispose = () => {
+      clearTimeout(timer);
+      page.off?.("close", dispose);
+      snapshot.dispose = undefined;
+      for (const { handle } of entries.values()) void handle.dispose().catch(() => {});
+      entries.clear();
+    };
+    const timer = setTimeout(dispose, REF_TTL_MS);
+    timer.unref();
+    snapshot.dispose = dispose;
+    if (page.isClosed?.()) dispose();
+    else page.once?.("close", dispose);
+  }
   return refs;
 }
 

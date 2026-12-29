@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { openDatabase, SqliteStateStore } from "../../../src/core";
+import { openDatabase, SCHEMA_VERSION } from "../../../src/core/db";
+import { SqliteStateStore } from "../../../src/core/store";
 import { assertSafeProfileId, SafeIdentifierSchema } from "../../../src/contracts";
 
 const tempDirs: string[] = [];
@@ -38,7 +39,7 @@ describe("openDatabase", () => {
       expect(journalMode?.journal_mode.toLowerCase()).toBe("wal");
       expect(foreignKeys?.foreign_keys).toBe(1);
       expect(busyTimeout?.timeout).toBe(5000);
-      expect(userVersion?.user_version).toBe(6);
+      expect(userVersion?.user_version).toBe(SCHEMA_VERSION);
 
       const tables = db
         .query<{ name: string }, []>(
@@ -62,6 +63,75 @@ describe("openDatabase", () => {
 });
 
 describe("SqliteStateStore", () => {
+  it("retains tab ownership across restarts and clears it on guest reset", () => {
+    const dbPath = createTempDbPath();
+    const tab = { tabId: "tab1", profileId: "work", clientId: "agent", targetId: "cdp1", isActive: true };
+    const first = new SqliteStateStore(dbPath);
+    try {
+      first.upsertAgentTab(tab);
+    } finally {
+      first.close();
+    }
+
+    const reopened = new SqliteStateStore(dbPath);
+    try {
+      expect(reopened.listAgentTabs()).toMatchObject([tab]);
+      reopened.resetGuestData();
+      expect(reopened.listAgentTabs()).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("prunes obsolete workflows on policy edits, revocations and cascading deletes", () => {
+    const dbPath = createTempDbPath();
+    const store = new SqliteStateStore(dbPath);
+    const db = openDatabase(dbPath);
+    try {
+      const { client } = store.createClient("Agent");
+      const profile = store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/work" });
+      const grant = {
+        clientId: client.id, profileId: profile.id, origin: "https://example.org",
+        readAllowed: true, interactMode: "approve" as const,
+      };
+      const remember = (origin: string, clientId = client.id) => {
+        const item = store.createApproval({
+          ...grant, clientId, origin, actionType: "fill", targetHash: "stable", targetSummary: "Search",
+        });
+        store.rememberWorkflow(item.id);
+      };
+      const targets = () => db.query("SELECT origin FROM workflows ORDER BY origin").all();
+      const policy = store.upsertPolicy(grant);
+      const other = store.upsertPolicy({ ...grant, origin: "https://other.org" });
+      remember(other.origin);
+      for (const edit of ["upsert", "tier"] as const) {
+        // Force distinct versions even when both writes happen within one millisecond.
+        db.run("UPDATE origin_policies SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?", [policy.id]);
+        remember(grant.origin);
+        expect(targets()).toHaveLength(2);
+        if (edit === "upsert") store.upsertPolicy(grant);
+        else store.updatePolicyTier({ ...grant, interactMode: "allow" });
+        expect(targets()).toEqual([{ origin: other.origin }]);
+      }
+
+      remember(grant.origin);
+      store.revokePolicyById(policy.id);
+      expect(targets()).toEqual([{ origin: other.origin }]);
+      store.revokeClient(client.id);
+      expect(targets()).toEqual([]);
+
+      const next = store.createClient("Other").client;
+      store.upsertPolicy({ ...grant, clientId: next.id });
+      remember(grant.origin, next.id);
+      expect(targets()).toHaveLength(1);
+      store.deleteProfile(profile.id);
+      expect(targets()).toEqual([]);
+    } finally {
+      db.close();
+      store.close();
+    }
+  });
+
   it("stores only SHA-256 hashed client tokens and verifies/revokes accurately", () => {
     const dbPath = createTempDbPath();
     const store = new SqliteStateStore(dbPath);

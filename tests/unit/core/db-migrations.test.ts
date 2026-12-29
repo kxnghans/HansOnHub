@@ -49,8 +49,8 @@ describe("embedded numbered SQLite migrations", () => {
     const dbPath = createTempDbPath();
     const db = openDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBe(6);
-      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(SCHEMA_VERSION).toBe(7);
+      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
       expect(getSchemaVersion(db)).toBe(SCHEMA_VERSION);
 
       const journalMode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
@@ -88,9 +88,9 @@ describe("embedded numbered SQLite migrations", () => {
         expect(tables.has(table)).toBe(true);
       }
 
+      expect(indexes.has("idx_origin_policies_lookup")).toBe(false);
       for (const index of [
         "idx_clients_token_prefix",
-        "idx_origin_policies_lookup",
         "idx_write_approvals_origin_lookup",
         "idx_policy_cascade_profile_origin",
         "idx_blocked_origins_seen",
@@ -461,7 +461,7 @@ describe("embedded numbered SQLite migrations", () => {
 
     const checkDb = openDatabase(dbPath);
     try {
-      expect(getSchemaVersion(checkDb)).toBe(6);
+      expect(getSchemaVersion(checkDb)).toBe(SCHEMA_VERSION);
       const indexes = checkDb
         .query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'write_approvals'`)
         .all()
@@ -471,6 +471,35 @@ describe("embedded numbered SQLite migrations", () => {
       expect(indexes).toContain("idx_write_approvals_client_status");
     } finally {
       checkDb.close();
+    }
+  });
+
+  it("upgrades v6 without losing the unique origin constraint or current workflows", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec("PRAGMA foreign_keys = ON");
+      applyMigrations(db, SCHEMA_MIGRATIONS.filter((m) => m.version <= 6));
+      const lookup = db.query("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_origin_policies_lookup'");
+      expect(lookup.get()).not.toBeNull();
+      db.exec(`
+        INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at) VALUES ('p', 'Work', 'work', 'v1', 'v1');
+        INSERT INTO clients (id, name, token_prefix, token_hash, created_at) VALUES ('c', 'Agent', 'prefix', 'hash', 'v1');
+        INSERT INTO origin_policies (id, client_id, profile_id, origin, read_allowed, interact_mode, created_at, updated_at)
+          VALUES ('grant', 'c', 'p', 'https://example.org', 1, 'approve', 'v1', 'v2');
+        INSERT INTO workflows VALUES
+          ('grant', 'v1', 'https://example.org', 'old'),
+          ('grant', 'v2', 'https://example.org', 'current'),
+          ('missing', 'v2', 'https://example.org', 'orphan');
+      `);
+      expect(applyMigrations(db)).toBe(SCHEMA_VERSION);
+      expect(lookup.get()).toBeNull();
+      expect(db.query("SELECT target FROM workflows").all()).toEqual([{ target: "current" }]);
+      expect(() => db.exec(`
+        INSERT INTO origin_policies (id, client_id, profile_id, origin, read_allowed, interact_mode, created_at, updated_at)
+          VALUES ('duplicate', 'c', 'p', 'https://example.org', 1, 'approve', 'v2', 'v2')
+      `)).toThrow(/UNIQUE constraint failed/);
+    } finally {
+      db.close();
     }
   });
 

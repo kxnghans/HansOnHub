@@ -109,6 +109,15 @@ describe("PA-12 versioned prebuilt Portal artifact", () => {
     expect(indexHtml).not.toContain("/css/tokens.css");
   });
 
+  test("packaged scripts omit development JSX and local source paths", () => {
+    const assets = path.join(PORTAL_CLOUD_DIR, "assets");
+    for (const filename of fs.readdirSync(assets).filter(name => name.endsWith(".js"))) {
+      const source = fs.readFileSync(path.join(assets, filename), "utf8");
+      expect(source.includes(".jsxDEV(")).toBe(false);
+      expect(source.includes(REPO_ROOT.split(path.sep).join("/"))).toBe(false);
+    }
+  });
+
   test("tarball and .sha256 exist under dist/ with matching digest and clean archive contents", () => {
     const tarballName = `hansonhub-portal-cloud-v${ROOT_VERSION}.tar.gz`;
     const tarballPath = path.join(DIST_DIR, tarballName);

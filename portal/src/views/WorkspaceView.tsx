@@ -5,6 +5,7 @@ import { PageHeading } from "../components/PageHeading";
 import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
+import { resolvePortalLaneLabel } from "../utils/runtime-config";
 import { ReadReceipt } from "../components/ReadReceipt";
 import { browserMode, SessionIcons, WatchLive } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
@@ -29,6 +30,7 @@ import type {
   PortalMode,
   PortalNode,
   PortalOriginPolicy,
+  PortalOwnedDevicePairing,
   PortalPolicyProposal,
   PortalProfile,
   PortalProfileDomain,
@@ -55,13 +57,16 @@ import {
 } from "../utils/workspace";
 import {
   derivePortalNotifications,
+  loadDismissedAdvisoryIds,
   loadDismissedNotificationSignatures,
   recoverySignature,
+  saveDismissedAdvisoryIds,
   saveDismissedNotificationSignatures,
   type DerivedPortalNotifications,
+  type PortalSystemAdvisory,
 } from "../utils/notifications";
 import { jsonEqual } from "../utils/snapshot-diff";
-import { PortalIcon } from "../components/Icons";
+import { OsIdentityIcon, PortalIcon } from "../components/Icons";
 import { SiteFavicon } from "../components/SiteFavicon";
 import { ScopedControls } from "../components/ScopedControls";
 import { OtherPortalLink } from "../components/OtherPortalLink";
@@ -145,6 +150,10 @@ interface WorkspaceViewProps {
   onVaultPluginProposalsChange?: (items: PortalVaultPluginProposal[]) => void;
   dismissedRecoverySignatures?: ReadonlySet<string>;
   onDismissedRecoverySignaturesChange?: (next: Set<string>) => void;
+  dismissedAdvisoryIds?: ReadonlySet<string>;
+  onDismissedAdvisoryIdsChange?: (next: Set<string>) => void;
+  ownedDevicePairings?: PortalOwnedDevicePairing[];
+  onDismissOwnedPairing?: (id: string) => void;
   resolvedChallengeIds?: Record<string, true>;
   onChallengeResolved?: (id: string) => void;
   browserAlertsEnabled?: boolean;
@@ -275,6 +284,10 @@ export function WorkspaceView({
   onVaultPluginProposalsChange,
   dismissedRecoverySignatures: controlledDismissedSignatures,
   onDismissedRecoverySignaturesChange,
+  dismissedAdvisoryIds: controlledDismissedAdvisoryIds,
+  onDismissedAdvisoryIdsChange,
+  ownedDevicePairings = [],
+  onDismissOwnedPairing,
   resolvedChallengeIds: controlledResolvedChallengeIds,
   onChallengeResolved: onExternalChallengeResolved,
   browserAlertsEnabled = false,
@@ -301,6 +314,21 @@ export function WorkspaceView({
       setLocalDismissedSignatures(next);
     }
   };
+  const [localDismissedAdvisoryIds, setLocalDismissedAdvisoryIds] = useState<Set<string>>(() =>
+    loadDismissedAdvisoryIds()
+  );
+  const dismissedAdvisoryIds = controlledDismissedAdvisoryIds ?? localDismissedAdvisoryIds;
+  const updateDismissedAdvisoryIds = (updater: (prev: ReadonlySet<string>) => Set<string>) => {
+    const next = updater(dismissedAdvisoryIds);
+    saveDismissedAdvisoryIds(next);
+    if (onDismissedAdvisoryIdsChange) {
+      onDismissedAdvisoryIdsChange(next);
+    } else {
+      setLocalDismissedAdvisoryIds(next);
+    }
+  };
+  const [localDismissedPairings, setLocalDismissedPairings] = useState<Record<string, true>>({});
+  const [denyingPairingId, setDenyingPairingId] = useState<string | null>(null);
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
     Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
   );
@@ -565,11 +593,16 @@ export function WorkspaceView({
       challenges,
       profiles,
       nodes,
+      status,
+      env,
+      ownedDevicePairings,
       vaultPluginProposals,
       resolvedProposalIds: resolvedProposals,
       resolvedSettingIds: resolvedSettings,
       resolvedChallengeIds,
+      dismissedPairingIds: localDismissedPairings,
       dismissedRecoverySignatures: dismissedSignatures,
+      dismissedAdvisoryIds,
       manualTakeoverProfile: manualTakeover,
       nowMs: nowTick,
     });
@@ -581,11 +614,16 @@ export function WorkspaceView({
     challenges,
     profiles,
     nodes,
+    status,
+    env,
+    ownedDevicePairings,
     vaultPluginProposals,
     resolvedProposals,
     resolvedSettings,
     resolvedChallengeIds,
+    localDismissedPairings,
     dismissedSignatures,
+    dismissedAdvisoryIds,
     manualTakeover,
     nowTick,
   ]);
@@ -596,6 +634,9 @@ export function WorkspaceView({
     liveRecoveries,
     clearableRecoveries,
     vaultPluginProposals: pendingVaultPlugins,
+    ownedDevicePairings: pendingOwnedPairings,
+    actionAdvisories,
+    infoAdvisories,
     actionableIds: notificationIds,
   } = derivedNotifications;
 
@@ -620,13 +661,56 @@ export function WorkspaceView({
     Object.values(resolvedSettings).some(({item, state}) => state === "saved" &&
       !settingProposals.some((proposal) => proposal.id === item.id && proposal.status === "pending"))
   );
+  const dismissAdvisory = (advisory: PortalSystemAdvisory) => {
+    if (!advisory.dismissible) return;
+    updateDismissedAdvisoryIds((prev) => {
+      const next = new Set(prev);
+      next.add(advisory.id);
+      return next;
+    });
+  };
+  const denyOwnedPairing = async (item: PortalOwnedDevicePairing) => {
+    if (!adapter.denyOwnedDevicePairing || denyingPairingId) return;
+    setDenyingPairingId(item.id);
+    try {
+      const res = await adapter.denyOwnedDevicePairing(item.id);
+      const status = typeof res?.status === "string" ? res.status : "denied";
+      setLocalDismissedPairings((prev) => (prev[item.id] ? prev : { ...prev, [item.id]: true }));
+      onDismissOwnedPairing?.(item.id);
+      if (status === "approved" || status === "consumed") {
+        onNotify?.(
+          `Re-pair request for ${item.nodeName} was already approved — revoke this device in Account & Devices if unexpected.`,
+          "danger"
+        );
+      } else if (status === "expired") {
+        onNotify?.(`Re-pair request for ${item.nodeName} already expired.`, "info");
+      } else {
+        onNotify?.(`Denied re-pair request for ${item.nodeName}`, "info");
+      }
+      onRefresh();
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : "Could not deny pairing request.", "danger");
+    } finally {
+      setDenyingPairingId(null);
+    }
+  };
+  const dismissibleAdvisories = derivedNotifications.systemAdvisories.filter((item) => item.dismissible);
   const clearAllNotifications = () => {
-    // Protect live paused/pending takeovers: only dismiss informational/stale recoveries and confirmed resolved items.
+    // Protect live paused/pending takeovers: only dismiss informational/stale recoveries, dismissible advisories, and confirmed resolved items.
     if (clearableRecoveries.length > 0) {
       updateDismissedSignatures((prev) => {
         const next = new Set(prev);
         for (const profile of clearableRecoveries) {
           next.add(recoverySignature(profile));
+        }
+        return next;
+      });
+    }
+    if (dismissibleAdvisories.length > 0) {
+      updateDismissedAdvisoryIds((prev) => {
+        const next = new Set(prev);
+        for (const advisory of dismissibleAdvisories) {
+          next.add(advisory.id);
         }
         return next;
       });
@@ -649,7 +733,8 @@ export function WorkspaceView({
       setVaultPluginDecision(null);
     }
   };
-  const hasClearableNotifications = clearableRecoveries.length > 0 || confirmedResolved;
+  const hasClearableNotifications =
+    clearableRecoveries.length > 0 || dismissibleAdvisories.length > 0 || confirmedResolved;
   const notificationListId = useId();
   const [notificationsOpen, setNotificationsOpen] = useState(
     visibleRecoveries.length > 0 || notificationIds.length > 0 || Boolean(target.takeover),
@@ -667,7 +752,7 @@ export function WorkspaceView({
   }, [notificationIds, target.takeover, visibleRecoveries.length]);
   const [blockedOpen, setBlockedOpen] = useState(false);
   useLayoutEffect(() => {
-    if (highlightId && /^(approval|proposal|setting|challenge):/.test(highlightId)) setNotificationsOpen(true);
+    if (highlightId && /^(approval|proposal|setting|challenge|device-pair|advisory):/.test(highlightId)) setNotificationsOpen(true);
     if (highlightId?.startsWith("blocked:")) setBlockedOpen(true);
   }, [highlightId]);
 
@@ -770,6 +855,8 @@ export function WorkspaceView({
   });
   const hasRequestsTier =
     systemRequests.length > 0 ||
+    pendingOwnedPairings.length > 0 ||
+    actionAdvisories.length > 0 ||
     derivedNotifications.providerIssues.length > 0 ||
     pendingVaultPlugins.length > 0 ||
     hasProfilePendingRequests ||
@@ -777,10 +864,95 @@ export function WorkspaceView({
     ownershipBuckets.otherProposals.length > 0 ||
     ownershipBuckets.otherApprovals.length > 0;
   const showTierHeaders =
-    [hasUrgentTier, hasRequestsTier, clearableRecoveries.length > 0].filter(Boolean).length > 1;
+    [hasUrgentTier, hasRequestsTier, infoAdvisories.length > 0, clearableRecoveries.length > 0].filter(Boolean).length > 1;
+
+  const renderAdvisoryRow = (advisory: PortalSystemAdvisory) => {
+    const isSyncNotice = advisory.kind === "sync_warning" || advisory.kind === "runtime_warning";
+    return (
+    <div
+      key={advisory.id}
+      data-focus-id={advisory.id}
+      className={
+        [
+          "line-row notif-advisory-row",
+          isSyncNotice ? "is-sync-notice" : "",
+          highlightId === advisory.id ? "is-search-highlight" : "",
+        ].filter(Boolean).join(" ")
+      }
+    >
+      <div className="person notif-advisory-body">
+        {isSyncNotice && (
+          <span className="notif-advisory-icon" aria-hidden="true">
+            <PortalIcon name="alert" size={14} />
+          </span>
+        )}
+        <div className="notif-advisory-copy">
+          <strong>{advisory.title}</strong>
+          <small>{advisory.message}</small>
+        </div>
+      </div>
+      <div className="notif-card-actions">
+        {advisory.kind === "sync_warning" && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={onRefresh}
+          >
+            Retry
+          </button>
+        )}
+        {advisory.copyCommand && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => onCopyCommand(advisory.copyCommand!, advisory.copyLabel ?? "command")}
+          >
+            Copy command
+          </button>
+        )}
+        {advisory.externalUrl && (
+          <a
+            className="btn-ghost btn-sm"
+            href={advisory.externalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Release
+          </a>
+        )}
+        {advisory.actionTarget && advisory.actionLabel && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() =>
+              navigate(
+                advisory.actionTarget!.page,
+                advisory.actionTarget!.section,
+                advisory.actionTarget!.device,
+              )
+            }
+          >
+            {advisory.actionLabel}
+          </button>
+        )}
+        {advisory.dismissible && (
+          <button
+            type="button"
+            className="icon-btn notif-dismiss"
+            aria-label={`Dismiss ${advisory.title}`}
+            title="Dismiss"
+            onClick={() => dismissAdvisory(advisory)}
+          >
+            <PortalIcon name="close" size={13} />
+          </button>
+        )}
+      </div>
+    </div>
+    );
+  };
 
   /* Compact disclosure for account-level or unowned/ambiguous pending requests. */
-  const lane = env === "qa" ? "Beta" : "Stable";
+  const lane = resolvePortalLaneLabel(env);
   const notifications = (
     <div className="panel-card workspace-notifications">
       <div className="notif-header">
@@ -851,11 +1023,9 @@ export function WorkspaceView({
           )}
         </div>
       </div>
-      <SessionIcons />
-      {status.notificationSyncWarning && <p className="inline-notice is-warn" role="status">{status.notificationSyncWarning}</p>}
+      <SessionIcons label="Active sessions" showNames />
       <div id={notificationListId} hidden={!notificationsOpen}>
         <fieldset disabled={readOnly} className="workspace-guard disclosure-body">
-          {status.runtimeWarning && <p className="inline-notice is-warn" role="status">{status.runtimeWarning}</p>}
           {vaultPluginError && (
             <p className="inline-notice is-danger" role="alert">
               The local adapter could not be authorized. Request fresh review.
@@ -917,6 +1087,62 @@ export function WorkspaceView({
             onChallengeResolved={markChallengeResolved}
             onNotify={onNotify}
           />
+          {pendingOwnedPairings.map((item) => {
+            const expiry = formatExpiry(item.expiresAt);
+            const isDenying = denyingPairingId === item.id;
+            return (
+              <div
+                key={item.id}
+                data-focus-id={`device-pair:${item.id}`}
+                className={
+                  highlightId === `device-pair:${item.id}`
+                    ? "pending-row is-search-highlight"
+                    : "pending-row"
+                }
+              >
+                <div className="pending-row-info">
+                  <div className="site-origin-line">
+                    <OsIdentityIcon platform={item.platform} size={14} decorative />
+                    <strong>Re-pair request · {item.nodeName}</strong>
+                    <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
+                    {item.codeHint && <span className="badge is-muted mono">{item.codeHint}</span>}
+                    {expiry && <span className="muted-tag">{expiry}</span>}
+                  </div>
+                  <div className="muted-tag">
+                    {[
+                      item.nodeId,
+                      item.clientGeo || item.clientIp,
+                      `v${item.daemonVersion}`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}{" "}
+                    — confirm the 8-character code shown in your terminal.
+                  </div>
+                </div>
+                <div className="row-actions">
+                  {adapter.denyOwnedDevicePairing && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      disabled={isDenying}
+                      onClick={() => void denyOwnedPairing(item)}
+                    >
+                      {isDenying ? "Denying…" : "Deny"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    disabled={isDenying}
+                    onClick={() => navigate("pair")}
+                  >
+                    Enter code
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {actionAdvisories.map(renderAdvisoryRow)}
           {derivedNotifications.providerIssues.map(issue => (
             <div className="line-row" key={issue.focusId}>
               <div className="person">
@@ -964,7 +1190,7 @@ export function WorkspaceView({
               </section>
             ) : null;
           })}
-          {!status.notificationSyncWarning && notificationIds.length === 0 && visibleRecoveries.length === 0 && (
+          {notificationIds.length === 0 && visibleRecoveries.length === 0 && infoAdvisories.length === 0 && (
             <div className="notif-empty-state">
               {(mode === "local" || nodes.some(n => n.status === "online")) && <PortalIcon name="check" size={14} className="good-icon" />}
               <span>{mode === "local" ? "You’re all caught up."
@@ -1076,6 +1302,13 @@ export function WorkspaceView({
               );
             })}
           </div>
+          {/* Quiet system & device advisories (dismissible individually or via Clear all; no urgent chime) */}
+          {showTierHeaders && infoAdvisories.length > 0 && (
+            <div className="notif-tier-label is-muted">
+              <span>System &amp; devices</span>
+            </div>
+          )}
+          {infoAdvisories.map(renderAdvisoryRow)}
           {/* Urgency 3: Expired, offline, or informational takeover notifications (clearable individually or via Clear all) */}
           {showTierHeaders && clearableRecoveries.length > 0 && (
             <div className="notif-tier-label is-muted">

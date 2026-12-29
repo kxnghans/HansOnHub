@@ -190,6 +190,45 @@ describe("PageTelemetryBuffer & inspect_page (sanitized ring buffers)", () => {
     dispose();
   });
 
+  test("inspect_page checks each telemetry origin once per call and immediately honors revocation", async () => {
+    const telemetry = new PageTelemetryBuffer();
+    const app = "https://app.example.com";
+    const api = "https://api.example.com";
+    const cdn = "https://cdn.example.com";
+    for (let i = 0; i < 150; i++) {
+      telemetry.recordResponse({
+        request: {}, method: "GET", url: (i % 3 ? api : cdn) + "/item/" + i,
+        resourceType: "fetch", status: 200, documentOrigin: app,
+      });
+    }
+    const tab = {
+      profileId: "work", clientId: "cli_1", telemetry,
+      page: {
+        url: () => app + "/home", frames: () => [], mainFrame: () => ({}),
+        evaluate: async () => ({ secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false }),
+      },
+      interceptor: { getAllowedPopups: () => [] },
+    } as unknown as OwnedClientTab;
+    const policy = createAllowPolicy([app, api]);
+    const evaluate = policy.evaluateNavigation;
+    const checked: string[] = [];
+    let revoked = false;
+    policy.evaluateNavigation = (clientId, profileId, url) => {
+      if (url === api || url === cdn) checked.push(url);
+      const decision = evaluate(clientId, profileId, url);
+      return revoked && url === api ? { ...decision, allowed: false } : decision;
+    };
+    const before = await inspectPage({ tab, policy });
+    expect(before.counts.networkTotal).toBe(100);
+    expect(before.networkRequests.every(entry => entry.origin === api)).toBe(true);
+    expect(checked).toEqual([cdn, api]);
+    revoked = true;
+    const after = await inspectPage({ tab, policy });
+    expect(checked).toEqual([cdn, api, cdn, api]);
+    expect(after.counts.networkTotal).toBe(0);
+    expect(after.networkRequests).toEqual([]);
+  });
+
   test("P0 #7 & P0 #1: inspect_page isolates popup telemetry, clears on origin navigation, strips URL query, fails closed on redaction failure, and supports declarative element inspection", async () => {
     const mainListeners = new Map<string, Array<(...args: unknown[]) => void>>();
     const popupListeners = new Map<string, Array<(...args: unknown[]) => void>>();

@@ -3,8 +3,10 @@ import { Window } from "happy-dom";
 import { act, createElement as h } from "../../portal/node_modules/react";
 import { createRoot } from "../../portal/node_modules/react-dom/client";
 import { LiveSessions, SessionIcons, WatchLive } from "../../portal/src/components/LiveSessions";
+import { AddSitePolicy } from "../../portal/src/components/AddSitePolicy";
 import { PageHeading, PageRefreshContext } from "../../portal/src/components/PageHeading";
 import { PullToRefresh, type PullToRefreshProps } from "../../portal/src/components/PullToRefresh";
+import { AccountView } from "../../portal/src/views/AccountView";
 import { createInitialSnapshot } from "../../portal/src/hooks/usePortalSnapshot";
 
 // Drive only the animation clock. DOM events and React effects run normally.
@@ -244,3 +246,85 @@ test("refresh handles interruption, failure, motion changes, sticky positioning 
     await act(async () => root.render(null));
     expect(timer).toBeUndefined();
   }));
+
+test("AddSitePolicy renders inline SSRF validation errors for blocked origins", () => withPortal(async (win, root) => {
+  const snapshot = createInitialSnapshot("cloud");
+  await act(async () => root.render(
+    h(AddSitePolicy, {
+      snapshot,
+      initial: "",
+      review: { site: "http://localhost:3000", client: "cli_test" },
+      onClose() {},
+      save: async () => undefined,
+    })
+  ));
+  const alert = win.document.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Loopback and private network hosts are blocked by SSRF policy");
+  expect(win.document.body.textContent).toContain("Blocked or invalid site");
+  expect(win.document.body.textContent).not.toContain("Enter a site domain");
+}));
+
+test("SessionIcons renders visible label and named chips when showNames is enabled", () => withPortal(async (win, root) => {
+  const snapshot = createInitialSnapshot("cloud");
+  snapshot.auth.requiresSignIn = false;
+  snapshot.nodes = [{ id: "mac", name: "Mac Studio", status: "online", platform: "macos", transport: "relay",
+    daemonVersion: "0.1.0-beta.21", lastSeenAt: null }];
+  snapshot.profiles = [
+    { id: "beta", name: "Beta Dev Profile", nodeId: "mac", healthStatus: "healthy", browserRunning: true, browserKind: "chrome" },
+    { id: "ctrl", name: "Takeover Profile", nodeId: "mac", healthStatus: "healthy", browserRunning: true, browserKind: "chrome", streamMode: "control" },
+  ];
+  await act(async () => root.render(
+    h(LiveSessions, { snapshot, adapter: { mode: "cloud", takeover: async () => ({}) }, offline: false, refresh() {} },
+      h(SessionIcons, { label: "Active sessions", showNames: true }))
+  ));
+  expect(win.document.querySelector(".session-icons-label")?.textContent).toContain("Active sessions");
+  const chips = Array.from(win.document.querySelectorAll("button.session-icon.is-named"));
+  expect(chips).toHaveLength(2);
+  expect(chips[0]?.textContent).toContain("Beta Dev Profile");
+  expect(chips[0]?.textContent).toContain("Watch");
+  expect(chips[1]?.textContent).toContain("Takeover Profile");
+  expect(chips[1]?.textContent).toContain("In control");
+}));
+
+test("Account opens the selected remote vault and mounts the import guide only while open", () => withPortal(async (win, root) => {
+  const { account, status } = createInitialSnapshot("cloud");
+  const adapter = { mode: "cloud", sendVaultSetupEnvelope: async () => { throw new Error("unexpected setup"); } };
+  const node = { id: "mac", name: "Mac", status: "online", platform: "macos", transport: "relay",
+    daemonVersion: "test", lastSeenAt: null };
+  await act(async () => root.render(h(AccountView, {
+    mode: "cloud", adapter, account, status, profiles: [], nodes: [node], clients: [], busy: false,
+    refresh: async () => {}, navigate() {}, onRevokeClient: async () => {}, onOpenConnectClient() {}, onCopy() {},
+  })));
+  const doc = win.document;
+  const waitForDom = async (predicate: () => boolean) => {
+    for (let i = 0; i < 40; i += 1) {
+      if (predicate()) return;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    }
+  };
+  const toggle = doc.querySelector<HTMLButtonElement>('button[aria-controls="vault-detail-bitwarden"]')!;
+  expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();
+  await act(async () => {
+    toggle.click();
+    await import("../../portal/src/components/VaultRemoteSetup");
+  });
+  await waitForDom(() => Boolean(doc.querySelector("#vault-detail-bitwarden details")?.textContent?.includes("Unlock Bitwarden on a paired device")));
+  expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden on a paired device");
+  expect(doc.querySelector("#vault-detail-infisical details")).toBeNull();
+  await act(async () => toggle.click());
+  expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();
+  expect(doc.querySelector('[role="dialog"]')).toBeNull();
+  const trigger = doc.querySelector<HTMLButtonElement>(".vault-import-trigger")!;
+  trigger.focus();
+  await act(async () => {
+    trigger.click();
+    await import("../../portal/src/components/ImportPasswordsModal");
+  });
+  await waitForDom(() => Boolean(doc.querySelector(".vault-import-modal")?.textContent?.includes("Import from")));
+  expect(doc.querySelector(".vault-import-modal")?.textContent).toContain("Import from");
+  await act(async () => doc.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]')!.click());
+  expect(doc.querySelector('[role="dialog"]')).toBeNull();
+  expect(doc.activeElement).toBe(trigger);
+}));
