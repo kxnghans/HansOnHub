@@ -1,6 +1,17 @@
 import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import sqliteV6 from "../../../src/core/migrations/0006_expand_approval_action_types.sql" with { type: "text" };
 import {
+  ApprovalActionTypeSchema,
+  ApprovalDecisionSchema,
   CloudActionTypeSchema,
+  CloudApprovalDecisionSchema,
+  CloudPolicyProposalDecisionSchema,
+  CloudSettingProposalDecisionSchema,
+  PermissionTierSchema,
+  ProposalStatusSchema,
+  RequestPolicyChangeInputSchema,
+  VaultHealthStateSchema,
   CloudConfigSchema,
   DetectedPaymentHealthSummarySchema,
   DetectedVaultHealthSummarySchema,
@@ -41,6 +52,45 @@ import * as relayContractsFromSrc from "../../../src/contracts/relay";
 import * as schemasFromSrc from "../../../src/contracts/schemas";
 
 describe("@hansonhub/contracts", () => {
+  it("matches the SQLite v6 and Postgres 0029 approval action checks", () => {
+    const actionsInCheck = (sql: string) => {
+      const values = /CHECK\s*\(\s*action_type\s+IN\s*\(([^)]+)\)/i.exec(sql)?.[1];
+      if (!values) throw new Error("Missing action_type CHECK");
+      return values.split(",").map((value) => value.trim().replaceAll("'", "")).sort();
+    };
+    const actions: string[] = [...ApprovalActionTypeSchema.options].sort();
+    expect(actions).toHaveLength(20);
+    expect(actions.filter((action) => action !== "type")).toEqual(actionsInCheck(sqliteV6));
+    expect(CloudActionTypeSchema.options).toHaveLength(14);
+
+    // Standalone checkouts use the pinned 0029 CHECK. In a multi-repo workspace
+    // also compare the live migration so drift cannot hide behind the fixture.
+    const pinned = [
+      "click", "fill", "fill_form", "paste", "type", "press", "select", "check", "uncheck", "submit",
+      "wait", "dialog", "evaluate", "upload_file", "capture_download", "cleanup_staged_file",
+      "double_click", "right_click", "drag", "print_to_pdf",
+    ].sort();
+    expect(actions).toEqual(pinned);
+    const postgres = new URL(
+      "../../../../hansonhub-cloud/supabase/migrations/0029_free_relay_cap_3000_and_action_types.sql",
+      import.meta.url,
+    );
+    if (existsSync(postgres)) expect(actions).toEqual(actionsInCheck(readFileSync(postgres, "utf8")));
+  });
+
+  it("keeps wire decisions and proposal tiers strict while accepting legacy action rule aliases", () => {
+    expect(ApprovalDecisionSchema.options).toEqual(["approved", "denied"]);
+    expect(ProposalStatusSchema.options).toEqual(["pending", "approved", "denied", "expired"]);
+    for (const schema of [CloudApprovalDecisionSchema, CloudPolicyProposalDecisionSchema, CloudSettingProposalDecisionSchema]) {
+      expect(schema.shape.status).toBe(ApprovalDecisionSchema);
+    }
+    expect(DetectedPaymentHealthSummarySchema.shape.state).toBe(VaultHealthStateSchema);
+    expect(DetectedVaultHealthSummarySchema.shape.state).toBe(VaultHealthStateSchema);
+    expect(PermissionTierSchema.parse("allow")).toBe("auto");
+    expect(RequestPolicyChangeInputSchema.shape.requestedTier.safeParse("allow").success).toBe(false);
+    expect(CloudPolicyProposalDecisionSchema.shape.decidedTier.safeParse("allow").success).toBe(false);
+  });
+
   it("exports protocol version constants and negotiates compatible/incompatible peers deterministically", () => {
     expect(PROTOCOL_VERSION).toBe(1);
     expect(MIN_COMPATIBLE_PROTOCOL_VERSION).toBe(1);

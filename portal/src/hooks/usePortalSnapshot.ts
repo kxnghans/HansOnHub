@@ -1,10 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { portalKeys } from "../query-client";
 import type { PortalAdapter, PortalSnapshot } from "../types";
 import { formatPortalError } from "../utils/errors";
 import { resolveInitialEnvKey } from "../utils/runtime-config";
 import { snapshotsEqual } from "../utils/snapshot-diff";
+
+function summarizeCloudRefreshReason(rawError: string): string {
+  if (/502|503|504|service unavailable|bad gateway|gateway timeout/i.test(rawError)) {
+    return "HansOnHub Cloud is temporarily unavailable. Showing your last verified status while retrying.";
+  }
+  if (/timeout|timed out|abort/i.test(rawError)) {
+    return "The refresh timed out. Showing your last verified status while retrying.";
+  }
+  if (/429|rate limit/i.test(rawError)) {
+    return "Too many refresh requests right now. Showing your last verified status while retrying.";
+  }
+  if (/network|failed to fetch|load failed|fetch/i.test(rawError)) {
+    return "Couldn't reach HansOnHub Cloud. Showing your last verified status while retrying.";
+  }
+  return "Showing your last verified status. Actions stay paused while retrying.";
+}
 
 export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
   return {
@@ -70,11 +86,25 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
     clients: [],
     policies: [],
     approvals: [],
+    ownedDevicePairings: [],
     proposals: [],
     settingProposals: [],
     blockedOrigins: [],
     audit: [],
   };
+}
+
+type NetworkInformationLike = {
+  saveData?: boolean;
+  effectiveType?: string;
+};
+
+function isConstrainedNetwork(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const conn = (navigator as Navigator & { connection?: NetworkInformationLike }).connection;
+  if (!conn) return false;
+  if (conn.saveData === true) return true;
+  return /^(?:slow-2g|2g|3g)$/i.test(conn.effectiveType ?? "");
 }
 
 export function usePortalSnapshot(
@@ -86,9 +116,15 @@ export function usePortalSnapshot(
   const queryClient = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [browserOffline, setBrowserOffline] = useState<boolean>(
+    () => typeof navigator !== "undefined" && navigator.onLine === false
+  );
+
+  const lastToastedErrorRef = useRef<string | null>(null);
   const forceNextRef = useRef(true);
+  const consecutiveErrorsRef = useRef(0);
   const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
-  const queryKey = portalKeys.snapshot(adapter.mode);
+  const queryKey = useMemo(() => portalKeys.snapshot(adapter.mode), [adapter.mode]);
 
   const query = useQuery<PortalSnapshot>({
     queryKey,
@@ -97,32 +133,94 @@ export function usePortalSnapshot(
     queryFn: async () => {
       const force = forceNextRef.current;
       forceNextRef.current = false;
-      const next = await adapter.loadSnapshot({ force });
-      if (!force && snapshotsEqual(snapshotRef.current, next)) {
-        return snapshotRef.current;
+      try {
+        const next = await adapter.loadSnapshot({ force });
+        consecutiveErrorsRef.current = 0;
+        if (!force && snapshotsEqual(snapshotRef.current, next)) {
+          return snapshotRef.current;
+        }
+        snapshotRef.current = next;
+        setNowTick(Date.now());
+        return next;
+      } catch (err) {
+        if (!(err instanceof Error && err.name === "StaleSessionError")) {
+          consecutiveErrorsRef.current = Math.min(consecutiveErrorsRef.current + 1, 6);
+        }
+        throw err;
       }
-      snapshotRef.current = next;
-      setNowTick(Date.now());
-      return next;
     },
+    retry: (failureCount, error) => {
+      // Silently absorb a single transient background refresh hiccup (e.g., phone unlock /
+      // tab resume) when we already hold a verified snapshot, so a brief blip never flashes
+      // an error banner. Genuine sustained outages (like 503) still fail cleanly after 1 quick retry.
+      if (error instanceof Error && error.name === "StaleSessionError") return false;
+      if (adapter.mode === "cloud" && browserOffline) return false;
+      if (forceNextRef.current) return false;
+      return failureCount < 1 && snapshotRef.current.status.connected;
+    },
+    retryDelay: 600,
     refetchInterval: (q) => {
+      // Pause cloud polling while the browser reports offline; local Guest Mode still works over loopback.
+      if (adapter.mode === "cloud" && browserOffline) return false;
+      const constrained = adapter.mode === "cloud" && isConstrainedNetwork();
+      // Back off exponentially on sustained outages so weak links aren't hammered while still recovering briskly.
+      if (q.state.status === "error") {
+        if (typeof document !== "undefined" && document.hidden) return constrained ? 30_000 : 15_000;
+        const failures = Math.max(0, consecutiveErrorsRef.current - 1);
+        return Math.min(30_000, (constrained ? 8_000 : 5_000) * Math.pow(2, Math.min(failures, 3)));
+      }
       if (q.state.data?.auth.requiresSignIn) return false;
       if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
-        return 15_000;
+        return constrained ? 30_000 : 15_000;
       }
-      return 4_000;
+      // Keep crisp polling when actionable work is pending, and adapt gently on constrained cellular links.
+      const snap = q.state.data;
+      const hasActiveWork = Boolean(
+        snap &&
+        (snap.approvals.some((a) => a.status === "pending") ||
+          snap.proposals.some((p) => p.status === "pending") ||
+          snap.settingProposals.some((p) => p.status === "pending") ||
+          (snap.challenges?.length ?? 0) > 0 ||
+          (snap.vaultPluginProposals?.length ?? 0) > 0 ||
+          (snap.ownedDevicePairings?.length ?? 0) > 0)
+      );
+      if (constrained) return hasActiveWork ? 7_000 : 16_000;
+      return hasActiveWork ? 4_000 : 8_000;
     },
     refetchIntervalInBackground: browserAlertsEnabled,
     refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    networkMode: adapter.mode === "local" ? "always" : "online",
+    refetchOnReconnect: "always",
   });
 
   useEffect(() => {
-    if (!query.error) return;
-    const err = query.error;
-    if (err instanceof Error && err.name === "StaleSessionError") return;
-    onError(formatPortalError(err));
-  }, [query.error, onError]);
+    if (typeof window === "undefined") return;
+    const handleOnline = () => {
+      consecutiveErrorsRef.current = 0;
+      setBrowserOffline(false);
+    };
+    const handleOffline = () => {
+      setBrowserOffline(true);
+    };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  const rawFetchError = query.error && query.error.name !== "StaleSessionError"
+    ? (query.error instanceof Error ? query.error.message : String(query.error))
+    : null;
+  const lastFetchError = query.error && query.error.name !== "StaleSessionError"
+    ? formatPortalError(query.error, "load") : null;
+  useEffect(() => {
+    // Both cloud and local refresh failures already surface a persistent status banner with Retry.
+    if (!lastFetchError || query.data.auth.requiresSignIn) {
+      lastToastedErrorRef.current = null;
+    }
+  }, [lastFetchError, query.data.auth.requiresSignIn, onError]);
 
   // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
   useEffect(() => {
@@ -238,16 +336,44 @@ export function usePortalSnapshot(
     [queryClient, queryKey]
   );
 
+  // Unlike background sync, explicit refresh must never signal success on an
+  // offline, failed or paused query. The normal query error banner owns the copy.
+  const refreshPage = useCallback(async () => {
+    if (adapter.mode === "cloud" && browserOffline) return false;
+    await refresh(true);
+    const state = queryClient.getQueryState(queryKey);
+    return state?.status === "success" && state.fetchStatus === "idle";
+  }, [adapter.mode, browserOffline, refresh, queryClient, queryKey]);
+
   const invalidate = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey, exact: true });
   }, [queryClient, queryKey]);
+
+  const isCloudBrowserOffline = adapter.mode === "cloud" && browserOffline;
+  const isLocalAuthRequired =
+    adapter.mode === "local" && Boolean(rawFetchError && /session cookie required|admin authentication required/i.test(rawFetchError));
+  const connectionError = query.data.auth.requiresSignIn
+    ? lastFetchError && "Couldn't load workspace\nRetrying automatically."
+    : isCloudBrowserOffline
+      ? "You're offline\nShowing your last verified status. Actions resume once you reconnect."
+      : lastFetchError
+        ? isLocalAuthRequired
+          ? `Sign-in required\n${lastFetchError}`
+          : adapter.mode === "local"
+            ? "Local Hub unreachable\nCheck that hansonhub is running on this machine, then retry."
+            : `Workspace sync paused\n${summarizeCloudRefreshReason(rawFetchError ?? lastFetchError)}`
+        : null;
+  const lastVerifiedAt = query.dataUpdatedAt > 0 ? query.dataUpdatedAt : null;
 
   return {
     snapshot: query.data,
     loading: query.dataUpdatedAt === 0 && !query.isError,
     refreshing: refreshing || (query.isFetching && query.dataUpdatedAt > 0 && forceNextRef.current),
+    connectionError,
+    lastVerifiedAt,
     nowTick,
     refresh,
+    refreshPage,
     invalidate,
   };
 }

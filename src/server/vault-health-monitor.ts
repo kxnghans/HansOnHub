@@ -72,6 +72,12 @@ export class VaultHealthMonitor {
     }));
   }
 
+  /** A probe started before a login or config save may still reflect the old session. */
+  async refreshAfterChange(): Promise<void> {
+    if (this.pending) await this.pending;
+    await this.refresh();
+  }
+
   refresh(): Promise<void> {
     if (!this.active) return Promise.resolve();
     if (this.pending) return this.pending;

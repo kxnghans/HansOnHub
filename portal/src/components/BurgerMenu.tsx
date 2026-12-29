@@ -161,28 +161,6 @@ export function BurgerMenu({
             </section>
           )}
 
-          <section className="burger-section">
-            <div className="burger-section-label">HansOnHub Site</div>
-            <div className="burger-list">
-              {SITE_NAV_LINKS.map((link) => {
-                const href = mode === "local" ? `https://hansonhub.dev${link.href}` : link.href;
-                return (
-                  <a
-                    key={link.href}
-                    className="burger-item"
-                    href={href}
-                    target={mode === "local" ? "_blank" : undefined}
-                    rel={mode === "local" ? "noreferrer" : undefined}
-                    onClick={onClose}
-                  >
-                    <span className="burger-item-label">{link.label}</span>
-                    <PortalIcon name="chevronRight" size={14} className="muted-icon" />
-                  </a>
-                );
-              })}
-            </div>
-          </section>
-
           {!requiresSignIn && (
             <section className="burger-section">
               <div className="burger-section-label">Portal Actions</div>
@@ -231,7 +209,7 @@ export function BurgerMenu({
                   }}
                 >
                   <PortalIcon name="refresh" size={16} />
-                  <span className="burger-item-label">Refresh Sync</span>
+                  <span className="burger-item-label">Refresh sync</span>
                 </button>
 
                 <button
@@ -257,12 +235,34 @@ export function BurgerMenu({
                     }}
                   >
                     <PortalIcon name="logout" size={16} />
-                    <span className="burger-item-label">Sign Out</span>
+                    <span className="burger-item-label">Sign out</span>
                   </button>
                 )}
               </div>
             </section>
           )}
+
+          <section className="burger-section">
+            <div className="burger-section-label">HansOnHub Site</div>
+            <div className="burger-list">
+              {SITE_NAV_LINKS.map((link) => {
+                const href = mode === "local" ? `https://hansonhub.dev${link.href}` : link.href;
+                return (
+                  <a
+                    key={link.href}
+                    className="burger-item"
+                    href={href}
+                    target={mode === "local" ? "_blank" : undefined}
+                    rel={mode === "local" ? "noreferrer" : undefined}
+                    onClick={onClose}
+                  >
+                    <span className="burger-item-label">{link.label}</span>
+                    <PortalIcon name="chevronRight" size={14} className="muted-icon" />
+                  </a>
+                );
+              })}
+            </div>
+          </section>
         </div>
 
         <div className="burger-footer">
@@ -279,8 +279,8 @@ export function BurgerMenu({
                 value={env}
                 onChange={onSwitchEnv}
                 options={[
-                  { value: "prod" as CloudEnvKey, label: "STABLE", tone: "accent" },
-                  { value: "qa" as CloudEnvKey, label: "BETA", tone: "accent" },
+                  { value: "prod" as CloudEnvKey, label: "Stable", tone: "accent" },
+                  { value: "qa" as CloudEnvKey, label: "Beta", tone: "accent" },
                 ]}
               />
             </div>

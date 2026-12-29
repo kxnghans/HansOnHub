@@ -1,4 +1,5 @@
 import { Badge, Button, Card } from "@hansonhub/ui";
+import { PageHeading } from "../components/PageHeading";
 import { billingPresentation, planAllowanceMetrics } from "../utils/billing";
 import { PlanLockup } from "../components/PlanLockup";
 import { useState } from "react";
@@ -37,7 +38,6 @@ interface UsageBillingViewProps {
   }) => Promise<PortalSubscriptionInfo | undefined>;
   onJoinWaitlist?: (tier: "cloud" | "team") => Promise<void>;
   onLeaveWaitlist?: (tier: "cloud" | "team") => Promise<void>;
-  onCopyCommand: (command: string, label: string) => void;
   onOpenWorkspace: () => void;
 }
 
@@ -68,7 +68,6 @@ export function UsageBillingView({
   onManageSubscription,
   onJoinWaitlist,
   onLeaveWaitlist,
-  onCopyCommand,
   onOpenWorkspace,
 }: UsageBillingViewProps) {
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -115,19 +114,28 @@ export function UsageBillingView({
       </svg>
     </div>
   ) : (
-    <div className="line-row"><strong>{callsUsed.toLocaleString()} relay calls this month</strong><small>No monthly quota reported</small></div>
+    <div className="plan-hero-quota-row">
+      <strong>{callsUsed.toLocaleString()} relay calls this month</strong>
+      <small>
+        {status.planTier === "relay" ||
+        status.planTier === "pro" ||
+        status.planTier === "cloud" ||
+        status.planTier === "team" ||
+        status.planTier === "teams"
+          ? "No monthly cap · 240 req/min fair use"
+          : "No monthly quota reported"}
+      </small>
+    </div>
   );
 
   const waitlistByTier = new Map(waitlist.map((entry) => [entry.planTier, entry]));
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Usage &amp; Billing</h1>
-          <p className="page-sub">Relay activity, policy gate outcomes, and plan settings.</p>
-        </div>
-      </div>
+      <PageHeading
+        title="Usage &amp; Billing"
+        subtitle="Relay activity, policy gate outcomes, and plan settings."
+      />
 
       {mode === "local" ? (
         <Card heroGrid className="plan-hero gap-3.5">
@@ -240,7 +248,6 @@ export function UsageBillingView({
         mode={mode}
         nodes={nodes}
         clients={clients}
-        onCopyCommand={onCopyCommand}
         onOpenWorkspace={onOpenWorkspace}
       />
 

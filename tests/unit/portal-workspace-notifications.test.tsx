@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
+import { loginCommand } from "../../portal/src/data/catalog";
+import { NotificationAge } from "../../portal/src/components/NotificationAge";
 import { OverrideBadge } from "../../portal/src/components/OverrideBadge";
 import { PolicyRequestActions, proposalApprovalMode } from "../../portal/src/components/PolicyRequestActions";
+import { PortalHeader } from "../../portal/src/components/PortalHeader";
 import { Recovery } from "../../portal/src/components/Recovery";
 import { SiteFavicon, extractFaviconHost } from "../../portal/src/components/SiteFavicon";
 import { WorkspaceView } from "../../portal/src/views/WorkspaceView";
@@ -114,13 +117,59 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("/api/favicon?host=mail.yahoo.com");
   });
 
+  test("uses the notification clock for precise ages and keeps paused live cards out of Clear", () => {
+    const timestamp = "2026-12-24T12:00:00.000Z";
+    const age = renderToStaticMarkup(createElement(NotificationAge, {
+      timestamp,
+      nowMs: Date.parse(timestamp) + 60_000,
+    }));
+    const localTime = new Date(timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    expect(age).toContain("<time");
+    expect(age).toContain(timestamp);
+    expect(age).toContain(`1m ago · ${localTime}`);
+    expect(renderToStaticMarkup(createElement(NotificationAge, { timestamp: "invalid" }))).toBe("");
+
+    const render = (ageMinutes: number, status: "online" | "offline") => renderToStaticMarkup(
+      createElement(Recovery, {
+        adapter: { mode: "cloud" } as PortalAdapter,
+        profiles: [{
+          id: "work",
+          nodeId: "node",
+          name: "Work",
+          healthStatus: "waiting_for_login",
+          recovery: { paused: true, origin: "https://example.com", pausedAt: timestamp },
+        }],
+        nodes: [{ id: "node", status, name: "Device" }],
+        clients: [],
+        policies: [],
+        focus: "work",
+        nowMs: Date.parse(timestamp) + ageMinutes * 60_000,
+        refresh: () => {},
+        onDismiss: () => {},
+      }),
+    );
+
+    const live = render(29, "online");
+    expect(live).toContain("is-live-takeover");
+    expect(live).toContain("29m ago");
+    expect(live).not.toContain("notif-dismiss");
+
+    const expired = render(30, "online");
+    expect(expired).toContain("Expired");
+    expect(expired).toContain("notif-dismiss");
+
+    const offline = render(1, "offline");
+    expect(offline).toContain("Device offline");
+    expect(offline).toContain("notif-dismiss");
+  });
+
   test("HH-51: WorkspaceView renders timestamped vault-plugin proposals, fallback policy proposals, and fallback approvals without crashing", () => {
     const adapter = { mode: "cloud" } as unknown as PortalAdapter;
     const now = Date.now();
     const createdAt = new Date(now - 5 * 60_000).toISOString();
     const expiresAt = new Date(now + 10 * 60_000).toISOString();
-    const html = renderToStaticMarkup(
-      createElement(WorkspaceView, {
+    const workspace = createElement(WorkspaceView, {
+        env: "qa",
         navigate: () => {},
         target: {},
         adapter,
@@ -163,8 +212,8 @@ describe("Portal policy notifications", () => {
           },
         ],
         profiles: [
-          { id: "shared", nodeId: "node-a", name: "Shared A", healthStatus: "authenticated" },
-          { id: "shared", nodeId: "node-b", name: "Shared B", healthStatus: "authenticated" },
+          { id: "shared", nodeId: "node-a", name: "Shared A", healthStatus: "authenticated", browserRunning: true, headless: false, tabCount: 4 },
+          { id: "shared", nodeId: "node-b", name: "Shared B", healthStatus: "authenticated", browserRunning: true, headless: true, tabCount: 1 },
         ],
         profileDomains: [],
         clients: [{ id: "cli-1", nodeId: "node-a", name: "Executor", revokedAt: null }],
@@ -238,8 +287,31 @@ describe("Portal policy notifications", () => {
         onOpenAccount: () => {},
         onCopyCommand: () => {},
         onRefresh: () => {},
-      }),
-    );
+      });
+    const html = renderToStaticMarkup(workspace);
+    const stale = renderToStaticMarkup(createElement(WorkspaceView, { ...workspace.props, readOnly: true }));
+    expect(stale).toMatch(/<fieldset[^>]*disabled[^>]*workspace-guard disclosure-body/);
+    expect(stale).toMatch(/<fieldset[^>]*hub-controls-body[^>]*disabled/);
+    expect(stale).toMatch(/<fieldset[^>]*id="policies"[^>]*disabled/);
+    expect(html).not.toMatch(/<fieldset[^>]*disabled/);
+    const empty = renderToStaticMarkup(createElement(WorkspaceView, {
+      ...workspace.props, nodes: [], profiles: [], clients: [], approvals: [], proposals: [], initialVaultPluginProposals: [],
+    }));
+    expect(empty).toContain("Pair a device with Beta to sync profiles.");
+    expect(empty).toContain("No devices paired with Beta.");
+    expect(empty).toContain('href="https://hansonhub.dev/portal/"');
+    expect(empty).toContain("login --console-url https://beta.hansonhub.dev");
+    expect(loginCommand("qa", true)).toBe("npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev");
+    expect(loginCommand("prod")).toBe("hansonhub login");
+    const paired = renderToStaticMarkup(createElement(WorkspaceView, {
+      ...workspace.props, nodes: [{ id: "node-a", name: "Desktop", status: "offline", transport: "relay", platform: "darwin", daemonVersion: "1", lastSeenAt: null }], profiles: [],
+      clients: [], approvals: [], proposals: [], initialVaultPluginProposals: [],
+    }));
+    expect(paired).toContain("View devices");
+    expect(paired).not.toContain("Pair a device with Beta");
+    expect(paired).not.toContain("Setup progress");
+    expect(html).toContain("Headed · 4 tabs");
+    expect(html).toContain("Headless · 1 tab");
     expect(html).toContain("Use local vault adapter adapter-");
     expect(html).toContain("example.net");
     expect(html).toContain("example.org");
@@ -261,5 +333,145 @@ describe("Portal policy notifications", () => {
     expect(resolveProfileFromIndex(index, "node-a", "solo")?.isProtected).toBe(true);
     expect(resolveProfileFromIndex(index, "node-b", "solo")).toBeNull();
     expect(resolveProfileFromIndex(index, "node-a", "missing")).toBeNull();
+  });
+
+  test("PortalHeader keeps navigation tabs and notification bell visible on /pair and /oauth when signed in", () => {
+    const html = renderToStaticMarkup(
+      createElement(PortalHeader, {
+        mode: "cloud",
+        env: "qa",
+        resolvedTheme: "dark",
+        requiresSignIn: false,
+        activePage: "pair",
+        onSelectPage: () => {},
+        onBrandClick: () => {},
+        status: {
+          connected: true,
+          mode: "cloud",
+          version: "0.1.0-beta.21",
+          endpoint: "https://beta-relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: true,
+        },
+        nodes: [],
+        pendingCount: 2,
+        refreshing: false,
+        onRefresh: () => {},
+        drawerOpen: false,
+        onToggleDrawer: () => {},
+      })
+    );
+    expect(html).toContain("Workspace &amp; Policies");
+    expect(html).toContain("Account &amp; Devices");
+    expect(html).toContain("Usage &amp; Billing");
+    expect(html).toContain("2 pending notifications");
+  });
+
+  test("WorkspaceView renders owned device re-pair requests and system/device advisories inside Notifications", () => {
+    const adapter = {
+      mode: "cloud",
+      denyOwnedDevicePairing: async () => {},
+    } as unknown as PortalAdapter;
+    const now = Date.now();
+    const html = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        env: "qa",
+        navigate: () => {},
+        target: {},
+        adapter,
+        mode: "cloud",
+        account: {
+          id: "u1",
+          email: "op@example.com",
+          displayName: "Operator",
+          username: "op",
+          providers: ["email"],
+          hasPassword: true,
+          createdAt: new Date(now).toISOString(),
+        },
+        status: {
+          connected: true,
+          mode: "cloud",
+          version: "0.1.0-beta.21",
+          endpoint: "https://beta-relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: true,
+          stripeStatus: "past_due",
+          update: {
+            latestVersion: "0.1.0-beta.22",
+            updateAvailable: true,
+            releaseUrl: "https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0-beta.22",
+          },
+        },
+        nodes: [
+          {
+            id: "asus-zenbook-beta",
+            name: "Asus ZenBook (Beta)",
+            platform: "win32",
+            daemonVersion: "0.1.0-beta.21",
+            status: "online",
+            transport: "relay",
+            lastSeenAt: new Date(now).toISOString(),
+            loginService: "missing",
+          },
+        ],
+        profiles: [],
+        profileDomains: [],
+        clients: [],
+        policies: [],
+        approvals: [],
+        proposals: [],
+        settingProposals: [],
+        blockedOrigins: [],
+        audit: [],
+        ownedDevicePairings: [
+          {
+            id: "pair-1",
+            nodeId: "asus-zenbook-beta",
+            nodeName: "Asus ZenBook (Beta)",
+            platform: "win32",
+            daemonVersion: "0.1.0-beta.21",
+            clientIp: "203.0.113.5",
+            clientGeo: "Denver, US",
+            codeHint: "C6**-****",
+            createdAt: new Date(now - 60_000).toISOString(),
+            expiresAt: new Date(now + 9 * 60_000).toISOString(),
+          },
+        ],
+        busy: false,
+        selectedProfileKey: "",
+        onSelectProfileKey: () => {},
+        activeTab: "pending",
+        onSelectTab: () => {},
+        nowTick: now,
+        highlightId: null,
+        optimisticSiteModes: {},
+        rowSaveStates: {},
+        resolvedProposals: {},
+        resolvedSettings: {},
+        resolvedBlocked: {},
+        decidingApprovals: {},
+        onClearResolved: () => {},
+        onSelectSiteMode: () => {},
+        onCustomizeSite: () => {},
+        onDecideProposalTier: () => {},
+        onDecideSettingProposal: () => {},
+        onDecideBlockedOrigin: () => {},
+        onDecideApproval: async () => {},
+        onOpenAddSite: () => {},
+        onOpenConnectClient: () => {},
+        onOpenAccount: () => {},
+        onCopyCommand: () => {},
+        onRefresh: () => {},
+      })
+    );
+    expect(html).toContain("Re-pair request · Asus ZenBook (Beta)");
+    expect(html).toContain("C6**-****");
+    expect(html).toContain("Enter code");
+    expect(html).toContain("Billing attention needed");
+    expect(html).toContain("Manage billing");
+    expect(html).toContain("System &amp; devices");
+    expect(html).toContain("HansOnHub v0.1.0-beta.22 available");
+    expect(html).toContain("Startup at login off · Asus ZenBook (Beta)");
   });
 });

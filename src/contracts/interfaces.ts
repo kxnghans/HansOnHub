@@ -1,3 +1,4 @@
+import type { ResolvedVaultBinding } from "../browser/vault/bindings";
 import type { ControlStore } from "../core/controls";
 import type {
   AgentAuthBlockerPayload,
@@ -202,6 +203,7 @@ export interface IStateStore {
 
   // Minimal audit metadata & privacy controls
   appendAudit(params: AppendAuditParams): AuditLogRecord;
+  runtimeCounts?(): { watchdogRestartsLastHour: number; cdpTimeoutsLast15m: number; lastRestart: string | null };
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
   setAgentControls?(enabled: boolean, expiresAt: string | null): NodeSettings;
@@ -362,6 +364,8 @@ export interface IBrowserRuntime {
     },
   ): Promise<TakeoverFrameSnapshot | undefined | void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
+  getWatchStatus?(profileId: string): { host?: string; headless: boolean; tabCount: number } | undefined;
+  getAttachedBrowserKind?(profileId: string): BrowserKind | undefined;
   getTakeoverStreamMode?(profileId: string): TakeoverMode | null;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
   getTakeoverFrame?(
@@ -439,7 +443,8 @@ export interface IBrowserRuntime {
   sessionStatus(
     clientId: string,
     profileId: string,
-    targetOrigin?: string
+    targetOrigin?: string,
+    target?: Pick<ReadPageOptions, "tabId" | "popupIndex">
   ): Promise<SessionStatusResult>;
   interact(
     clientId: string,
@@ -484,14 +489,19 @@ export interface IBrowserRuntime {
     url: string,
     options?: OpenTabOptions,
   ): Promise<OpenTabResult>;
-  switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
-    tabId: string; origin: string; active: true;
+  switchTab?(
+    clientId: string,
+    profileId: string,
+    tabId: string,
+    options?: { focus?: boolean }
+  ): Promise<{
+    tabId: string; origin: string; active: true; focused?: boolean;
   }>;
   closeTab?(
     clientId: string,
     profileId: string,
     tabId: string,
-    options?: { confirmUnowned?: boolean }
+    options?: { confirmUnowned?: boolean; expectedOrigin?: string }
   ): Promise<{
     closed: true;
     activeTabId: string | null;
@@ -508,6 +518,11 @@ export interface IBrowserRuntime {
     headless: boolean | null;
     restarted: boolean;
     message: string;
+    flushCompleted?: boolean;
+    restoredTabCount?: number;
+    skippedTabCount?: number;
+    failedTabCount?: number;
+    tabIdMap?: Record<string, string>;
   }>;
   /** Lazy on-demand screenshot captured ONLY when operator taps Review on a pending Ask approval. */
   captureApprovalReviewScreenshot?(
@@ -516,6 +531,11 @@ export interface IBrowserRuntime {
     expectedOrigin: string,
     approvalId: string
   ): Promise<ApprovalReviewScreenshotResult>;
+  /** Operator-approved first login on an already owned tab. No binding is persisted by the runtime. */
+  verifyVaultLogin?(
+    clientId: string, profileId: string, binding: ResolvedVaultBinding,
+    current: () => boolean,
+  ): Promise<boolean>;
   /** Origin-bound agent sign-in using local vault descriptors & smart heuristic detector. */
   signInWithVault?(
     clientId: string,
@@ -562,6 +582,7 @@ export interface IBrowserRuntime {
     payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
   ): Promise<{ ok: boolean; status: string; challengeId: string }>;
   cancelAuthChallenge?(challengeId: string): boolean;
+  clearTakeoverHandoff?(handoffId: string, scope: { clientId: string; profileId: string }): boolean;
   /** Hard-terminate all active auth challenges for a revoked or disabled client. */
   revokeClientAuthChallenges?(clientId: string): number;
 }

@@ -11,10 +11,10 @@ import {
   computeBindingFingerprint,
   executeBlindPaymentFill,
   listResolvedVaultBindings,
-  readBitwardenCardForApprovedFill,
-  readOnePasswordCardForApprovedFill,
+  readPaymentCardForFill,
   resolvePaymentMethodByHandle,
   resolveVaultBindingByHandleAsync,
+  wipeEphemeralCard,
 } from "../credential-provider";
 import {
   executeHeuristicInsertSecret,
@@ -44,6 +44,7 @@ export interface RuntimeVaultChallengesHost {
   resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null;
   resolveBoundChallengeTabAndPage?(clientId: string, profileId: string, pageId?: string): { tab: OwnedClientTab; page: Page } | null;
   watchPageChallenges(page: Page): void;
+  onVerificationCompleted?(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
   onPendingRequestCreated?(): void;
 }
@@ -140,7 +141,8 @@ export async function runtimeInsertVaultSecret(
       const resolvePlugin = () => pluginAllowed()
         ? listVaultPluginBindings(host.homeDir, pluginScope, effectiveSecretHandle)[0]
         : undefined;
-      const binding = isPlugin ? resolvePlugin() : await resolveVaultBindingByHandleAsync(
+      const plugin = isPlugin ? resolvePlugin() : undefined;
+      const binding = isPlugin ? plugin : await resolveVaultBindingByHandleAsync(
         host.homeDir,
         safeId,
         origin,
@@ -260,6 +262,7 @@ export async function runtimeInsertVaultSecret(
           takeoverUrl,
           ...(explicitRef ? { ref: explicitRef } : {}),
           ...(explicitSelector ? { selector: explicitSelector } : {}),
+          vaultReader: plugin?.vaultReader,
           ...(isPlugin ? { authorize: () => resolvePlugin()?.fingerprint === binding.fingerprint } : {}),
         });
       const result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert());
@@ -308,31 +311,26 @@ export async function runtimeFillPaymentMethod(
       };
     }
 
-    const paymentDecision = host.policy.evaluateAgentPayments
-      ? host.policy.evaluateAgentPayments(clientId, safeId, origin)
-      : {
-          mode: "ask" as const,
-          allowed: false,
-          requiresApproval: true,
-          reasonCode: "PAYMENT_APPROVAL_REQUIRED",
-          origin,
-        };
+    const getPaymentMode = () => host.policy.evaluateAgentPayments?.(clientId, safeId, origin)?.mode ?? "ask";
+    const paymentMode = getPaymentMode();
 
-    if (paymentDecision.mode === "block") {
+    if (paymentMode === "block" || !origin.startsWith("https://")) {
       return {
         status: "blocked",
         challenge_id: null,
         origin,
-        summary: `Agent payment fill is blocked by policy (${paymentDecision.reasonCode}).`,
+        summary: "Agent payment fill is blocked for this origin.",
         next_action: "Complete payment manually via Take Over.",
         takeover_url: takeoverUrl,
       };
     }
 
-    const paymentControls = host.store?.controls?.read().controls.payments;
+    const getPaymentControls = () => host.store?.controls?.read().controls.payments;
+    const scope = { clientId, profileId: safeId, origin };
     const suppliedChallengeId = options?.challengeId?.trim();
     const challengeRecord = suppliedChallengeId ? host.authChallenges.get(suppliedChallengeId) : null;
-    if (suppliedChallengeId && !challengeRecord) {
+    if (suppliedChallengeId && (!challengeRecord || challengeRecord.kind !== "payment_fill" ||
+        challengeRecord.clientId !== clientId || challengeRecord.profileId !== safeId || challengeRecord.origin !== origin)) {
       return {
         status: "blocked",
         challenge_id: null,
@@ -358,7 +356,7 @@ export async function runtimeFillPaymentMethod(
     }
 
     const effectiveHandle = approvedHandle ?? requestedHandle;
-    const method = await resolvePaymentMethodByHandle(host.homeDir, effectiveHandle, paymentControls);
+    const method = await resolvePaymentMethodByHandle(host.homeDir, effectiveHandle, getPaymentControls(), undefined, scope);
     if (!method) {
       return {
         status: "blocked",
@@ -373,13 +371,47 @@ export async function runtimeFillPaymentMethod(
     const cleanAmountHint = options?.amountHint?.trim().slice(0, 40) || undefined;
     const cleanMerchantHint = options?.merchantHint?.trim().slice(0, 80) || undefined;
 
+    const tab = explicitTabId
+      ? await host.requireExistingClientTab(clientId, safeId, explicitTabId)
+      : await (async () => {
+          const matched = host.tabs && selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
+          return host.requireExistingClientTab(clientId, safeId, matched ? matched.tabId : undefined);
+        })();
+    const targetPage = resolveExactOriginPage(tab, origin);
+    const pageUrl = targetPage.url();
+    const pageId = getPageId(targetPage);
+    const stillAuthorized = () => {
+      try {
+        const mode = getPaymentMode();
+        const currentControls = getPaymentControls();
+        const enabled = method.customBridge
+          ? currentControls?.some(row => row.id === method.customBridge?.controlId && row.enabled) === true
+          : currentControls?.find(row => row.id.toLowerCase() === method.provider)?.enabled !== false;
+        return enabled && mode !== "block" && host.policy.evaluateNavigation(clientId, safeId, origin).allowed &&
+          !targetPage.isClosed() && targetPage.url() === pageUrl && parseCanonicalOrigin(pageUrl) === origin;
+      } catch {
+        return false;
+      }
+    };
+    const staleContext = {
+      status: "blocked" as const,
+      challenge_id: null,
+      origin,
+      summary: "The checkout page or payment permission changed.",
+      next_action: "Reopen the authorized checkout and retry.",
+      takeover_url: takeoverUrl,
+    };
+    if (!stillAuthorized()) return staleContext;
+
     // Hub Controls are authoritative: `ask` (default) requires 1-tap Portal approval; `allow` fills
     // checkout fields blindly without prompting (still never exposing PAN/CVV and never clicking Pay).
-    if (!suppliedChallengeId && paymentDecision.mode !== "allow") {
+    if (!suppliedChallengeId && getPaymentMode() !== "allow") {
       const challenge = host.authChallenges.create({
         clientId,
         profileId: safeId,
         origin,
+        pageId,
+        pageUrl,
         kind: "payment_fill",
         portalKind: "payment_fill",
         accountHandle: method.descriptor.handle,
@@ -409,23 +441,18 @@ export async function runtimeFillPaymentMethod(
       };
     }
 
-    const tab = explicitTabId
-      ? await host.requireExistingClientTab(clientId, safeId, explicitTabId)
-      : await (async () => {
-          if (host.tabs) {
-            const matched = selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
-            if (matched) return host.requireExistingClientTab(clientId, safeId, matched.tabId);
-          }
-          return host.requireExistingClientTab(clientId, safeId);
-        })();
-    const targetPage = resolveExactOriginPage(tab, origin);
     await host.yieldForHumanActivity?.(tab, targetPage);
+    if (!stillAuthorized() || (!suppliedChallengeId && getPaymentMode() !== "allow")) return staleContext;
 
     if (suppliedChallengeId) {
+      if (challengeRecord?.pageUrl !== pageUrl || challengeRecord.bindingFingerprint !== method.fingerprint) {
+        return staleContext;
+      }
       const consumed = host.authChallenges.consume(suppliedChallengeId, {
         clientId,
         profileId: safeId,
         origin,
+        pageId,
         kind: "payment_fill",
         expectedHandle: method.descriptor.handle,
         expectedFingerprint: method.fingerprint,
@@ -453,22 +480,9 @@ export async function runtimeFillPaymentMethod(
       };
     }
 
-    if ((method.provider !== "bitwarden" && method.provider !== "1password") || !method.itemId) {
-      return {
-        status: "handoff_required",
-        challenge_id: null,
-        origin,
-        summary: `Direct blind fill for provider "${method.provider}" is not yet configured on this device.`,
-        next_action: "Complete card entry directly inside Remote Takeover.",
-        takeover_url: takeoverUrl,
-      };
-    }
-
-    const providerLabel = method.provider === "1password" ? "1Password" : "Bitwarden";
-    const cardRead =
-      method.provider === "1password"
-        ? await readOnePasswordCardForApprovedFill(host.homeDir, method.itemId, paymentControls)
-        : await readBitwardenCardForApprovedFill(host.homeDir, method.itemId, paymentControls);
+    const providerLabel = method.provider === "1password" ? "1Password" :
+      method.provider === "bitwarden" ? "Bitwarden" : "custom payment bridge";
+    const cardRead = await readPaymentCardForFill(host.homeDir, method, scope, getPaymentControls());
     if (cardRead.locked) {
       return {
         status: "vault_locked",
@@ -491,13 +505,18 @@ export async function runtimeFillPaymentMethod(
     }
 
     const cardPayload = cardRead.card;
-    const runFill = () =>
-      executeBlindPaymentFill({
-        page: targetPage,
-        expectedOrigin: origin,
-        card: cardPayload,
-      });
-    const outcome = await (tab.humanActivity ? tab.humanActivity.runAsAgent(runFill) : runFill());
+    const runFill = async () => {
+      if (!stillAuthorized() || (!suppliedChallengeId && getPaymentMode() !== "allow") ||
+          (method.descriptor.last4 && !cardPayload.number.endsWith(method.descriptor.last4))) return null;
+      return executeBlindPaymentFill({ page: targetPage, expectedOrigin: origin, card: cardPayload });
+    };
+    let outcome;
+    try {
+      outcome = await (tab.humanActivity ? tab.humanActivity.runAsAgent(runFill) : runFill());
+    } finally {
+      wipeEphemeralCard(cardPayload);
+    }
+    if (!outcome) return staleContext;
     if (!outcome.ok) {
       return {
         status: "blocked",
@@ -660,6 +679,7 @@ export async function runtimeSubmitAuthOtp(
         });
       const result = await (tab.humanActivity ? tab.humanActivity.runAsAgent(runSubmitOtp) : runSubmitOtp());
       if (result.status === "signed_in") {
+        host.onVerificationCompleted?.(boundPage);
         const boundPageId = getPageId(boundPage);
         host.signInBreaker.reset(profileId, origin);
         host.keepAlive.markSignedIn(profileId, origin);
@@ -713,6 +733,7 @@ export function runtimeListAuthChallenges(
           return {
             ...base,
             kind: "otp",
+            ...rec.guidance,
             ...(rec.hint ? { hint: rec.hint } : {}),
             digits: 6,
             ...(host.challengeE2eePublicJwk ? { e2eePublicKey: host.challengeE2eePublicJwk } : {}),
@@ -761,6 +782,7 @@ export function runtimeListAuthChallenges(
             kind: "phone_push",
             promptText: rec.promptText ?? "Approve sign-in on your trusted device",
             ...(rec.challengeNumber ? { challengeNumber: rec.challengeNumber } : {}),
+            ...rec.guidance,
           };
         case "auto_launch":
           return {
@@ -801,7 +823,7 @@ export async function runtimeRespondAuthChallenge(
       return { ok: false, status: "invalid_action", challengeId };
     }
     const existing = host.authChallenges.get(challengeId);
-    if (!existing) {
+    if (!existing || existing.status !== "pending") {
       return { ok: false, status: "not_found", challengeId };
     }
     if (payload.expectedClientId && existing.clientId !== payload.expectedClientId) {

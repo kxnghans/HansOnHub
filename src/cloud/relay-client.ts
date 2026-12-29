@@ -1,5 +1,11 @@
+import {
+  PROTOCOL_VERSION,
+  PROTOCOL_VERSION_HEADER,
+} from "@hansonhub/contracts/protocol-version";
 import { mcpRequestSignal, relayCompletion } from "../core/recovery";
 import {
+  RELAY_BINARY_COMPRESS_THRESHOLD_BYTES,
+  RELAY_BINARY_DEFLATE_CAPABILITY,
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_MAX_BASE64_CHARS,
   RELAY_MAX_BODY_BYTES,
@@ -9,6 +15,11 @@ import {
   RelayFrameSchema,
   buildRelayWebSocketUrl,
   buildRemoteMcpUrl,
+  decodeBinaryRelayFrame,
+  encodeBinaryRelayFrame,
+  isAllowedMcpMethod,
+  isBinaryRelayFrame,
+  isStringRecord,
   type RelayConfig,
   type RelayConnectionState,
   type RelayMcpRequestFrame,
@@ -16,15 +27,19 @@ import {
   type RelayTakeoverRequestWireFrame,
   type RelayTakeoverResponseFrame,
   type RelayStatusSummary,
+  relayDiagnostics,
 } from "../contracts/relay";
+const RELAY_PROTOCOL_CAPABILITIES_HEADER = "x-hansonhub-protocol-capabilities";
 import { redactSensitiveValue } from "../core/redaction";
 
 const DEFAULT_PING_INTERVAL_MS = 25_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 4;
 const DEFAULT_MAX_IN_FLIGHT_CONTROL_REQUESTS = 4;
-const DEFAULT_MCP_DISPATCH_TIMEOUT_MS = 30_000;
+const DEFAULT_MCP_DISPATCH_TIMEOUT_MS = 22_000;
+const DEFAULT_CONTROL_DISPATCH_TIMEOUT_MS = 12_000;
 const LOCAL_LOOPBACK_MCP_URL = "http://127.0.0.1/mcp";
 const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -38,12 +53,11 @@ const CONTROL_PLANE_RPC_METHODS = new Set([
 
 const CONTROL_PLANE_TOOL_NAMES = new Set([
   "list_profiles",
-  "session_status",
   "read_daemon_logs",
-  "manage_tabs",
   "restart_profile",
   "list_vault_accounts",
   "list_payment_methods",
+  "clear_takeover_handoff",
 ]);
 
 const MUTATING_MCP_TOOL_NAMES = new Set([
@@ -56,7 +70,7 @@ const MUTATING_MCP_TOOL_NAMES = new Set([
 ]);
 
 function classifyMcpRequestBody(decodedBody?: Uint8Array): {
-  lane: "control" | "browser";
+  lane: "control" | "probe" | "browser";
   isMutatingWrite: boolean;
 } {
   if (!decodedBody || decodedBody.byteLength === 0) {
@@ -65,7 +79,7 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
   try {
     const parsed = JSON.parse(new TextDecoder().decode(decodedBody)) as {
       method?: unknown;
-      params?: { name?: unknown };
+      params?: { name?: unknown; arguments?: { action?: unknown } };
     };
     const method = typeof parsed?.method === "string" ? parsed.method : "";
     if (CONTROL_PLANE_RPC_METHODS.has(method)) {
@@ -73,6 +87,14 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
     }
     if (method === "tools/call") {
       const toolName = typeof parsed?.params?.name === "string" ? parsed.params.name : "";
+      if (toolName === "session_status") return { lane: "probe", isMutatingWrite: false };
+      if (toolName === "manage_tabs") {
+        const action = typeof parsed?.params?.arguments?.action === "string" ? parsed.params.arguments.action : "";
+        if (action === "list") {
+          return { lane: "control", isMutatingWrite: false };
+        }
+        return { lane: "browser", isMutatingWrite: action === "open" || action === "close" };
+      }
       if (CONTROL_PLANE_TOOL_NAMES.has(toolName)) {
         return { lane: "control", isMutatingWrite: false };
       }
@@ -104,16 +126,19 @@ export type RelayTakeoverDispatcher = (
 ) => Promise<Omit<RelayTakeoverResponseFrame, "type" | "id">>;
 
 export interface NodeRelayClientOptions {
+  daemonVersion?: string;
   config: RelayConfig;
   dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   dispatchTakeover?: RelayTakeoverDispatcher;
   onStatusChange?: (status: RelayStatusSummary) => void;
+  connectTimeoutMs?: number;
   pingIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   maxInFlightRequests?: number;
   maxInFlightControlRequests?: number;
   mcpDispatchTimeoutMs?: number;
+  controlDispatchTimeoutMs?: number;
 }
 
 class RelayDispatchTimeoutError extends Error {
@@ -254,9 +279,10 @@ function buildJsonErrorFrame(
   status: number,
   code: string,
   message: string,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  connection?: ReturnType<typeof relayDiagnostics>,
 ): RelayMcpResponseFrame {
-  const payload = JSON.stringify({ error: { code, message } });
+  const payload = JSON.stringify({ error: { code, message, connection } });
   return {
     type: "mcp_response",
     id,
@@ -278,11 +304,13 @@ export class NodeRelayClient {
   private readonly dispatchTakeover?: RelayTakeoverDispatcher;
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly pingIntervalMs: number;
+  private readonly connectTimeoutMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly maxInFlightRequests: number;
   private readonly maxInFlightControlRequests: number;
   private readonly mcpDispatchTimeoutMs: number;
+  private readonly controlDispatchTimeoutMs: number;
   private readonly wsUrl: string;
   private readonly remoteMcpUrl: string;
   private readonly redactedSecrets: Set<string>;
@@ -294,21 +322,29 @@ export class NodeRelayClient {
   private socket: WebSocket | null = null;
   private readonly catalogGeneration = new WeakMap<WebSocket, symbol>();
   private readonly wsConnGen = new WeakMap<WebSocket, number>();
+  private readonly daemonVersion: string;
+  private readonly confirmed = new WeakMap<WebSocket, NonNullable<RelayStatusSummary["negotiatedRelayCapabilities"]>>();
+  private readonly wsBinaryDeflate = new WeakSet<WebSocket>();
   private currentConnGen = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPingTs: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private inFlightMcpRequests = 0;
   private inFlightControlRequests = 0;
+  private inFlightProbes = 0;
+  private readonly waitingProbes: NodeRelayClient["waiting"] = [];
   private readonly waiting: Array<{
     ws: WebSocket;
     frame: RelayMcpRequestFrame;
+    preDecodedBody?: Uint8Array<ArrayBuffer>;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
   private readonly waitingControl: Array<{
     ws: WebSocket;
     frame: RelayMcpRequestFrame;
+    preDecodedBody?: Uint8Array<ArrayBuffer>;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
   private readonly activeDispatches = new Set<AbortController>();
@@ -316,9 +352,11 @@ export class NodeRelayClient {
 
   constructor(options: NodeRelayClientOptions) {
     this.config = options.config;
+    this.daemonVersion = options.daemonVersion ?? "unknown";
     this.dispatchLocalMcp = options.dispatchLocalMcp;
     this.dispatchTakeover = options.dispatchTakeover;
     this.onStatusChange = options.onStatusChange;
+    this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     this.reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
     this.reconnectMaxMs = Math.max(
@@ -336,6 +374,13 @@ export class NodeRelayClient {
     this.mcpDispatchTimeoutMs = Math.max(
       50,
       Math.floor(options.mcpDispatchTimeoutMs ?? DEFAULT_MCP_DISPATCH_TIMEOUT_MS)
+    );
+    this.controlDispatchTimeoutMs = Math.max(
+      50,
+      Math.floor(
+        options.controlDispatchTimeoutMs ??
+          Math.min(this.mcpDispatchTimeoutMs, DEFAULT_CONTROL_DISPATCH_TIMEOUT_MS)
+      )
     );
     this.wsUrl = buildRelayWebSocketUrl(this.config.relayUrl, this.config.nodeId);
     this.remoteMcpUrl = buildRemoteMcpUrl(this.config.relayUrl, this.config.nodeId);
@@ -413,6 +458,9 @@ export class NodeRelayClient {
       enabled: true,
       state: this.state,
       relayOrigin: this.config.relayUrl,
+      ...(this.socket && this.state === "connected" ? {
+        negotiatedRelayCapabilities: this.confirmed.get(this.socket),
+      } : {}),
       nodeId: this.config.nodeId,
       remoteMcpUrl: this.remoteMcpUrl,
       lastConnectedAt: this.lastConnectedAt,
@@ -449,10 +497,15 @@ export class NodeRelayClient {
     this.catalogWaiters.clear();
     // Queued calls belong to this socket only. Never replay them after a reconnect.
     for (const item of this.waiting.splice(0)) clearTimeout(item.timer);
+    for (const item of this.waitingProbes.splice(0)) clearTimeout(item.timer);
     for (const item of this.waitingControl.splice(0)) clearTimeout(item.timer);
     for (const controller of this.activeDispatches) controller.abort();
     this.activeDispatches.clear();
     this.pendingPingTs = null;
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -478,6 +531,8 @@ export class NodeRelayClient {
         headers: {
           [RELAY_SECRET_HEADER]: this.relaySecret,
           [RELAY_CATALOG_CAPABILITY_HEADER]: "1",
+          [PROTOCOL_VERSION_HEADER]: String(PROTOCOL_VERSION),
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY}`,
         },
       });
     } catch (err) {
@@ -491,11 +546,18 @@ export class NodeRelayClient {
     this.wsConnGen.set(ws, this.currentConnGen);
     this.catalogGeneration.set(ws, Symbol("relay-connection"));
     this.socket = ws;
+    // The heartbeat starts only after the upgrade. Bound a silent handshake too.
+    this.connectTimer = setTimeout(() => {
+      this.retireSocket(ws, "Relay connection timed out");
+    }, this.connectTimeoutMs);
+    this.connectTimer.unref?.();
 
     ws.addEventListener("open", () => {
       if (this.stopped || this.socket !== ws) {
         return;
       }
+      if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+      this.connectTimer = null;
       this.reconnectAttempt = 0;
       this.lastConnectedAt = new Date().toISOString();
       this.updateStatus("connected", null);
@@ -517,7 +579,7 @@ export class NodeRelayClient {
         "message" in event && typeof event.message === "string" && event.message.length > 0
           ? event.message
           : "Relay WebSocket error";
-      this.updateStatus("error", this.sanitizeError(eventMessage));
+      this.retireSocket(ws, this.sanitizeError(eventMessage), "error");
     });
 
     ws.addEventListener("close", (event) => {
@@ -529,10 +591,24 @@ export class NodeRelayClient {
 
       const closeReason = event.reason ? ` (${event.reason})` : "";
       const nextError =
-        this.lastError ?? this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
+        this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
       this.updateStatus("disconnected", nextError);
       this.scheduleReconnect();
     });
+  }
+
+  private retireSocket(ws: WebSocket, reason: string, state: "error" | "disconnected" = "disconnected"): void {
+    if (this.stopped || this.socket !== ws) return;
+    // Invalidate the generation before close: late events cannot disturb its replacement.
+    this.socket = null;
+    this.clearTimers();
+    this.updateStatus(state, reason);
+    this.scheduleReconnect();
+    try {
+      ws.close(4000, state === "error" ? "Relay socket error" : reason);
+    } catch {
+      // Retry is already scheduled even if the transport never emits close.
+    }
   }
 
   private startPingLoop(ws: WebSocket): void {
@@ -541,36 +617,33 @@ export class NodeRelayClient {
       clearInterval(this.pingTimer);
     }
     this.pingTimer = setInterval(() => {
-      if (this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      if (this.pendingPingTs !== null) {
-        this.socket = null;
-        this.clearTimers();
-        this.updateStatus("disconnected", "Relay heartbeat timed out");
-        this.scheduleReconnect();
-        try {
-          ws.close(4000, "Relay heartbeat timed out");
-        } catch {
-          // Ignore close errors on stalled sockets.
-        }
+      if (this.stopped || this.socket !== ws) return;
+      if (ws.readyState !== WebSocket.OPEN || this.pendingPingTs !== null) {
+        this.retireSocket(ws, "Relay heartbeat timed out");
         return;
       }
 
       this.pendingPingTs = Date.now();
-      this.safeSend(ws, { type: "ping", ts: this.pendingPingTs });
+      if (!this.safeSend(ws, { type: "ping", ts: this.pendingPingTs })) {
+        this.retireSocket(ws, "Relay heartbeat send failed");
+      }
     }, this.pingIntervalMs);
     this.pingTimer.unref?.();
   }
 
   private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer !== null) {
+    if (this.stopped || this.socket !== null || this.reconnectTimer !== null) {
       return;
     }
-    const delayMs = Math.min(
+    const maxExpDelay = Math.min(
       this.reconnectMaxMs,
       this.reconnectBaseMs * Math.pow(2, this.reconnectAttempt)
     );
+    // Equal-jitter backoff avoids synchronized reconnect storms over weak/flaky links.
+    const delayMs =
+      this.reconnectAttempt === 0
+        ? maxExpDelay
+        : Math.max(this.reconnectBaseMs, Math.round(maxExpDelay * (0.5 + Math.random() * 0.5)));
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -584,7 +657,7 @@ export class NodeRelayClient {
       return false;
     }
     try {
-      ws.send(JSON.stringify(payload));
+      ws.send(payload instanceof Uint8Array ? payload : JSON.stringify(payload));
       return true;
     } catch {
       return false;
@@ -592,6 +665,57 @@ export class NodeRelayClient {
   }
 
   private async handleMessageEvent(ws: WebSocket, rawData: unknown): Promise<void> {
+    if (typeof rawData !== "string") {
+      let binaryBytes: Uint8Array | null = null;
+      if (rawData instanceof ArrayBuffer) binaryBytes = new Uint8Array(rawData);
+      else if (ArrayBuffer.isView(rawData)) {
+        binaryBytes = new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+      } else if (rawData instanceof Blob) {
+        binaryBytes = new Uint8Array(await rawData.arrayBuffer());
+      }
+      if (binaryBytes && isBinaryRelayFrame(binaryBytes)) {
+        if (this.stopped || this.socket !== ws) return;
+        let decoded: Awaited<ReturnType<typeof decodeBinaryRelayFrame>>;
+        try {
+          decoded = await decodeBinaryRelayFrame(binaryBytes, RELAY_MAX_BODY_BYTES);
+        } catch {
+          return;
+        }
+        // Recheck socket freshness after async decompression so a superseded socket never dispatches.
+        if (!decoded || this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        this.wsBinaryDeflate.add(ws);
+        if (!this.confirmed.get(ws)?.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
+          this.confirmed.set(ws, [...this.confirmed.get(ws) ?? [], RELAY_BINARY_DEFLATE_CAPABILITY]);
+        }
+        const { header, body } = decoded;
+        if (
+          header.type === "mcp_request" &&
+          typeof header.id === "string" &&
+          header.id.length > 0 &&
+          header.id.length <= 128 &&
+          typeof header.method === "string" &&
+          isAllowedMcpMethod(header.method) &&
+          isStringRecord(header.headers)
+        ) {
+          // Both decode paths already return an owned, bounded ArrayBuffer.
+          await this.handleMcpRequest(
+            ws,
+            {
+              type: "mcp_request",
+              id: header.id,
+              method: header.method,
+              headers: header.headers,
+              bodyBase64: null,
+            },
+            body
+          );
+        }
+        return;
+      }
+    }
+
     const text = await messageDataToText(rawData);
     if (!text || this.stopped || this.socket !== ws) {
       return;
@@ -616,6 +740,17 @@ export class NodeRelayClient {
     }
 
     if (frame.type === "pong") {
+      if (frame.capabilities?.includes(RELAY_BINARY_DEFLATE_CAPABILITY)) {
+        this.wsBinaryDeflate.add(ws);
+      }
+      // Legacy relays reply with only ts. Record fallback only after a real
+      // response, and never copy peer-controlled strings into diagnostics.
+      if (frame.ts === 0 || this.pendingPingTs === frame.ts || frame.capabilities) {
+        const caps: NonNullable<RelayStatusSummary["negotiatedRelayCapabilities"]> = [];
+        if (frame.capabilities?.includes("catalog_listen")) caps.push("catalog_listen");
+        if (this.wsBinaryDeflate.has(ws)) caps.push(RELAY_BINARY_DEFLATE_CAPABILITY);
+        this.confirmed.set(ws, caps);
+      }
       if (this.pendingPingTs === frame.ts) {
         this.pendingPingTs = null;
       }
@@ -690,6 +825,24 @@ export class NodeRelayClient {
         deadlineMs: localDeadlineMs,
         isConnectionFresh,
       });
+      if (this.wsBinaryDeflate.has(ws) && result.data !== undefined) {
+        const dataBytes = new TextEncoder().encode(JSON.stringify(result.data));
+        if (dataBytes.byteLength >= RELAY_BINARY_COMPRESS_THRESHOLD_BYTES) {
+          const packet = await encodeBinaryRelayFrame(
+            {
+              type: "takeover_response",
+              id: frame.id,
+              status: result.status,
+              ok: result.ok,
+              ...(result.error ? { error: result.error } : {}),
+            },
+            dataBytes,
+            { compress: true }
+          );
+          this.safeSend(ws, packet);
+          return;
+        }
+      }
       this.safeSend(ws, {
         type: "takeover_response",
         id: frame.id,
@@ -736,11 +889,15 @@ export class NodeRelayClient {
     }
   }
 
-  private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
+  private async handleMcpRequest(
+    ws: WebSocket,
+    frame: RelayMcpRequestFrame,
+    preDecodedBody?: Uint8Array<ArrayBuffer>
+  ): Promise<void> {
     if (frame.method === "GET") return this.handleCatalogListen(ws, frame);
 
-    let decodedBody: Uint8Array<ArrayBuffer> | undefined;
-    if (frame.method === "POST" && frame.bodyBase64 !== null) {
+    let decodedBody: Uint8Array<ArrayBuffer> | undefined = preDecodedBody;
+    if (decodedBody === undefined && frame.method === "POST" && frame.bodyBase64 !== null) {
       try {
         decodedBody = decodeBase64Payload(frame.bodyBase64);
       } catch (err) {
@@ -758,9 +915,11 @@ export class NodeRelayClient {
 
     const { lane, isMutatingWrite } = classifyMcpRequestBody(decodedBody);
     const isControlLane = lane === "control";
-    const inFlight = isControlLane ? this.inFlightControlRequests : this.inFlightMcpRequests;
-    const limit = isControlLane ? this.maxInFlightControlRequests : this.maxInFlightRequests;
-    const queue = isControlLane ? this.waitingControl : this.waiting;
+    // Live status remains reachable behind a hung write, but cannot occupy ping/health slots.
+    const probe = lane === "probe";
+    const inFlight = probe ? this.inFlightProbes : isControlLane ? this.inFlightControlRequests : this.inFlightMcpRequests;
+    const limit = probe ? 2 : isControlLane ? this.maxInFlightControlRequests : this.maxInFlightRequests;
+    const queue = probe ? this.waitingProbes : isControlLane ? this.waitingControl : this.waiting;
 
     if (inFlight >= limit) {
       const busy = () => this.safeSend(ws, buildJsonErrorFrame(
@@ -776,11 +935,12 @@ export class NodeRelayClient {
         queue.splice(index, 1);
         if (this.socket === ws) busy();
       }, 2500);
-      queue.push({ ws, frame, timer });
+      queue.push({ ws, frame, ...(decodedBody ? { preDecodedBody: decodedBody } : {}), timer });
       return;
     }
 
-    if (isControlLane) this.inFlightControlRequests += 1;
+    if (probe) this.inFlightProbes += 1;
+    else if (isControlLane) this.inFlightControlRequests += 1;
     else this.inFlightMcpRequests += 1;
 
     const controller = new AbortController();
@@ -803,11 +963,12 @@ export class NodeRelayClient {
 
       try {
         const delivered: Array<() => void> = [];
+        const dispatchTimeoutMs = isControlLane || probe ? this.controlDispatchTimeoutMs : this.mcpDispatchTimeoutMs;
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutTimer = setTimeout(() => {
             controller.abort();
             reject(new RelayDispatchTimeoutError());
-          }, this.mcpDispatchTimeoutMs);
+          }, dispatchTimeoutMs);
           timeoutTimer.unref?.();
         });
         const responseData = await Promise.race([
@@ -824,20 +985,39 @@ export class NodeRelayClient {
           responseData.localResponse.headers,
           RESPONSE_HEADER_ALLOWLIST
         );
-        const responseFrame: RelayMcpResponseFrame = {
-          type: "mcp_response",
-          id: frame.id,
-          status: responseData.localResponse.status,
-          headers: responseHeaders,
-          bodyBase64: Buffer.from(responseData.responseBytes).toString("base64"),
-        };
-        if (this.safeSend(ws, responseFrame)) for (const finish of delivered) finish();
+        let sent: boolean;
+        if (this.wsBinaryDeflate.has(ws)) {
+          const contentType = responseHeaders["content-type"] ?? "";
+          const skipCompress = /^(?:image|video|audio)\//i.test(contentType);
+          const packet = await encodeBinaryRelayFrame(
+            {
+              type: "mcp_response",
+              id: frame.id,
+              status: responseData.localResponse.status,
+              headers: responseHeaders,
+            },
+            responseData.responseBytes,
+            { compress: !skipCompress }
+          );
+          sent = this.safeSend(ws, packet);
+        } else {
+          const responseFrame: RelayMcpResponseFrame = {
+            type: "mcp_response",
+            id: frame.id,
+            status: responseData.localResponse.status,
+            headers: responseHeaders,
+            bodyBase64: Buffer.from(responseData.responseBytes).toString("base64"),
+          };
+          sent = this.safeSend(ws, responseFrame);
+        }
+        if (sent) for (const finish of delivered) finish();
       } catch (err) {
         if (err instanceof RelayBodyLimitError) {
           this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
           return;
         }
         if (err instanceof RelayDispatchTimeoutError) {
+          const connection = relayDiagnostics(this.getStatus(), this.daemonVersion);
           if (isMutatingWrite) {
             this.safeSend(
               ws,
@@ -845,13 +1025,14 @@ export class NodeRelayClient {
                 frame.id,
                 504,
                 "UNKNOWN_OUTCOME",
-                "Browser operation timed out waiting for the tab. Reconcile with read_page and read_daemon_logs before retrying."
+                "Browser operation timed out. Reconcile with read_page and read_daemon_logs before retrying.",
+                undefined, connection
               )
             );
           } else {
             this.safeSend(
               ws,
-              buildJsonErrorFrame(frame.id, 504, "RELAY_DISPATCH_TIMEOUT", "Local MCP dispatch timed out")
+              buildJsonErrorFrame(frame.id, 504, "RELAY_DISPATCH_TIMEOUT", "Local MCP dispatch timed out", undefined, connection)
             );
           }
           return;
@@ -867,7 +1048,8 @@ export class NodeRelayClient {
                 isMutatingWrite ? "UNKNOWN_OUTCOME" : "RELAY_DISCONNECTED",
                 isMutatingWrite
                   ? "Relay connection interrupted mid-write. Reconcile with read_page and read_daemon_logs before retrying."
-                  : "Relay connection interrupted during dispatch; safe to retry."
+                  : "Relay connection interrupted during dispatch; safe to retry.",
+                undefined, relayDiagnostics(this.getStatus(), this.daemonVersion)
               )
             );
           }
@@ -882,12 +1064,15 @@ export class NodeRelayClient {
     } finally {
       if (timeoutTimer !== null) clearTimeout(timeoutTimer);
       this.activeDispatches.delete(controller);
-      if (isControlLane) this.inFlightControlRequests -= 1;
+      if (probe) this.inFlightProbes -= 1;
+      else if (isControlLane) this.inFlightControlRequests -= 1;
       else this.inFlightMcpRequests -= 1;
       const next = queue.shift();
       if (next) {
         clearTimeout(next.timer);
-        if (this.socket === next.ws && !this.stopped) void this.handleMcpRequest(next.ws, next.frame);
+        if (this.socket === next.ws && !this.stopped) {
+          void this.handleMcpRequest(next.ws, next.frame, next.preDecodedBody);
+        }
       }
     }
   }

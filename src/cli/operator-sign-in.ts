@@ -4,11 +4,11 @@ import { signInGoogle } from "../browser/google-login";
 import { getPageTargetId, ProfileBrowserLauncher } from "../browser/launcher";
 import type { HansonAdminClient } from "./client";
 
-export async function operatorSignIn(client: HansonAdminClient, home: string, id: string, finish: boolean) {
+export async function operatorSignIn(client: HansonAdminClient, home: string, id: string, finish: boolean, account?: string) {
   if (process.env.DEBUG || process.env.PWDEBUG) return "disable-debug-logging";
   const launcher = new ProfileBrowserLauncher(home);
   try {
-    const diag = diagnoseMappedAccount(home, id, undefined, await client.vaultControls());
+    const diag = diagnoseMappedAccount(home, id, undefined, await client.vaultControls(), account);
     if (!diag.ok) {
       if (diag.reason === "ambiguous-binding") {
         return `ambiguous-binding (${diag.matchedCount} accounts: ${diag.matchedAccounts.join(", ")})`;

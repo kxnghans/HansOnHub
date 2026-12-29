@@ -70,6 +70,27 @@ export interface ResolvedViewportSpec {
 export interface SetViewportResult extends ResolvedViewportSpec {
   profile: string;
   tabId?: string;
+  requestedViewport: {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    isMobile: boolean;
+  } | null;
+  effectiveViewport: ObservedViewport | null;
+  applied: boolean;
+  unsupported: boolean;
+  unsupportedOptions: Array<"deviceMetrics" | "color_scheme" | "reducedMotion" | "offline" | "timezoneId" | "locale">;
+}
+
+export interface ObservedViewport {
+  width: number;
+  height: number;
+  visualWidth: number;
+  visualHeight: number;
+  visualScale: number;
+  devicePixelRatio: number;
+  scrollableWidth: number;
+  scrollableHeight: number;
 }
 
 const TIMEZONE_ID_PATTERN = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){0,3}$/;
@@ -130,6 +151,7 @@ export interface VaultAccountDescriptor {
 
 export const AGENT_AUTH_BLOCKER_STATUSES = [
   "signed_in",
+  "verification_required",
   "secret_inserted",
   "otp_required",
   "multi_account",
@@ -153,6 +175,16 @@ export interface QrChallengeMetadata {
   qr_payload_url: string | null;
   qr_trust: QrTrustLevel;
   destination_host: string | null;
+}
+
+/** Operator-only metadata. Never copy page text, codes or vault keys into these fields. */
+export interface VerificationGuidance {
+  method: "authenticator" | "sms" | "email" | "push" | "unknown";
+  source: string;
+  action: string;
+  hint?: string;
+  account?: string;
+  returnHost?: string;
 }
 
 export type VisibleAuthOption = "try_another_way" | "try_signing_in_another_way" | "use_password" | "email_code" | "send_sms";
@@ -179,6 +211,8 @@ export interface AgentAuthBlockerPayload {
   tabId?: string;
   /** Fixed, non-secret diagnostic code when local vault retrieval fails. */
   error_code?: VaultReadErrorCode;
+  field_detection?: "combined" | "shadow" | "iframe" | "late-render" | "no-match" | "ambiguous";
+  identity_observation?: "match" | "mismatch" | "unknown";
   qr_kind?: QrKind;
   qr_payload_url?: string | null;
   qr_trust?: QrTrustLevel;

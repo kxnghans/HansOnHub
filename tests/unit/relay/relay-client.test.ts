@@ -3,6 +3,8 @@ import type { Server, ServerWebSocket } from "bun";
 import { NodeRelayClient } from "../../../src/cloud/relay-client";
 import {
   RELAY_SECRET_HEADER,
+  decodeBinaryRelayFrame,
+  encodeBinaryRelayFrame,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
   type RelayStatusSummary,
@@ -37,7 +39,11 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<v
 
 function startMockRelayServer(
   expectedSecret: string,
-  options?: { shouldReplyPong?: (connectionIndex: number) => boolean }
+  options?: {
+    shouldReplyPong?: (connectionIndex: number) => boolean;
+    firstUpgrade?: Promise<Response>;
+    onBinaryResponse?: (raw: Uint8Array) => void;
+  }
 ): MockRelayHarness {
   const upgradeSecrets: Array<string | null> = [];
   const receivedPings: number[] = [];
@@ -61,6 +67,9 @@ function startMockRelayServer(
       if (providedSecret !== expectedSecret) {
         return new Response("Unauthorized", { status: 401 });
       }
+      if (options?.firstUpgrade && upgradeSecrets.length === 1) {
+        return options.firstUpgrade;
+      }
       const upgraded = bunServer.upgrade(request, {
         data: { nodeId: match[1] ?? "" },
       });
@@ -75,6 +84,10 @@ function startMockRelayServer(
         openCount += 1;
       },
       message(ws, raw) {
+        if (typeof raw !== "string" && options?.onBinaryResponse) {
+          options.onBinaryResponse(raw);
+          return;
+        }
         const text =
           typeof raw === "string" ? raw : new TextDecoder().decode(new Uint8Array(raw));
         const frame = JSON.parse(text) as
@@ -277,6 +290,65 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     harness.getActiveSocket()!.send(JSON.stringify({ type: "ping", ts: 424242 }));
     await waitUntil(() => harness.receivedPongs.includes(424242));
     await waitUntil(() => harness.receivedPings.length >= 1);
+    // beta.18 responds to keepalive with a bare pong. Stay connected on standard JSON.
+    await waitUntil(() => client.getStatus().negotiatedRelayCapabilities?.length === 0);
+    expect(client.getStatus().state).toBe("connected");
+    harness.getActiveSocket()!.send(JSON.stringify({ type: "pong", ts: 0,
+      capabilities: ["catalog_listen", "binary_deflate_v1", "untrusted-peer-data"] }));
+    await waitUntil(() => client.getStatus().negotiatedRelayCapabilities?.length === 2);
+    expect(client.getStatus().negotiatedRelayCapabilities).toEqual(["catalog_listen", "binary_deflate_v1"]);
+  });
+
+  test("binary MCP dispatch preserves plain and deflated request bytes and response IDs", async () => {
+    const relaySecret = "binary-relay-roundtrip-123456";
+    const replies: Uint8Array[] = [];
+    const harness = startMockRelayServer(relaySecret, { onBinaryResponse: raw => replies.push(raw) });
+    activeServers.push(harness.server);
+    const client = new NodeRelayClient({
+      config: { nodeId: "binary-test", relayUrl: harness.origin, relaySecret },
+      dispatchLocalMcp: async request => new Response(await request.arrayBuffer()),
+    });
+    activeClients.push(client);
+    client.start();
+    await waitUntil(() => client.getStatus().state === "connected");
+    for (const id of ["small", "large"]) {
+      const text = JSON.stringify({ id, method: "tools/call", params: { name: "read_page",
+        arguments: { query: "é".repeat(id === "small" ? 3 : 3000) } } });
+      const packet = await encodeBinaryRelayFrame(
+        { type: "mcp_request", id, method: "POST", headers: { "content-type": "application/json" } },
+        new TextEncoder().encode(text)
+      );
+      harness.getActiveSocket()!.send(packet);
+      await waitUntil(() => replies.length > 0);
+      const reply = await decodeBinaryRelayFrame(replies.shift()!);
+      expect(reply?.header).toMatchObject({ type: "mcp_response", id, status: 200 });
+      expect(new TextDecoder().decode(reply?.body)).toBe(text);
+    }
+  });
+
+  test("bounds a silent upgrade and ignores its late response after recovery", async () => {
+    const relaySecret = "relay_secret_silent_upgrade_928325";
+    const delayed = Promise.withResolvers<Response>();
+    const harness = startMockRelayServer(relaySecret, { firstUpgrade: delayed.promise });
+    activeServers.push(harness.server);
+    const history: RelayStatusSummary[] = [];
+    const client = new NodeRelayClient({
+      config: { relayUrl: harness.origin, nodeId: "node-stall", relaySecret },
+      connectTimeoutMs: 150,
+      reconnectBaseMs: 10,
+      pingIntervalMs: 100,
+      dispatchLocalMcp: async () => new Response("ok"),
+      onStatusChange: status => history.push(status),
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    delayed.resolve(new Response("Late response", { status: 503 }));
+    await waitUntil(() => harness.receivedPings.length >= 2);
+    expect(history.map(s => s.state)).toEqual(["connecting", "disconnected", "connecting", "connected"]);
+    expect(history[1]?.lastError).toBe("Relay connection timed out");
+    expect(client.getStatus().lastError).toBeNull();
+    expect(harness.upgradeSecrets).toHaveLength(2);
   });
 
   test("reconnects after server disconnect, frames safe 500 errors, and stops cleanly without reconnecting", async () => {

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { SupabaseControlPlaneClient } from "../../../src/cloud/sync";
-import { CLOUD_APPROVAL_ACTION_SUMMARIES, type CloudConfig } from "../../../src/contracts/cloud";
+import { ApprovalActionTypeSchema, CLOUD_APPROVAL_ACTION_SUMMARIES, type CloudConfig } from "../../../src/contracts/cloud";
 import { HansonError } from "../../../src/contracts/schemas";
 
 interface RecordedRequest {
@@ -22,6 +22,67 @@ afterEach(() => {
 });
 
 describe("SupabaseControlPlaneClient", () => {
+  test("reads mixed approval actions, skipping only unknown, expired and other-node decisions", async () => {
+    const actions = ApprovalActionTypeSchema.options;
+    const rows = actions.map((action, index) => ({
+      id: `apr_${index}`, node_id: "node-alpha", client_id: "client", profile_id: "work",
+      origin: "https://example.org", action_type: action, target_summary: "",
+      status: index % 2 ? "denied" as const : "approved" as const,
+      decided_at: new Date().toISOString(), expires_at: new Date(Date.now() + 60_000).toISOString(),
+    }));
+    const response = [
+      ...rows.slice(0, 3),
+      { ...rows[0], id: "future", action_type: "future_action" },
+      { ...rows[0], id: "foreign", node_id: "node-beta", action_type: "paste" },
+      { ...rows[0], id: "expired", expires_at: "2000-01-01T00:00:00Z", action_type: "check" },
+      ...rows.slice(3),
+    ];
+    const client = new SupabaseControlPlaneClient({
+      supabaseUrl: "https://hansonhub.supabase.co", supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-alpha", environment: "production",
+    }, { fetchImpl: (async () => Response.json(response)) as unknown as typeof fetch });
+    const decisions = await client.pullApprovalDecisions("jwt_token");
+    expect(decisions.map((row) => row.actionType)).toEqual(actions);
+    expect(decisions.map((row) => row.status)).toEqual(rows.map((row) => row.status));
+    for (const decision of decisions) {
+      expect(decision.targetSummary).toBe(CLOUD_APPROVAL_ACTION_SUMMARIES[decision.actionType]);
+    }
+  });
+
+  test("projects uploads for both notifications_v2 and older approval tables", async () => {
+    const token = "hsn_node_" + "c".repeat(64);
+    const actions = ["type", "fill_form", "paste", "check", "uncheck", "wait", "evaluate", "submit"] as const;
+    for (const notifications of [true, false]) {
+      let uploaded: { action_type: string; target_summary: string }[] = [];
+      const fetchImpl = (async (_url: string, init: RequestInit) => {
+        const { p_operation, p_data } = JSON.parse(String(init.body));
+        if (p_operation === "GET/operator_accounts") {
+          return Response.json([{ nodes_paused: false, notifications_v2: notifications }]);
+        }
+        if (p_operation === "POST/approval_requests") uploaded = p_data;
+        return Response.json([{ id: "node-alpha", status: "online" }]);
+      }) as unknown as typeof fetch;
+      const client = new SupabaseControlPlaneClient({
+        supabaseUrl: "https://hansonhub.supabase.co", supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-alpha", environment: "production",
+      }, { fetchImpl });
+      await client.pullAccountSyncState(token);
+      await client.pushMetadataSnapshot(token, {
+        nodeId: "node-alpha", nodeName: "Work", platform: "win32", daemonVersion: "0.1.0-beta.21",
+        approvals: actions.map((actionType) => ({
+          id: `apr_${actionType}`, clientId: "client", profileId: "work", origin: "https://example.org",
+          actionType, targetSummary: "private selector", targetHash: "private hash", status: "pending",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(), decidedAt: null,
+        })),
+      });
+      expect(uploaded.map((row) => row.action_type)).toEqual([
+        "type", "fill", "fill", "select", "select", "click", "click", notifications ? "submit" : "click",
+      ]);
+      expect(uploaded.map((row) => row.target_summary)).toEqual(actions.map((action) => CLOUD_APPROVAL_ACTION_SUMMARIES[action]));
+      expect(JSON.stringify(uploaded)).not.toContain("private");
+    }
+  });
+
   test("negotiates profile protection and pending events with paired endpoints", async () => {
     const token = "hsn_node_" + "b".repeat(64);
     for (const upgraded of [false, true]) {
@@ -30,7 +91,7 @@ describe("SupabaseControlPlaneClient", () => {
         const { p_operation, p_data } = JSON.parse(String(init.body));
         batches.set(p_operation, p_data);
         if (p_operation === "GET/operator_accounts") {
-          return Response.json([{ nodes_paused: false, portal_metadata: upgraded }]);
+          return Response.json([{ nodes_paused: false, portal_metadata: upgraded, runtime_stream_metadata: upgraded }]);
         }
         return Response.json([{ id: "node-alpha", status: "online" }]);
       }) as unknown as typeof fetch;
@@ -41,11 +102,14 @@ describe("SupabaseControlPlaneClient", () => {
       await client.pullAccountSyncState(token);
       await client.pushMetadataSnapshot(token, {
         nodeId: "node-alpha", nodeName: "Work", platform: "win32", daemonVersion: "test",
-        profiles: [{ profileId: "work", isProtected: true }],
+        profiles: [{ profileId: "work", isProtected: true, browserRunning: true, browserKind: "edge", streamMode: null }],
         auditEvents: [{ id: "event1", ts: new Date().toISOString(), action: "mcp.interact",
           decision: "pending_approval", reasonCode: "APPROVAL_REQUIRED" }],
       });
       expect(batches.get("POST/audit_events")).toMatchObject([{ decision: upgraded ? "pending_approval" : "deny" }]);
+      const [profile] = batches.get("POST/node_profiles") as Record<string, unknown>[];
+      if (upgraded) expect(profile).toMatchObject({ browser_running: true, browser_kind: "edge", stream_mode: null });
+      else for (const key of ["browser_running", "browser_kind", "stream_mode"]) expect(profile).not.toHaveProperty(key);
       expect(JSON.stringify(batches.get("POST/node_profiles")).includes('"is_protected":true')).toBe(upgraded);
     }
   });

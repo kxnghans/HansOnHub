@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { pastedOtp } from "../utils/otp";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ChallengeResponsePayload,
   PortalAdapter,
@@ -6,6 +7,7 @@ import type {
   PortalVaultItemChoice,
 } from "../types";
 import { ClientBadge } from "./ClientBadge";
+import { NotificationAge } from "./NotificationAge";
 import { PortalIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
 import { PortalModal } from "./Modals";
@@ -17,8 +19,10 @@ interface LiveChallengeBannerProps {
   adapter: PortalAdapter;
   formatClientName: (clientId: string) => string;
   highlightId?: string | null;
+  nowMs?: number;
   onRefresh: () => void;
   onChallengeResolved?: (id: string) => void;
+  onOpenTakeover?: (challenge: Extract<PortalLiveChallenge, { kind: "takeover_handoff" }>) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }
 
@@ -55,21 +59,44 @@ function extractUrlHost(rawUrl: string, fallbackHost?: string): string {
   }
 }
 
+function VerificationDetails({ challenge }: {
+  challenge: Extract<PortalLiveChallenge, { kind: "otp" | "phone_push" }>;
+}) {
+  const otp = challenge.kind === "otp";
+  return (
+    <div className="needs-you-detail">
+      {challenge.returnHost && <div>First verify {challenge.domain}, then return to {challenge.returnHost}.</div>}
+      <strong>{challenge.source ?? (otp ? "Code source unknown" : "Trusted device")}</strong>
+      {" · "}{challenge.account ?? "Account unconfirmed"}
+      {challenge.expiresAt && <> · Request expires {new Date(challenge.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</>}
+      {otp && <>
+        <div>{challenge.action ?? "Check the site’s instructions in Take Over."}</div>
+        <small>Code rejected? Check the site and account. For rotating codes, wait for a fresh 30-second window.
+          Don’t repeat submissions or share codes in chat.</small>
+      </>}
+    </div>
+  );
+}
+
 function ChallengeCard({
   challenge,
   adapter,
   clientLabel,
   highlighted,
+  nowMs,
   onRefresh,
   onResolved,
+  onOpenTakeover,
   onNotify,
 }: {
   challenge: PortalLiveChallenge;
   adapter: PortalAdapter;
   clientLabel: string;
   highlighted?: boolean;
+  nowMs?: number;
   onRefresh: () => void;
   onResolved: (id: string) => void;
+  onOpenTakeover?: LiveChallengeBannerProps["onOpenTakeover"];
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }) {
   const focusId = `challenge:${challenge.id}`;
@@ -80,6 +107,11 @@ function ChallengeCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [otpCode, setOtpCode] = useState("");
+  const otpInput = useRef<HTMLInputElement>(null);
+  const errorNotice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (error) errorNotice.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
   const [rememberAccount, setRememberAccount] = useState(false);
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>(() =>
     challenge.kind === "account_select" && challenge.accounts.length > 0 ? [challenge.accounts[0]!.id] : []
@@ -95,8 +127,13 @@ function ChallengeCard({
     setBusy(true);
     setError("");
     try {
-      await adapter.respondChallenge(challenge.id, payload, challenge.nodeId);
+      const result = await adapter.respondChallenge(challenge.id, payload, challenge.nodeId);
       onResolved(challenge.id);
+      if (result === "stale") {
+        onNotify?.("That request already expired or was handled.", "info");
+        onRefresh();
+        return;
+      }
       const toastMsg =
         payload.decision === "approve"
           ? challenge.kind === "payment_fill"
@@ -110,16 +147,55 @@ function ChallengeCard({
       onNotify?.(toastMsg, payload.decision === "approve" || payload.decision === "submit" ? "good" : "info");
       onRefresh();
     } catch (err) {
+      if (challenge.kind === "otp" && payload.decision === "submit") {
+        setOtpCode("");
+        setError("Verification wasn’t confirmed. Check the site before trying a fresh code.");
+        onNotify?.("Verification wasn’t confirmed. Check the site before retrying.", "info");
+        onRefresh();
+        return;
+      }
       setError(err instanceof Error && err.message ? err.message : "Could not send response. Try again.");
     } finally {
       setBusy(false);
     }
   };
 
+  if (challenge.kind === "takeover_handoff") {
+    return (
+      <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in takeover">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true"><PortalIcon name="lock" size={14} /></span>
+            <strong>Sign-in takeover</strong>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+        </div>
+        <div className="needs-you-meta-line">
+          <SiteFavicon originOrHost={challenge.origin} mode={adapter.mode} size={13} className="site-favicon-inline" />
+          <span>{formatHost(challenge.origin)}</span>
+          <span>{challenge.profileName ?? challenge.profileId}</span>
+        </div>
+        <div className="needs-you-actions">
+          <button type="button" className="btn-secondary btn-sm" disabled={busy || !adapter.respondChallenge}
+            onClick={() => void respond({ decision: "cancel" })}>Dismiss</button>
+          <button type="button" className="btn-primary btn-sm" disabled={!adapter.takeover || !onOpenTakeover || !challenge.nodeId}
+            onClick={() => onOpenTakeover?.(challenge)}>Take over</button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
   /* 02: Sign-in Code (OTP) */
   if (challenge.kind === "otp") {
     const digits = challenge.digits ?? 6;
     const maxLen = Math.max(digits, 12);
+    const paste = (text: string) => {
+      const code = pastedOtp(text, digits);
+      setOtpCode(code ?? "");
+      setError(code ? "" : "Copy just the sign-in code or enter it manually.");
+      otpInput.current?.focus();
+    };
     const cleanCode = otpCode.replace(/\s+/g, "");
     return (
       <section data-focus-id={focusId} className={cardCls("is-urgent-challenge")} aria-label="Sign-in code challenge">
@@ -132,6 +208,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-warn">OTP</span>
         </div>
 
@@ -146,6 +223,7 @@ function ChallengeCard({
           )}
         </div>
 
+        <VerificationDetails challenge={challenge} />
         <form
           className="needs-you-otp-row"
           onSubmit={(e) => {
@@ -174,14 +252,32 @@ function ChallengeCard({
             type="text"
             inputMode="numeric"
             autoComplete="one-time-code"
-            maxLength={maxLen}
+            ref={otpInput}
+            onPaste={event => {
+              event.preventDefault();
+              paste(event.clipboardData.getData("text/plain"));
+            }}
             className="text-input needs-you-otp-input mono"
             placeholder={"0".repeat(digits)}
             aria-label={`${digits}-digit sign-in code`}
             value={otpCode}
             disabled={busy}
-            onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, maxLen))}
+            onChange={event => {
+              setError("");
+              setOtpCode(event.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, maxLen));
+            }}
           />
+          <button type="button" className="btn-secondary btn-sm" disabled={busy}
+            onClick={async () => {
+              const input = otpInput.current;
+              try {
+                const text = await navigator.clipboard.readText();
+                if (input && input === otpInput.current && !input.disabled) paste(text);
+              } catch {
+                setError("Clipboard access unavailable. Paste into the code field or type the code.");
+                otpInput.current?.focus();
+              }
+            }}>Paste</button>
           <button
             type="button"
             className="btn-secondary btn-sm"
@@ -198,7 +294,7 @@ function ChallengeCard({
             Submit
           </button>
         </form>
-        {error && <p className="needs-you-error" role="alert">{error}</p>}
+        {error && <p ref={errorNotice} className="needs-you-error" role="alert">{error}</p>}
       </section>
     );
   }
@@ -232,6 +328,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
         </div>
         <div className="needs-you-meta-line">
           <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
@@ -328,6 +425,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-warn">Ask</span>
         </div>
         <div className="needs-you-meta-line">
@@ -387,6 +485,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
         </div>
         <div className="needs-you-meta-line">
           <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
@@ -471,6 +570,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className={challenge.vetted ? "badge is-good" : "badge is-warn"}>
             {challenge.vetted ? "Vetted" : "Unvetted"}
           </span>
@@ -555,6 +655,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-muted">App scan</span>
         </div>
 
@@ -606,7 +707,7 @@ function ChallengeCard({
   /* 09: Phone Push Approval */
   if (challenge.kind === "phone_push") {
     const promptLine =
-      challenge.promptText ||
+      challenge.action || challenge.promptText ||
       (challenge.challengeNumber && challenge.appName
         ? `Tap ${challenge.challengeNumber} in your ${challenge.appName}`
         : "Approve sign-in on your phone");
@@ -621,6 +722,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-good">Waiting…</span>
         </div>
 
@@ -631,6 +733,7 @@ function ChallengeCard({
           </div>
         )}
 
+        <VerificationDetails challenge={challenge} />
         <div className="needs-you-inner-box needs-you-push-box">
           {challenge.challengeNumber && (
             <span className="needs-you-push-num mono">{challenge.challengeNumber}</span>
@@ -673,6 +776,7 @@ function ChallengeCard({
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
           <span className="badge is-warn">Ask</span>
         </div>
 
@@ -757,6 +861,7 @@ function ChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
+        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
         <span className="badge is-warn">Ask</span>
       </div>
 
@@ -804,8 +909,10 @@ export function LiveChallengeBanner({
   adapter,
   formatClientName,
   highlightId,
+  nowMs = Date.now(),
   onRefresh,
   onChallengeResolved,
+  onOpenTakeover,
   onNotify,
 }: LiveChallengeBannerProps) {
   const [resolvedIds, setResolvedIds] = useState<Record<string, true>>({});
@@ -819,9 +926,9 @@ export function LiveChallengeBanner({
         (c) =>
           !resolvedIds[c.id] &&
           (!c.status || c.status === "pending") &&
-          (!c.expiresAt || Date.parse(c.expiresAt) > Date.now())
+          (!c.expiresAt || Date.parse(c.expiresAt) > nowMs)
       ),
-    [challenges, resolvedIds]
+    [challenges, resolvedIds, nowMs]
   );
 
   if (active.length === 0) return null;
@@ -833,10 +940,12 @@ export function LiveChallengeBanner({
           key={challenge.id}
           challenge={challenge}
           adapter={adapter}
+          nowMs={nowMs}
           clientLabel={challenge.clientName ?? (challenge.clientId ? formatClientName(challenge.clientId) : "MCP Client")}
           highlighted={highlightId === `challenge:${challenge.id}`}
           onRefresh={onRefresh}
           onResolved={markResolved}
+          onOpenTakeover={onOpenTakeover}
           onNotify={onNotify}
         />
       ))}

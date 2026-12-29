@@ -1,3 +1,4 @@
+import { parseRelayOrigin, relayDiagnostics } from "../contracts/relay";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,10 +25,14 @@ import {
   getConfigPath,
   getKeychainSecurityPosture,
   isSecretConfigKey,
+  listLocalPeerNodes,
   mergeConfigIntoEnv,
+  peerAdminTokenKey,
   readLocalConfig,
+  removeLocalPeerNode,
   resolveKeychainBackend,
   summarizeConfig,
+  upsertLocalPeerNode,
   validateConfigValue,
   writeLocalConfig,
   type LocalConfig,
@@ -47,6 +52,7 @@ import {
   formatBlockedOrigins,
   formatClients,
   formatCloudStatus,
+  formatConnection,
   formatConfigGet,
   formatConfigList,
   formatCreatedClient,
@@ -652,6 +658,12 @@ export async function runCliCommand(
       fetchImpl: context.fetchImpl,
     });
 
+  if (parsed.command === "up" || (parsed.command === "start" && !parsed.foreground) ||
+      (parsed.command === "doctor" && parsed.fix)) {
+    const { inspectOrphans } = await import("../server/daemon-ownership");
+    await inspectOrphans(homeDir, true);
+  }
+
   switch (parsed.command) {
     case "help":
       writeOut(formatHelp());
@@ -709,6 +721,12 @@ export async function runCliCommand(
       });
 
       const { startLocalDaemon } = await import("../bootstrap.ts");
+      const { lockDaemonHome } = await import("../server/daemon-ownership");
+      const release = lockDaemonHome(homeDir);
+      // Only the process holding the home lock may repair stale state.
+      const { checkDaemonState } = await import("./doctor");
+      const recovered = checkDaemonState(homeDir, true).details?.cleaned === true;
+      const hadWal = fs.existsSync(getDbPath(homeDir) + "-wal");
       const handle = await startLocalDaemon({
         homeDir,
         host: HANSON_DEFAULT_HOST,
@@ -720,7 +738,12 @@ export async function runCliCommand(
           resolveStopped?.(reason ?? "operator");
         },
         ...context.daemonOptions,
-      });
+      }).catch((error) => { release(); throw error; });
+      if (recovered || hadWal) {
+        const { logDaemonEvent } = await import("../server/daemon-log");
+        logDaemonEvent(homeDir, { level: "info", event: "daemon.recovered",
+          reasonCode: hadWal ? "STORE_OPENED_WITH_WAL" : "STALE_STATE_REPLACED" });
+      }
 
       const boundPort = handle.daemon.port;
       const startupLines = [
@@ -739,7 +762,7 @@ export async function runCliCommand(
       }
 
       // Keep foreground daemon process alive until interrupted, stopped via API, or recycled by RSS watchdog.
-      const stopReason = await stoppedPromise;
+      const stopReason = await stoppedPromise.finally(release);
 
       if (stopReason === "watchdog") {
         // Under an OS service supervisor, exit non-zero (EX_TEMPFAIL = 75) so Task Scheduler / systemd / launchd restarts immediately.
@@ -864,7 +887,8 @@ export async function runCliCommand(
     case "status": {
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const status = await createClient(parsed.port).status();
-      const warnings: string[] = [];
+      const warnings: string[] = status.runtimeWarning ? [status.runtimeWarning] : [];
+      let loginService: string | undefined;
       let relayOrigin: string | null = null;
       let relayHealth = null;
       let legacyRelayUrl = false;
@@ -889,10 +913,13 @@ export async function runCliCommand(
         );
       }
 
-      const configuredRelayUrl = (effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
+      const configuredRelayUrl = (status.relay?.relayOrigin ?? effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
       if (configuredRelayUrl.length > 0) {
-        const { CANONICAL_RELAY_ORIGIN, isLegacyRelayOrigin, probeRelayHealth } = await import("./doctor.ts");
-        relayOrigin = configuredRelayUrl.replace(/\/+$/, "");
+        const { checkLoginService, CANONICAL_RELAY_ORIGIN, isLegacyRelayOrigin, probeRelayHealth } = await import("./doctor.ts");
+        const service = await checkLoginService(homeDir, resolvePort(parsed.port), context.platform, context.userHome);
+        loginService = String(service.details?.state);
+        if (service.status === "warn") warnings.push(service.summary);
+        relayOrigin = parseRelayOrigin(configuredRelayUrl);
         if (isLegacyRelayOrigin(relayOrigin)) {
           legacyRelayUrl = true;
           warnings.push(
@@ -909,7 +936,7 @@ export async function runCliCommand(
 
       const diagnostics: StatusDiagnostics | undefined =
         warnings.length > 0 || relayHealth
-          ? { relayOrigin, relayHealth, legacyRelayUrl, syncGap, warnings }
+          ? { relayOrigin, relayHealth, legacyRelayUrl, syncGap, warnings, loginService }
           : undefined;
 
       writeOut(formatStatus(status, parsed.json, diagnostics));
@@ -951,7 +978,7 @@ export async function runCliCommand(
         }
         case "sign-in": {
           const { operatorSignIn } = await import("./operator-sign-in");
-          const result = await operatorSignIn(client, homeDir, parsed.profileId, parsed.finish);
+          const result = await operatorSignIn(client, homeDir, parsed.profileId, parsed.finish, parsed.account);
           writeOut(result);
           return result === "verified" ? 0 : 1;
         }
@@ -1237,6 +1264,12 @@ export async function runCliCommand(
         }
       }
 
+      if (!bridgeToDaemon) {
+        const configured = mergeConfigIntoEnv(homeDir, env);
+        if (configured.HANSONHUB_RELAY_URL || configured.HANSONHUB_CLOUD_ACCESS_TOKEN) {
+          console.error("HansOnHub is using standalone stdio. The paired daemon is unavailable. Run hansonhub up to restore Relay and Portal notifications.");
+        }
+      }
       const runtime = bridgeToDaemon ? null : (await import("../bootstrap.ts")).createLocalRuntime({ homeDir });
 
       let resolveClosed: (() => void) | null = null;
@@ -1391,7 +1424,18 @@ export async function runCliCommand(
         platform: context.platform,
         fetchImpl: context.fetchImpl,
       });
-      const profiles = await createClient(parsed.port).listProfiles().catch(() => []);
+      const client = createClient(parsed.port);
+      const daemon = await client.status().catch(() => undefined);
+      if (daemon?.relay) {
+        const info = relayDiagnostics(daemon.relay, daemon.version);
+        report.checks.push({
+          name: "connection", status: info.capabilitySkew ? "warn" : "ok", summary: formatConnection(info),
+          details: { ...info, negotiatedRelayCapabilities: info.negotiatedRelayCapabilities?.join(",") ?? null },
+        });
+      }
+      const warning = daemon?.runtimeWarning;
+      if (warning) report.checks.push({ name: "Runtime", status: "warn", summary: warning });
+      const profiles = await client.listProfiles().catch(() => []);
       let consoleErrors = 0, networkErrors = 0;
       for (const profile of profiles) {
         if ("consoleErrors" in profile && typeof profile.consoleErrors === "number") consoleErrors += profile.consoleErrors;
@@ -1509,6 +1553,146 @@ export async function runCliCommand(
                 ? `Removed "${parsed.key}" from ${getConfigPath(homeDir)}`
                 : `"${parsed.key}" was not configured in ${getConfigPath(homeDir)}`
           );
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case "peer": {
+      const platform = context.platform ?? process.platform;
+      const backend = resolveKeychainBackend(homeDir, env, platform);
+      const { invalidatePeerProbeCache, probeLocalPeerNodes } = await import("../server/peer-probe.ts");
+
+      switch (parsed.subcommand) {
+        case "list": {
+          const peers = await probeLocalPeerNodes(homeDir, {
+            force: true,
+            fetchImpl: context.fetchImpl,
+            keychain: backend,
+          });
+          if (parsed.json) {
+            writeOut(formatJson({ peers }));
+          } else if (peers.length === 0) {
+            writeOut(
+              'No off-the-grid peer devices saved. Add one with: hansonhub peer add "Office PC" --url https://host.tailnet.ts.net'
+            );
+          } else {
+            const lines = ["Off-the-Grid Peer Devices:"];
+            for (const p of peers) {
+              const ver = p.version ? ` v${p.version}` : "";
+              const vaults = p.vaultStates?.length
+                ? ` · vaults: ${p.vaultStates.filter((v) => v.state === "ready").map((v) => v.id).join(", ") || "none ready"}`
+                : "";
+              const seen = p.lastSeenAt ? ` · last seen ${p.lastSeenAt}` : "";
+              lines.push(`  - ${p.name} (${p.id}): ${p.status} [${p.transport}${ver}] ${p.url}${vaults}${seen}`);
+            }
+            writeOut(lines.join("\n"));
+          }
+          return 0;
+        }
+
+        case "add": {
+          const parsedUrl = new URL(parsed.url);
+          const inferredTransport =
+            parsed.transport ??
+            (parsedUrl.hostname.toLowerCase().endsWith(".ts.net")
+              ? "tailscale"
+              : parsedUrl.protocol === "http:"
+                ? "lan"
+                : "tunnel");
+          let token = parsed.token;
+          if (parsed.tokenStdin) {
+            const chunks: Buffer[] = [];
+            for await (const chunk of process.stdin) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            }
+            const stdinToken = Buffer.concat(chunks).toString("utf8").trim();
+            if (stdinToken.length < 8 || stdinToken.length > 512) {
+              throw new HansonError("VALIDATION_ERROR", "Peer admin token from stdin must be 8-512 characters");
+            }
+            token = stdinToken;
+          }
+          const existingForId = parsed.id
+            ? listLocalPeerNodes(homeDir).find((entry) => entry.id === parsed.id)
+            : undefined;
+          if (existingForId && existingForId.url !== parsed.url && !token) {
+            const hadCredential = Boolean(
+              backend.getSecret(peerAdminTokenKey(existingForId.id, existingForId.url)) ??
+                backend.getSecret(peerAdminTokenKey(existingForId.id))
+            );
+            if (hadCredential) {
+              throw new HansonError(
+                "VALIDATION_ERROR",
+                "Peer URL changed; provide a replacement admin token via --token-stdin (or remove and re-add the peer)."
+              );
+            }
+          }
+          const { peer, urlChanged, previousUrl } = upsertLocalPeerNode(homeDir, {
+            ...(parsed.id ? { id: parsed.id } : {}),
+            name: parsed.name,
+            url: parsed.url,
+            transport: inferredTransport,
+          });
+          if (urlChanged && previousUrl) {
+            try {
+              backend.deleteSecret(peerAdminTokenKey(peer.id, previousUrl));
+              backend.deleteSecret(peerAdminTokenKey(peer.id));
+            } catch {
+              // Best-effort cleanup of previous endpoint credential.
+            }
+          }
+          if (token) {
+            backend.setSecret(peerAdminTokenKey(peer.id, peer.url), token);
+          }
+          invalidatePeerProbeCache(homeDir);
+          const probed = await probeLocalPeerNodes(homeDir, {
+            force: true,
+            fetchImpl: context.fetchImpl,
+            keychain: backend,
+          });
+          const live = probed.find((item) => item.id === peer.id);
+          if (parsed.json) {
+            writeOut(
+              formatJson({
+                peer: live ?? peer,
+                tokenStored: Boolean(token || live?.hasAdminToken),
+                configPath: getConfigPath(homeDir),
+              })
+            );
+          } else {
+            const statusText = live ? live.status : "saved";
+            writeOut(
+              `Saved peer "${peer.name}" (${peer.id}) -> ${peer.url} [${peer.transport}, ${statusText}]${
+                token ? ` (admin token stored in ${backend.kind})` : ""
+              }`
+            );
+          }
+          return 0;
+        }
+
+        case "remove": {
+          const existingPeer = listLocalPeerNodes(homeDir).find((entry) => entry.id === parsed.peerId);
+          const removed = removeLocalPeerNode(homeDir, parsed.peerId);
+          let tokenRemoved = false;
+          try {
+            if (existingPeer) {
+              tokenRemoved = backend.deleteSecret(peerAdminTokenKey(parsed.peerId, existingPeer.url)) || tokenRemoved;
+            }
+            tokenRemoved = backend.deleteSecret(peerAdminTokenKey(parsed.peerId)) || tokenRemoved;
+          } catch {
+            // Best-effort keychain cleanup.
+          }
+          invalidatePeerProbeCache(homeDir);
+          if (parsed.json) {
+            writeOut(formatJson({ id: parsed.peerId, removed, tokenRemoved }));
+          } else {
+            writeOut(
+              removed
+                ? `Removed peer "${parsed.peerId}" from ${getConfigPath(homeDir)}.`
+                : `Peer "${parsed.peerId}" was not found.`
+            );
+          }
           return 0;
         }
       }

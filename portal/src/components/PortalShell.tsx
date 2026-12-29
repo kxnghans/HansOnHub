@@ -8,6 +8,9 @@ import type {
 } from "../types";
 import type { ToastState } from "../hooks/usePortalActions";
 import { BurgerMenu } from "./BurgerMenu";
+import { PortalIcon } from "./Icons";
+import { LiveSessions } from "./LiveSessions";
+import { PageRefreshContext } from "./PageHeading";
 import { PortalFooter } from "./PortalFooter";
 import { PortalHeader } from "./PortalHeader";
 
@@ -21,9 +24,14 @@ export interface PortalShellProps {
   onSelectPage: (page: PortalPage) => void;
   onBrandClick: () => void;
   searchSlot?: ReactNode;
+  pullToRefreshSlot?: ReactNode;
   pendingCount: number;
   refreshing: boolean;
+  connectionError?: string | null;
+  lastVerifiedAt?: number | null;
+  nowTick?: number;
   onRefresh: () => void;
+  onSessionChange: () => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onCloseDrawer: () => void;
@@ -46,9 +54,14 @@ export function PortalShell({
   onSelectPage,
   onBrandClick,
   searchSlot,
+  pullToRefreshSlot,
   pendingCount,
   refreshing,
+  connectionError,
+  lastVerifiedAt,
+  nowTick,
   onRefresh,
+  onSessionChange,
   drawerOpen,
   onToggleDrawer,
   onCloseDrawer,
@@ -101,7 +114,51 @@ export function PortalShell({
         busy={busy}
       />
 
-      <main className="portal-main">{children}</main>
+      {pullToRefreshSlot}
+
+      <main className="portal-main">
+        {connectionError && (() => {
+          const [rawTitle, ...rest] = connectionError.split("\n");
+          const title = rawTitle ?? connectionError;
+          const detail = rest.join(" ").trim();
+          const verifiedAge = lastVerifiedAt
+            ? Math.max(0, Math.floor(((nowTick ?? Date.now()) - lastVerifiedAt) / 1000)) < 60
+              ? "Verified just now"
+              : `Verified ${Math.floor(((nowTick ?? Date.now()) - lastVerifiedAt) / 60_000)}m ago`
+            : null;
+          return (
+            <div
+              className={`portal-offline-banner ${lastVerifiedAt ? "is-warn" : "is-danger"}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="portal-offline-banner-icon" aria-hidden="true">
+                <PortalIcon name="alert" size={15} />
+              </span>
+              <div className="portal-offline-banner-text">
+                <div className="portal-offline-banner-head">
+                  <strong>{title}</strong>
+                  {verifiedAge && <span className="portal-offline-banner-meta">{verifiedAge}</span>}
+                </div>
+                {detail && <p className="portal-offline-banner-detail">{detail}</p>}
+              </div>
+              <button
+                type="button"
+                className="btn-secondary btn-sm portal-offline-retry"
+                onClick={onRefresh}
+                disabled={refreshing}
+              >
+                {refreshing ? "Retrying…" : "Retry"}
+              </button>
+            </div>
+          );
+        })()}
+        <PageRefreshContext.Provider value={{ refreshing, onRefresh }}>
+          <LiveSessions snapshot={snapshot} adapter={adapter} offline={!!connectionError} refresh={onSessionChange}>
+            {children}
+          </LiveSessions>
+        </PageRefreshContext.Provider>
+      </main>
 
       <PortalFooter version={snapshot.status.version} />
 

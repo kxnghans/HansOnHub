@@ -5,12 +5,10 @@ const MAX_TARGETS = 64;
 
 /** Process-local correlation only: IDs do not authorize Portal requests. */
 export class TakeoverTargets<T> {
-  private readonly targets = new Map<string, { target: T; expiresAt: number }>();
+  private readonly targets = new Map<string, { target: T; createdAt: number; expiresAt: number }>();
 
   remember(target: T, now = Date.now(), equals?: (existing: T, next: T) => boolean): string {
-    for (const [id, ref] of this.targets) {
-      if (ref.expiresAt <= now) this.targets.delete(id);
-    }
+    this.entries(now);
     if (equals) {
       for (const [id, ref] of this.targets) {
         if (equals(ref.target, target)) {
@@ -25,7 +23,7 @@ export class TakeoverTargets<T> {
       if (oldest) this.targets.delete(oldest);
     }
     const id = randomUUID();
-    this.targets.set(id, { target, expiresAt: now + TAKEOVER_TARGET_TTL_MS });
+    this.targets.set(id, { target, createdAt: now, expiresAt: now + TAKEOVER_TARGET_TTL_MS });
     return id;
   }
 
@@ -36,5 +34,23 @@ export class TakeoverTargets<T> {
       return undefined;
     }
     return ref.target;
+  }
+
+  entries(now = Date.now()) {
+    for (const [id, ref] of this.targets) {
+      if (ref.expiresAt <= now) this.targets.delete(id);
+    }
+    return [...this.targets];
+  }
+
+  deleteMatching(matches: (target: T) => boolean): boolean {
+    let removed = false;
+    for (const [id, ref] of this.targets) {
+      if (matches(ref.target)) {
+        this.targets.delete(id);
+        removed = true;
+      }
+    }
+    return removed;
   }
 }

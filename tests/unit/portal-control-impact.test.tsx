@@ -140,6 +140,42 @@ describe("ControlImpact tile modal & override handling", () => {
     expect(html).toContain("Apply to 1 profile");
   });
 
+  test("keeps Cancel and the exact apply count in the action footer while a draft is reviewed", () => {
+    const states = {
+      mac: makeControlState({ hub: { files: false } }),
+      win: makeControlState({ hub: { files: false } }),
+    };
+    const draft = {
+      mac: makeControlState({ hub: { files: true } }),
+      win: makeControlState({ hub: { files: true } }),
+    };
+    const render = (busy: boolean) => renderToStaticMarkup(
+      createElement(ControlImpactBody, {
+        nodes,
+        profiles,
+        clients: [],
+        draft,
+        states,
+        scope: "hub",
+        busy,
+        grantText: "Updated grants",
+        close: () => { throw new Error("Cancel must wait for activation"); },
+        save: () => { throw new Error("Save must wait for activation"); },
+      }),
+    );
+
+    const idleFooter = render(false).split('class="impact-modal-actions"')[1]!;
+    expect(idleFooter).toContain(">Cancel<");
+    expect(idleFooter).toContain(">Apply to 3 profiles<");
+    expect(idleFooter).not.toContain('disabled=""');
+
+    const savingFooter = render(true).split('class="impact-modal-actions"')[1]!;
+    expect(savingFooter).toContain(">Saving…<");
+    expect(savingFooter.match(/disabled=""/g)).toHaveLength(2);
+    expect(states.mac.controls.hub.files).toBe(false);
+    expect(states.win.controls.hub.files).toBe(false);
+  });
+
   test("activating an overridden tile clears conflicting profile overrides so it inherits the new Global default", () => {
     const states: Record<string, ControlState> = {
       mac: makeControlState({

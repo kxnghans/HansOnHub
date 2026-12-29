@@ -230,6 +230,15 @@ beforeAll(() => {
         return new Response("ok");
       }
 
+      if (url.pathname === "/wizard") {
+        return new Response(`<!doctype html><meta name="viewport" content="width=device-width">
+          <script>console.error("wizard boot")</script>
+          <button hidden class="next" onclick="document.title='wrong'">Next</button>
+          <button class="next" onclick="document.title='advanced'">Next</button>
+          <div id="panel" style="height:80px;overflow:auto"><div style="height:480px">Panel</div></div>`,
+          { headers: { "content-type": "text/html", "cache-control": "no-store" } });
+      }
+
       if (url.pathname === "/popup-child") {
         return new Response(
           `<!doctype html><html><head><title>Allowed Popup</title></head><body>
@@ -434,6 +443,33 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
     45_000
   );
 
+  test("a stalled renderer times out without holding a different owned tab or passive status hostage", async () => {
+    const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
+    store.upsertPolicy({ clientId, profileId, origin: originA, readAllowed: true, interactMode: "allow" });
+    const healthy = await runtime.openTab(clientId, profileId, originA + "/settled");
+    const stuck = await runtime.openTab(clientId, profileId, originA + "/overlay-fixture");
+    const page = runtime.getClientTabManager().requireOwnedTab(profileId, clientId, stuck.tabId).page;
+    const original = page.evaluate;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const internal = runtime as unknown as { opQueueTimeoutMs: number };
+    const originalTimeout = internal.opQueueTimeoutMs;
+    try {
+      internal.opQueueTimeoutMs = 150;
+      page.evaluate = (async () => { await gate; throw Error("renderer recovered"); }) as typeof page.evaluate;
+      const status = runtime.sessionStatus(clientId, profileId);
+      await expect(runtime.readPage(clientId, profileId)).rejects.toMatchObject({
+        code: "UNKNOWN_OUTCOME", details: { reasonCode: "CDP_OPERATION_TIMEOUT", phase: "dom_probe" },
+      });
+      expect(await status).toMatchObject({ status: "unknown", probe: { phase: "dom_probe" } });
+      expect(await runtime.switchTab(clientId, profileId, healthy.tabId, { focus: true })).toMatchObject({ active: true });
+    } finally {
+      internal.opQueueTimeoutMs = originalTimeout;
+      page.evaluate = original;
+      release();
+    }
+  }, 15000);
+
   test("switches and closes only caller-owned tabs and never reveals foreign tab metadata", async () => {
     const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
     const otherId = store.createClient("Other agent").client.id;
@@ -536,6 +572,39 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
     expect(afterRetry).toContain("CLICKED");
     expect(afterRetry).not.toContain("NOT_CLICKED");
     expect(afterRetry).not.toContain("CLEAR_PATH");
+  }, 30_000);
+
+  test("handles a hidden wizard step, staged capture and offline GET recovery on one owned tab", async () => {
+    const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
+    store.upsertPolicy({ clientId, profileId, origin: originA, readAllowed: true, interactMode: "allow" });
+    const { tabId } = await runtime.navigate(clientId, profileId, `${originA}/wizard`);
+    expect(tabId).toBeTruthy();
+    const inspection = await runtime.inspectPage(clientId, profileId, { tabId });
+    expect(inspection.consoleMessages.some(entry => entry.text.includes("wizard boot"))).toBe(true);
+    await runtime.interact(clientId, profileId, { type: "click", selector: ".next", tabId });
+    expect((await runtime.readPage(clientId, profileId, { tabId })).title).toBe("advanced");
+    const scrolled = await runtime.interact(clientId, profileId, {
+      type: "scroll", selector: "", containerSelector: "#panel", direction: "bottom", tabId,
+    });
+    expect(scrolled.scrollReceipt).toMatchObject({ scope: "container", scrollY: 400, atBottom: true });
+    const capture = () => runtime.screenshot(clientId, profileId, { tabId, saveToStaging: true });
+    await expect(capture()).rejects.toMatchObject({ code: "FEATURE_DISABLED" });
+    store.updateProfile(profileId, { stagingEnabled: true });
+    await runtime.setViewport(clientId, profileId, { tabId, width: 320, height: 568, device_scale_factor: 1 });
+    const shot = await capture();
+    expect(shot).toMatchObject({ width: 320, height: 568, evidenceMode: true, geometryCheck: "verified" });
+    expect(shot.base64).toBeUndefined();
+    expect(shot.evidence?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    await runtime.setViewport(clientId, profileId, { tabId, offline: true });
+    const failure = await runtime.navigate(clientId, profileId, "", { action: "reload", tabId })
+      .then(() => { throw Error("Offline reload unexpectedly succeeded"); }, (err: HansonError) => err);
+    expect(failure).toMatchObject({ code: "OFFLINE_EMULATED", details: { tabId, retry: false } });
+    const destinationRef = failure.details?.destinationRef as string;
+    expect(destinationRef).toBeTruthy();
+    await runtime.setViewport(clientId, profileId, { tabId, offline: false });
+    const recover = () => runtime.navigate(clientId, profileId, "", { tabId, destinationRef });
+    expect((await recover()).origin).toBe(originA);
+    await expect(recover()).rejects.toMatchObject({ code: "STALE_REF" });
   }, 30_000);
 
   test(

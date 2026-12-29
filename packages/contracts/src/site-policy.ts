@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { InteractMode, PermissionTier } from "./types";
+import type { PermissionTier } from "./types";
 
 /**
  * Canonical Site Policy Rules Glossary.
@@ -43,19 +43,6 @@ export function toLegacyPermissionTier(decision: LegacySitePolicyDecision): Perm
   if (normalized === "allow") return "auto";
   if (normalized === "ask") return "ask";
   return "block";
-}
-
-/** Map legacy PermissionTier (`auto | ask | block`) to canonical SitePolicyDecision (`allow | ask | block`). */
-export function fromLegacyPermissionTier(tier: PermissionTier): SitePolicyDecision {
-  return tier === "auto" ? "allow" : tier;
-}
-
-/** Map canonical site policy decision to legacy InteractMode (`allow | approve | deny`). */
-export function toLegacyInteractMode(decision: LegacySitePolicyDecision): InteractMode {
-  const normalized = normalizeSitePolicyDecision(decision);
-  if (normalized === "allow") return "allow";
-  if (normalized === "ask") return "approve";
-  return "deny";
 }
 
 export const SitePolicyRuleSchema = z

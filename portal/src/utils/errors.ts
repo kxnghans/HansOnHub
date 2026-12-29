@@ -1,9 +1,9 @@
 /*
- * Human-friendly error mapper for Control Portal actions.
+ * Human-friendly error mapper for Control Portal actions and refreshes.
  * Strips raw database constraint, PostgREST, and JWT jargon before surfacing to operators.
  */
 
-export function formatPortalError(err: unknown): string {
+export function formatPortalError(err: unknown, context: "save" | "load" = "save"): string {
   const raw =
     err instanceof Error
       ? err.message
@@ -11,9 +11,13 @@ export function formatPortalError(err: unknown): string {
         ? err
         : "";
   const msg = raw.trim().toLowerCase();
+  const fallback =
+    context === "load"
+      ? "Couldn't refresh your workspace. Try again."
+      : "Couldn't save that change. Try again.";
 
   if (!msg) {
-    return "Couldn't save this change. Please try again.";
+    return fallback;
   }
 
   if (
@@ -24,7 +28,7 @@ export function formatPortalError(err: unknown): string {
     msg.includes("23505") ||
     msg.includes("conflict")
   ) {
-    return "This rule updated elsewhere. Refreshing…";
+    return "This rule changed elsewhere. Refreshing now.";
   }
 
   if (
@@ -34,7 +38,7 @@ export function formatPortalError(err: unknown): string {
     msg.includes("missing or expired") ||
     msg.includes("no longer pending")
   ) {
-    return "This request has expired or was already handled.";
+    return "That request already expired or was handled.";
   }
 
   if (
@@ -45,7 +49,26 @@ export function formatPortalError(err: unknown): string {
     msg.includes("not authenticated") ||
     msg.includes("session expired")
   ) {
-    return "Your session expired. Please sign in again.";
+    return "Your session expired. Sign in again to continue.";
+  }
+
+  if (msg.includes("could not refresh")) {
+    return "Couldn't load your devices, profiles, or clients. Try again.";
+  }
+
+  if (msg.includes("429") || msg.includes("rate limit") || msg.includes("too many requests")) {
+    return "Too many requests right now. Wait a moment and try again.";
+  }
+
+  if (
+    msg.includes("502") ||
+    msg.includes("503") ||
+    msg.includes("504") ||
+    msg.includes("service unavailable") ||
+    msg.includes("bad gateway") ||
+    msg.includes("gateway timeout")
+  ) {
+    return "HansOnHub is temporarily unavailable. Try again in a moment.";
   }
 
   if (
@@ -57,10 +80,10 @@ export function formatPortalError(err: unknown): string {
     msg.includes("timed out") ||
     msg.includes("timeout")
   ) {
-    return "Could not reach HansOnHub. Check your connection and try again.";
+    return "Couldn't reach HansOnHub. Check your connection and try again.";
   }
 
-  return "Couldn't save this change. Please try again.";
+  return fallback;
 }
 
 export function formatAuthError(err: unknown): string {
@@ -73,10 +96,10 @@ export function formatAuthError(err: unknown): string {
   const msg = raw.trim().toLowerCase();
 
   if (msg.includes("invalid login credentials") || msg.includes("invalid credentials")) {
-    return "Incorrect email or password. Try again.";
+    return "Wrong email or password. Try again.";
   }
   if (msg.includes("email not confirmed")) {
-    return "Check your inbox to confirm your email before signing in.";
+    return "Confirm your email from your inbox before signing in.";
   }
   if (msg.includes("rate limit") || msg.includes("too many requests")) {
     return "Too many sign-in attempts. Wait a moment and try again.";
@@ -86,7 +109,7 @@ export function formatAuthError(err: unknown): string {
     msg.includes("network") ||
     msg.includes("load failed")
   ) {
-    return "Could not reach HansOnHub. Check your connection and try again.";
+    return "Couldn't reach HansOnHub. Check your connection and try again.";
   }
   return "Couldn't sign in. Check your details and try again.";
 }

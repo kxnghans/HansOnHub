@@ -3,6 +3,7 @@ import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
 import { LiveChallengeBanner } from "../../portal/src/components/LiveChallengeBanner";
 import { extractClipboardReadResult } from "../../portal/src/components/Recovery";
+import { BitwardenSetup } from "../../portal/src/components/BitwardenSetup";
 import { AccountView } from "../../portal/src/views/AccountView";
 import type { PortalAdapter, PortalLiveChallenge } from "../../portal/src/types";
 
@@ -135,7 +136,9 @@ describe("AccountView unified Vaults section", () => {
     expect(html).toContain("1Password");
     expect(html).toContain("Stripe Link");
     expect(html).toContain("Follows Payments control");
-    expect(html).toContain("Custom vault");
+    expect(html).toContain("Set up a custom vault");
+    expect(html).not.toContain("<strong>Custom vault</strong>");
+    expect(html).not.toContain(">Not checked</span>");
     expect(html).toContain("Ready (2 cards)");
   });
 });
@@ -155,4 +158,17 @@ describe("Takeover clipboard response extraction", () => {
       redacted: true,
     });
   });
+});
+
+test("Bitwarden setup requests only the fields required by the current CLI state", () => {
+  const render = (configured: boolean, signedOut: boolean) => renderToStaticMarkup(createElement(BitwardenSetup, {
+    provider: { id: "bitwarden", label: "Bitwarden", installed: true, configured,
+      ...(signedOut ? { diagnostic: "unauthenticated" as const } : { state: "locked" as const }) },
+    connect: async () => {}, refresh: async () => {},
+  }));
+  expect(render(false, false)).not.toContain('type="password"');
+  expect(render(true, true)).toContain('type="email"');
+  expect(render(true, true)).toContain("Sign in to Bitwarden");
+  expect(render(true, false)).not.toContain('type="email"');
+  expect(render(true, false)).toContain("Unlock Bitwarden");
 });

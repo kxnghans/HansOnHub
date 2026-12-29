@@ -127,6 +127,11 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
   return presetSummaries;
 }
 
+export function isCliRuntimeFailure(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return ["ENOENT", "EACCES", "ENOEXEC", 126, 127].includes(code ?? "");
+}
+
 type VaultProbeResult = NonNullable<DetectedVaultSummary["verification"]>;
 type VaultCliProbe = (
   source: Extract<RuntimeCredentialProvider, { kind: "cli" }>, args: readonly string[],
@@ -156,8 +161,11 @@ function parseInfisicalProfileListStatus(stdout: string): VaultProbeResult {
   if (lines.length === 0) return "disconnected";
   const currentLine = lines.find((line) => line.startsWith("*")) ?? (lines.length === 1 ? lines[0] : undefined);
   if (!currentLine) return "disconnected";
-  if (/\bactive\b/i.test(currentLine)) return "verified";
-  if (/\bexpired\b/i.test(currentLine)) return "locked";
+  // Session precedes the domain column, which newer CLIs may follow with trailing columns (e.g. "-").
+  // Names and emails can contain "active" or "expired", so require whitespace boundaries before the URL or end-of-line.
+  const status = currentLine.match(/(?:^|\s)(active|expired)(?=\s+https?:\/\/\S+(?:\s|$)|\s*$)/i)?.[1]?.toLowerCase();
+  if (status === "active") return "verified";
+  if (status === "expired") return "locked";
   return "disconnected";
 }
 
@@ -215,8 +223,11 @@ export async function verifyVaultHealth(
         : id.toLowerCase() === summary.id || detectPresetForSource(src) === summary.id ||
           (src.kind === "infisical-api" && summary.id === "infisical"));
     const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
+    let diagnostic: DetectedVaultSummary["diagnostic"];
     let verification: VaultProbeResult = "unverified";
-    if (!source || !summary.configured) return { ...summary, verification };
+    // A registered CLI may already be signed in before a project has been selected.
+    const unscopedCli = source?.kind === "cli" && summary.id === "infisical" && detectPresetForSource(source) === "infisical";
+    if (!source || (!summary.configured && !unscopedCli)) return { ...summary, verification };
     if (source.kind === "infisical-api" && summary.id === "infisical") {
       if (remaining === 0) return { ...summary, verification };
       remaining -= 1;
@@ -236,6 +247,21 @@ export async function verifyVaultHealth(
     const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
     const isInfisicalCli = detectPresetForSource(source) === "infisical" && summary.id === "infisical";
     const isOnePassword = detectPresetForSource(source) === "1password" && summary.id === "1password";
+    const isKeePassXc = detectPresetForSource(source) === "keepassxc" && summary.id === "keepassxc";
+    if (isKeePassXc && !source.healthArgs?.length) {
+      const dbArgs = source.args.filter((arg, index, list) =>
+        arg.endsWith(".kdbx") || (index > 0 && list[index - 1] === "-k"));
+      if (!existsSync(source.executable) || dbArgs.some((filePath) => !existsSync(filePath))) {
+        return {
+          ...summary,
+          state: "needs_setup",
+          verification: "disconnected",
+          diagnostic: "runtime_error",
+          setupHint: "Check the configured KeePassXC executable and database path on this device.",
+        };
+      }
+      return { ...summary, verification: "unverified" };
+    }
     const args = isBitwarden
       ? ["status"]
       : isInfisicalCli
@@ -246,10 +272,14 @@ export async function verifyVaultHealth(
     if (!args?.length || remaining === 0) return { ...summary, verification };
     remaining -= 1;
     try {
-      if (!existsSync(source.executable)) verification = "disconnected";
+      if (!existsSync(source.executable)) { verification = "disconnected"; diagnostic = "runtime_error"; }
       else if (isInfisicalCli) {
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
+        if (verification === "verified" && !summary.configured) {
+          return { ...summary, state: "needs_setup" as const, verification,
+            setupHint: "Signed in to Infisical. Choose a project, environment and folder." };
+        }
       } else if (isOnePassword) {
         // `op whoami --format=json` succeeds only when authenticated/unlocked; discard all account details.
         const parsedOp: unknown = JSON.parse(await run(source, args));
@@ -266,6 +296,7 @@ export async function verifyVaultHealth(
         if (isBitwarden) {
           // Return only the state, never server URL, email, user ID or raw output.
           const state = z.object({ status: z.enum(["unlocked", "locked", "unauthenticated"]) }).safeParse(json);
+          if (state.success && state.data.status === "unauthenticated") diagnostic = "unauthenticated";
           if (state.success) verification = state.data.status === "unlocked" ? "verified"
             : state.data.status === "locked" ? "locked" : "disconnected";
         } else {
@@ -273,7 +304,10 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
-    } catch { verification = isOnePassword ? "locked" : "disconnected"; }
+    } catch (error) {
+      if (isCliRuntimeFailure(error)) diagnostic = "runtime_error";
+      verification = isOnePassword && !diagnostic ? "locked" : "disconnected";
+    }
     if ((isBitwarden || isOnePassword) && verification === "verified") {
       const { setupHint: _ignoredHint, ...rest } = summary;
       return { ...rest, state: "ready" as const, verification };
@@ -283,7 +317,10 @@ export async function verifyVaultHealth(
       verification,
       ...(verification === "locked" || verification === "disconnected" ? {
         state: verification === "locked" ? "locked" : "needs_setup",
-        setupHint: isBitwarden
+        ...(diagnostic ? { diagnostic } : {}),
+        setupHint: diagnostic === "runtime_error" ? "Check the installed CLI and login service PATH."
+          : diagnostic === "unauthenticated" ? "Sign in to Bitwarden on this device."
+          : isBitwarden
           ? "Reconnect or unlock Bitwarden on this device."
           : isOnePassword
             ? "Sign in to 1Password CLI (op signin) or enable desktop app integration on this device."

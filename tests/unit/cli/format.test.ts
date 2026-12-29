@@ -43,6 +43,20 @@ describe("CLI formatters", () => {
     pendingApprovalsCount: 1,
   };
 
+  test("status reports paired lane and observed fallback independently of the daemon version", () => {
+    const relay = { enabled: true, state: "connected" as const, relayOrigin: "https://relay.hansonhub.dev",
+      nodeId: null, remoteMcpUrl: null, lastError: null, lastConnectedAt: null, negotiatedRelayCapabilities: [] };
+    const status = { ...sampleStatus, version: "0.1.0-beta.21", relay };
+    expect(formatStatus(status)).toContain("production (relay.hansonhub.dev)");
+    expect(formatStatus(status)).toContain("did not confirm binary_deflate_v1");
+    const beta = { ...status, relay: { ...relay, relayOrigin: "https://beta-relay.hansonhub.dev",
+      negotiatedRelayCapabilities: ["binary_deflate_v1" as const] } };
+    expect(JSON.parse(formatStatus(beta, true)).connection).toMatchObject({
+      lane: "beta", portalOrigin: "https://beta.hansonhub.dev", relayCompatibility: "binary_enabled",
+    });
+    expect(formatStatus({ ...status, relay: { ...relay, negotiatedRelayCapabilities: undefined } })).toContain("unconfirmed");
+  });
+
   const sampleProfile: ProfileRecord = {
     id: "default",
     name: "Default Guest",

@@ -9,6 +9,7 @@ import {
 } from "../../src/contracts/relay";
 import { isSignInRoute, observePageAuth } from "../../src/browser/page/auth-observation";
 import { evictUnresponsiveCdpPageTargets } from "../../src/browser/launcher";
+import { getPageId } from "../../src/browser/local-login";
 import { resolveExactOriginPage } from "../../src/browser/runtime/vault-sign-in";
 import { ClientTabManager } from "../../src/browser/tab-manager";
 import { TakeoverSessionManager } from "../../src/browser/takeover-session";
@@ -451,15 +452,125 @@ describe("Dogfood post-mortem daemon resilience fixes", () => {
       isClosed: () => false,
       url: () => "https://accounts.google.com/o/oauth2/v2/auth?client_id=123",
     } as unknown as Page;
+    const newerPopup = { ...googlePopup } as Page;
     const tab = {
       page: parentPage,
       interceptor: {
-        getAllowedPopups: () => [googlePopup],
+        getAllowedPopups: () => [googlePopup, newerPopup],
       },
     } as never;
 
-    expect(resolveExactOriginPage(tab, "https://accounts.google.com")).toBe(googlePopup);
+    expect(resolveExactOriginPage(tab, "https://accounts.google.com")).toBe(newerPopup);
+    expect(resolveExactOriginPage(tab, "https://accounts.google.com", getPageId(googlePopup))).toBe(googlePopup);
     expect(resolveExactOriginPage(tab, "https://dashboard.stripe.com")).toBe(parentPage);
     expect(resolveExactOriginPage(tab, "https://evil.example.com")).toBe(parentPage);
+  });
+
+  test("stalled session probes cannot occupy the control lane", async () => {
+    const relaySecret = "relay_secret_probe_timeout_123456";
+    const relay = startMiniRelay(relaySecret);
+    servers.push(relay.server);
+    const release = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const client = new NodeRelayClient({
+      config: { relayUrl: relay.origin, nodeId: "node-probe", relaySecret },
+      maxInFlightControlRequests: 1,
+      dispatchLocalMcp: async req => {
+        if ((await req.json()).params?.name === "session_status") {
+          started.resolve();
+          await release.promise;
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    clients.push(client);
+    client.start();
+    await relay.waitConnected();
+    const probe = relay.sendMcp("probe", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "session_status" } });
+    await started.promise;
+    try {
+      expect((await relay.sendMcp("ping", { jsonrpc: "2.0", id: 2, method: "ping" })).status).toBe(200);
+    } finally {
+      release.resolve();
+      await probe;
+    }
+  });
+
+  test("P0: control-plane lane enforces a tighter abort timeout than browser writes well under 30s", async () => {
+    const secret = "relay_secret_control_timeout_123456";
+    const relay = startMiniRelay(secret);
+    servers.push(relay.server);
+
+    let controlAborted = false;
+    const client = new NodeRelayClient({
+      config: { relayUrl: relay.origin, nodeId: "node-ctrl-to", relaySecret: secret },
+      mcpDispatchTimeoutMs: 600,
+      controlDispatchTimeoutMs: 120,
+      dispatchLocalMcp: async (req) => {
+        await new Promise<void>((resolve) => {
+          req.signal.addEventListener("abort", () => {
+            controlAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        await Bun.sleep(300);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    clients.push(client);
+    client.start();
+    await relay.waitConnected();
+
+    const startedAt = Date.now();
+    const res = await relay.sendMcp("ctrl-timeout", {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "manage_tabs", arguments: { profileId: "mac", action: "list" } },
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(res.status).toBe(504);
+    expect(controlAborted).toBe(true);
+    const failure = JSON.parse(Buffer.from(res.bodyBase64, "base64").toString("utf8"));
+    expect(failure.error.connection).toMatchObject({ lane: "custom", relayHost: new URL(relay.origin).host });
+    expect(JSON.stringify(failure)).not.toContain(secret);
+    expect(elapsedMs).toBeLessThan(450);
+
+    // Mutating manage_tabs(open) must stay on the browser lane (higher deadline + UNKNOWN_OUTCOME on timeout).
+    const openStartedAt = Date.now();
+    const openRes = await relay.sendMcp("browser-open-timeout", {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "manage_tabs", arguments: { profileId: "mac", action: "open", url: "https://example.com" } },
+    });
+    const openElapsedMs = Date.now() - openStartedAt;
+    expect(openRes.status).toBe(504);
+    expect(openElapsedMs).toBeGreaterThanOrEqual(450);
+    expect(JSON.parse(Buffer.from(openRes.bodyBase64, "base64").toString("utf8"))).toMatchObject({
+      error: { code: "UNKNOWN_OUTCOME" },
+    });
+
+    // Default deadlines must stay well below Executor's ~30s HTTP cutoff.
+    const defaults = new NodeRelayClient({
+      config: { relayUrl: relay.origin, nodeId: "node-defaults", relaySecret: secret },
+      dispatchLocalMcp: async () => new Response("ok"),
+    }) as unknown as { mcpDispatchTimeoutMs: number; controlDispatchTimeoutMs: number };
+    expect(defaults.mcpDispatchTimeoutMs).toBeLessThan(25_000);
+    expect(defaults.controlDispatchTimeoutMs).toBeLessThan(defaults.mcpDispatchTimeoutMs);
+  });
+
+  test("P0: describeBlockingTabs bounds stalled page.opener() probes without hanging", async () => {
+    const manager = new ClientTabManager({} as never);
+    const frozenPopup = {
+      isClosed: () => false,
+      url: () => "https://accounts.google.com/o/oauth2/v2/auth",
+      opener: () => new Promise<Page | null>(() => {}),
+    } as unknown as Page;
+
+    const startedAt = Date.now();
+    const blocking = await manager.describeBlockingTabs("mac", "client-a", [frozenPopup]);
+    expect(Date.now() - startedAt).toBeLessThan(2_500);
+    expect(blocking).toEqual([{ category: "operator_tab_or_popup" }]);
   });
 });

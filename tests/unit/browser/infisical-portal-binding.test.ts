@@ -66,4 +66,32 @@ describe("local Portal Infisical key-reference binding", () => {
     })).rejects.toThrow("no longer eligible");
     expect(fs.readFileSync(configPath, "utf8")).toBe(before);
   });
+
+  it("keeps the first login ephemeral until exact account verification and a live grant", async () => {
+    const login = { ...input, kind: "login" as const, username: "owner@example.com" };
+    const keys = async () => [login.key];
+    const before = fs.readFileSync(configPath, "utf8");
+    let revoked = false;
+    const eligible = () => { if (revoked) throw Error("revoked"); };
+    for (const outcome of ["unverified", "offline", "revoked"]) {
+      await expect(bindScopedInfisicalKey(home, login, keys, eligible, async (binding, current) => {
+        expect(binding).toMatchObject({ origin: input.origin, username: login.username, secretKey: login.key });
+        expect(binding.sources).toHaveLength(1);
+        expect(current()).toBe(true);
+        if (outcome === "offline") throw Error("offline");
+        revoked = outcome === "revoked";
+        return revoked;
+      })).rejects.toThrow();
+      expect(fs.readFileSync(configPath, "utf8")).toBe(before);
+    }
+    revoked = false;
+    await expect(bindScopedInfisicalKey(home, login, keys, eligible, async () => {
+      fs.writeFileSync(configPath, before + "\n");
+      return true;
+    })).rejects.toThrow();
+    expect(fs.readFileSync(configPath, "utf8")).toBe(before + "\n");
+    await bindScopedInfisicalKey(home, login, keys, eligible, async () => true);
+    expect(listVaultAccounts(home, login.profileId, login.origin)).toHaveLength(1);
+    expect(listVaultAccounts(home, login.profileId, "https://other.example.com")).toHaveLength(0);
+  });
 });

@@ -13,6 +13,7 @@ import {
   loadPendingDevicePairCode,
   loadPendingOAuthRequest,
   normalizeDeviceUserCode,
+  parseStrictDeviceUserCode,
   parseOAuthRequestFromParams,
   sanitizePortalReturnPath,
   savePendingAuthReturn,
@@ -23,6 +24,7 @@ import {
   loadRuntimeConfig,
   parseRuntimeConfigPayload,
   resolveInitialEnvKey,
+  resolvePortalLaneLabel,
   RuntimeConfigError,
 } from "../../portal/src/utils/runtime-config";
 import {
@@ -148,6 +150,25 @@ describe("PA-02 runtime /config.json isolation", () => {
         storedEnv: null,
       })
     ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "pr-103-hansonhub-cloud-beta.hansoncreation.workers.dev",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "kxbs-macstu.tailbeb795.ts.net",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(resolvePortalLaneLabel("prod", "hansonhub.dev")).toBe("Stable");
+    expect(resolvePortalLaneLabel("qa", "beta.hansonhub.dev")).toBe("Beta");
+    expect(resolvePortalLaneLabel("qa", "pr-103-hansonhub-cloud-beta.hansoncreation.workers.dev")).toBe("Dev");
+    expect(resolvePortalLaneLabel("qa", "kxbs-macstu.tailbeb795.ts.net")).toBe("Dev");
+    expect(resolvePortalLaneLabel("qa", "localhost")).toBe("Dev");
     expect(
       resolveInitialEnvKey({
         hostname: "localhost",
@@ -360,7 +381,7 @@ describe("PA-02 OAuth 2.1 + PKCE consent & return handoff", () => {
       })
     );
     expect(html).toContain("Authorize MCP Client");
-    expect(html).toContain("S256 verified");
+    expect(html).toContain("S256 PKCE");
     expect(html).toContain("claude-desktop");
     expect(html).toContain("Mac Studio (mac-studio)");
     expect(html).toContain("Approve &amp; authorize");
@@ -387,24 +408,65 @@ describe("PA-02 OAuth 2.1 + PKCE consent & return handoff", () => {
     expect(html).toContain("Validation Detail");
     expect(html).toContain("PKCE code_challenge_method must be S256.");
   });
+
+  test("OAuthConsentView does not mislabel opaque client_ids containing short aliases like t3", () => {
+    installMockWindow("/oauth");
+    const searchParams = new URLSearchParams({
+      client_id: "dcr_a9t3xyz",
+      redirect_uri: "http://localhost:8765/callback",
+      scope: "mcp",
+      state: "state_opaque",
+      code_challenge: VALID_CHALLENGE,
+      code_challenge_method: "S256",
+      response_type: "code",
+    });
+    const html = renderToStaticMarkup(
+      createElement(OAuthConsentView, {
+        adapter: makeStubAdapter(),
+        nodes: [],
+        requiresSignIn: false,
+        searchParams,
+      })
+    );
+    expect(html).toContain("dcr_a9t3xyz");
+    expect(html).not.toContain("T3 Code");
+  });
 });
 
 describe("PA-03 RFC 8628 DevicePairView & anti-phishing helpers", () => {
   test("normalizes and validates 8-char user codes and distinguishes /pair from PKCE callbacks", () => {
     expect(normalizeDeviceUserCode("abcd1234")).toBe("ABCD-1234");
     expect(normalizeDeviceUserCode("wxyz-9876")).toBe("WXYZ-9876");
+    expect(normalizeDeviceUserCode("INVALID-000")).toBe("INVALID-000");
+    const paddedMalformed = `ABCD1234${" ".repeat(20)}EXTRA`;
+    expect(parseStrictDeviceUserCode(normalizeDeviceUserCode(paddedMalformed))).toBeNull();
+    expect(parseStrictDeviceUserCode("abcd1234")).toBe("ABCD-1234");
+    expect(parseStrictDeviceUserCode("INVALID-000")).toBeNull();
     expect(isValidDeviceUserCode("ABCD-1234")).toBe(true);
     expect(isValidDeviceUserCode("BAD")).toBe(false);
     expect(isDevicePairLocation("/portal/pair", "")).toBe(true);
     expect(isDevicePairLocation("/pair", "?code=ABCD-1234")).toBe(true);
     expect(isDevicePairLocation("/portal/", "?code=ABCD-1234")).toBe(true);
+    expect(isDevicePairLocation("/portal/", "?code=INVALID-000")).toBe(false);
     expect(isDevicePairLocation("/portal/", "?code=550e8400-e29b-41d4-a716-446655440000")).toBe(false);
 
     installMockWindow("/pair", "?code=WXYZ-5678");
+    savePendingDevicePairCode("INVALID-000");
+    expect(loadPendingDevicePairCode()).toBeNull();
     savePendingDevicePairCode("wxyz5678");
     expect(loadPendingDevicePairCode()).toBe("WXYZ-5678");
     clearPendingDevicePairCode();
     expect(loadPendingDevicePairCode()).toBeNull();
+
+    const invalidHtml = renderToStaticMarkup(
+      createElement(DevicePairView, {
+        adapter: makeStubAdapter(),
+        initialCode: "INVALID-000",
+        requiresSignIn: false,
+      })
+    );
+    expect(invalidHtml).toContain("Invalid pairing code");
+    expect(invalidHtml).not.toContain("INVA-LID0");
   });
 
   test("renders DevicePairView with manual code input and Device Pairing badge (no RFC 8628 jargon)", () => {

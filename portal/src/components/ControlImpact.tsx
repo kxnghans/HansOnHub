@@ -62,6 +62,7 @@ type Props = Pick<
   scope: string;
   scopeLabel?: string;
   busy: boolean;
+  readOnly?: boolean;
   grantText: string;
   conflictError?: string | null;
   onReloadLatest?: () => void;
@@ -461,6 +462,7 @@ export function ControlImpactBody({
   states,
   scope,
   busy,
+  readOnly = false,
   grantText,
   conflictError,
   onReloadLatest,
@@ -545,7 +547,7 @@ export function ControlImpactBody({
         seen.set(`autoUpdate:${fromVal}:${val}`, {
           id: `autoUpdate:${fromVal}:${val}`,
           icon: "refresh",
-          label: "Auto-update",
+          label: "Update notifications",
           fromValue: fromVal,
           value: val,
           tone: afterNode.autoUpdate ? "allow" : "deny",
@@ -714,6 +716,7 @@ export function ControlImpactBody({
   }, [draft, states, resolvedSelection, nodes, profiles, clients, scope, excluded, adoptOverrides, adoptNodeOverrides]);
 
   function apply() {
+    if (readOnly) return;
     save(resolvedSelection);
   }
 
@@ -968,7 +971,7 @@ export function ControlImpactBody({
         <button type="button" className="btn-secondary" disabled={busy} onClick={close}>
           Cancel
         </button>
-        <button type="button" className="btn-primary" disabled={busy} onClick={apply}>
+        <button type="button" className="btn-primary" disabled={busy || readOnly} onClick={apply}>
           {ctaLabel}
         </button>
       </div>
@@ -989,6 +992,7 @@ export function ControlImpact(props: Props) {
     <PortalModal
       open
       wide
+      className="impact-sheet"
       title="Apply changes"
       icon="shield"
       headerActions={<span className="impact-scope-chip">{chipLabel}</span>}

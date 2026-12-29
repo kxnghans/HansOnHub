@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { IBrowserRuntime } from "../../../src/contracts";
+import { createDisabledRelayStatus, HansonError, type IBrowserRuntime } from "../../../src/contracts";
 import { PolicyEvaluator } from "../../../src/core/policy";
-import { createMcpServerForClient } from "../../../src/server/mcp-tools";
+import { createMcpServerForClient, type McpToolsOptions } from "../../../src/server/mcp-tools";
 import { FakeBrowserRuntime, FakeStateStore } from "./fakes";
 
 async function connectTestMcp(options: {
@@ -14,6 +14,9 @@ async function connectTestMcp(options: {
   stagingEnabled?: boolean;
   onPendingRequestCreated?: () => void;
   browserOverrides?: Partial<IBrowserRuntime>;
+  pairedNodeId?: string;
+  relayOrigin?: string;
+  getVaultHealth?: McpToolsOptions["getVaultHealth"];
 }) {
   const store = new FakeStateStore();
   const profile = store.createProfile({
@@ -40,6 +43,13 @@ async function connectTestMcp(options: {
     clientId: created.client.id,
     homeDir: options.homeDir,
     onPendingRequestCreated: options.onPendingRequestCreated,
+    getVaultHealth: options.getVaultHealth,
+    pairedNodeId: options.pairedNodeId,
+    getDiagnosticsContext: options.pairedNodeId ? () => ({
+      nodeId: options.pairedNodeId!, startedAt: null, cloudSync: null,
+      relayStatus: { ...createDisabledRelayStatus(), relayOrigin: options.relayOrigin ?? "https://beta-relay.hansonhub.dev",
+        enabled: true, state: "connected", negotiatedRelayCapabilities: [] },
+    }) : undefined,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -176,6 +186,109 @@ describe("Step 3: MCP P1 polish", () => {
     }
   });
 
+  test("session status reports the effective MCP mode and verified providers only for an authorized site", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-vault-access-"));
+    const ctx = await connectTestMcp({ homeDir, getVaultHealth: () => [
+      { id: "infisical", label: "private", installed: true, configured: true, state: "ready", verification: "verified" },
+      { id: "bitwarden", label: "private", installed: true, configured: true, state: "ready", verification: "unverified" },
+    ] });
+    try {
+      const status = async (origin: string) => JSON.parse(firstText(await ctx.client.callTool({
+        name: "session_status", arguments: { profileId: "work", origin },
+      })));
+      const current = await status("https://example.com");
+      expect(current.vaultAccess).toEqual({ mode: "ask", connectedProviders: ["infisical"] });
+      expect(JSON.stringify(current.vaultAccess)).not.toContain("private");
+      ctx.store.upsertPolicy({
+        clientId: ctx.clientId,
+        profileId: "work",
+        origin: "http://plain.example",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      expect((await status("http://plain.example")).vaultAccess).toBeUndefined();
+      expect((await status("https://denied.example")).vaultAccess).toBeUndefined();
+    } finally { await ctx.close(); fs.rmSync(homeDir, { recursive: true, force: true }); }
+  });
+
+  test("mixed deployments report observed fallback without blocking and use the paired Portal", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-lanes-"));
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "fixture", relayOrigin: "https://relay.hansonhub.dev" });
+    try {
+      for (const name of ["read_daemon_logs", "list_profiles", "session_status"]) {
+        const result = JSON.parse(firstText(await ctx.client.callTool({ name,
+          arguments: name === "session_status" ? { profileId: "work" } : {} })));
+        expect(result.connection).toMatchObject({ lane: "production", relayHost: "relay.hansonhub.dev",
+          portalOrigin: "https://hansonhub.dev", negotiatedRelayCapabilities: [], relayCompatibility: "json_fallback" });
+        expect(result.connection.daemonVersion).toBeTruthy();
+        expect(result.connection.capabilitySkew).toContain("binary_deflate_v1");
+        if (name === "session_status") expect(new URL(result.takeoverUrl).origin).toBe("https://hansonhub.dev");
+      }
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("paired recovery routes a disconnected vault and profile review to the right device", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-recovery-"));
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2",
+      getVaultHealth: () => [{ id: "bitwarden", label: "Bitwarden", installed: true, configured: true,
+        state: "needs_setup", verification: "disconnected", diagnostic: "runtime_error" }],
+    });
+    try {
+      const unscoped = JSON.parse(firstText(await ctx.client.callTool({
+        name: "session_status", arguments: { profileId: "work" },
+      })));
+      expect(unscoped.vaultAccess).toBeUndefined();
+      expect(unscoped.vaultRecovery).toBeUndefined();
+      expect(unscoped.portalUrl).toBeUndefined();
+      for (const name of ["list_vault_accounts", "session_status"]) {
+        const payload = JSON.parse(firstText(await ctx.client.callTool({ name, arguments: {
+          ...(name === "session_status" ? { profileId: "work" } : { profile: "work" }), origin: "https://example.com",
+        } })));
+        expect(new URL(payload.portalUrl).origin).toBe("https://beta.hansonhub.dev");
+        expect(new URL(payload.portalUrl).searchParams.get("focus")).toBe("vault:node-2:bitwarden");
+        expect(payload.vaultRecovery[0].reason).toBe("runtime_error");
+        if (name === "session_status") expect(new URL(payload.takeoverUrl).searchParams.get("focus")).toBe("profile:node-2::work");
+      }
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("restart blockers point to profile review and approval links target the challenge", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mode-"));
+    let blocked = true;
+    let nudges = 0;
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "node-2", onPendingRequestCreated: () => nudges++, browserOverrides: {
+      restartProfileForClient: async () => {
+        if (blocked) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Tabs in use", {
+          blockingTabCount: 1, blockingTabs: [{ category: "another_client" }],
+        });
+        throw new HansonError("APPROVAL_REQUIRED", "Review", { challengeId: "change-mode" });
+      },
+    } });
+    try {
+      const restart = async () => JSON.parse(firstText(await ctx.client.callTool({
+        name: "restart_profile", arguments: { profileId: "work", mode: "headed" },
+      })));
+      const conflict = await restart();
+      expect(conflict.details.blockingTabs).toEqual([{ category: "another_client" }]);
+      expect(conflict.retry).toBe(false);
+      expect(conflict.takeoverUrl).toBeUndefined();
+      expect(new URL(conflict.portalUrl).searchParams.get("focus")).toBe("profile:node-2::work");
+      expect(nudges).toBe(0);
+      blocked = false;
+      expect(new URL((await restart()).portalUrl).searchParams.get("focus")).toBe("challenge:change-mode");
+      expect(nudges).toBe(1);
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
   test("session_status passes takeoverHandoffId into observed takeoverUrl", async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-status-"));
     const ctx = await connectTestMcp({
@@ -233,6 +346,88 @@ describe("Step 3: MCP P1 polish", () => {
       });
       expect(res.isError).not.toBe(true);
       expect(seenActions).toEqual([{ type: "press", selector: "", key: "Escape" }]);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("interact emits exact popup takeoverUrl and paused session_status reuses active handoff ID", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-popup-handoff-"));
+    const oldHandoffId = crypto.randomUUID();
+    const handoffId = crypto.randomUUID();
+    let testClientId = "";
+    const ctx = await connectTestMcp({
+      homeDir: tmpHome,
+      pairedNodeId: "mac-studio",
+      browserOverrides: {
+        listAuthChallenges: () => [
+          {
+            id: oldHandoffId,
+            kind: "takeover_handoff",
+            status: "pending",
+            profileId: "work",
+            clientId: testClientId,
+            origin: "https://older.example.com",
+          },
+          {
+            id: handoffId,
+            kind: "takeover_handoff",
+            status: "pending",
+            profileId: "work",
+            clientId: testClientId,
+            origin: "https://accounts.google.com",
+          },
+        ],
+        interact: async () => ({
+          executed: true,
+          status: "executed",
+          url: "https://example.com",
+          origin: "https://example.com",
+          reasonCode: "OK",
+          message: "Clicked sign in",
+          takeoverHandoffId: handoffId,
+          openPopups: [{ index: 0, url: "https://accounts.google.com", origin: "https://accounts.google.com", title: "Sign in" }],
+        }),
+      },
+    });
+    testClientId = ctx.clientId;
+    try {
+      let paused = false;
+      let pausedOrigin = "https://accounts.google.com";
+      (ctx.store as { recovery?: { state: () => { paused: boolean; pending: null; origin: string; pausedAt: string }; advisory: () => null } }).recovery = {
+        state: () => ({ paused, pending: null, origin: pausedOrigin, pausedAt: new Date().toISOString() }),
+        advisory: () => null,
+      };
+      const interactRes = await ctx.client.callTool({
+        name: "interact",
+        arguments: { profileId: "work", type: "click", selector: "#google-login" },
+      });
+      const interactPayload = JSON.parse(firstText(interactRes));
+      expect(interactPayload.takeoverHandoffId).toBe(handoffId);
+      expect(new URL(interactPayload.takeoverUrl).searchParams.get("focus"))
+        .toBe(`takeover:${JSON.stringify(["mac-studio", "work", handoffId])}`);
+
+      paused = true;
+      const pausedRes = await ctx.client.callTool({
+        name: "session_status",
+        arguments: { profileId: "work" },
+      });
+      const pausedPayload = JSON.parse(firstText(pausedRes));
+      expect(pausedPayload.status).toBe("waiting_for_login");
+      expect(pausedPayload.takeoverHandoffId).toBe(handoffId);
+      expect(new URL(pausedPayload.takeoverUrl).searchParams.get("focus"))
+        .toBe(`takeover:${JSON.stringify(["mac-studio", "work", handoffId])}`);
+
+      // When paused on a different origin than any existing handoff, never link to a mismatched tab handoff.
+      pausedOrigin = "https://other-site.example.com";
+      const mismatchRes = await ctx.client.callTool({
+        name: "session_status",
+        arguments: { profileId: "work" },
+      });
+      const mismatchPayload = JSON.parse(firstText(mismatchRes));
+      expect(mismatchPayload.takeoverHandoffId).toBeUndefined();
+      expect(new URL(mismatchPayload.takeoverUrl).searchParams.get("focus")).toBe("takeover:mac-studio::work");
     } finally {
       await ctx.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });

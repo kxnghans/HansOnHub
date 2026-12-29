@@ -1,4 +1,27 @@
 # MCP recovery guidance
+
+## Start with the connected scope
+
+Discover the current catalog (`tools/list` when exposed), then list visible profiles and read an allowed page. A healthy, authorized read can proceed without fresh setup, sign-in, or approval.
+
+For a low-risk exploratory target on an already loaded page, start with `interact.timeoutMs` of 250–1000 ms. On timeout, refresh with `read_page` and inspect the current state before deciding whether to act again. Use a longer bounded wait for a known slow transition. `settleMs` is a separate post-action delay. Never replay an uncertain write.
+
+## Review a live session
+
+In Workspace, select a globe under Notifications to watch that browser. The row stays visible when notifications collapse, shows a site favicon for the active agent tab or open popup when available, and flashes a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
+
+The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
+
+If another session prevents a restart, review `details.blockingTabs` and share `portalUrl` with the operator. The link selects the matching profile without taking control. An approval links to its own card. Never close another session to change modes.
+
+For a timeout or missing feature, inspect `connection` in `list_profiles` or `read_daemon_logs`. Compare `daemonVersion`, `relayHost`, and `negotiatedRelayCapabilities`. Use the paired `portalOrigin` (`hansonhub.dev` for production or `beta.hansonhub.dev` for Beta). A legacy relay can use JSON when it does not confirm binary support. A healthy endpoint confirms reachability only. Reproduce on a matched lane before attributing a regression.
+
+Live `session_status` probes have separate capacity from control requests and browser operations. If `manage_tabs(action: "list")` works while a specific `dom_probe` times out, inspect the opener’s `tabId` and `popupIndex` with `read_page` or share its exact `takeoverUrl`. Preserve the original popup and avoid refreshing a standalone provider tab.
+
+The badge counts requests that need action. Watching a session adds nothing to that count. A warning means the live feed is incomplete. For a locked, unconfigured, or disconnected provider, share the device-specific `portalUrl` from `list_vault_accounts`, `session_status` or `sign_in` (`session_status` reports effective `vaultAccess` only for an authorized origin). Only the operator should enter a setup code or password. See [vault recovery](vault-bridge.md#vault-setup-custody).
+
+## Recover by response
+
 `initialize.instructions` gives the agent a short escalation playbook. The first `list_profiles`
 response includes node capability booleans. These describe runtime support, not site access,
 provider availability for a specific login, or authorization to take over a tab.
@@ -19,5 +42,12 @@ numbers do not appear in the MCP auth response. Never ask the operator to paste 
 
 `BLOCKED_BY_OVERLAY` points to a fresh `read_page` ref for a clearly harmless dismissal.
 `TAB_OWNERSHIP_VIOLATION` points to caller-owned tabs and the separately guarded sole-holder
-restart. After `UNKNOWN_OUTCOME`, reconcile using `read_page` and bounded
-`read_daemon_logs`; do not replay an uncertain write.
+restart.
+
+Relay can retry a transient quota check once before forwarding a request. If it returns
+`RELAY_QUOTA_UNAVAILABLE` with both `dispatched: false` and `retryable: true`, wait for
+`Retry-After` and retry only that request once. If still unavailable, keep the last confirmed
+checkpoint and inspect connectivity through an available authorized connection.
+For `UNKNOWN_OUTCOME` or a missing dispatch receipt, reconcile with `read_page` and
+`read_daemon_logs` before deciding whether any further action is needed. Never replay
+a batch or an uncertain write automatically.

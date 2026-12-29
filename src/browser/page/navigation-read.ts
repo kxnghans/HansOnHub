@@ -16,6 +16,7 @@ import {
   type InspectElementSummary,
   type InspectPageOptions,
   type InspectPageResult,
+  type ElementRefSummary,
   type IPolicyEvaluator,
   type NavigateAction,
   type NavigateResult,
@@ -25,8 +26,9 @@ import {
   type ReadPageResult,
 } from "../../contracts";
 import { redactSensitiveValue } from "../../core/redaction";
-import { mcpRequestSignal } from "../../core/recovery";
+import { assertRequestNotAborted, mcpRequestSignal } from "../../core/recovery";
 import { AGENT_OVERLAY_ATTR, sanitizeTelemetryTabUrl } from "./agent-visual-overlay";
+import { checkErrorDocument, clearNavigationFailure, navigationFailure } from "./navigation-recovery";
 import { getOrAttachPageTelemetry } from "./page-telemetry";
 import type { OwnedClientTab } from "../tab-manager";
 import {
@@ -361,12 +363,14 @@ export async function navigatePage(params: {
   const { page, interceptor, clientId, profileId } = tab;
 
   let requestedOrigin: string | null = null;
+  let destination: string | undefined;
   if (action === "goto") {
     if (!url) {
       throw new HansonError("VALIDATION_ERROR", 'Navigation action "goto" requires a non-empty url');
     }
     // Validate URL syntax and scheme before checking policy or touching the browser.
     requestedOrigin = parseCanonicalOrigin(url);
+    destination = url;
     const preflight = policy.evaluateNavigation(clientId, profileId, url);
     if (!preflight.allowed) {
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation blocked by origin policy", {
@@ -375,6 +379,7 @@ export async function navigatePage(params: {
       });
     }
   } else if (action === "reload") {
+    checkErrorDocument(tab, policy);
     const curUrl = page.url();
     const curOrigin = safeCanonicalOrigin(curUrl);
     const preflight = curOrigin ? policy.evaluateNavigation(clientId, profileId, curUrl) : null;
@@ -385,10 +390,13 @@ export async function navigatePage(params: {
       });
     }
     requestedOrigin = curOrigin;
+    destination = curUrl;
   }
 
   await interceptor.ensureAttached();
+  assertRequestNotAborted("navigate");
   interceptor.clearLastBlocked();
+  clearNavigationFailure(tab);
   tab.softAuthRedirectUrl = undefined;
 
   let initialRedirectObserved = false;
@@ -438,6 +446,7 @@ export async function navigatePage(params: {
     }
   };
   page.on("response", onMainFrameResponse);
+  const endAction = tab.telemetry?.beginAction();
 
   try {
     try {
@@ -503,9 +512,7 @@ export async function navigatePage(params: {
       if (isHansonError(err)) {
         throw err;
       }
-      throw new HansonError("INTERNAL_ERROR", "Browser navigation failed", {
-        origin: requestedOrigin,
-      });
+      throw navigationFailure(tab, destination);
     }
 
     // Catch immediate client-side redirects blocked right as domcontentloaded settled.
@@ -524,6 +531,7 @@ export async function navigatePage(params: {
 
     // Double-check the settled page URL in case a client-side redirect started immediately.
     const finalUrl = page.url();
+    if (/^(?:chrome-error|edge-error):/.test(finalUrl)) throw navigationFailure(tab, destination);
     const finalOrigin = safeCanonicalOrigin(finalUrl);
     const postCheck = policy.evaluateNavigation(clientId, profileId, finalUrl);
     if (!finalOrigin || !postCheck.allowed) {
@@ -671,9 +679,10 @@ export async function navigatePage(params: {
       authStatus: auth.status,
       ...auth.advisory,
       ...(navChallengeDetected ? { challengeDetected: true } : {}),
-      ...(auth.advisory ? { untrustedContentNotice: UNTRUSTED_CONTENT_NOTICE } : {}),
+      untrustedContentNotice: UNTRUSTED_CONTENT_NOTICE,
     };
   } finally {
+    endAction?.();
     page.off("response", onMainFrameResponse);
   }
 }
@@ -691,6 +700,7 @@ export async function readPage(params: {
   const { tab, policy, options } = params;
   const { clientId, profileId, interceptor } = tab;
   const targetPage = resolveTargetPage(tab, options?.popupIndex);
+  if (targetPage === tab.page) checkErrorDocument(tab, policy);
   params.onTargetPage?.(targetPage);
 
   const currentUrl = targetPage.url();
@@ -1045,7 +1055,7 @@ export async function readPage(params: {
   let rawTitle = "";
   let rawSnapshot: string | null = null;
   let openPopups: PopupTabSummary[] = [];
-  let rawRefs: Array<{ ref: string; role: string; name: string }> = [];
+  let rawRefs: ElementRefSummary[] = [];
 
   await installTransientRedactionObserver(targetPage, isFrameAllowedForRead);
   try {
@@ -1114,9 +1124,13 @@ export async function readPage(params: {
     accessibilitySnapshot = snapSlice.value;
     snapshotTruncated = snapSlice.truncated;
   }
-  const safeRefs = rawRefs.map((ref) => ({
-    ...ref,
-    name: finalRedact(ref.name).slice(0, 100),
+  const safeRefLabel = (text: string, maxChars: number) =>
+    redactSensitiveValue(finalRedact(text)).slice(0, maxChars);
+  const safeRefs = rawRefs.map(({ ref, role, name, context }) => ({
+    ref,
+    role: safeRefLabel(role, 32),
+    name: safeRefLabel(name, 100),
+    ...(context ? { context: safeRefLabel(context, 120) } : {}),
   }));
 
   // Optional in-page text/element search (`browser_find` parity), redacted and bounded to 25 matches.
@@ -1259,6 +1273,7 @@ export async function inspectPage(params: {
   const { tab, policy, options } = params;
   const { clientId, profileId } = tab;
   const targetPage = resolveTargetPage(tab, options?.popupIndex);
+  if (targetPage === tab.page) checkErrorDocument(tab, policy);
 
   const currentUrl = targetPage.url();
   const origin = safeCanonicalOrigin(currentUrl);
@@ -1289,11 +1304,19 @@ export async function inspectPage(params: {
     options?.popupIndex !== undefined
       ? getOrAttachPageTelemetry(targetPage)
       : (tab.telemetry ?? getOrAttachPageTelemetry(targetPage));
+  // Authorize each distinct network origin once in this synchronous snapshot.
+  // Never reuse a decision across an await, another inspection, or an element read.
+  const allowedOrigins = new Map<string, boolean>();
   const snapshot = telemetry.snapshot({
     ...options,
     expectedOrigin: origin,
-    isOriginAllowed: (candidateOrigin) =>
-      policy.evaluateNavigation(clientId, profileId, candidateOrigin).allowed,
+    isOriginAllowed: (candidateOrigin) => {
+      const existing = allowedOrigins.get(candidateOrigin);
+      if (existing !== undefined) return existing;
+      const allowed = policy.evaluateNavigation(clientId, profileId, candidateOrigin).allowed;
+      allowedOrigins.set(candidateOrigin, allowed);
+      return allowed;
+    },
   });
 
   // Fail closed when redaction scan fails so unredacted console output never leaves the host.

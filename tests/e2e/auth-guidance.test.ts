@@ -1,13 +1,23 @@
-import { expect, test } from "bun:test";
-import { chromium } from "playwright-core";
+import { afterAll, expect, test } from "bun:test";
+import { chromium, type Browser } from "playwright-core";
 import { detectAuthWallHeuristics } from "../../src/browser/local-login";
 import { discoverBrowser } from "../../src/browser/discovery";
+
+const openBrowsers = new Set<Browser>();
+
+afterAll(async () => {
+  for (const browser of openBrowsers) {
+    await Promise.race([browser.close().catch(() => {}), Bun.sleep(3_000)]);
+  }
+  openBrowsers.clear();
+});
 
 test("verified same-origin DOM suggests only visible fixed sign-in alternatives", async () => {
   const candidate = await discoverBrowser();
   if (!candidate) throw new Error("Chromium is required for the auth guidance browser fixture.");
   const browser = await chromium.launch({ executablePath: candidate.executablePath, headless: true,
     args: ["--no-sandbox"] });
+  openBrowsers.add(browser);
   try {
     const page = await browser.newPage();
     const origin = "https://login.example.test";
@@ -36,6 +46,7 @@ test("verified same-origin DOM suggests only visible fixed sign-in alternatives"
     });
     expect((await detectAuthWallHeuristics(page, origin)).availableAuthOptions).toEqual([]);
   } finally {
-    await browser.close();
+    await Promise.race([browser.close().catch(() => {}), Bun.sleep(3_000)]);
+    openBrowsers.delete(browser);
   }
 }, 15000);

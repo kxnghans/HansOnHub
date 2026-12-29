@@ -1,23 +1,43 @@
 import { describe, expect, test } from "bun:test";
-import { setVaultAccess, vaultPresentation } from "../../portal/src/utils/vault-presentation";
-import type { PortalDetectedVault } from "../../portal/src/types";
+import { liveVaultStates } from "@hansonhub/contracts/provider-issues";
+import { deviceVault, hostedVault, setVaultAccess, vaultPresentation } from "../../portal/src/utils/vault-presentation";
+import type { PortalDetectedVault, PortalNode } from "../../portal/src/types";
 
 const provider: PortalDetectedVault = { id: "infisical", label: "Infisical", installed: true };
 describe("Portal provider connection states", () => {
-  test("unverified hosted settings never report Active", () => {
-    expect(vaultPresentation(false, true, { ...provider, state: "ready" }))
-      .toMatchObject({ connected: false, action: "Connect", badge: null });
+  test("distinguishes login, scope, access, and verification across providers", () => {
+    expect(vaultPresentation(false, true, provider).badge).toBe("Not checked");
+    const ready = { ...provider, state: "ready" as const, configured: true, verification: "verified" as const };
+    expect(vaultPresentation(true, true, ready)).toMatchObject({ connected: true, action: "Manage", badge: "Connected" });
+    expect(vaultPresentation(true, false, ready).badge).toBe("Access off");
+    expect(vaultPresentation(true, true, { ...ready, verification: "unverified" }).badge).toBe("Not verified");
+    expect(vaultPresentation(true, true, { ...ready, configured: false }).action).toBe("Choose project");
+    expect(vaultPresentation(true, true, { ...ready, id: "1password", verification: "locked" }).action).toBe("Unlock");
+    expect(vaultPresentation(true, true, { ...ready, id: "bitwarden", diagnostic: "unauthenticated" }).action).toBe("Sign in");
   });
-  test("installed, locked, and unconfigured providers require verification", () => {
-    for (const p of [provider, { ...provider, state: "locked" as const }, { ...provider, state: "ready" as const, configured: false }]) {
-      expect(vaultPresentation(true, true, p))
-        .toMatchObject({ connected: false, action: "Verify", badge: "Needs attention" });
-    }
-  });
-  test("a ready provider is active only when specifically enabled", () => {
-    const scoped = { ...provider, state: "ready" as const, configured: true };
-    expect(vaultPresentation(true, false, scoped)).toMatchObject({ connected: false, action: "Connect" });
-    expect(vaultPresentation(true, true, scoped)).toMatchObject({ connected: true, action: "Manage", badge: "Active" });
+
+  test("live operator state excludes names, hints, private providers and cached or offline success", () => {
+    const rows = [{ ...provider, configured: true, state: "ready", verification: "verified", setupHint: "private" },
+      { id: "private", state: "ready", configured: true, verification: "verified" }];
+    const vaultStates = liveVaultStates(rows);
+    expect(vaultStates).toEqual([{ id: "infisical", state: "ready" }]);
+    const desktop = { status: "online", vaultStates } as PortalNode;
+    const laptop = { ...desktop, vaultStates: liveVaultStates(rows, [{ id: "infisical", enabled: false }]) };
+    expect(deviceVault(laptop, "infisical").badge).toBe("Access off");
+    expect(hostedVault([desktop, laptop], "infisical")).toMatchObject({ badge: "1 of 2 connected", exception: true });
+    expect(hostedVault([desktop, { ...desktop, status: "offline" }], "infisical")).toMatchObject({
+      badge: "1 of 2 connected",
+      connected: true,
+      exception: false,
+    });
+    expect(hostedVault([desktop, { ...desktop, status: "revoked" }], "infisical")).toMatchObject({
+      badge: "Connected",
+      connected: true,
+      exception: false,
+    });
+    expect(hostedVault([{ ...desktop, status: "offline" }], "infisical").badge).toBe("Offline");
+    expect(deviceVault({ ...desktop, vaultStates: undefined, vaults: [{ ...provider, configured: true, state: "ready" }] },
+      "infisical")).toMatchObject({ connected: false, badge: "Configured", action: "Details" });
   });
 });
 
@@ -28,5 +48,5 @@ test("changing one provider preserves all sibling controls and doesn't create di
   expect(setVaultAccess([other], chosen, false)).toEqual([other, { ...chosen, enabled: false }]);
   expect(setVaultAccess([other, { ...chosen, label: "Preserve label", enabled: false }], chosen, true))
     .toEqual([other, { ...chosen, label: "Preserve label", enabled: true }]);
-  expect(vaultPresentation(true, true, undefined, false)).toMatchObject({ action: "Connect", badge: null });
+  expect(vaultPresentation(true, true, undefined)).toMatchObject({ action: "Details", badge: "Not checked" });
 });

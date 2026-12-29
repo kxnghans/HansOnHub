@@ -1,26 +1,30 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { loginCommand } from "../data/catalog";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Badge } from "@hansonhub/ui/components/Badge";
 import { Button } from "@hansonhub/ui/components/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
 import { Input } from "@hansonhub/ui/components/Input";
 import { OsIdentityIcon, PortalIcon, resolveOsIdentity } from "../components/Icons";
 import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
-import type { DevicePairingDetails, PortalAdapter } from "../types";
+import type { DevicePairingDetails, PortalAdapter, PortalNode } from "../types";
 import {
   clearPendingDevicePairCode,
-  isValidDeviceUserCode,
   loadPendingDevicePairCode,
   normalizeDeviceUserCode,
+  parseStrictDeviceUserCode,
   savePendingAuthReturn,
   savePendingDevicePairCode,
 } from "../utils/auth-handoff";
 
 export interface DevicePairViewProps {
   adapter: PortalAdapter;
+  nodes?: PortalNode[];
   initialCode?: string;
   requiresSignIn: boolean;
   signInProps?: SignInFormProps;
   onRequireSignIn?: () => void;
+  onRefresh?: () => void;
+  onOpenDevice?: (nodeId: string) => void;
   onDone?: () => void;
 }
 
@@ -36,32 +40,45 @@ function formatExpiryCountdown(expiresAt: string, nowMs: number): string {
 
 export function DevicePairView({
   adapter,
+  nodes = [],
   initialCode,
   requiresSignIn,
   signInProps,
   onRequireSignIn,
+  onRefresh,
+  onOpenDevice,
   onDone,
 }: DevicePairViewProps) {
+  const strictInitialCode = parseStrictDeviceUserCode(initialCode);
+  const invalidInitialCode = Boolean(initialCode?.trim()) && !strictInitialCode;
+
   const [codeInput, setCodeInput] = useState<string>(() => {
-    const fromProp = initialCode ? normalizeDeviceUserCode(initialCode) : "";
-    if (isValidDeviceUserCode(fromProp)) return fromProp;
+    if (strictInitialCode) return strictInitialCode;
+    if (invalidInitialCode) return "";
     return loadPendingDevicePairCode() ?? "";
   });
   const [details, setDetails] = useState<DevicePairingDetails | null>(null);
   const [loading, setLoading] = useState(false);
   const [deciding, setDeciding] = useState(false);
   const [decision, setDecision] = useState<"approved" | "denied" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() =>
+    invalidInitialCode
+      ? "Invalid pairing code. Enter the 8-character code shown in your terminal (XXXX-XXXX)."
+      : null,
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const pendingValidCode = isValidDeviceUserCode(normalizeDeviceUserCode(initialCode ?? codeInput))
-    ? normalizeDeviceUserCode(initialCode ?? codeInput)
-    : null;
+  const pendingValidCode =
+    strictInitialCode ?? (invalidInitialCode ? null : parseStrictDeviceUserCode(codeInput));
 
-  // Persist pending ?code=... across signed-out PKCE sign-in handoff.
+  // Persist valid ?code=... across signed-out PKCE sign-in handoff; never persist invalid URL codes.
   useEffect(() => {
-    const normalized = normalizeDeviceUserCode(initialCode ?? codeInput);
-    if (isValidDeviceUserCode(normalized)) {
+    if (invalidInitialCode) {
+      clearPendingDevicePairCode();
+      return;
+    }
+    const normalized = strictInitialCode ?? parseStrictDeviceUserCode(codeInput);
+    if (normalized) {
       savePendingDevicePairCode(normalized);
       if (requiresSignIn) {
         const base =
@@ -72,7 +89,7 @@ export function DevicePairView({
         onRequireSignIn?.();
       }
     }
-  }, [initialCode, codeInput, requiresSignIn, onRequireSignIn]);
+  }, [invalidInitialCode, strictInitialCode, codeInput, requiresSignIn, onRequireSignIn]);
 
   // Live 1s expiry countdown while displaying verification card.
   useEffect(() => {
@@ -81,10 +98,48 @@ export function DevicePairView({
     return () => window.clearInterval(timer);
   }, [details, decision]);
 
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const approvalBaselineRef = useRef<{
+    nodeId: string;
+    wasOnline: boolean;
+    lastSeenAt: string | null;
+    pairingTokenExpiresAt: string | null;
+  } | null>(null);
+
+  const matchedNode = details ? nodes.find((n) => n.id === details.node_id && n.status !== "revoked") : undefined;
+  const baseline =
+    details && approvalBaselineRef.current?.nodeId === details.node_id ? approvalBaselineRef.current : null;
+  const claimObserved = Boolean(
+    matchedNode &&
+      matchedNode.status === "online" &&
+      (!baseline?.wasOnline ||
+        (matchedNode.lastSeenAt && matchedNode.lastSeenAt !== baseline.lastSeenAt) ||
+        (matchedNode.pairingTokenExpiresAt &&
+          matchedNode.pairingTokenExpiresAt !== baseline.pairingTokenExpiresAt))
+  );
+  const approvedNodeOnline = claimObserved;
+
+  // Poll Portal snapshot briefly after approval so the user sees the CLI claim & come online live.
+  useEffect(() => {
+    if (decision !== "approved" || !details || !onRefreshRef.current || approvedNodeOnline) return;
+    let ticks = 0;
+    onRefreshRef.current();
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      if (ticks > 18) {
+        window.clearInterval(timer);
+        return;
+      }
+      onRefreshRef.current?.();
+    }, 2_500);
+    return () => window.clearInterval(timer);
+  }, [decision, details?.node_id, approvedNodeOnline]);
+
   const performLookup = useCallback(
     async (rawCode: string) => {
-      const normalized = normalizeDeviceUserCode(rawCode);
-      if (!isValidDeviceUserCode(normalized)) {
+      const normalized = parseStrictDeviceUserCode(rawCode);
+      if (!normalized) {
         setError("Enter the 8-character pairing code shown in your terminal (XXXX-XXXX).");
         return;
       }
@@ -111,12 +166,12 @@ export function DevicePairView({
 
   // Auto-lookup valid initial/stored code once signed in.
   useEffect(() => {
-    if (requiresSignIn) return;
-    const candidate = normalizeDeviceUserCode(initialCode ?? loadPendingDevicePairCode() ?? "");
-    if (isValidDeviceUserCode(candidate) && !details && !decision && !loading && !error) {
+    if (requiresSignIn || invalidInitialCode) return;
+    const candidate = strictInitialCode ?? loadPendingDevicePairCode();
+    if (candidate && !details && !decision && !loading && !error) {
       void performLookup(candidate);
     }
-  }, [requiresSignIn, initialCode, details, decision, loading, error, performLookup]);
+  }, [requiresSignIn, invalidInitialCode, strictInitialCode, details, decision, loading, error, performLookup]);
 
   const handleLookupSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -128,6 +183,13 @@ export function DevicePairView({
     setDeciding(true);
     setError(null);
     try {
+      const existing = nodes.find((n) => n.id === details.node_id && n.status !== "revoked");
+      approvalBaselineRef.current = {
+        nodeId: details.node_id,
+        wasOnline: existing?.status === "online",
+        lastSeenAt: existing?.lastSeenAt ?? null,
+        pairingTokenExpiresAt: existing?.pairingTokenExpiresAt ?? null,
+      };
       await adapter.approveDevicePair(details.user_code);
       clearPendingDevicePairCode();
       setDecision("approved");
@@ -209,17 +271,27 @@ export function DevicePairView({
                     8-character code:
                   </p>
                   <code className="rounded-[var(--radius-sm)] border border-line bg-surface-alt px-3 py-2 font-mono text-[13px] text-ink">
-                    hansonhub login
+                    {loginCommand(signInProps?.auth.env ?? "prod")}
                   </code>
+                </div>
+              )}
+
+              {invalidInitialCode && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-danger/40 bg-danger-wash px-3 py-2 text-[13px] text-danger"
+                >
+                  <PortalIcon name="alert" size={14} className="shrink-0" />
+                  <span>Invalid pairing code in link. Check the 8-character code shown in your terminal (XXXX-XXXX).</span>
                 </div>
               )}
 
               <div className="flex items-start gap-2.5 rounded-[var(--radius-sm)] border border-line bg-surface-alt p-3.5 text-[13px] leading-relaxed text-ink-muted">
                 <PortalIcon name="alert" size={15} className="mt-0.5 shrink-0 text-warm" />
                 <span>
-                  After signing in, verify that the device name, OS platform, IP address, and
-                  location match the computer where you ran{" "}
-                  <code className="font-mono text-ink">hansonhub login</code>.
+                  After signing in, confirm the device name, OS, IP address, and location match the
+                  computer running{" "}
+                  <code className="font-mono text-ink">{loginCommand(signInProps?.auth.env ?? "prod")}</code>
                 </span>
               </div>
 
@@ -235,7 +307,7 @@ export function DevicePairView({
               {...signInProps}
               title="Sign in to pair"
               subtitle="Sign in to continue to your Control Portal."
-              footnote="Cookies stay on your machine. Website sign-ins stay local."
+              footnote="Website sign-ins are separate and happen on your device."
             />
           </Card>
         </div>
@@ -249,7 +321,7 @@ export function DevicePairView({
         <div>
           <h1 className="page-title">Pair a device</h1>
           <p className="page-sub">
-            Confirm the pairing code and workstation details from your terminal.
+            Enter the terminal code to pair a workstation.
           </p>
         </div>
       </div>
@@ -270,29 +342,66 @@ export function DevicePairView({
               </Badge>
             </div>
             <CardDescription>
-              Enter the 8-character code displayed by{" "}
-              <code className="font-mono text-ink">hansonhub login</code> to inspect the host
-              before authorizing access.
+              Enter the 8-character code from{" "}
+              <code className="font-mono text-ink">{loginCommand(signInProps?.auth.env ?? "prod")}</code> to verify the host.
             </CardDescription>
           </CardHeader>
 
           <CardContent className="gap-4">
             {decision === "approved" && details ? (
               <div className="flex flex-col gap-3.5 rounded-[var(--radius-sm)] border border-good/40 bg-good-wash p-5 text-[14px] text-ink">
-                <div className="flex items-center gap-2 font-semibold text-good">
-                  <PortalIcon name="check" size={16} />
-                  <span>Device approved</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-good">
+                    <PortalIcon name="check" size={16} />
+                    <span>{approvedNodeOnline ? "Device paired & online" : "Device approved"}</span>
+                  </div>
+                  <Badge tone={approvedNodeOnline ? "good" : matchedNode ? "neutral" : "warm"}>
+                    <PortalIcon name={approvedNodeOnline ? "check" : "clock"} size={12} />
+                    <span>
+                      {approvedNodeOnline
+                        ? "Online"
+                        : matchedNode
+                          ? "Registered · offline"
+                          : "Waiting for CLI…"}
+                    </span>
+                  </Badge>
                 </div>
                 <p className="m-0 text-[13.5px] leading-relaxed text-ink-muted">
-                  <strong className="text-ink">{details.node_name}</strong>{" "}
-                  (<code className="font-mono text-ink">{details.node_id}</code>) is now paired to
-                  your account. Return to your terminal to finish setup.
+                  {approvedNodeOnline ? (
+                    <>
+                      <strong className="text-ink">{matchedNode?.name || details.node_name}</strong>{" "}
+                      (<code className="font-mono text-ink">{details.node_id}</code>) claimed its
+                      credential and is live in your Control Portal.
+                    </>
+                  ) : matchedNode ? (
+                    <>
+                      <strong className="text-ink">{matchedNode.name || details.node_name}</strong>{" "}
+                      (<code className="font-mono text-ink">{details.node_id}</code>) is paired to
+                      your account. Run <code className="font-mono text-ink">hansonhub up</code> on
+                      that device if it isn’t running yet.
+                    </>
+                  ) : (
+                    <>
+                      Approval recorded for <strong className="text-ink">{details.node_name}</strong>{" "}
+                      (<code className="font-mono text-ink">{details.node_id}</code>). Waiting for
+                      the terminal running{" "}
+                      <code className="font-mono text-ink">{loginCommand(signInProps?.auth.env ?? "prod")}</code>{" "}
+                      to claim its pairing token…
+                    </>
+                  )}
                 </p>
-                {onDone && (
-                  <div className="pt-1">
-                    <Button variant="primary" onClick={onDone}>
-                      <span>Open Workspace</span>
-                    </Button>
+                {(onOpenDevice || onDone) && (
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    {onOpenDevice && (
+                      <Button variant="primary" onClick={() => onOpenDevice(details.node_id)}>
+                        <span>View in Devices</span>
+                      </Button>
+                    )}
+                    {onDone && (
+                      <Button variant={onOpenDevice ? "secondary" : "primary"} onClick={onDone}>
+                        <span>Open Workspace</span>
+                      </Button>
+                    )}
                   </div>
                 )}
               </div>
@@ -322,7 +431,15 @@ export function DevicePairView({
                     <span className="field-label">Pairing code</span>
                     <Input
                       value={codeInput}
-                      onChange={(e) => setCodeInput(normalizeDeviceUserCode(e.target.value))}
+                      onChange={(e) => {
+                        const next = normalizeDeviceUserCode(e.target.value);
+                        setCodeInput(next);
+                        if (next && !parseStrictDeviceUserCode(next) && next.replace(/[^A-Z0-9]/g, "").length >= 8) {
+                          setError("Enter the 8-character pairing code shown in your terminal (XXXX-XXXX).");
+                        } else if (error) {
+                          setError(null);
+                        }
+                      }}
                       placeholder="XXXX-XXXX"
                       autoComplete="off"
                       spellCheck={false}
@@ -330,7 +447,11 @@ export function DevicePairView({
                       disabled={loading || deciding}
                     />
                   </label>
-                  <Button type="submit" variant="secondary" disabled={loading || deciding}>
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    disabled={loading || deciding || !parseStrictDeviceUserCode(codeInput)}
+                  >
                     {loading ? "Checking..." : "Verify"}
                   </Button>
                 </form>
@@ -410,7 +531,7 @@ export function DevicePairView({
                       <PortalIcon name="alert" size={14} className="mt-0.5 shrink-0" />
                       <span>
                         Only approve if this matches the computer and location where you ran{" "}
-                        <code className="font-mono font-semibold">hansonhub login</code>.
+                        <code className="font-mono font-semibold">{loginCommand(signInProps?.auth.env ?? "prod")}</code>.
                       </span>
                     </div>
 

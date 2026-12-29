@@ -1,3 +1,7 @@
+import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
+import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
+import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
+import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
 import { logDaemonEvent, rotateDaemonLogIfNeeded } from "./daemon-log";
 import { VaultSetupEnrollment } from "./vault-setup";
@@ -42,6 +46,7 @@ import {
   mergeConfigIntoEnv,
   parseAllowedHostsList,
   parseApprovalWebhookUrl,
+  readLocalConfig,
   resolveKeychainBackend,
   type KeychainBackend,
 } from "../core/index.ts";
@@ -66,13 +71,14 @@ import {
   takeoverOptionsSchema,
   validateTakeoverOrigin,
 } from "./takeover-guard.ts";
-import { IdleRssWatchdog } from "./watchdog.ts";
+import { RuntimeHealth, runtimeWarning } from "./runtime-health";
+import { boundedShutdown, IdleRssWatchdog } from "./watchdog.ts";
 import type { UpdateCheckResult } from "../cli/update.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
 export const DEFAULT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-export type DaemonStopReason = "operator" | "watchdog";
+export type DaemonStopReason = "operator" | "watchdog" | "signal";
 
 export interface DaemonServerOptions {
   homeDir: string;
@@ -146,11 +152,11 @@ function writeDaemonState(homeDir: string, state: DaemonState): void {
   fs.renameSync(tempPath, statePath);
 }
 
-function removeDaemonState(homeDir: string): void {
+function removeDaemonState(homeDir: string, instanceId: string): void {
   const statePath = getDaemonStatePath(homeDir);
   if (fs.existsSync(statePath)) {
     try {
-      fs.unlinkSync(statePath);
+      if (JSON.parse(fs.readFileSync(statePath, "utf8")).instanceId === instanceId) fs.unlinkSync(statePath);
     } catch {
       // Ignore race if state file was already removed.
     }
@@ -205,6 +211,8 @@ export class DaemonServer implements IDaemonServer {
   private static readonly PASSIVE_POLLING_GET_PATHS = new Set([
     "/api/health",
     "/api/status",
+    "/api/snapshot",
+    "/api/peers",
     "/api/events",
     "/api/challenges",
     "/api/approvals",
@@ -224,6 +232,7 @@ export class DaemonServer implements IDaemonServer {
     "/api/controls",
   ]);
   private inFlightRequests = 0;
+  private readonly health: RuntimeHealth;
   private lastActivityAt = Date.now();
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
@@ -246,6 +255,7 @@ export class DaemonServer implements IDaemonServer {
     this.configuredPort = options.port ?? HANSON_DEFAULT_PORT;
     this.boundPort = this.configuredPort;
     this.homeDir = path.resolve(options.homeDir);
+    this.health = new RuntimeHealth(this.homeDir);
     this.store = options.store;
     this.policy = options.policy;
     this.browser = options.browser;
@@ -309,6 +319,24 @@ export class DaemonServer implements IDaemonServer {
     return this.boundPort;
   }
 
+  private updatingBitwarden = false;
+
+  private async connectBitwarden(input: { email?: string; password: string }, current: () => boolean) {
+    if (this.updatingBitwarden) throw new Error("Bitwarden setup is already running.");
+    this.updatingBitwarden = true;
+    try {
+      const backend = this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env);
+      await unlockBitwarden(this.homeDir, backend, input, current);
+    } finally {
+      this.updatingBitwarden = false;
+    }
+  }
+
+  private async refreshVaultHealth(): Promise<void> {
+    await this.vaultHealth?.refreshAfterChange();
+    this.cloudSyncCoordinator?.nudgeSync(0);
+  }
+
   /** Return a secret-free relay status summary for diagnostics and /api/status. */
   public getRelayStatus(): RelayStatusSummary {
     return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
@@ -342,6 +370,12 @@ export class DaemonServer implements IDaemonServer {
       return;
     }
     rotateDaemonLogIfNeeded(this.homeDir);
+
+    try {
+      await this.browser.cleanupStaleLocks?.();
+    } catch {
+      logDaemonEvent(this.homeDir, { level: "warn", event: "daemon.recovered", reasonCode: "LOCK_INSPECTION_FAILED" });
+    }
 
     this.browser.onActivity = (active) => {
       this.activeJob = active;
@@ -407,6 +441,8 @@ export class DaemonServer implements IDaemonServer {
         const relayStatus = this.getRelayStatus();
         const cloudStatus = this.getCloudSyncStatus();
         return {
+          daemonVersion: this.version,
+          runtimeHealth: () => this.health.sample(this.store),
           nodeId: cloudStatus?.nodeId ?? relayStatus.nodeId,
           startedAt: this.startedAt,
           relayStatus,
@@ -441,37 +477,33 @@ export class DaemonServer implements IDaemonServer {
     if (this.relayConfig) {
       // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
       // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
-      let lastRelayState: string | null = null;
       let relayDisconnects = 0;
+      let outageStartedAt = 0;
+      const { loginServiceState } = await import("../cli/service");
+      const loginService = loginServiceState({ homeDir: this.homeDir, port: this.boundPort });
       this.relayClient = new NodeRelayClient({
+        daemonVersion: this.version,
         config: this.relayConfig,
         onStatusChange: (relayStatus) => {
+          if (!this.relayClient) return; // Intentional daemon shutdown.
           this.cloudSyncCoordinator?.nudgeSync(0);
-          if (relayStatus.state !== lastRelayState) {
-            const prev = lastRelayState;
-            lastRelayState = relayStatus.state;
-            if (relayStatus.state === "disconnected") {
-              relayDisconnects += 1;
-              logDaemonEvent(this.homeDir, {
-                level: "warn",
-                event: "relay.disconnected",
-                attempt: relayDisconnects,
-              });
-            } else if (relayStatus.state === "error") {
-              relayDisconnects += 1;
-              logDaemonEvent(this.homeDir, {
-                level: "error",
-                event: "relay.error",
-                attempt: relayDisconnects,
-              });
-            } else if (relayStatus.state === "connected" && (prev === "disconnected" || prev === "error")) {
-              logDaemonEvent(this.homeDir, {
-                level: "info",
-                event: "relay.connected",
-                attempt: relayDisconnects,
-              });
-              relayDisconnects = 0;
-            }
+          const { state } = relayStatus;
+          if (state === "disconnected" || state === "error") {
+            if (relayDisconnects === 0) outageStartedAt = Date.now();
+            logDaemonEvent(this.homeDir, {
+              level: state === "error" ? "error" : "warn",
+              event: state === "error" ? "relay.error" : "relay.disconnected",
+              attempt: ++relayDisconnects,
+            });
+          } else if (state === "connected" && relayDisconnects > 0) {
+            // Every retry passes through "connecting" before recovery.
+            logDaemonEvent(this.homeDir, {
+              level: "info",
+              event: "relay.connected",
+              attempt: relayDisconnects,
+              durationMs: Math.max(0, Date.now() - outageStartedAt),
+            });
+            relayDisconnects = 0;
           }
         },
         dispatchLocalMcp: async (request, relayConnectionGeneration) => {
@@ -511,17 +543,53 @@ export class DaemonServer implements IDaemonServer {
               const denied = { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault setup code unavailable or expired." } };
               if (!vaultSetupEnrollment || !this.relayConfig || frame.profileId !== "vault-setup" || this.store.getSettings().paused) return denied;
               try {
-                const result = await vaultSetupEnrollment.receive(payload, async (operation) => {
+                const result = await vaultSetupEnrollment.receive(payload, async (operation, current) => {
                   if (this.store.getSettings().paused) throw new Error("paused");
-                  if (operation.action === "connect") {
+                  if (operation.action === "unlock_bitwarden") {
+                    const eligible = () => current() && !checkFresh() && !this.store.getSettings().paused &&
+                      !this.store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
+                    await this.connectBitwarden(operation.input, eligible);
+                  } else if (operation.action === "connect") {
                     configureInfisicalApiProvider(this.homeDir, operation.input, this.keychainBackend);
                   } else {
+                    const { login, profileId, origin, vault } = operation.input;
                     const requireProfile = () => {
                       const profile = this.store.getProfile(operation.input.profileId);
-                      if (!profile || profile.isProtected || this.store.getSettings().paused) throw new Error("unavailable");
+                      if (!current() || checkFresh() || !profile || profile.isProtected || this.store.getSettings().paused ||
+                          this.store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === vault.toLowerCase() && !v.enabled)) {
+                        throw new Error("unavailable");
+                      }
+                      if (login) {
+                        const mode = this.policy.evaluateAgentSecretsSignIn?.(login.clientId, profileId, origin).mode;
+                        if ((mode !== "ask" && mode !== "allow") ||
+                            !this.policy.evaluateNavigation(login.clientId, profileId, origin).allowed) throw new Error("denied");
+                      }
                     };
                     requireProfile();
-                    await bindScopedInfisicalKey(this.homeDir, operation.input, undefined, requireProfile);
+                    await bindScopedInfisicalKey(this.homeDir, {
+                      ...operation.input, kind: login ? "login" : "secret", username: login?.username,
+                    }, undefined, requireProfile, login ? async (binding, eligible) =>
+                      await this.browser.verifyVaultLogin?.(login.clientId, profileId, binding, eligible) ?? false : undefined);
+                  }
+                  const refreshBudgetMs = Math.max(
+                    0,
+                    Math.min(4_000, (frameDeadlineMs ?? Date.now() + 4_000) - Date.now() - 500),
+                  );
+                  if (refreshBudgetMs > 0) {
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                      await Promise.race([
+                        this.refreshVaultHealth().catch(() => undefined),
+                        new Promise<void>((resolve) => {
+                          timer = setTimeout(resolve, refreshBudgetMs);
+                          timer.unref?.();
+                        }),
+                      ]);
+                    } finally {
+                      if (timer !== undefined) clearTimeout(timer);
+                    }
+                  } else {
+                    void this.refreshVaultHealth().catch(() => undefined);
                   }
                   this.store.appendAudit({
                     action: "relay.vault.setup",
@@ -579,7 +647,36 @@ export class DaemonServer implements IDaemonServer {
             }
             if (action === "challenges_list") {
               const challenges = this.browser.listAuthChallenges?.() ?? [];
-              return { status: 200, ok: true, data: { challenges } };
+              const vaultPluginProposals = listVaultPluginProposals(this.homeDir,
+                scope => allowedVaultPluginScope(this.store, this.policy, scope));
+              // Live operator metadata travels with the existing authenticated poll, never in stored history.
+              const watchHosts = this.store.listProfiles().flatMap(profile => {
+                const live = this.browser.getWatchStatus?.(profile.id);
+                return live ? [{ profileId: profile.id, ...live }] : [];
+              });
+              const controls = this.store.controls?.read().controls;
+              const vaults = this.vaultHealth?.snapshot() ?? [];
+              const vaultStates = liveVaultStates(vaults, controls?.vaults);
+              const issues = providerIssues(vaults, controls?.vaults,
+                this.vaultHealth?.paymentSnapshot(), controls?.payments);
+              return { status: 200, ok: true, data: { challenges, vaultPluginProposals, watchHosts, vaultStates, issues, loginService } };
+            }
+            if (action === "vault_plugin_decision") {
+              const parsed = VaultPluginDecisionSchema.safeParse(payload);
+              if (parsed.success && frame.profileId === "vault-setup" && this.relayConfig) {
+                try {
+                  const { id, decision } = parsed.data;
+                  const proposal = decideVaultPluginProposal(this.homeDir, id, decision === "approve",
+                    scope => allowedVaultPluginScope(this.store, this.policy, scope));
+                  this.store.appendAudit({
+                    clientId: proposal.clientId, profileId: proposal.profileId, origin: proposal.origin,
+                    action: "relay.vault_plugin.decision", decision: decision === "approve" ? "allow" : "deny",
+                    reasonCode: decision.toUpperCase(),
+                  });
+                  return { status: 200, ok: true, data: { complete: true } };
+                } catch { /* Do not expose adapter details or the reason a scope was revoked. */ }
+              }
+              return { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault request unavailable." } };
             }
             if (action === "challenge_respond") {
               const challengeId = typeof payload?.challengeId === "string" ? payload.challengeId.trim() : "";
@@ -618,12 +715,7 @@ export class DaemonServer implements IDaemonServer {
               if (result?.ok) {
                 this.eventBus.publish("challenge");
               }
-              const failStatus =
-                result?.status === "invalid_action" ||
-                result?.status === "invalid_otp_response" ||
-                result?.status === "invalid_selection"
-                  ? 400
-                  : 404;
+              const failStatus = !result || result.status === "not_found" ? 404 : 400;
               return result?.ok
                 ? { status: 200, ok: true, data: result }
                 : {
@@ -975,7 +1067,7 @@ export class DaemonServer implements IDaemonServer {
                         : 400;
               return { status, ok: false, error: { code, message } };
             }
-          }),
+          }, { countsAsActivity: frame.action !== "challenges_list" }),
       });
       this.relayClient.start();
     }
@@ -985,8 +1077,10 @@ export class DaemonServer implements IDaemonServer {
 
     if (this.cloudSyncCredentials) {
       // Opt-in control-plane metadata sync, blocked companion sync, & remote policy/approval reconciliation.
+      const configuredNodeName = readLocalConfig(this.homeDir).nodeName;
       this.cloudSyncCoordinator = new CloudSyncCoordinator({
         config: this.cloudSyncCredentials.config,
+        ...(configuredNodeName ? { nodeName: configuredNodeName } : {}),
         isRelayConnected: () => !this.relayConfig || this.getRelayStatus().state === "connected",
         accessToken: this.cloudSyncCredentials.accessToken,
         store: this.store,
@@ -1035,9 +1129,12 @@ export class DaemonServer implements IDaemonServer {
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
       vaultSetupEnrollment,
+      refreshVaultHealth: () => this.refreshVaultHealth(),
+      bitwardenSession: (input, current) => this.connectBitwarden(input, current),
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getPaymentHealth: () => this.vaultHealth?.paymentSnapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
+      getRuntimeWarning: () => runtimeWarning(this.health.sample(this.store)),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
       eventBus: this.eventBus,
@@ -1072,7 +1169,15 @@ export class DaemonServer implements IDaemonServer {
     });
 
     if (this.enableRssWatchdog) {
+      this.health.sweep();
+      const recent = this.store.runtimeCounts?.();
+      // Survives both supervisor and standalone restarts. Hard pressure still wins.
+      const recycleAfter = recent?.lastRestart
+        ? Date.parse(recent.lastRestart) + Math.min(30, 5 * 2 ** (recent.watchdogRestartsLastHour - 1)) * 60_000
+        : 0;
       this.rssWatchdog = new IdleRssWatchdog({
+        recycleAfter,
+        onCheck: bytes => this.health.sweep(bytes),
         thresholdBytes: this.rssWatchdogThresholdBytes,
         hardThresholdBytes: this.rssWatchdogHardThresholdBytes,
         minIdleDurationMs: this.rssWatchdogMinIdleDurationMs,
@@ -1097,6 +1202,7 @@ export class DaemonServer implements IDaemonServer {
             hardThresholdBytes: meta?.hardThresholdBytes,
             idleForMs: meta?.idleForMs,
             triggerReason: meta?.triggerReason,
+            rssLast15m: this.health.rssLast15m,
             memoryUsage,
           }));
           this.store.appendAudit({
@@ -1145,7 +1251,7 @@ export class DaemonServer implements IDaemonServer {
       return this.stoppingPromise;
     }
 
-    const preserveTabs = options?.reason === "watchdog";
+    const preserveTabs = options?.reason === "watchdog" || options?.reason === "signal";
 
     this.stoppingPromise = (async () => {
       try {
@@ -1174,12 +1280,13 @@ export class DaemonServer implements IDaemonServer {
         }
 
         if (this.relayClient) {
-          this.relayClient.stop();
+          const relay = this.relayClient;
           this.relayClient = null;
+          relay.stop();
         }
 
         if (this.mcpHandler) {
-          await this.mcpHandler.closeAll();
+          await boundedShutdown(this.mcpHandler.closeAll());
           this.mcpHandler = null;
         }
 
@@ -1197,10 +1304,10 @@ export class DaemonServer implements IDaemonServer {
         } else {
           // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
           // On idle memory recycle (watchdog), also preserve open agent tabs & SQLite ownership rows.
-          await this.browser.detachAll(preserveTabs ? { preserveTabs: true } : undefined);
+          await boundedShutdown(this.browser.detachAll(preserveTabs ? { preserveTabs: true } : undefined));
         }
       } finally {
-        removeDaemonState(this.homeDir);
+        removeDaemonState(this.homeDir, this.instanceId);
         this.unwatchControls?.();
         this.browser.onActivity=undefined;
         this.keepAwake.release();

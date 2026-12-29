@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { verifyVaultHealth } from "../../../src/browser/credential-provider";
 import type { DetectedVaultSummary } from "../../../src/contracts";
+import { sanitizeVaultHealthSummaries } from "../../../src/cloud/sanitizer";
 import { VaultHealthMonitor } from "../../../src/server/vault-health-monitor";
 
 const entry = (id: string, custom = false): DetectedVaultSummary => ({
@@ -36,6 +37,22 @@ describe("local vault health", () => {
       expect(results[0]?.state).toBe("locked");
       expect(JSON.stringify(results)).not.toContain("never-forward");
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("verification after setup waits for an older probe and does not publish stale success", async () => {
+    let count = 0;
+    const base = entry("bitwarden");
+    const monitor = new VaultHealthMonitor("/fake", () => [base], async () => {
+      count++;
+      return [{ ...base, verification: count === 1 ? "locked" : "verified" }];
+    });
+    try {
+      monitor.start();
+      await monitor.refreshAfterChange();
+      expect(count).toBe(2);
+      expect(monitor.snapshot()[0]?.verification).toBe("verified");
+      expect(sanitizeVaultHealthSummaries([{ ...base, verification: "unverified" }])?.[0]?.state).toBe("needs_setup");
+    } finally { monitor.stop(); }
   });
 
   test("coalesces polling; expiry and stop invalidate cached success", async () => {
@@ -106,10 +123,44 @@ describe("local vault health", () => {
       expect(activeRes[0]?.verification).toBe("verified");
       expect(JSON.stringify(activeRes)).not.toContain("live@test.dev");
 
-      const expiredTable = "*  live@test.dev  live@test.dev  OrgB  expired  https://app.infisical.com";
+      const [unscoped] = await verifyVaultHealth(root, [{ ...entry("infisical"), configured: false }], async () => activeTable);
+      expect(unscoped).toMatchObject({ verification: "verified", state: "needs_setup", configured: false });
+      expect(JSON.stringify(unscoped)).not.toContain("live@test.dev");
+      const expiredTable = "*  active@test.dev  live@test.dev  OrgB  expired  https://app.infisical.com";
       const expiredRes = await verifyVaultHealth(root, [entry("infisical")], async () => expiredTable);
       expect(expiredRes[0]?.verification).toBe("locked");
       expect(expiredRes[0]?.state).toBe("locked");
+
+      // Newer Infisical CLI builds append trailing columns (e.g. "-") after the domain URL.
+      const trailingActive = "CURRENT  PROFILE  EMAIL  ORG  STATUS  DOMAIN  NOTES\n*  user@test.dev  user@test.dev  OrgA  active  https://app.infisical.com  -";
+      const [trailingActiveRes] = await verifyVaultHealth(root, [entry("infisical")], async () => trailingActive);
+      expect(trailingActiveRes).toMatchObject({ verification: "verified", state: "ready" });
+      const trailingExpired = "*  active  user@test.dev  OrgB  expired  https://app.infisical.com  -";
+      const [trailingExpiredRes] = await verifyVaultHealth(root, [entry("infisical")], async () => trailingExpired);
+      expect(trailingExpiredRes).toMatchObject({ verification: "locked", state: "locked" });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("verifies KeePassXC executable and database path without prompting for a password", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "hh-keepassxc-health-"));
+    try {
+      const exe = path.join(root, "keepassxc-cli");
+      const db = path.join(root, "vault.kdbx");
+      writeFileSync(exe, "#!/bin/sh\n", { mode: 0o700 });
+      writeFileSync(path.join(root, "credential-providers.json"), JSON.stringify({
+        providers: { keepassxc: { kind: "cli", executable: exe, args: ["show", "-a", "Password", "--quiet", db, "$key"], valuePath: [] } },
+        logins: [],
+      }));
+      const [missingDb] = await verifyVaultHealth(root, [entry("keepassxc")], async () => {
+        throw new Error("should not invoke keepassxc-cli interactively");
+      });
+      expect(missingDb).toMatchObject({ verification: "disconnected", state: "needs_setup", diagnostic: "runtime_error" });
+
+      writeFileSync(db, "synthetic-kdbx");
+      const [presentDb] = await verifyVaultHealth(root, [entry("keepassxc")], async () => {
+        throw new Error("should not invoke keepassxc-cli interactively");
+      });
+      expect(presentDb).toMatchObject({ verification: "unverified", state: "ready", configured: true });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

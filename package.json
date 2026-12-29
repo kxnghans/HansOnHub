@@ -1,6 +1,6 @@
 {
   "name": "@hansonhub/cli",
-  "version": "0.1.0-beta.18",
+  "version": "0.1.0-beta.21",
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
@@ -69,6 +69,7 @@
     "@types/bun": "^1.3.10",
     "eslint": "^9.39.2",
     "globals": "^16.5.0",
+    "happy-dom": "21.0.4",
     "typescript": "catalog:",
     "typescript-eslint": "^8.53.1"
   }

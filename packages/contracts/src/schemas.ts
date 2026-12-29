@@ -1,4 +1,11 @@
 import { z } from "zod";
+import {
+  classifySsrfHostname,
+  isSsrfBlockedHostname,
+  type SsrfHostClassification,
+} from "./ssrf-pure";
+
+export { classifySsrfHostname, isSsrfBlockedHostname, type SsrfHostClassification };
 import { parsePolicyOrigin } from "./origin-scope";
 import type { ScalarDetailValue } from "./types";
 
@@ -6,6 +13,7 @@ import type { ScalarDetailValue } from "./types";
  * Runtime-agnostic error codes and Zod schemas shared across daemon, relay, and Portal.
  */
 export type HansonErrorCode =
+  | "OFFLINE_EMULATED" | "BROWSER_NAV_ERROR"
   | "REQUEST_ABORTED" | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED" | "HUMAN_ACTIVE"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
@@ -26,6 +34,7 @@ export type HansonErrorCode =
   | "INTERNAL_ERROR";
 
 const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
+  OFFLINE_EMULATED: 409, BROWSER_NAV_ERROR: 502,
   REQUEST_ABORTED: 499, UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409, HUMAN_ACTIVE: 409,
   UNAUTHORIZED: 401,
   FORBIDDEN: 403,
@@ -76,8 +85,6 @@ export function isHansonError(value: unknown): value is HansonError {
   return value instanceof HansonError;
 }
 
-export type SsrfHostClassification = "allowed" | "loopback" | "private_ip";
-
 /** Return true only when explicit local dev/E2E loopback opt-in is set in `env`. */
 export function isLoopbackOriginsAllowed(env: Record<string, string | undefined> = {}): boolean {
   return env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS?.trim() === "1";
@@ -96,166 +103,6 @@ export function isAbsoluteFilesystemPath(value: string): boolean {
     /^[a-zA-Z]:[\\/]/.test(value) ||
     value.startsWith("\\\\")
   );
-}
-
-function parseIpv4Octets(host: string): [number, number, number, number] | null {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!match) {
-    return null;
-  }
-  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
-  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return null;
-  }
-  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
-}
-
-function classifyIpv4Octets(
-  a: number,
-  b: number,
-  _c: number,
-  _d: number,
-): SsrfHostClassification {
-  if (a === 127) {
-    return "loopback";
-  }
-  // Block unspecified (0.0.0.0/8), RFC 1918 private LANs, and link-local / cloud metadata.
-  if (
-    a === 0 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 169 && b === 254)
-  ) {
-    return "private_ip";
-  }
-  return "allowed";
-}
-
-function parseIpv6Groups(raw: string): number[] | null {
-  const withoutZone = raw.split("%")[0] ?? "";
-  if (!withoutZone) {
-    return null;
-  }
-
-  let normalized = withoutZone;
-  // Convert trailing dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit hex groups.
-  const lastColon = normalized.lastIndexOf(":");
-  if (lastColon !== -1 && normalized.includes(".")) {
-    const ipv4Tail = normalized.slice(lastColon + 1);
-    const octets = parseIpv4Octets(ipv4Tail);
-    if (!octets) {
-      return null;
-    }
-    const hi = ((octets[0] << 8) | octets[1]).toString(16);
-    const lo = ((octets[2] << 8) | octets[3]).toString(16);
-    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-
-  const doubleColonParts = normalized.split("::");
-  if (doubleColonParts.length > 2) {
-    return null;
-  }
-
-  const parseSegment = (segment: string): number[] | null => {
-    if (!segment) {
-      return [];
-    }
-    const parts = segment.split(":");
-    const values: number[] = [];
-    for (const part of parts) {
-      if (!/^[0-9a-f]{1,4}$/i.test(part)) {
-        return null;
-      }
-      values.push(Number.parseInt(part, 16));
-    }
-    return values;
-  };
-
-  if (doubleColonParts.length === 1) {
-    const groups = parseSegment(doubleColonParts[0] ?? "");
-    return groups && groups.length === 8 ? groups : null;
-  }
-
-  const left = parseSegment(doubleColonParts[0] ?? "");
-  const right = parseSegment(doubleColonParts[1] ?? "");
-  if (!left || !right) {
-    return null;
-  }
-  const missing = 8 - (left.length + right.length);
-  if (missing < 1) {
-    return null;
-  }
-  return [...left, ...Array<number>(missing).fill(0), ...right];
-}
-
-/**
- * Classify a URL hostname for SSRF protection across loopback, RFC 1918 private IPs,
- * link-local/metadata ranges, and IPv6 ULA/link-local/IPv4-mapped literals.
- */
-export function classifySsrfHostname(hostname: string): SsrfHostClassification {
-  let host = hostname.trim().toLowerCase().replace(/\.+$/, "");
-  if (host.startsWith("[") && host.endsWith("]")) {
-    host = host.slice(1, -1);
-  }
-  if (!host) {
-    return "private_ip";
-  }
-
-  if (host === "localhost" || host.endsWith(".localhost")) {
-    return "loopback";
-  }
-
-  const ipv4 = parseIpv4Octets(host);
-  if (ipv4) {
-    return classifyIpv4Octets(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
-  }
-
-  if (host.includes(":")) {
-    const groups = parseIpv6Groups(host);
-    if (!groups) {
-      return "private_ip";
-    }
-    const allZero = groups.every((g) => g === 0);
-    if (allZero) {
-      return "private_ip";
-    }
-    const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
-    if (isLoopback) {
-      return "loopback";
-    }
-    // Check IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) against IPv4 SSRF rules.
-    const isIpv4Mapped =
-      groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
-    if (isIpv4Mapped) {
-      const g6 = groups[6] ?? 0;
-      const g7 = groups[7] ?? 0;
-      return classifyIpv4Octets((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff);
-    }
-    const g0 = groups[0] ?? 0;
-    // Block IPv6 link-local (fe80::/10) and Unique Local Addresses (fc00::/7).
-    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xfe00) === 0xfc00) {
-      return "private_ip";
-    }
-  }
-
-  return "allowed";
-}
-
-/** Return true when `hostname` is blocked by default SSRF rules. */
-export function isSsrfBlockedHostname(
-  hostname: string,
-  options?: { allowLoopback?: boolean },
-): boolean {
-  const classification = classifySsrfHostname(hostname);
-  if (classification === "private_ip") {
-    return true;
-  }
-  if (classification === "loopback") {
-    const allowLoopback = options?.allowLoopback ?? false;
-    return !allowLoopback;
-  }
-  return false;
 }
 
 /**
@@ -400,6 +247,8 @@ export const ProfileBrowseModeSchema = z.enum(["locked", "open_browsing"]);
 
 export const ClientScopeModeSchema = z.enum(["none", "some", "all_non_protected"]);
 
+/** Wire and proposal fields only accept canonical tiers. Action rules also accept legacy aliases. */
+export const CanonicalPermissionTierSchema = z.enum(["auto", "ask", "block"]);
 export const PermissionTierSchema = z.preprocess((value) => {
   if (typeof value === "string") {
     const v = value.trim().toLowerCase();
@@ -408,7 +257,20 @@ export const PermissionTierSchema = z.preprocess((value) => {
     if (v === "deny") return "block";
   }
   return value;
-}, z.enum(["auto", "ask", "block"]));
+}, CanonicalPermissionTierSchema);
+export type PermissionTier = z.infer<typeof PermissionTierSchema>;
+
+export const ApprovalDecisionSchema = z.enum(["approved", "denied"]);
+export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+
+export const ProposalStatusSchema = z.enum(["pending", ...ApprovalDecisionSchema.options, "expired"]);
+export type ProposalStatus = z.infer<typeof ProposalStatusSchema>;
+
+export const ApprovalStatusSchema = z.enum(["pending", ...ApprovalDecisionSchema.options, "consumed", "expired"]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+export const VaultHealthStateSchema = z.enum(["not_installed", "needs_setup", "locked", "ready"]);
+export type VaultHealthState = z.infer<typeof VaultHealthStateSchema>;
 
 export const ActionCategorySchema = z.enum([
   "read",
@@ -670,22 +532,45 @@ export const ResetGuestDataInputSchema = z.object({
 export const SessionStatusInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema.optional(),
+  tabId: SafeIdentifierSchema.optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
 });
 
 export const NavigateInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   url: HttpUrlInputSchema.optional(),
   action: NavigateActionSchema.optional(),
+  destinationRef: z.string().uuid().optional(),
   tabId: SafeIdentifierSchema.optional(),
 });
 
 export const ManageTabsInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   action: z.enum(["list", "open", "switch", "close"]),
+  taskId: z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/).describe("Optional opaque run label. Use the same label to list or close exact owned tabs. No URLs or personal information.").optional(),
   url: z.string().trim().url().max(2048).optional(),
   tabId: z.string().trim().min(1).max(128).optional(),
   confirmUnowned: z.boolean().optional(),
   activate: z.boolean().optional(),
+  focus: z.boolean().describe("On action='switch', optionally bring the tab to the front in a visible browser when the operator is not active in another tab.").optional(),
+  expectedOrigin: z
+    .string()
+    .trim()
+    .url()
+    .max(320)
+    .refine(
+      (value) => {
+        try {
+          const protocol = new URL(value).protocol;
+          return protocol === "http:" || protocol === "https:";
+        } catch {
+          return false;
+        }
+      },
+      { message: "expectedOrigin must use http:// or https://" },
+    )
+    .describe("Optional origin guard on action='close' to prevent closing a tab that navigated elsewhere.")
+    .optional(),
 });
 
 export const ReadPageInputSchema = z.object({
@@ -718,11 +603,14 @@ export const ScreenshotInputSchema = z.object({
   tabId: SafeIdentifierSchema.optional(),
   format: z.enum(["png", "jpeg"]).optional(),
   quality: z.number().int().min(10).max(100).optional(),
-  maxBytes: z.number().int().min(4096).max(4 * 1024 * 1024).optional(),
+  maxBytes: z.number().int().min(4096).max(5 * 1024 * 1024 * 1024).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
   fullPage: z.boolean().optional(),
   ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().min(1).max(512).optional(),
+  saveToStaging: z.boolean().optional(),
+  evidenceMode: z.boolean().optional(),
+  destination: SafeIdentifierSchema.optional(),
 });
 
 /**
@@ -791,6 +679,10 @@ export const InteractToolInputShape = {
   stagingPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(20).optional(),
   maxBytes: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  containerRef: z.string().regex(/^@e[0-9]+$/).optional()
+    .describe("Visible container ref for scroll or wheel. Use instead of containerSelector."),
+  containerSelector: z.string().trim().min(1).max(512).optional()
+    .describe("Unique visible container selector for scroll or wheel. Use instead of containerRef."),
   direction: z.enum(["down", "up", "top", "bottom"]).optional(),
   deltaY: z.number().int().min(-20_000).max(20_000).optional(),
   deltaX: z.number().int().min(-20_000).max(20_000).optional(),

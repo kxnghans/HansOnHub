@@ -680,9 +680,9 @@ export class PagePolicyInterceptor {
   private readonly correlatingCaptureEpochs = new Set<number>();
   private readonly bootstrapId = crypto.randomUUID();
   private activeDownloadCapture: PendingDownloadCapture | null = null;
-  private readonly popupSessions = new Set<CDPSession>();
+  private readonly popupSessions = new Map<CDPSession, () => void>();
   private readonly popupPages = new Set<Page>();
-  private readonly guardedPopups = new WeakSet<Page>();
+  private readonly popupGuards = new WeakMap<Page, "pending" | "ready" | "failed">();
   private readonly inFlightPopups = new Map<Page, Promise<void>>();
   private popupListener: ((popup: Page) => void) | null = null;
   private closeListener: (() => void) | null = null;
@@ -1210,7 +1210,9 @@ export class PagePolicyInterceptor {
     if (popup.isClosed() || this.popupPages.has(popup)) {
       return;
     }
+    // bindOwnedPage has already installed a full interceptor on this restored target.
     this.popupPages.add(popup);
+    this.popupGuards.set(popup, "ready");
     popup.once("close", () => {
       this.popupPages.delete(popup);
     });
@@ -1219,6 +1221,10 @@ export class PagePolicyInterceptor {
   /**
    * Return currently open, policy-guarded popup pages owned by this client tab.
    */
+  public popupReady(popup: Page): boolean {
+    return this.attached && this.popupGuards.get(popup) === "ready" && this.popupPages.has(popup) && !popup.isClosed();
+  }
+
   public getAllowedPopups(): Page[] {
     const allowed: Page[] = [];
     for (const popup of this.popupPages) {
@@ -1226,6 +1232,7 @@ export class PagePolicyInterceptor {
         this.popupPages.delete(popup);
         continue;
       }
+      if (!this.popupReady(popup)) continue;
       const popupUrl = popup.url();
       if (isBlankUrl(popupUrl)) {
         continue;
@@ -1370,7 +1377,7 @@ export class PagePolicyInterceptor {
    * very first HTTP request (ensuring 302 hops, workers, and WebSockets are armed from byte 0).
    */
   public async enforcePopupPage(popup: Page): Promise<void> {
-    if (popup === this.page || popup.isClosed()) {
+    if (popup === this.page || popup.isClosed() || this.popupGuards.get(popup) === "failed") {
       return;
     }
 
@@ -1382,7 +1389,7 @@ export class PagePolicyInterceptor {
       return;
     }
 
-    if (this.guardedPopups.has(popup)) {
+    if (this.popupReady(popup)) {
       return;
     }
     const pending = this.inFlightPopups.get(popup);
@@ -1390,7 +1397,19 @@ export class PagePolicyInterceptor {
       return pending;
     }
 
-    const guardPromise = this.enforcePopupPageInternal(popup).finally(() => {
+    this.popupGuards.set(popup, "pending");
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        this.popupGuards.set(popup, "failed");
+        void popup.close().catch(() => {});
+        resolve();
+      }, 5000);
+      timer.unref?.();
+    });
+    const guardPromise = Promise.race([this.enforcePopupPageInternal(popup), deadline]).finally(() => {
+      clearTimeout(timer);
+      if (!this.popupReady(popup)) this.popupGuards.set(popup, "failed");
       if (this.inFlightPopups.get(popup) === guardPromise) {
         this.inFlightPopups.delete(popup);
       }
@@ -1416,18 +1435,38 @@ export class PagePolicyInterceptor {
     }
 
     try {
-      popup.on("download", this.handleDownload);
       const popupSession = await this.context.newCDPSession(popup);
-      this.popupSessions.add(popupSession);
+      // Own the session before the first guard RPC. The page can disappear
+      // during any await, including a failed Fetch.enable or target lookup.
+      let registeredId: string | undefined;
+      const release = () => {
+        popup.off("download", this.handleDownload);
+        popup.off("close", closed);
+        this.popupPages.delete(popup);
+        this.popupSessions.delete(popupSession);
+      };
+      const closed = () => {
+        release();
+        void popupSession.detach().catch(() => {});
+        if (registeredId) this.onPopupClosed?.(registeredId, popup);
+      };
+      this.popupSessions.set(popupSession, release);
+      popup.once("close", closed);
+      popup.on("download", this.handleDownload);
+      if (popup.isClosed()) return closed();
+      if (!this.attached || this.page.isClosed() || this.popupGuards.get(popup) !== "pending") throw new Error("Opener detached");
       const [popupTreeRes, popupTargetRes] = await Promise.all([
         popupSession.send("Page.getFrameTree").catch(() => null),
         popupSession.send("Target.getTargetInfo").catch(() => null),
       ]);
+      if (popup.isClosed()) return;
+      if (!this.attached || this.page.isClosed() || this.popupGuards.get(popup) !== "pending") throw new Error("Opener detached");
       const popupMainFrameId = popupTreeRes?.frameTree.frame.id ?? null;
       const popupTargetId = popupTargetRes?.targetInfo?.targetId;
       if (popupTargetId) {
         this.coordinator.registerPopupTarget(popup, this, popupTargetId, popupMainFrameId);
         this.onPopupRegistered?.(popupTargetId, popup);
+        registeredId = popupTargetId;
       } else if (this.onPopupRegistered) {
         // Fail closed when ownership persistence is active so no surviving popup lacks a targetId.
         throw new Error("Popup CDP targetId could not be resolved");
@@ -1463,26 +1502,30 @@ export class PagePolicyInterceptor {
         ws.connectToServer();
       });
 
-      this.guardedPopups.add(popup);
-      if (this.awaitingDownload && await popup.evaluate((id) => document.documentElement?.id === id, this.bootstrapId)) {
-        void popup.reload({ waitUntil: "commit" }).catch(() => {});
+      if (!this.attached || this.page.isClosed() || popup.isClosed() || this.popupGuards.get(popup) !== "pending") {
+        throw new Error("Popup guard expired");
       }
-
-      popup.once("close", () => {
-        this.popupPages.delete(popup);
-        this.popupSessions.delete(popupSession);
-        if (popupTargetId) {
-          this.onPopupClosed?.(popupTargetId, popup);
-        }
-        void popupSession.detach().catch(() => {});
-      });
-
-      // Re-check opener liveness after awaits so popups cannot outlive an opener that closed mid-attach.
-      if (!this.attached || this.page.isClosed()) {
-        this.popupPages.delete(popup);
-        if (!popup.isClosed()) {
-          await popup.close().catch(() => {});
-        }
+      this.popupGuards.set(popup, "ready");
+      // Never hold the initial route on a renderer evaluation. Only reload our own
+      // inert document, under Fetch interception, with the original OAuth URL intact.
+      const reloadBootstrap = () => {
+        const currentUrl = popup.url();
+        if (isBlankUrl(currentUrl) || !this.popupReady(popup)) return false;
+        void popup.evaluate(id => document.documentElement?.id === id, this.bootstrapId).then(bootstrap => {
+          if (bootstrap && this.popupReady(popup) && popup.url() === currentUrl) {
+            return popup.reload({ waitUntil: "commit", timeout: 5000 });
+          }
+        }).catch(() => {});
+        return true;
+      };
+      if (!reloadBootstrap()) {
+        const onCommit = () => {
+          if (reloadBootstrap() || !this.popupReady(popup)) {
+            popup.off("domcontentloaded", onCommit);
+          }
+        };
+        popup.on("domcontentloaded", onCommit);
+        popup.once("close", () => popup.off("domcontentloaded", onCommit));
       }
     } catch {
       // Fail closed if any popup guard cannot attach while the popup is still open.
@@ -1536,9 +1579,9 @@ export class PagePolicyInterceptor {
     }
 
     const popups = Array.from(this.popupSessions);
-    this.popupSessions.clear();
     await Promise.all(
-      popups.map(async (popupSession) => {
+      popups.map(async ([popupSession, release]) => {
+        release();
         await popupSession.send("Fetch.disable").catch(() => {});
         await popupSession.detach().catch(() => {});
       })
@@ -1812,6 +1855,7 @@ export class ContextPolicyCoordinator {
         const closedId = this.pageTargetIds.get(page);
         if (closedId) {
           this.assignedTargetIds.delete(closedId);
+          this.operatorTargetIds.delete(closedId);
         }
       });
     }
@@ -1880,6 +1924,9 @@ export class ContextPolicyCoordinator {
     this.popupTargetOwners.set(targetId, owner);
     if (mainFrameId) {
       this.ownedFrameOwners.set(mainFrameId, owner);
+      popup.once("close", () => {
+        if (this.ownedFrameOwners.get(mainFrameId) === owner) this.ownedFrameOwners.delete(mainFrameId);
+      });
     }
   }
 
@@ -2395,7 +2442,7 @@ export class ContextPolicyCoordinator {
     // first HTTP request so 302 hops and page scripts never outrace guard attachment.
     if (reqPage && !this.ownedPages.has(reqPage)) {
       await owner.enforcePopupPage(reqPage);
-      if (reqPage.isClosed()) {
+      if (!owner.popupReady(reqPage)) {
         await route.abort("blockedbyclient").catch(() => {});
         return;
       }
@@ -2407,7 +2454,9 @@ export class ContextPolicyCoordinator {
     if (!reqPage) {
       // A new popup has no Page for Fetch interception yet. Commit an inert document first,
       // then reload under the popup guards. Only the guarded navigation hits the server.
-      if (owner.awaitingDownload && resourceType === "document") {
+      // Let Chromium handle the real GET and its redirect chain, including Set-Cookie,
+      // SameSite and repeated headers. Never replay a POST to bootstrap a popup.
+      if (resourceType === "document" && request.method() === "GET") {
         await route.fulfill({
           contentType: "text/html", headers: { "cache-control": "no-store" },
           body: owner.popupBootstrap,
@@ -2415,7 +2464,7 @@ export class ContextPolicyCoordinator {
         return;
       }
       try {
-        const response = await route.fetch({ maxRedirects: 0 });
+        const response = await route.fetch({ maxRedirects: 0, timeout: 5000 });
         const status = response.status();
         const headers = response.headers();
         if (status >= 300 && status < 400) {
@@ -2437,7 +2486,12 @@ export class ContextPolicyCoordinator {
             return;
           }
           // Commit the popup on its allowed origin so CDP Fetch attaches before following the allowed hop.
-          const escapedTarget = JSON.stringify(resolvedLocation);
+          // Never turn a method-preserving redirect into a GET.
+          if (status === 307 || status === 308) {
+            await route.abort("blockedbyclient").catch(() => {});
+            return;
+          }
+          const escapedTarget = JSON.stringify(resolvedLocation).replaceAll("<", "\\u003c");
           await route
             .fulfill({
               status: 200,

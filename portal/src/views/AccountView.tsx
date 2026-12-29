@@ -1,13 +1,18 @@
-import { Badge, Button, Card, Input } from "@hansonhub/ui";
-import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
+import { providerActions } from "@hansonhub/contracts/provider-issues";
+import { StatusDot } from "../components/StatusDot";
+import { OtherPortalLink } from "../components/OtherPortalLink";
+import { Button, Card, Input } from "@hansonhub/ui";
+import { PageHeading } from "../components/PageHeading";
+import { BitwardenSetup } from "../components/BitwardenSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
 import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
-import { useEffect, useState } from "react";
-import { LAUNCH_COMMAND } from "../data/catalog";
+import { lazy, Suspense, useEffect, useState, type ComponentProps } from "react";
+import { loginCommand } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PortalAccountInfo,
   PortalClient,
   PortalMode,
@@ -15,23 +20,54 @@ import type {
   PortalStatusSummary,
   PortalVaultKeySummary,
 } from "../types";
-import { PortalIcon, type IconName } from "../components/Icons";
+import { PortalIcon, VaultIdentityIcon } from "../components/Icons";
 
-import { ImportPasswordsModal } from "../components/ImportPasswordsModal";
 import { VAULT_PROVIDER_RECOMMENDATIONS } from "../data/vault-import";
-import { ByoTunnelPanel } from "../components/Modals";
+import { ByoTunnelPanel, PortalModal } from "../components/Modals";
 import type { Navigate, PortalProfile, PortalAdapter } from "../types";
 import { Connections } from "../components/Connections";
 import { PlanLockup } from "../components/PlanLockup";
-import { setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
+import { deviceVault, hostedVault, setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
+import { isLoopbackHostname } from "../utils/runtime-config";
 import { getActiveHubClients } from "../utils/workspace";
 
+// Remote setup pulls in the full vault schemas and JWE implementation. Keep both
+// behind the vault disclosure in cloud builds. Guest builds inline dynamic imports.
+const LazyVaultRemoteSetup = lazy(() =>
+  import("../components/VaultRemoteSetup")
+    .then(({ VaultRemoteSetup }) => ({ default: VaultRemoteSetup }))
+    .catch(() => ({ default: () => <small role="alert">Device setup couldn’t load. Reload the Portal to try again.</small> }))
+);
+const ImportPasswordsModal = lazy(() =>
+  import("../components/ImportPasswordsModal")
+    .then(({ ImportPasswordsModal }) => ({ default: ImportPasswordsModal }))
+    .catch(() => ({
+      default: ({ onClose }: { onClose: () => void }) => (
+        <PortalModal open title="Import logins" icon="download" onClose={onClose}>
+          <div className="modal-body" role="alert">The import guide couldn’t load. Reload the Portal to try again.</div>
+        </PortalModal>
+      ),
+    }))
+);
+
+function VaultRemoteSetup(props: ComponentProps<typeof LazyVaultRemoteSetup>) {
+  if (!props.adapter.createVaultSetupTicket && !props.adapter.sendVaultSetupEnvelope) return null;
+  return (
+    <Suspense fallback={<small role="status">Loading device setup…</small>}>
+      <LazyVaultRemoteSetup {...props} />
+    </Suspense>
+  );
+}
+
 interface AccountViewProps {
+  vaultProvider?: string;
+  vaultDevice?: string;
   refresh: () => Promise<void>;
   adapter: PortalAdapter;
   profiles: PortalProfile[];
   navigate: Navigate;
   mode: PortalMode;
+  env?: CloudEnvKey;
   account: PortalAccountInfo;
   status: PortalStatusSummary;
   nodes: PortalNode[];
@@ -163,9 +199,7 @@ function paymentStatusBadge(
   if (!entry.enabled) {
     return { label: "Disabled", tone: "is-muted" };
   }
-  if (entry.id === "stripe_link") {
-    return { label: "Ready", tone: "is-good" };
-  }
+  if (!detected) return { label: "Not checked", tone: "is-muted" };
   if (detected?.state === "ready") {
     const label =
       typeof detected.cardCount === "number"
@@ -205,11 +239,13 @@ function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[
 }
 
 export function AccountView({
+  vaultProvider, vaultDevice,
   refresh,
   adapter,
   profiles,
   navigate,
   mode,
+  env = "prod",
   account,
   status,
   nodes,
@@ -260,10 +296,35 @@ export function AccountView({
     });
     return () => window.cancelAnimationFrame(id);
   }, [mode]);
+  const focusedDevice = nodes.find(node => node.id === vaultDevice);
+  const focusedNodeId = focusedDevice?.id;
+  const onlineDevices = nodes.filter(node => node.status === "online");
+  const localConsole = mode === "local" && typeof window !== "undefined" &&
+    window.location.protocol === "http:" && isLoopbackHostname(window.location.hostname);
+  const focusedIssue = focusedDevice?.issues?.find(issue => issue.id === vaultProvider);
+  useEffect(() => {
+    if (!vaultProvider || !focusedNodeId) return;
+    setOpenVault(vaultProvider);
+    const frame = requestAnimationFrame(() => {
+      const panel = document.getElementById("vault-detail-" + vaultProvider) ?? document.getElementById("vaults");
+      panel?.scrollIntoView({ block: "center" });
+      panel?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [vaultProvider, focusedNodeId]);
   const [verifyingVault, setVerifyingVault] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importTargetVaultId, setImportTargetVaultId] = useState<string>("bitwarden");
+  const [peerFormOpen, setPeerFormOpen] = useState(false);
+  const [peerName, setPeerName] = useState("");
+  const [peerUrl, setPeerUrl] = useState("");
+  const [peerTransport, setPeerTransport] = useState<"tailscale" | "tunnel" | "lan">("tailscale");
+  const [peerAdminToken, setPeerAdminToken] = useState("");
+  const [peerError, setPeerError] = useState<string | null>(null);
+  const [savingPeer, setSavingPeer] = useState(false);
   const actions = useRestoreAction(adapter, nodes);
+  const peerNodes = nodes.filter((node) => node.isPeer);
+  const localNode = nodes.find((node) => node.id === "local-node") ?? nodes.find((node) => !node.isPeer);
 
   const openImportPasswords = (vaultId = "bitwarden") => {
     setImportTargetVaultId(vaultId);
@@ -271,6 +332,15 @@ export function AccountView({
   };
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
+  const customState = (row: typeof customDetectedVaults[number]) =>
+    mode === "cloud"
+      ? hostedVault(nodes, row.id)
+      : vaultPresentation(
+          Boolean(localNodeId && controlStates[localNodeId]),
+          !vaults.some((v) => v.id === row.id && !v.enabled),
+          row,
+        );
+  const customPaymentHealth = status.detectedPayments?.find((entry) => entry.id === "custom");
 
   const loadVaultKeys = (force = false) => {
     if ((!force && vaultKeysLoaded) || !adapter.listVaultKeys || mode !== "local") return;
@@ -278,9 +348,9 @@ export function AccountView({
     void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
   };
 
-  // Device-side provider verification is only reported by the local adapter.
-  // Do not apply unverified provider changes to every hosted device.
-  const localNodeId = mode === "local" && nodes.length === 1 ? nodes[0]?.id : undefined;
+  // Device-side provider verification is only reported for the local node.
+  // Keep local vault/payment edits scoped to local-node even when off-the-grid peers are tracked.
+  const localNodeId = mode === "local" ? localNode?.id : undefined;
   useEffect(() => {
     let active = true;
     setControlStates({});
@@ -369,6 +439,7 @@ export function AccountView({
     setVaultError("");
     setVerifyingVault(true);
     try {
+      await adapter.verifyVaultHealth?.();
       await refresh();
     } catch {
       setVaultError("Couldn't verify the vault. Check the device and try again.");
@@ -376,6 +447,48 @@ export function AccountView({
       setVerifyingVault(false);
     }
   };
+
+  const handleSavePeer = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!adapter.addLocalPeer) return;
+    setPeerError(null);
+    const trimmedName = peerName.trim();
+    const trimmedUrl = peerUrl.trim();
+    if (!trimmedName || !trimmedUrl) {
+      setPeerError("Enter both a device name and a local, Tailscale, or tunnel URL.");
+      return;
+    }
+    setSavingPeer(true);
+    try {
+      await adapter.addLocalPeer({
+        name: trimmedName,
+        url: trimmedUrl,
+        transport: peerTransport,
+        ...(peerAdminToken.trim() ? { adminToken: peerAdminToken.trim() } : {}),
+      });
+      setPeerName("");
+      setPeerUrl("");
+      setPeerAdminToken("");
+      setPeerFormOpen(false);
+      await refresh();
+    } catch (err) {
+      setPeerError(err instanceof Error ? err.message : "Could not save peer device.");
+    } finally {
+      setSavingPeer(false);
+    }
+  };
+
+  const handleRemovePeer = adapter.removeLocalPeer
+    ? async (peerId: string) => {
+        setPeerError(null);
+        try {
+          await adapter.removeLocalPeer?.(peerId);
+          await refresh();
+        } catch (err) {
+          setPeerError(err instanceof Error ? err.message : "Could not remove peer device.");
+        }
+      }
+    : undefined;
 
   useEffect(() => {
     setDisplayName(account.displayName);
@@ -430,17 +543,14 @@ export function AccountView({
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Account &amp; Devices</h1>
-        </div>
+      <PageHeading title="Account &amp; Devices">
         {onOpenSetupWizard && (
           <Button variant="secondary" size="sm" onClick={onOpenSetupWizard}>
             <PortalIcon name="sliders" size={14} />
             <span>Quick setup</span>
           </Button>
         )}
-      </div>
+      </PageHeading>
 
       <section>
         <Card heroGrid className="info-card gap-3.5 min-w-0">
@@ -498,7 +608,13 @@ export function AccountView({
               <Button
                 type="submit"
                 variant="primary"
-                disabled={busy || savingProfile || !onSaveProfile}
+                disabled={
+                  busy ||
+                  savingProfile ||
+                  !onSaveProfile ||
+                  (displayName.trim() === account.displayName &&
+                    username.trim().replace(/^@+/, "") === account.username)
+                }
               >
                 {savingProfile ? "Saving..." : "Save changes"}
               </Button>
@@ -541,9 +657,8 @@ export function AccountView({
                   </span>
                   <span>Google</span>
                 </div>
-                <Badge tone={account.providers.includes("google") ? "good" : "neutral"} className="border-0">
-                  {account.providers.includes("google") ? "Connected" : "OAuth sign-in"}
-                </Badge>
+                <StatusDot active={account.providers.includes("google")}
+                  label={account.providers.includes("google") ? "Google connected" : "Google not linked"} />
               </div>
 
               <div className="provider-row">
@@ -553,9 +668,8 @@ export function AccountView({
                   </span>
                   <span>GitHub</span>
                 </div>
-                <Badge tone={account.providers.includes("github") ? "good" : "neutral"} className="border-0">
-                  {account.providers.includes("github") ? "Connected" : "OAuth sign-in"}
-                </Badge>
+                <StatusDot active={account.providers.includes("github")}
+                  label={account.providers.includes("github") ? "GitHub connected" : "GitHub not linked"} />
               </div>
 
               <div className="provider-row provider-row-password">
@@ -565,7 +679,7 @@ export function AccountView({
                   </span>
                   <span>Password</span>
                   {account.hasPassword && (
-                    <Badge tone="good" className="border-0">Enabled</Badge>
+                    <StatusDot active label="Password enabled" />
                   )}
                 </div>
                 {!passwordOpen && (
@@ -619,7 +733,7 @@ export function AccountView({
             )}
             {onSignOut && (
               <div className="session-footer-line">
-                <button type="button" className="link-action" disabled={busy} onClick={onSignOut}>Sign out</button>
+                <button type="button" className="link-action is-danger" disabled={busy} onClick={onSignOut}>Sign out</button>
               </div>
             )}
         </Card>
@@ -628,7 +742,9 @@ export function AccountView({
         <div className="card-head-inline vault-section-head">
           <div>
             <h2 className="card-title">Vaults</h2>
-            <p className="card-sub">Logins, secrets, and payment bridges stay on the device.</p>
+            <p className="card-sub">{mode === "cloud" && !nodes.length
+              ? <>Pair a device with {env === "qa" ? "Beta" : "Stable"} to check its vaults. <OtherPortalLink env={env} /></>
+              : "Vaults connect per device. Google sign-in doesn’t connect Google Password Manager."}</p>
           </div>
           <button
             type="button"
@@ -639,6 +755,9 @@ export function AccountView({
             <span>Import logins</span>
           </button>
         </div>
+        {nodes.some(node => node.liveStatusUnavailable) && (
+          <p className="card-sub" role="status">Some vault checks are delayed. Retrying…</p>
+        )}
         <div className="vault-legend" aria-label="Supported vault item types">
           {(["passwords", "secrets", "payments"] as const).map((cap) => {
             const meta = VAULT_CAPABILITY_META[cap];
@@ -667,7 +786,7 @@ export function AccountView({
                 <div key={vault.id} role="listitem">
                   <div className="vault-row">
                     <div className="vault-identity">
-                      <span className="icon-bay" aria-hidden="true"><PortalIcon name="vaultStripeLink" size={16} /></span>
+                      <span className="icon-bay" aria-hidden="true"><VaultIdentityIcon vaultId={vault.id} decorative /></span>
                       <div className="vault-copy">
                         <div className="vault-title-line">
                           <strong>{vault.name}</strong>
@@ -680,7 +799,8 @@ export function AccountView({
                       </div>
                     </div>
                     <div className="vault-actions">
-                      <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>
+                      <StatusDot active={paymentBadge.tone === "is-good"} label={paymentBadge.label}
+                        exception={paymentBadge.label === "Locked" || paymentBadge.label === "Disabled"} />
                       <button
                         type="button"
                         className="btn-secondary btn-sm"
@@ -691,12 +811,22 @@ export function AccountView({
                       >Manage</button>
                     </div>
                   </div>
-                  <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  <div id={detailId} tabIndex={-1} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  {focusedIssue?.id === vault.id && <p role="status" className="inline-notice is-warn">
+                    {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
+                  </p>}
                     <div className="vault-custom-form vault-copy">
                       <ol className="vault-setup-steps">
                         <li>Uses your browser&apos;s built-in saved wallet handoff on checkout pages.</li>
                         <li>Governed by your <strong>Payments</strong> control (Block / Ask / Allow) and never clicks Pay.</li>
                       </ol>
+                      {paymentBadge.label === "Not checked" && (
+                        <small>
+                          {mode === "cloud" && !nodes.length
+                            ? "Pair a device to check saved card status."
+                            : "Checks automatically when a paired device is online."}
+                        </small>
+                      )}
                       {mode === "local" && localNodeId && (
                         <div className="row-actions">
                           <button
@@ -716,28 +846,14 @@ export function AccountView({
               );
             }
 
-            const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
+            const targetDevice = mode === "cloud" && vaultProvider === vault.id ? focusedDevice : undefined;
+            const detectedEntry = (targetDevice ? targetDevice.vaults : status.detectedVaults)?.find(entry => entry.id === vault.id);
             const deviceVerified = Boolean(localNodeId && controlStates[localNodeId]);
-            const { ready, connected, action: localAction, badge } = vaultPresentation(
-              deviceVerified,
-              vault.enabled,
-              detectedEntry,
-              vault.explicitlyEnabled === true,
-            );
+            const { state, connected, exception, action, badge } = mode === "cloud"
+              ? hostedVault(targetDevice ? [targetDevice] : nodes, vault.id)
+              : vaultPresentation(deviceVerified, vault.enabled, detectedEntry);
             const recMeta = VAULT_PROVIDER_RECOMMENDATIONS[vault.id];
-            const cloudReady = !deviceVerified && detectedEntry?.state === "ready";
-            const action = cloudReady ? "Manage" : localAction;
-            const cloudBadge =
-              !deviceVerified && detectedEntry
-                ? detectedEntry.state === "ready"
-                  ? { label: typeof detectedEntry.mappedCount === "number" && detectedEntry.mappedCount > 0 ? `Ready (${detectedEntry.mappedCount})` : "Ready", good: true }
-                  : detectedEntry.state === "locked"
-                    ? { label: "Locked", good: false }
-                    : detectedEntry.configured
-                      ? { label: "Needs setup", good: false }
-                      : null
-                : null;
-            const displayBadge = badge ? { label: badge, good: connected } : cloudBadge;
+            const bitwarden = vault.id === "bitwarden";
             const cardCountSuffix =
               paymentEntry?.enabled &&
               detectedPayment?.state === "ready" &&
@@ -746,34 +862,19 @@ export function AccountView({
                 ? ` · ${detectedPayment.cardCount} ${detectedPayment.cardCount === 1 ? "card" : "cards"}`
                 : "";
             const canImportApple = Boolean(recMeta?.supportsAppleImport || vault.custom);
-            const vaultIconName: IconName =
-              vault.id === "bitwarden"
-                ? "vaultBitwarden"
-                : vault.id === "infisical"
-                  ? "vaultInfisical"
-                  : vault.id === "1password"
-                    ? "vault1Password"
-                    : vault.id === "keepassxc"
-                      ? "vaultKeePassXC"
-                      : vault.custom
-                        ? "terminal"
-                        : "vault";
 
             return (
               <div key={vault.id} role="listitem">
                 <div className="vault-row">
                   <div className="vault-identity">
                     <span className="icon-bay" aria-hidden="true">
-                      <PortalIcon name={vaultIconName} size={16} />
+                      {vault.custom
+                        ? <PortalIcon name="terminal" size={16} />
+                        : <VaultIdentityIcon vaultId={vault.id} decorative />}
                     </span>
                     <div className="vault-copy">
                       <div className="vault-title-line">
                         <strong>{vault.name}</strong>
-                        {recMeta?.featured && (
-                          <span className="vault-star-badge" title="Popular choice for website logins & cards" aria-label="Popular choice">
-                            <PortalIcon name="star" size={10} />
-                          </span>
-                        )}
                         <VaultCapabilityIcons
                           capabilities={vault.capabilities}
                           paymentsDisabled={paymentEntry ? !paymentEntry.enabled : false}
@@ -783,17 +884,14 @@ export function AccountView({
                     </div>
                   </div>
                   <div className="vault-actions">
-                    {displayBadge && (
-                      <span className={displayBadge.good ? "badge is-good" : "badge is-warn"}>
-                        {displayBadge.label}
-                      </span>
-                    )}
+                    <StatusDot active={connected} label={badge}
+                      exception={exception} />
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
                       aria-expanded={openVault === vault.id}
                       aria-controls={detailId}
-                      aria-label={action + " " + vault.name}
+                      aria-label={action + (action === "Sign in" ? " to " : " ") + vault.name}
                       onClick={() => {
                         const nextOpen = openVault === vault.id ? null : vault.id;
                         setOpenVault(nextOpen);
@@ -802,51 +900,57 @@ export function AccountView({
                     >{action}</button>
                   </div>
                 </div>
-                <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                <div id={detailId} tabIndex={-1} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  {focusedIssue?.id === vault.id && <p role="status" className="inline-notice is-warn">
+                    {focusedDevice?.name} · {providerActions[focusedIssue.reason]}
+                  </p>}
                   <div className="vault-custom-form vault-copy">
-                    {mode === "cloud" ? (
-                      vault.id === "infisical" ? (
-                        <ol className="vault-setup-steps">
-                          <li>
-                            On your paired machine, open <strong>Guest Console → Account &amp; Devices → Vaults</strong> or run <code>hansonhub vault status</code>.
-                          </li>
-                          <li>
-                            Connect via <strong>Infisical CLI</strong> or <strong>Direct API</strong> (Universal Auth or token) — secrets stay on-device.
-                          </li>
-                          <li>
-                            Or open <strong>Set up from another device</strong> below to link with a one-time encrypted code.
-                          </li>
-                        </ol>
-                      ) : (
-                        <ol className="vault-setup-steps">
-                          <li>
-                            Install and unlock <strong>{vault.name}</strong> on your paired device.
-                          </li>
-                          <li>
-                            Verify readiness in <strong>Guest Console → Vaults</strong> or run <code>hansonhub vault status</code>.
-                          </li>
-                          {canImportApple && (
-                            <li>
-                              Optionally import existing logins from <strong>Apple Passwords</strong> below.
-                            </li>
-                          )}
-                        </ol>
-                      )
-                    ) : (
-                      <ol className="vault-setup-steps">
-                        <li>
-                          {!deviceVerified
-                            ? "Device settings are unavailable — reconnect the local daemon first."
-                            : detectedEntry?.state === "locked"
-                              ? `Unlock ${vault.name} on this device, then tap Verify now.`
-                              : !ready
-                                ? `Sign into ${vault.name} on this device, then tap Verify now.`
-                                : `${vault.name} is verified locally — credentials never leave this device.`}
-                        </li>
-                      </ol>
+                    {mode === "cloud" ? <>
+                      {nodes.map(node => <small key={node.id}>{node.name} · {deviceVault(node, vault.id).badge}</small>)}
+                      {!nodes.length ? <small>Pair the browser device below.</small>
+                        : state === "offline" ? <small>Check again when the device is online.</small>
+                        : state === "disabled" ? <small>Enable access in the device’s Guest Console.</small>
+                        : bitwarden || vault.id === "infisical" ? <>
+                          {!connected && <small>Open <strong>Guest Console → Vaults</strong> on the browser device.
+                            {bitwarden ? " Sign in there first. You can unlock a signed-in CLI here."
+                              : state === "project" ? " Choose your project, environment and folder."
+                              : " Use your CLI session there or set up Direct API here."}</small>}
+                          {openVault === vault.id && onlineDevices.length > 0 &&
+                            <VaultRemoteSetup key={JSON.stringify([vaultDevice, vault.id])} clients={activeClients}
+                              adapter={adapter} devices={onlineDevices} profiles={profiles} onComplete={refresh}
+                              initiallyOpen={!connected && state !== "project" && state !== "missing" && state !== "signed_out"}
+                              targetProvider={bitwarden ? "bitwarden" : "infisical"} targetNode={vaultProvider === vault.id ? vaultDevice : undefined} />}
+                        </> : !connected && <small>Review {vault.name} in the browser device’s Guest Console → Vaults.</small>}
+                    </> : !deviceVerified ? <small>Reconnect the local daemon to manage vaults.</small>
+                      : !vault.enabled ? <small>Enable access to use this vault on this device.</small>
+                      : connected ? null
+                      : bitwarden && adapter.connectBitwarden ? localConsole ? (
+                        openVault === vault.id && <BitwardenSetup key={state}
+                          provider={detectedEntry} connect={input => adapter.connectBitwarden!(input)} refresh={refresh} />
+                      ) : <small>Open the Guest Console on localhost to sign in or unlock Bitwarden.</small>
+                      : vault.id === "infisical" ? <small>{state === "project" ? "Choose the project, environment and folder for this device."
+                        : detectedEntry?.configured ? detectedEntry.setupHint || "Check the saved connection, then verify again."
+                        : <>Run <code>infisical login</code> on this device or choose Direct API.</>}</small>
+                      : vault.id === "keepassxc" && detectedEntry?.configured ? <small>KeePassXC checks its database locally when a bound sign-in runs.</small>
+                      : <small>{detectedEntry?.setupHint || `Unlock ${vault.name} on this device, then select Verify now.`}</small>}
+                    {connected && <small>{status.paused ? "MCP is paused. Resume the device to use this vault."
+                      : "MCP access depends on the client, profile and site. Check access before signing in."}</small>}
+                    {mode === "local" && peerNodes.length > 0 && (
+                      <>
+                        {localNode && <small>{localNode.name} (this device) · {badge}</small>}
+                        {peerNodes.map((peer) => (
+                          <small key={peer.id}>{peer.name} · {deviceVault(peer, vault.id).badge}</small>
+                        ))}
+                      </>
                     )}
                     <div className="row-actions vault-detail-actions">
-                      {canImportApple && (
+                      {connected && !status.paused && (
+                        <button type="button" className="btn-secondary btn-sm" onClick={() => {
+                          const prompt = `Check ${vault.name} access for the intended site using HansOnHub MCP. Confirm the device, profile and exact site with me if unclear. Use list_profiles, then session_status with that profile and origin. Report vaultAccess for this client and site, including any approval requirement. If unavailable, share the matching Portal recovery link or say what could not be verified. Do not list accounts, reveal secrets, change settings or sign in.`;
+                          onCopy(prompt, "MCP access check");
+                        }}><PortalIcon name="copy" size={14} />Copy MCP check</button>
+                      )}
+                      {canImportApple && connected && (
                         <button
                           type="button"
                           className="btn-secondary btn-sm"
@@ -856,18 +960,18 @@ export function AccountView({
                           <span>Import logins</span>
                         </button>
                       )}
-                      {mode === "local" && !ready && (
+                      {mode === "local" && deviceVerified && vault.enabled && !(vault.id === "keepassxc" && detectedEntry?.configured) && (
                         <button type="button" className="btn-secondary btn-sm" disabled={busy || verifyingVault} onClick={() => void verifyVault()}>
                           {verifyingVault ? "Checking…" : "Verify now"}
                         </button>
                       )}
-                      {mode === "local" && deviceVerified && (ready || vault.explicitlyEnabled || (vault.enabled && detectedEntry?.configured)) && (
+                      {mode === "local" && deviceVerified && (!vault.enabled || connected || vault.explicitlyEnabled || detectedEntry?.configured) && (
                         <button type="button" className="btn-secondary btn-sm" disabled={busy || savingVaults} onClick={() => void changeVaultAccess(vault.id, !vault.enabled)}>
                           {vault.enabled ? "Disconnect access" : "Enable local access"}
                         </button>
                       )}
                     </div>
-                    {vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
+                    {(connected || (vault.id === "keepassxc" && Boolean(detectedEntry?.configured))) && vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
                       <div className="vault-bind-hint">
                         <span className="field-label">Bind &amp; sign in (first login)</span>
                         <div className="readonly-well">
@@ -894,10 +998,18 @@ export function AccountView({
                       <div className="vault-sub-row">
                         <div className="vault-copy">
                           <strong>Card fills</strong>
-                          <small>Follows Payments control (Block / Ask / Allow) · never clicks Pay</small>
+                          <small>
+                            Follows Payments control (Block / Ask / Allow) · never clicks Pay
+                            {paymentBadge.label === "Not checked"
+                              ? mode === "cloud" && !nodes.length
+                                ? " · Pair a device to check cards."
+                                : " · Checks when a device is online."
+                              : ""}
+                          </small>
                         </div>
                         <div className="vault-actions">
-                          <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>
+                          <StatusDot active={paymentBadge.tone === "is-good"} label={paymentBadge.label}
+                        exception={paymentBadge.label === "Locked" || paymentBadge.label === "Disabled"} />
                           {mode === "local" && localNodeId && (
                             <button
                               type="button"
@@ -912,9 +1024,10 @@ export function AccountView({
                         </div>
                       </div>
                     )}
-                    {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
+                    {mode === "local" && deviceVerified && vault.enabled && openVault === vault.id && vault.id === "infisical" && adapter.configureInfisicalApi && (
                       <InfisicalApiForm
                         configure={(input) => adapter.configureInfisicalApi!(input)}
+                        initiallyOpen={!detectedEntry?.configured}
                         configureCli={adapter.configureInfisicalCli}
                         onConfigured={() => {
                           void verifyVault();
@@ -922,7 +1035,7 @@ export function AccountView({
                         }}
                       />
                     )}
-                    {mode === "local" && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
+                    {mode === "local" && connected && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
                       <VaultBindingForm
                         keys={vaultKeys}
                         profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
@@ -936,39 +1049,43 @@ export function AccountView({
             );
           })}
         </div>
-        <VaultRemoteSetup adapter={adapter} devices={nodes} profiles={profiles} />
+        {mode === "local" && <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes.filter((n) => !n.isPeer)} profiles={profiles} />}
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
             if (e.currentTarget.open) loadVaultKeys(true);
           }}
         >
-          <summary className="vault-row">
-            <span className="vault-identity">
-              <span className="icon-bay" aria-hidden="true"><PortalIcon name="terminal" size={16} /></span>
-              <span className="vault-copy">
-                <span className="vault-title-line">
-                  <strong>Custom vault</strong>
-                  <VaultCapabilityIcons capabilities={["passwords", "secrets", "payments"]} />
-                </span>
-                <small>
-                  {customDetectedVaults.length > 0
-                    ? `${customDetectedVaults.map((v) => v.label).join(", ")} configured`
-                    : "CLI or local MCP"}
-                </small>
-              </span>
-            </span>
-            <div className="vault-actions">
-              {customDetectedVaults.length > 0 && (
-                <span className={customDetectedVaults.some((v) => v.state === "ready") ? "badge is-good" : "badge is-warn"}>
-                  {customDetectedVaults.some((v) => v.state === "ready")
-                    ? `Ready (${customDetectedVaults.reduce((sum, v) => sum + (v.mappedCount ?? 0), 0)})`
-                    : "Needs setup"}
-                </span>
-              )}
-              <PortalIcon name="chevronDown" className="disclosure-caret" />
-            </div>
+          <summary className="link-action">
+            {customDetectedVaults.length ? `Custom vaults (${customDetectedVaults.length})` : "Set up a custom vault"}
+            <PortalIcon name="chevronDown" className="disclosure-caret" />
           </summary>
+          {customPaymentHealth && (
+            <div className="vault-sub-row">
+              <div className="vault-copy"><strong>Custom card fills</strong></div>
+              <StatusDot active={customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified"}
+                label={customPaymentHealth.state === "locked" ? "Locked"
+                  : customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified" ? "Ready" : "Not verified"}
+                exception={customPaymentHealth.state === "locked"} />
+            </div>
+          )}
+          {mode === "local" && localNodeId && payments.filter((entry) => entry.custom).map((entry) => (
+            <div key={entry.id} className="vault-sub-row">
+              <div className="vault-copy">
+                <strong>{entry.name}</strong>
+                <small>{entry.subtitle}</small>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                aria-label={`${entry.enabled ? "Disable" : "Enable"} ${entry.name} card fills`}
+                disabled={busy || savingPayments}
+                onClick={() => void changePaymentAccess(entry.id, !entry.enabled)}
+              >
+                {entry.enabled ? "Disable" : "Enable"}
+              </button>
+            </div>
+          ))}
           {customDetectedVaults.length > 0 && (
             <div className="vault-list" role="list">
               {customDetectedVaults.map((cv) => (
@@ -980,9 +1097,7 @@ export function AccountView({
                       <small>Local credential broker</small>
                     </div>
                   </div>
-                  <span className={cv.state === "ready" ? "badge is-good" : "badge is-warn"}>
-                    {cv.state === "ready" ? `Ready (${cv.mappedCount ?? 0})` : "Needs setup"}
-                  </span>
+                  <StatusDot active={customState(cv).connected} label={customState(cv).badge} exception={customState(cv).exception} />
                 </div>
               ))}
             </div>
@@ -1008,8 +1123,8 @@ export function AccountView({
             </div>
           )}
           <p className="card-sub">
-            Custom CLI or local MCP bridges (logins, secrets, or virtual cards) are configured on the device.
-            The Portal cannot register executables or credentials. Never paste passwords, tokens, or card numbers here.
+            Install a CLI or local MCP adapter on the browser device. Your agent can propose an installed adapter for approval in Notifications.
+            Keep credentials on the device.
           </p>
         </details>
       </section>
@@ -1017,25 +1132,127 @@ export function AccountView({
       <section className="panel-card" id="devices" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Devices</h2>
-          {onOpenSetupWizard && (
+          {mode === "local" && adapter.addLocalPeer ? (
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              aria-expanded={peerFormOpen}
+              onClick={() => {
+                setPeerError(null);
+                setPeerFormOpen((prev) => !prev);
+              }}
+            >
+              <PortalIcon name="plus" size={14} /> Add device
+            </button>
+          ) : onOpenSetupWizard ? (
             <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
               <PortalIcon name="plus" size={14} /> Pair device
             </button>
-          )}
+          ) : null}
         </div>
+        {peerError && (
+          <p className="inline-notice is-danger" role="alert">
+            {peerError}
+          </p>
+        )}
+        {mode === "local" && peerFormOpen && adapter.addLocalPeer && (
+          <form className="vault-custom-form" onSubmit={(e) => void handleSavePeer(e)}>
+            <p className="card-sub">
+              Monitor another local, Tailscale, or tunnel HansOnHub device off the grid without signing in.
+            </p>
+            <div className="field-row-2">
+              <label className="field-group">
+                <span className="field-label">Device name</span>
+                <Input
+                  required
+                  maxLength={80}
+                  placeholder="Office PC"
+                  value={peerName}
+                  onChange={(e) => setPeerName(e.target.value)}
+                />
+              </label>
+              <label className="field-group">
+                <span className="field-label">Connection</span>
+                <select
+                  className="select-input"
+                  value={peerTransport}
+                  onChange={(e) => setPeerTransport(e.target.value as "tailscale" | "tunnel" | "lan")}
+                >
+                  <option value="tailscale">Tailscale</option>
+                  <option value="tunnel">Custom tunnel</option>
+                  <option value="lan">Local / LAN</option>
+                </select>
+              </label>
+            </div>
+            <label className="field-group">
+              <span className="field-label">Device URL</span>
+              <Input
+                required
+                type="url"
+                placeholder="https://office-pc.tailnet.ts.net"
+                value={peerUrl}
+                onChange={(e) => setPeerUrl(e.target.value)}
+              />
+            </label>
+            <label className="field-group">
+              <span className="field-label">Admin token (optional — stored in OS Keychain for live vaults &amp; counts)</span>
+              <Input
+                type="password"
+                autoComplete="off"
+                placeholder="Leave blank for health check only"
+                value={peerAdminToken}
+                onChange={(e) => setPeerAdminToken(e.target.value)}
+              />
+            </label>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={savingPeer}
+                onClick={() => {
+                  setPeerFormOpen(false);
+                  setPeerError(null);
+                  setPeerAdminToken("");
+                }}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-primary btn-sm" disabled={busy || savingPeer}>
+                {savingPeer ? "Saving…" : "Save device"}
+              </button>
+            </div>
+            <div className="readonly-well">
+              <code className="mono-truncate">hansonhub peer add &quot;Office PC&quot; --url https://office-pc.tailnet.ts.net</code>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() =>
+                  onCopy('hansonhub peer add "Office PC" --url https://office-pc.tailnet.ts.net', "Add peer command")
+                }
+              >
+                <PortalIcon name="copy" size={13} />
+                <span>Copy</span>
+              </button>
+            </div>
+          </form>
+        )}
         <Connections
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
           clients={activeClients}
           paused={status.paused}
           update={status.update}
+          onRemovePeer={handleRemovePeer}
         />
         {adapter.discoverProfiles && <LocalProfiles {...{adapter, profiles, refresh}} />}
-        {!nodes.length && (
-          <div className="cmd-well">
-            <code>{LAUNCH_COMMAND}</code>
-            <CommandSetupActions command={LAUNCH_COMMAND} label="HansOnHub launch"
-              action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
-          </div>
+        {mode === "cloud" && !nodes.length && (
+          <>
+            <p className="card-sub">Pairing with {env === "qa" ? "Beta" : "Stable"} replaces the device’s current connection. <OtherPortalLink env={env} /></p>
+            <div className="cmd-well">
+              <code>{loginCommand(env)}</code>
+              <CommandSetupActions command={loginCommand(env)} label="HansOnHub launch"
+                action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
+            </div>
+          </>
         )}
       </section>
       <section className="panel-card" id="clients" tabIndex={-1}>
@@ -1056,7 +1273,7 @@ export function AccountView({
             <PortalIcon name="copy" size={14} /> Copy
           </button>
         </div>
-        {activeClients.length === 0 && <p className="card-sub">No clients connected yet.</p>}
+        {activeClients.length === 0 && <p className="card-sub">No clients registered yet.</p>}
         <Connections
           clientSection
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
@@ -1065,16 +1282,24 @@ export function AccountView({
         />
       </section>
       <ByoTunnelPanel onCopy={onCopy} />
-      <ImportPasswordsModal
-        open={importModalOpen}
-        mode={mode}
-        initialVaultId={importTargetVaultId}
-        customVaults={customDetectedVaults.map((cv) => ({ id: cv.id, name: cv.label }))}
-        verifying={verifyingVault}
-        onVerifyVault={() => verifyVault()}
-        onCopy={onCopy}
-        onClose={() => setImportModalOpen(false)}
-      />
+      {importModalOpen && (
+        <Suspense fallback={
+          <PortalModal open title="Import logins" icon="download" onClose={() => setImportModalOpen(false)}>
+            <div className="modal-body" role="status">Loading import guide…</div>
+          </PortalModal>
+        }>
+          <ImportPasswordsModal
+            open
+            mode={mode}
+            initialVaultId={importTargetVaultId}
+            customVaults={customDetectedVaults.map((cv) => ({ id: cv.id, name: cv.label }))}
+            verifying={verifyingVault}
+            onVerifyVault={() => verifyVault()}
+            onCopy={onCopy}
+            onClose={() => setImportModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

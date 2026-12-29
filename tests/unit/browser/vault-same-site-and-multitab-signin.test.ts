@@ -440,6 +440,7 @@ describe("Live Playwright embedded trusted auth iframe & disabled-submit SPA sig
       const result = await executeHeuristicSignIn({
         page,
         expectedOrigin: "https://idmsa.apple.com",
+        requestedOrigin: "https://appstoreconnect.apple.com",
         takeoverUrl: "https://hansonhub.dev/portal/?focus=takeover:mac",
         clientId: "cli_1",
         profileId: "mac",

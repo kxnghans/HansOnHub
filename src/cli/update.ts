@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { getDaemonStatePath, resolveHansonHome } from "../contracts/index.ts";
@@ -6,8 +7,8 @@ import { CLI_VERSION } from "./args.ts";
 
 const DEFAULT_UPDATE_TIMEOUT_MS = 4_000;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
-const DEFAULT_NPM_LATEST_URL = "https://registry.npmjs.org/@hansonhub/cli/latest";
-const DEFAULT_GITHUB_LATEST_URL = "https://api.github.com/repos/kxnghans/HansOnHub/releases/latest";
+const NPM_PACKAGE_URL = "https://registry.npmjs.org/@hansonhub%2fcli";
+const GITHUB_RELEASES_URL = "https://api.github.com/repos/kxnghans/HansOnHub/releases";
 const DEFAULT_GITHUB_RELEASES_DOWNLOAD_BASE =
   "https://github.com/kxnghans/HansOnHub/releases/download";
 
@@ -18,10 +19,18 @@ const DEFAULT_GITHUB_RELEASES_DOWNLOAD_BASE =
  */
 export const RELEASE_VERIFY_PUBLIC_KEY_PEM = "";
 
-export const UPGRADE_COMMANDS = [
-  "npm i -g @hansonhub/cli@latest",
-  "npx @hansonhub/cli@latest up",
-] as const;
+function isBeta(prerelease?: string | null) {
+  return /^beta(?:\.|$)/.test(prerelease ?? "");
+}
+
+function npmChannel(version: string) {
+  return isBeta(parseSemver(version)?.prerelease) ? "beta" : "latest";
+}
+
+function upgradeCommands(version: string) {
+  const pkg = `@hansonhub/cli@${npmChannel(version)}`;
+  return [`npm i -g ${pkg}`, `npx ${pkg} up`] as const;
+}
 
 export type InstallSource = "npm" | "homebrew" | "standalone" | "source";
 
@@ -82,6 +91,7 @@ export interface AtomicReplaceBinaryOptions {
   targetPath: string;
   newBinaryBytes: Buffer | Uint8Array;
   platform?: NodeJS.Platform;
+  healthCheck?: (file: string) => void;
   writeFileSyncImpl?: typeof fs.writeFileSync;
   renameSyncImpl?: typeof fs.renameSync;
   chmodSyncImpl?: typeof fs.chmodSync;
@@ -124,6 +134,7 @@ export interface StandaloneUpdateOptions {
   installSource?: InstallSource;
   checkTimeoutMs?: number;
   downloadTimeoutMs?: number;
+  readInstalledVersion?: (file: string) => string;
 }
 
 export interface PerformUpdateResult {
@@ -202,12 +213,12 @@ export function detectInstallSource(options: DetectInstallSourceOptions = {}): I
 }
 
 /** Return the exact operator upgrade command for a given install source. */
-export function getUpgradeCommandForSource(source: InstallSource): string {
+export function getUpgradeCommandForSource(source: InstallSource, version = CLI_VERSION): string {
   switch (source) {
     case "homebrew":
       return "brew upgrade hansonhub";
     case "npm":
-      return "npm i -g @hansonhub/cli@latest";
+      return upgradeCommands(version)[0];
     case "standalone":
       return "hansonhub update";
     case "source":
@@ -489,70 +500,59 @@ export function atomicReplaceBinary(
   const existsSyncImpl = options.existsSyncImpl ?? fs.existsSync;
 
   const targetPath = path.resolve(options.targetPath);
-  const tempPath = `${targetPath}.new.${process.pid}.${Date.now()}`;
-  const backupPath = `${targetPath}.old`;
-
-  const tryUnlink = (filePath: string): void => {
-    try {
-      if (existsSyncImpl(filePath)) {
-        unlinkSyncImpl(filePath);
-      }
-    } catch {
-      // Best-effort cleanup only (Windows may keep mapped `.old` locked until process exit).
-    }
+  const tempPath = `${targetPath}.new.${process.pid}.${crypto.randomUUID()}`;
+  const windows = platform === "win32";
+  const backupPath = windows ? `${targetPath}.old` : `${tempPath}.old`;
+  const cleanup = (file: string) => {
+    try { unlinkSyncImpl(file); } catch { /* A running Windows executable can stay locked. */ }
   };
 
+  let backedUp = false;
+  let installed = false;
   try {
-    writeFileSyncImpl(tempPath, Buffer.from(options.newBinaryBytes));
-    if (platform !== "win32") {
-      chmodSyncImpl(tempPath, 0o755);
-      renameSyncImpl(tempPath, targetPath);
-      return { replaced: true, backupPath: null, rolledBack: false, error: null };
-    }
-
-    // Windows rename-aside `.old` swap.
-    tryUnlink(backupPath);
-    const hadExisting = existsSyncImpl(targetPath);
-    let movedToBackup = false;
-
-    try {
-      if (hadExisting) {
+    writeFileSyncImpl(tempPath, Buffer.from(options.newBinaryBytes), { flag: "wx" });
+    if (!windows) chmodSyncImpl(tempPath, 0o755);
+    if (existsSyncImpl(targetPath)) {
+      if (windows) {
+        cleanup(backupPath);
         renameSyncImpl(targetPath, backupPath);
-        movedToBackup = true;
+      } else {
+        // Preserve the original inode without a gap in availability.
+        fs.linkSync(targetPath, backupPath);
       }
-      renameSyncImpl(tempPath, targetPath);
-    } catch (swapErr) {
-      let rolledBack = false;
-      if (movedToBackup) {
-        try {
-          renameSyncImpl(backupPath, targetPath);
-          rolledBack = true;
-        } catch {
-          rolledBack = false;
-        }
-      }
-      tryUnlink(tempPath);
-      const msg = swapErr instanceof Error ? swapErr.message : String(swapErr);
-      return {
-        replaced: false,
-        backupPath: movedToBackup ? backupPath : null,
-        rolledBack,
-        error: msg,
-      };
+      backedUp = true;
     }
-
-    tryUnlink(backupPath);
-    return {
-      replaced: true,
-      backupPath: hadExisting ? backupPath : null,
-      rolledBack: false,
-      error: null,
-    };
+    renameSyncImpl(tempPath, targetPath);
+    installed = true;
+    options.healthCheck?.(targetPath);
+    if (backedUp) cleanup(backupPath);
+    return { replaced: true, backupPath: null, rolledBack: false, error: null };
   } catch (err) {
-    tryUnlink(tempPath);
-    const msg = err instanceof Error ? err.message : String(err);
-    return { replaced: false, backupPath: null, rolledBack: false, error: msg };
+    cleanup(tempPath);
+    let rolledBack = false;
+    if (backedUp && (windows || installed)) {
+      try {
+        renameSyncImpl(backupPath, targetPath);
+        rolledBack = true;
+      } catch { /* Keep the backup for manual recovery. */ }
+    } else if (backedUp) {
+      cleanup(backupPath);
+    } else if (installed) {
+      cleanup(targetPath);
+    }
+    return {
+      replaced: false, rolledBack,
+      backupPath: backedUp && existsSyncImpl(backupPath) ? backupPath : null,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+function readInstalledVersion(file: string): string {
+  return execFileSync(file, ["--version"], {
+    timeout: 5_000, maxBuffer: 4096, encoding: "utf8", windowsHide: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
 }
 
 function isPidAlive(pid: number): boolean {
@@ -680,14 +680,15 @@ export async function checkForUpdates(
   const currentVersion = options.currentVersion ?? CLI_VERSION;
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = Math.min(Math.max(100, options.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS), 4_000);
-  const npmUrl = options.npmRegistryUrl ?? DEFAULT_NPM_LATEST_URL;
-  const githubUrl = options.githubReleasesUrl ?? DEFAULT_GITHUB_LATEST_URL;
+  const npmUrl = options.npmRegistryUrl ?? `${NPM_PACKAGE_URL}/${npmChannel(currentVersion)}`;
+  const beta = npmChannel(currentVersion) === "beta";
+  const githubUrl = options.githubReleasesUrl ?? (beta ? `${GITHUB_RELEASES_URL}?per_page=100` : `${GITHUB_RELEASES_URL}/latest`);
   const installSource = options.installSource ?? detectInstallSource();
-  const updateCommand = getUpgradeCommandForSource(installSource);
+  const updateCommand = getUpgradeCommandForSource(installSource, currentVersion);
 
   const errors: string[] = [];
 
-  // 1. Probe npm registry latest dist-tag.
+  // 1. Follow the installed channel. The latest tag can lag behind beta.
   try {
     const npmRes = await fetchJsonWithTimeout(npmUrl, fetchImpl, timeoutMs);
     if (npmRes.ok && typeof npmRes.data === "object" && npmRes.data !== null) {
@@ -702,7 +703,7 @@ export async function checkForUpdates(
           source: "npm",
           status: updateAvailable ? "update_available" : "up_to_date",
           releaseUrl: `https://www.npmjs.com/package/@hansonhub/cli/v/${latestVersion}`,
-          upgradeCommands: UPGRADE_COMMANDS,
+          upgradeCommands: upgradeCommands(currentVersion),
           installSource,
           updateCommand,
           error: null,
@@ -716,13 +717,21 @@ export async function checkForUpdates(
     errors.push(reason);
   }
 
-  // 2. Fallback to GitHub Releases latest tag.
+  // GitHub /latest omits prereleases. Use the newest published beta on this channel.
   try {
     const ghRes = await fetchJsonWithTimeout(githubUrl, fetchImpl, timeoutMs);
     if (ghRes.ok && typeof ghRes.data === "object" && ghRes.data !== null) {
-      const tagRaw = (ghRes.data as { tag_name?: unknown }).tag_name;
-      const htmlUrl = (ghRes.data as { html_url?: unknown }).html_url;
-      if (typeof tagRaw === "string" && parseSemver(tagRaw) !== null) {
+      const releases = Array.isArray(ghRes.data) ? ghRes.data : [ghRes.data];
+      const release = releases
+        .filter(release => {
+          if (release?.draft || typeof release?.tag_name !== "string") return false;
+          const version = parseSemver(release.tag_name);
+          return version && (beta ? isBeta(version.prerelease) : !version.prerelease);
+        })
+        .sort((a, b) => compareSemver(b.tag_name, a.tag_name))[0];
+      const tagRaw = release?.tag_name;
+      const htmlUrl = release?.html_url;
+      if (typeof tagRaw === "string") {
         const latestVersion = tagRaw.trim().replace(/^v/i, "");
         const updateAvailable = compareSemver(latestVersion, currentVersion) > 0;
         return {
@@ -732,7 +741,7 @@ export async function checkForUpdates(
           source: "github",
           status: updateAvailable ? "update_available" : "up_to_date",
           releaseUrl: typeof htmlUrl === "string" ? htmlUrl : null,
-          upgradeCommands: UPGRADE_COMMANDS,
+          upgradeCommands: upgradeCommands(currentVersion),
           installSource,
           updateCommand,
           error: null,
@@ -754,7 +763,7 @@ export async function checkForUpdates(
     source: null,
     status: "offline",
     releaseUrl: null,
-    upgradeCommands: UPGRADE_COMMANDS,
+    upgradeCommands: upgradeCommands(currentVersion),
     installSource,
     updateCommand,
     error: errors.length > 0 ? errors.join("; ") : "Unable to reach release endpoints",
@@ -773,7 +782,7 @@ export async function performUpdate(
 ): Promise<PerformUpdateResult> {
   const currentVersion = options.currentVersion ?? CLI_VERSION;
   const installSource = options.installSource ?? detectInstallSource();
-  const updateCommand = getUpgradeCommandForSource(installSource);
+  const updateCommand = getUpgradeCommandForSource(installSource, currentVersion);
   const fetchImpl = options.fetchImpl ?? fetch;
   const platform = options.platform ?? process.platform;
 
@@ -865,28 +874,23 @@ export async function performUpdate(
     };
   }
 
-  const idleCheck = await checkDaemonIdleForUpdate({
-    homeDir: options.homeDir,
-    isDaemonRunning: options.isDaemonRunning,
-    activeBrowsersCount: options.activeBrowsersCount,
+  const busyResult = (idleCheck: DaemonIdleCheckResult): PerformUpdateResult => ({
+    status: "busy",
+    installSource,
+    currentVersion,
+    latestVersion: check.latestVersion,
+    updateCommand,
+    assetName,
+    releaseUrl: check.releaseUrl,
+    verified: false,
+    replaced: false,
+    backupPath: null,
+    rolledBack: false,
+    message: idleCheck.reason,
+    error: "daemon_busy",
   });
-  if (!idleCheck.safeToRestart) {
-    return {
-      status: "busy",
-      installSource,
-      currentVersion,
-      latestVersion: check.latestVersion,
-      updateCommand,
-      assetName,
-      releaseUrl: check.releaseUrl,
-      verified: false,
-      replaced: false,
-      backupPath: null,
-      rolledBack: false,
-      message: idleCheck.reason,
-      error: "daemon_busy",
-    };
-  }
+  const idleCheck = await checkDaemonIdleForUpdate(options);
+  if (!idleCheck.safeToRestart) return busyResult(idleCheck);
 
   const downloadBase = (
     options.downloadBaseUrl ?? DEFAULT_GITHUB_RELEASES_DOWNLOAD_BASE
@@ -981,11 +985,19 @@ export async function performUpdate(
     };
   }
 
+  // A long download can outlive the original idle check.
+  const beforeSwap = await checkDaemonIdleForUpdate(options);
+  if (!beforeSwap.safeToRestart) return busyResult(beforeSwap);
   const targetPath = options.targetPath ?? process.execPath;
   const swap = atomicReplaceBinary({
     targetPath,
     newBinaryBytes: binRes.bytes,
     platform,
+    healthCheck(file) {
+      if ((options.readInstalledVersion ?? readInstalledVersion)(file) !== check.latestVersion) {
+        throw new Error("Installed binary reported an unexpected version");
+      }
+    },
   });
   if (!swap.replaced) {
     return {
@@ -1053,8 +1065,8 @@ export function formatUpdateResult(result: UpdateCheckResult, json = false): str
   }
 
   return [
-    `HansOnHub v${result.currentVersion} is up to date (latest v${result.latestVersion} via ${result.source}).`,
-    `Install/run latest anytime: ${result.upgradeCommands[0]} or ${result.upgradeCommands[1]}`,
+    `HansOnHub v${result.currentVersion} is up to date (v${result.latestVersion} via ${result.source}).`,
+    `Install or run this channel: ${result.upgradeCommands[0]} or ${result.upgradeCommands[1]}`,
   ].join("\n");
 }
 
@@ -1064,6 +1076,7 @@ export function formatPerformUpdateResult(result: PerformUpdateResult, json = fa
     return JSON.stringify(result, null, 2);
   }
   const lines = [result.message];
+  if (result.backupPath && !result.rolledBack) lines.push(`Previous binary saved at ${result.backupPath}`);
   if (result.status === "managed_externally" && result.latestVersion) {
     lines.push(`Latest available: v${result.latestVersion} (current: v${result.currentVersion})`);
   }

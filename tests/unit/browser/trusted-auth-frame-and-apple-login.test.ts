@@ -37,16 +37,17 @@ async function launchFixtureBrowser() {
   return chromium.launch({ executablePath, timeout: 25_000 });
 }
 
-function makeFakeFrame(url: string, detached = false): Frame {
+function makeFakeFrame(url: string, detached = false, parent: Frame | null = null): Frame {
   return {
     url: () => url,
     isDetached: () => detached,
+    parentFrame: () => parent,
   } as unknown as Frame;
 }
 
 function makeFakePage(mainUrl: string, childUrls: Array<{ url: string; detached?: boolean }>): Page {
-  const main = makeFakeFrame(mainUrl, false);
-  const children = childUrls.map((c) => makeFakeFrame(c.url, c.detached ?? false));
+  const main = makeFakeFrame(mainUrl, false, null);
+  const children = childUrls.map((c) => makeFakeFrame(c.url, c.detached ?? false, main));
   return {
     url: () => mainUrl,
     mainFrame: () => main,
@@ -381,7 +382,8 @@ describe("Apple idmsa.apple.com iframe 2-step sign-in and 2FA detection", () => 
       const breaker = new SignInCircuitBreaker();
       const result = await executeHeuristicSignIn({
         page,
-        expectedOrigin: "https://appstoreconnect.apple.com",
+        expectedOrigin: "https://idmsa.apple.com",
+        requestedOrigin: "https://appstoreconnect.apple.com",
         takeoverUrl: "https://hansonhub.dev/portal/?focus=takeover:mac",
         clientId: "cli_1",
         profileId: "mac",
@@ -389,7 +391,7 @@ describe("Apple idmsa.apple.com iframe 2-step sign-in and 2FA detection", () => 
         circuitBreaker: breaker,
         binding: {
           kind: "login",
-          origin: "https://appstoreconnect.apple.com",
+          origin: "https://idmsa.apple.com",
           username: "hansoncreation@gmail.com",
           secretKey: "BROWSER_APPLE_HANSONCREATION",
           sources: [],
@@ -398,7 +400,7 @@ describe("Apple idmsa.apple.com iframe 2-step sign-in and 2FA detection", () => 
             vault: "infisical",
             label: "Apple (hansoncreation@gmail.com)",
             username: "hansoncreation@gmail.com",
-            origin: "https://appstoreconnect.apple.com",
+            origin: "https://idmsa.apple.com",
             kind: "login",
           },
         },

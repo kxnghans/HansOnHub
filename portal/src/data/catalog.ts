@@ -3,8 +3,14 @@
  * launch commands, universal MCP setup, MCP client identities, plan tiers, Custom tunnels, and preview samples.
  */
 
-export const LAUNCH_COMMAND = "hansonhub login; hansonhub up";
-export const QUICK_START_COMMAND = "npx @hansonhub/cli@beta up";
+import type { CloudEnvKey } from "../types";
+import { getFallbackRuntimeConfig } from "../utils/runtime-config";
+
+export function loginCommand(env: CloudEnvKey, npx = false) {
+  const cli = npx ? "npx @hansonhub/cli@beta" : "hansonhub";
+  const target = env === "qa" ? ` --console-url ${getFallbackRuntimeConfig(env).portalOrigin}` : "";
+  return `${cli} login${target}`;
+}
 
 export type McpClientGlyph =
   | "claude"
@@ -353,9 +359,9 @@ export function buildCommandAgentPrompt(action: string, command: string): string
   return [
     `${lead}:`,
     "",
-    "1. Verify target: confirm the intended device and prerequisites first",
-    `2. Run command: \`${command}\``,
-    "3. Guardrails: explain and ask approval before changing network or device permissions, and never ask me to paste credentials or tokens into chat",
+    "1. Confirm the device and check its existing pairing. Ask before switching accounts or environments.",
+    `2. If needed, run \`${command}\``,
+    "3. Ask before changing permissions. Keep credentials and tokens out of chat.",
   ].join("\n");
 }
 

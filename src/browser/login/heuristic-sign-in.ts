@@ -1,4 +1,6 @@
-import type { Page } from "playwright-core";
+import { discoverCombinedForm } from "./combined-form";
+import { getActiveRequestSignal } from "../../core/recovery";
+import type { Frame, Page } from "playwright-core";
 import {
   parseCanonicalOrigin,
   type AgentAuthBlockerPayload,
@@ -14,7 +16,7 @@ import {
   detectAuthWallHeuristics,
   type DetectedAuthWall,
 } from "./auth-wall-detection";
-import { executeHeuristicSubmitOtp } from "./heuristic-otp";
+import { executeHeuristicSubmitOtp, verificationGuidance } from "./heuristic-otp";
 import type {
   SignInChallengeRegistry,
   SignInCircuitBreaker,
@@ -27,7 +29,7 @@ import {
   SPLIT_OTP_INPUT_SELECTOR,
   TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
   getPageId,
-  hasTrustedAuthFrameRule,
+  isLiveTrustedAuthFrame,
   isTrustedAuthFrameOrigin,
   resolveTrustedAuthFrameWithOrigin,
   waitForTrustedAuthFrame,
@@ -54,12 +56,15 @@ export const defaultHeuristicVaultReader: HeuristicVaultReader = {
  * Verifies exact canonical origin before reading or filling any credential,
  * supports combined and 2-step Next -> Password walls, detects blockers (CAPTCHA, Passkey,
  * QR with vetted/unvetted trust label, Push approval, OTP, vault_locked),
- * and enforces the 1-try circuit breaker per sign-in wall.
+ * and enforces the bounded sign-in circuit breaker (concurrency guard, explicit rejection lock, and 3-attempt/5-min runaway cap).
  */
 export async function executeHeuristicSignIn(params: {
   page: Page;
   binding: ResolvedVaultBinding;
   expectedOrigin: string;
+  requestedOrigin?: string;
+  returnOrigin?: string;
+  authorize?: () => boolean;
   takeoverUrl: string;
   clientId: string;
   profileId: string;
@@ -73,6 +78,9 @@ export async function executeHeuristicSignIn(params: {
     page,
     binding,
     expectedOrigin,
+    requestedOrigin = expectedOrigin,
+    returnOrigin = requestedOrigin,
+    authorize,
     takeoverUrl,
     clientId,
     profileId,
@@ -83,16 +91,17 @@ export async function executeHeuristicSignIn(params: {
   } = params;
   const pageId = getPageId(page);
 
-  const pageOrigin = (() => {
+  const getPageOrigin = () => {
     try {
       return parseCanonicalOrigin(page.url());
     } catch {
       return null;
     }
-  })();
+  };
+  const pageOrigin = getPageOrigin();
   const isDirectPageMatch = Boolean(pageOrigin && pageOrigin === expectedOrigin);
   const isEmbeddedTrustedAuthFrame =
-    !isDirectPageMatch && Boolean(pageOrigin && isTrustedAuthFrameOrigin(pageOrigin, expectedOrigin));
+    !isDirectPageMatch && pageOrigin === requestedOrigin && isTrustedAuthFrameOrigin(requestedOrigin, expectedOrigin);
   if (!pageOrigin || binding.origin !== expectedOrigin || (!isDirectPageMatch && !isEmbeddedTrustedAuthFrame)) {
     return {
       status: "blocked",
@@ -107,7 +116,15 @@ export async function executeHeuristicSignIn(params: {
   // embedding parent origin when `binding.origin` targets an allowlisted first-party auth iframe).
   const hostOrigin = pageOrigin;
   const requiredChildOrigin = isEmbeddedTrustedAuthFrame ? expectedOrigin : undefined;
-  const wallDetectOptions = requiredChildOrigin ? { requiredChildOrigin } : undefined;
+  const wallDetectOptions = requiredChildOrigin ? { requiredChildOrigin } : { topLevelOnly: true };
+  const originChanged = (): AgentAuthBlockerPayload => ({
+    status: "blocked",
+    challenge_id: null,
+    origin: expectedOrigin,
+    summary: "The authorized sign-in destination changed or is unavailable.",
+    next_action: "Open the approved sign-in form or complete sign-in via Take Over.",
+    takeover_url: takeoverUrl,
+  });
   const resetSignInBreakers = () => {
     circuitBreaker.reset(profileId, expectedOrigin);
     if (hostOrigin !== expectedOrigin) {
@@ -115,16 +132,32 @@ export async function executeHeuristicSignIn(params: {
     }
   };
 
-  if (circuitBreaker.isTripped(profileId, expectedOrigin)) {
+  const duplicateAttempt = (): AgentAuthBlockerPayload => {
+    const rejection = circuitBreaker.getRejectionReason(profileId, expectedOrigin);
+    const summary =
+      rejection === "rate_limited"
+        ? "Sign-in was paused because the identity provider rate-limited attempts. No credentials were resubmitted."
+        : rejection === "invalid_credentials"
+          ? "Sign-in was paused after an explicit credential rejection from the site. No credentials were resubmitted."
+          : "Sign-in paused after reaching the consecutive retry safety cap for this site and profile. No credentials were resubmitted.";
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
-      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+      summary,
+      next_action:
+        "Inspect the tab with read_page and confirm with the operator before trying again, or hand off via Take Over.",
       takeover_url: takeoverUrl,
     };
-  }
+  };
+  const verificationStep = (): AgentAuthBlockerPayload => ({
+    status: "verification_required",
+    challenge_id: null,
+    origin: expectedOrigin,
+    summary: "The page is asking for a verification method.",
+    next_action: "Inspect this tab with read_page and select the operator’s preferred method. Check for an active challenge before asking for approval.",
+    takeover_url: takeoverUrl,
+  });
 
   let wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
   if (!wall.originMatches) {
@@ -145,7 +178,7 @@ export async function executeHeuristicSignIn(params: {
     !wall.hasUsername &&
     !wall.hasPassword &&
     !wall.hasAccountChooser &&
-    hasTrustedAuthFrameRule(hostOrigin) &&
+    requiredChildOrigin &&
     !resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)
   ) {
     const waitedFrame = await waitForTrustedAuthFrame(page, hostOrigin, 4000, requiredChildOrigin);
@@ -167,7 +200,9 @@ export async function executeHeuristicSignIn(params: {
   // Resolve the active evaluation target (either the allowlisted first-party auth iframe or top-level page).
   // Fail closed when `isEmbeddedTrustedAuthFrame`: a credential bound to an embedded child origin
   // (e.g. idmsa.apple.com) may ONLY execute inside that verified child frame, never on the parent document.
-  const initialAuthFrame = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
+  const initialAuthFrame = requiredChildOrigin
+    ? resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)
+    : null;
   if (isEmbeddedTrustedAuthFrame && (!initialAuthFrame || initialAuthFrame.origin !== expectedOrigin)) {
     return {
       status: "blocked",
@@ -179,7 +214,28 @@ export async function executeHeuristicSignIn(params: {
     };
   }
   let activeTarget: AuthEvalTarget = initialAuthFrame?.frame ?? page;
-  let targetOrigin = initialAuthFrame?.origin ?? expectedOrigin;
+  const targetOrigin = expectedOrigin;
+  const credentialTargetIsLive = () => {
+    if (getActiveRequestSignal()?.aborted || authorize?.() === false || getPageOrigin() !== hostOrigin) return false;
+    if (!requiredChildOrigin && activeTarget === page) return true;
+    return activeTarget !== page &&
+      isLiveTrustedAuthFrame(page, hostOrigin, activeTarget as Frame, expectedOrigin);
+  };
+  if (!credentialTargetIsLive()) return originChanged();
+
+  const watchVerification = () => {
+    circuitBreaker.watchVerification(profileId, expectedOrigin, pageId, release => {
+      if (page.isClosed?.()) release();
+      else page.once?.("close", release);
+    });
+  };
+
+  // A method menu is a non-secret continuation, even when a submission is reserved.
+  if (wall.isChallengeSelectionPage && !wall.authErrorCode && !wall.hasPassword && !wall.blocker) {
+    watchVerification();
+    return verificationStep();
+  }
+  if (circuitBreaker.isTripped(profileId, expectedOrigin)) return duplicateAttempt();
 
   // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
   if (!isEmbeddedTrustedAuthFrame && !wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
@@ -330,11 +386,32 @@ export async function executeHeuristicSignIn(params: {
         const settled = await detectAuthWallHeuristics(page, nextOrigin).catch(() => null);
         if (
           settled &&
+          (settled.authErrorCode === "invalid_credentials" || settled.authErrorCode === "rate_limited")
+        ) {
+          circuitBreaker.recordFailure(profileId, expectedOrigin, settled.authErrorCode);
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: expectedOrigin,
+            summary:
+              settled.authErrorCode === "invalid_credentials"
+                ? "Identity provider reported invalid email or password."
+                : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+            next_action:
+              "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+            ...(settled.ssoOptions?.length ? { sso_options: settled.ssoOptions } : {}),
+          };
+        }
+        if (
+          settled &&
           settled.originMatches &&
+          !settled.authErrorCode &&
+          !settled.hasHeadlessRejection &&
           !settled.hasPassword &&
           !settled.hasUsername &&
           !settled.hasOtp &&
-          settled.blocker === null
+          !settled.isChallengeSelectionPage && !settled.hasChallengeRoute && settled.blocker === null
         ) {
           circuitBreaker.reset(profileId, expectedOrigin);
           return {
@@ -347,7 +424,7 @@ export async function executeHeuristicSignIn(params: {
           };
         }
       }
-      wall = await detectAuthWallHeuristics(page, expectedOrigin);
+      wall = await detectAuthWallHeuristics(page, expectedOrigin, wallDetectOptions);
       if (!wall.originMatches) {
         return {
           status: "blocked",
@@ -359,6 +436,55 @@ export async function executeHeuristicSignIn(params: {
         };
       }
     }
+  }
+
+  if (wall.authErrorCode === "invalid_credentials" || wall.authErrorCode === "rate_limited") {
+    circuitBreaker.recordFailure(profileId, expectedOrigin, wall.authErrorCode);
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary:
+        wall.authErrorCode === "invalid_credentials"
+          ? "Identity provider reported invalid email or password."
+          : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+      next_action:
+        "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+      takeover_url: takeoverUrl,
+      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+    };
+  }
+
+  if (wall.isChallengeSelectionPage && !wall.authErrorCode && !wall.hasPassword && !wall.blocker) {
+    return verificationStep();
+  }
+
+  // The ordinary wall probe only sees light DOM. Before assuming a single-field flow,
+  // look for one complete, visible pair without ever combining separate documents.
+  const discovery = !wall.blocker && !wall.hasHeadlessRejection && (!wall.hasUsername || !wall.hasPassword) &&
+    !binding.usernameSelector && !binding.passwordSelector && !binding.submitSelector &&
+    typeof page.frames === "function" && typeof activeTarget.evaluateHandle === "function"
+      ? await discoverCombinedForm(page, expectedOrigin, activeTarget)
+      : null;
+  const combined = discovery?.form;
+  const fieldFailure = (submitted = false): AgentAuthBlockerPayload => ({
+    status: "blocked", challenge_id: null, origin: expectedOrigin, takeover_url: takeoverUrl,
+    field_detection: discovery?.reason ?? "no-match",
+    summary: (submitted ? "Sign-in still needs verification for " : "Could not verify the login fields for ") +
+      (binding.username || binding.descriptor.label) + " on " + new URL(expectedOrigin).host +
+      (submitted ? " after the submission attempt." : " before submission."),
+    next_action: "Use Take Over to finish signing in on this tab.",
+  });
+  if (combined) {
+    activeTarget = combined.target;
+    wall = { ...wall, hasUsername: true, hasPassword: true };
+  } else if (discovery?.reason === "ambiguous") return fieldFailure();
+  else if (discovery) {
+    if (!credentialTargetIsLive()) return originChanged();
+    wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
+    if (!wall.originMatches) return originChanged();
+    if (wall.authErrorCode) return fieldFailure();
+    if (wall.isChallengeSelectionPage) return verificationStep();
   }
 
   // Avoid tripping the 1-try circuit breaker when no login input fields or blockers exist on the page.
@@ -374,18 +500,15 @@ export async function executeHeuristicSignIn(params: {
         headless_rejected: true,
       };
     }
+    if (!wall.ssoOptions?.length) return fieldFailure();
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: wall.ssoOptions?.length
-        ? `No password form detected; SSO options available (${wall.ssoOptions.join(", ")}).`
-        : "No compatible sign-in form fields detected on this page.",
-      next_action: wall.ssoOptions?.length
-        ? "Click an approved SSO option via interact or sign in via Take Over."
-        : "Navigate to the sign-in form or sign in manually via Take Over.",
+      summary: `No password form detected. SSO options available (${wall.ssoOptions.join(", ")}).`,
+      next_action: "Click an approved SSO option via interact or sign in via Take Over.",
       takeover_url: takeoverUrl,
-      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+      sso_options: wall.ssoOptions,
       ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
     };
   }
@@ -479,6 +602,8 @@ export async function executeHeuristicSignIn(params: {
         portalKind: "phone_push",
         promptText: "Approve sign-in on your trusted device",
         challengeNumber: activeWall.pushNumber ?? null,
+        accountHandle: binding.descriptor.account_handle,
+        guidance: verificationGuidance(activeWall, hostOrigin, binding, returnOrigin),
       });
       return {
         status: "push_approval_required",
@@ -487,7 +612,6 @@ export async function executeHeuristicSignIn(params: {
         summary: "Push approval required on your trusted device.",
         next_action: "Ask the operator to review the Portal challenge card and approve sign-in on their trusted device, then resume.",
         takeover_url: takeoverUrl,
-        ...(activeWall.pushNumber ? { challenge_number: activeWall.pushNumber } : {}),
       };
     }
     return null;
@@ -497,34 +621,39 @@ export async function executeHeuristicSignIn(params: {
   if (preBlocker) return preBlocker;
 
   if (wall.blocker === "otp_required") {
-    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the 1-try breaker.
-    if (binding.totpKey && vaultReader.readTotp) {
-      if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
-        return {
-          status: "blocked",
-          challenge_id: null,
-          origin: expectedOrigin,
-          summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
-          next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
-          takeover_url: takeoverUrl,
-        };
-      }
-      const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
-      if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
-        const otpOutcome = await executeHeuristicSubmitOtp({
-          page,
-          expectedOrigin: hostOrigin,
-          code: vaultCode.trim(),
-          takeoverUrl,
-          challenges,
-          clientId,
-          profileId,
-        });
-        if (otpOutcome.status === "signed_in") {
-          resetSignInBreakers();
+    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the attempt guard.
+    if (wall.otpMethod !== "sms" && wall.otpMethod !== "email" && binding.totpKey && vaultReader.readTotp) {
+      if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) return duplicateAttempt();
+      try {
+        if (!credentialTargetIsLive()) {
+          circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: true });
+          return originChanged();
+        }
+        const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+        if (!credentialTargetIsLive()) {
+          circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: true });
+          return originChanged();
+        }
+        if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+          const otpOutcome = await executeHeuristicSubmitOtp({
+            page,
+            expectedOrigin: hostOrigin,
+            credentialOrigin: expectedOrigin,
+            code: vaultCode.trim(),
+            takeoverUrl,
+            challenges,
+            clientId,
+            profileId,
+          });
+          if (otpOutcome.status === "signed_in") {
+            resetSignInBreakers();
+            return otpOutcome;
+          }
           return otpOutcome;
         }
-        return otpOutcome;
+        circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: true });
+      } finally {
+        circuitBreaker.releaseInFlight(profileId, expectedOrigin);
       }
     }
     const otpChallenge = challenges.create({
@@ -537,7 +666,7 @@ export async function executeHeuristicSignIn(params: {
       kind: "otp",
       portalKind: "otp",
       accountHandle: binding.descriptor.account_handle,
-      hint: binding.descriptor.label,
+      guidance: verificationGuidance(wall, hostOrigin, binding, returnOrigin),
     });
     return {
       status: "otp_required",
@@ -550,22 +679,29 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  // Atomically reserve the 1-try circuit breaker attempt BEFORE reading or filling so concurrent calls cannot double-fill.
-  if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
-    return {
-      status: "blocked",
-      challenge_id: null,
-      origin: expectedOrigin,
-      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
-      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
-      takeover_url: takeoverUrl,
-    };
+  // Atomically reserve an in-flight sign-in slot BEFORE reading or filling so concurrent calls cannot double-fill.
+  if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) {
+    await combined?.dispose();
+    return duplicateAttempt();
   }
+  let credentialsSubmitted = false;
+  try {
 
-  // Read secret from local vault before typing; classify vault_locked without leaking stderr or burning attempt.
+  const observeVerification = (step: DetectedAuthWall) => {
+    if (step.authErrorCode || step.hasHeadlessRejection || step.hasPassword || step.hasUsername) return false;
+    const picker = step.isChallengeSelectionPage && !step.blocker;
+    if (picker || step.blocker === "push_approval_required" || step.blocker === "otp_required" ||
+        (step.blocker === "qr_required" && !step.qrSuppressed)) {
+      watchVerification();
+    }
+    return picker;
+  };
+
+  // Read secret from local vault before typing; never burn an attempt when local vault lookup fails before submit.
+  if (!credentialTargetIsLive()) return originChanged();
   const secretOutcome = await vaultReader.readSecret(binding);
+  if (!credentialTargetIsLive()) return originChanged();
   if (secretOutcome.locked) {
-    circuitBreaker.reset(profileId, expectedOrigin);
     return {
       status: "vault_locked",
       challenge_id: null,
@@ -608,44 +744,12 @@ export async function executeHeuristicSignIn(params: {
   const userSelector = binding.usernameSelector ?? AUTH_USERNAME_INPUT_SELECTOR;
   const passSelector = binding.passwordSelector ?? AUTH_PASSWORD_INPUT_SELECTOR;
 
-  // Ensure we target the trusted auth frame if the login fields live inside it (and not top-level).
-  // In embedded-auth-frame mode, NEVER fall back to top-level inputs on the embedding parent page.
-  const topHasLoginInput = isEmbeddedTrustedAuthFrame
-    ? false
-    : await page
-        .evaluate(
-          ({ uSel, pSel }: { uSel: string; pSel: string }) => {
-            const isVis = (el: Element) =>
-              el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0;
-            return (
-              Array.from(document.querySelectorAll(uSel)).some(isVis) ||
-              Array.from(document.querySelectorAll(pSel)).some(isVis)
-            );
-          },
-          { uSel: userSelector, pSel: passSelector },
-        )
-        .catch(() => false);
-  if (topHasLoginInput) {
-    activeTarget = page;
-    targetOrigin = hostOrigin;
-  } else {
-    const liveFrame = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
-    if (liveFrame) {
-      activeTarget = liveFrame.frame;
-      targetOrigin = liveFrame.origin;
-    } else if (isEmbeddedTrustedAuthFrame) {
-      return {
-        status: "blocked",
-        challenge_id: null,
-        origin: expectedOrigin,
-        summary: `Trusted sign-in iframe (${expectedOrigin}) detached before credential entry.`,
-        next_action: "Reload the page or complete sign-in via Take Over.",
-        takeover_url: takeoverUrl,
-      };
-    }
+  if (combined && !await combined.fill(username, password, credentialTargetIsLive, () => {
+    credentialsSubmitted = true;
+  }).catch(() => false)) {
+    return fieldFailure(credentialsSubmitted);
   }
-
-  const fillAndSubmitCombined = await activeTarget.evaluate(
+  const fillAndSubmitCombined = combined ? "submitted_combined" : await activeTarget.evaluate(
     ({
       origin,
       uSel,
@@ -697,8 +801,10 @@ export async function executeHeuristicSignIn(params: {
         }
         return true;
       };
-      const uEl = Array.from(document.querySelectorAll(uSel)).find(isVisible) ?? null;
-      const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
+      const users = Array.from(document.querySelectorAll(uSel)).filter(isVisible).filter(el => !el.matches(pSel));
+      const passwords = Array.from(document.querySelectorAll(pSel)).filter(isVisible);
+      const uEl = users[0], pEl = passwords[0];
+      if (users.length > 1 || passwords.length > 1 || (uEl && pEl && uEl.form !== pEl.form)) return "ambiguous";
 
       const findSubmitButton = (inputEl: HTMLInputElement): HTMLElement | null => {
         const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
@@ -789,10 +895,11 @@ export async function executeHeuristicSignIn(params: {
   // Helper: fill + submit using Playwright's trusted input pipeline (isTrusted: true) when available,
   // falling back cleanly to synthetic DOM setters only for minimal unit-test mocks without `.locator`.
   const hasTrustedLocator = typeof activeTarget.locator === "function";
+  if (requiredChildOrigin && !hasTrustedLocator) return originChanged();
   // Re-verify document origin + same-origin form.action / formaction immediately before any async
   // trusted password fill or submit click so intermediate JS cannot redirect credentials cross-origin.
   const verifyTrustedSecretAndFormOrigin = async (mode: "password" | "submit"): Promise<boolean> =>
-    activeTarget
+    credentialTargetIsLive() && activeTarget
       .evaluate(
         ({
           origin,
@@ -850,18 +957,50 @@ export async function executeHeuristicSignIn(params: {
       )
       .catch(() => false);
 
+  // An element handle stays in the verified document if the iframe navigates during Playwright input.
+  const fillEmbeddedInput = async (selector: string, value: string): Promise<boolean> => {
+    if (!credentialTargetIsLive()) return false;
+    const handle = await activeTarget.evaluateHandle(({ origin, parentOrigin, selector }) => {
+      if (window.origin !== origin || location.origin !== origin || !location.ancestorOrigins.length ||
+        Array.from(location.ancestorOrigins).some((ancestor) => ancestor !== parentOrigin)) return null;
+      const input = document.querySelector(selector);
+      if (!(input instanceof HTMLInputElement) || input.disabled || input.readOnly ||
+        (input.form && new URL(input.form.action, document.baseURI).origin !== origin)) return null;
+      return input;
+    }, { origin: targetOrigin, parentOrigin: hostOrigin, selector }).catch(() => null);
+    if (!handle) return false;
+    try {
+      const input = handle.asElement();
+      return !!input && credentialTargetIsLive() && await input.fill(value, { timeout: 2500 })
+        .then(() => true).catch(() => false);
+    } finally {
+      await handle.dispose().catch(() => undefined);
+    }
+  };
+  const taggedUsername = '[data-hansonhub-auth-user="1"]';
+  const taggedPassword = '[data-hansonhub-auth-pass="1"]';
+  const fillUsernameTrusted = async (): Promise<boolean> => {
+    if (!username) return true;
+    if (requiredChildOrigin) return fillEmbeddedInput(taggedUsername, username);
+    if (!credentialTargetIsLive()) return false;
+    await activeTarget.locator(taggedUsername).first().fill(username, { timeout: 2500 }).catch(() => undefined);
+    return true;
+  };
+
   // Fill password via trusted Playwright input after re-verifying origin + same-origin form,
   // confirming the field actually received the value before allowing submit.
   const fillPasswordTrusted = async (): Promise<boolean> => {
     if (!password) return true;
     const safe = await verifyTrustedSecretAndFormOrigin("password");
     if (!safe) return false;
-    const taggedLoc = activeTarget.locator('[data-hansonhub-auth-pass="1"]').first();
+    if (requiredChildOrigin) return fillEmbeddedInput(taggedPassword, password);
+    const taggedLoc = activeTarget.locator(taggedPassword).first();
     const filledTagged = await taggedLoc
       .fill(password, { timeout: 2500 })
       .then(async () => (await taggedLoc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
       .catch(() => false);
     if (filledTagged) return true;
+    if (!await verifyTrustedSecretAndFormOrigin("password")) return false;
     const fallbackLoc = activeTarget.locator(`${passSelector}:visible`).first();
     return fallbackLoc
       .fill(password, { timeout: 2000 })
@@ -920,7 +1059,7 @@ export async function executeHeuristicSignIn(params: {
       ];
 
   const syntheticFillAndClick = async (mode: "combined" | "user_only" | "password_only"): Promise<string> =>
-    activeTarget.evaluate(
+    requiredChildOrigin || !credentialTargetIsLive() ? Promise.resolve("origin_mismatch" as const) : activeTarget.evaluate(
       ({
         origin,
         uSel,
@@ -1039,14 +1178,13 @@ export async function executeHeuristicSignIn(params: {
   // Execute Step 1 using trusted Playwright events on real browsers so behavioral fraud shields
   // (Apple idmsa `shld/v2/verify.js`) and controlled React/Ember forms (Cloudflare, Stripe, Okta)
   // observe genuine `isTrusted: true` events.
+  if (fillAndSubmitCombined === "ambiguous") return { ...fieldFailure(), field_detection: "ambiguous" };
   let step1Status = fillAndSubmitCombined;
   if (step1Status === "two_step_continue_ready" || step1Status === "step1_user_ready" || step1Status === "missing_next") {
     const wasMountedPassContinue = step1Status === "two_step_continue_ready";
     if (hasTrustedLocator) {
-      const userLoc = activeTarget.locator('[data-hansonhub-auth-user="1"]').first();
-      if (username) {
-        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
-      }
+      if (!await fillUsernameTrusted()) return originChanged();
+      const userLoc = activeTarget.locator(taggedUsername).first();
       const clickedNext = await clickTaggedOrFallbackButton(TRUSTED_NEXT_BTN_SELECTORS);
       if (clickedNext) {
         step1Status = "clicked_next";
@@ -1085,10 +1223,7 @@ export async function executeHeuristicSignIn(params: {
     }
   } else if (step1Status === "combined_ready" || step1Status === "combined_ready_no_btn") {
     if (hasTrustedLocator) {
-      const userLoc = activeTarget.locator('[data-hansonhub-auth-user="1"]').first();
-      if (username) {
-        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
-      }
+      if (!await fillUsernameTrusted()) return originChanged();
       const passFilled = await fillPasswordTrusted();
       if (!passFilled) {
         step1Status = "origin_mismatch";
@@ -1123,13 +1258,9 @@ export async function executeHeuristicSignIn(params: {
 
   if (step1Status === "clicked_next") {
     // Re-check live trusted auth frame handle in case step 1 reloaded the iframe.
-    const refreshTarget = (): { target: AuthEvalTarget; origin: string } | null => {
-      if (topHasLoginInput) return { target: page, origin: hostOrigin };
-      const fresh = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
-      if (fresh) return { target: fresh.frame, origin: fresh.origin };
-      if (isEmbeddedTrustedAuthFrame) return null;
-      return { target: activeTarget, origin: targetOrigin };
-    };
+    const refreshTarget = (): AuthEvalTarget | null => requiredChildOrigin
+      ? resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)?.frame ?? null
+      : page;
 
     // Ensure Step 1 actually triggered a transition if the SPA ignored synthetic `setNative` input events
     // (when trusted locator fill wasn't used on step 1).
@@ -1282,8 +1413,7 @@ export async function executeHeuristicSignIn(params: {
         if (parseCanonicalOrigin(page.url()) !== hostOrigin) return false;
         const current = refreshTarget();
         if (!current) return false;
-        activeTarget = current.target;
-        targetOrigin = current.origin;
+        activeTarget = current;
         const docKey = getDocKey(activeTarget, targetOrigin);
         const consumedControls = getConsumedForDoc(docKey);
 
@@ -1423,8 +1553,7 @@ export async function executeHeuristicSignIn(params: {
             if (parseCanonicalOrigin(page.url()) !== hostOrigin) return false;
             const followUpTarget = refreshTarget();
             if (!followUpTarget) return false;
-            activeTarget = followUpTarget.target;
-            targetOrigin = followUpTarget.origin;
+            activeTarget = followUpTarget;
             const followUpState = await checkPasswordOrOtpVisible(activeTarget, targetOrigin);
             if (followUpState === "password_visible") return true;
             if (followUpState === "otp_visible" || followUpState === "origin_mismatch") return false;
@@ -1505,8 +1634,8 @@ export async function executeHeuristicSignIn(params: {
         takeover_url: takeoverUrl,
       };
     }
-    activeTarget = refreshed.target;
-    targetOrigin = refreshed.origin;
+    activeTarget = refreshed;
+    if (!credentialTargetIsLive()) return originChanged();
 
     const step2Result = await activeTarget.evaluate(
       ({
@@ -1686,46 +1815,102 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Allow navigation, 2FA challenge render, or login-form dismissal before inspecting postWall.
+  credentialsSubmitted = true;
+  const postSubmitDeadline = Date.now() + 5000;
   const preSubmitUrl = page.url();
   const postChallengeSelector = `${OTP_INPUT_SELECTOR},${SPLIT_OTP_INPUT_SELECTOR},[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]`;
+  const hasPostLocator = typeof activeTarget.locator === "function";
   await Promise.race([
     page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 5000 }).catch(() => undefined),
-    activeTarget
-      .locator(postChallengeSelector)
-      .first()
-      .waitFor({ state: "visible", timeout: 5000 })
-      .catch(() => undefined),
-    activeTarget
-      .locator(passSelector)
-      .first()
-      .waitFor({ state: "hidden", timeout: 5000 })
-      .catch(() => undefined),
-    new Promise((resolve) => setTimeout(resolve, 2500)),
+    ...(hasPostLocator
+      ? [
+          activeTarget
+            .locator(postChallengeSelector)
+            .first()
+            .waitFor({ state: "visible", timeout: 5000 })
+            .catch(() => undefined),
+          activeTarget
+            .locator(passSelector)
+            .first()
+            .waitFor({ state: "hidden", timeout: 5000 })
+            .catch(() => undefined),
+        ]
+      : [new Promise((resolve) => setTimeout(resolve, 150))]),
   ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
-  const postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => null);
+  // If an SPA updated its URL before unmounting the outgoing password form (e.g. Google /challenge/pwd -> /challenge/selection),
+  // wait briefly within the remaining post-submit budget before concluding the form is still visible.
+  let postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => null);
+  if (
+    postWall &&
+    postWall.originMatches &&
+    !postWall.authErrorCode &&
+    !postWall.hasHeadlessRejection &&
+    !postWall.blocker &&
+    (postWall.hasPassword || postWall.hasUsername) &&
+    hasPostLocator
+  ) {
+    const remaining = Math.max(0, postSubmitDeadline - Date.now());
+    const settleWait = Math.min(remaining, page.url() !== preSubmitUrl ? 2000 : 2500);
+    if (settleWait > 100) {
+      await Promise.race([
+        activeTarget
+          .locator(passSelector)
+          .first()
+          .waitFor({ state: "hidden", timeout: settleWait })
+          .catch(() => undefined),
+        activeTarget
+          .locator(postChallengeSelector)
+          .first()
+          .waitFor({ state: "visible", timeout: settleWait })
+          .catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, Math.min(settleWait, 750))),
+      ]);
+      postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => postWall);
+    }
+  }
   if (!postWall) {
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Could not verify post-submit sign-in state; 1-try circuit breaker tripped.",
+      summary: "Could not verify post-submit sign-in state.",
       next_action: "Verify sign-in manually via Take Over.",
       takeover_url: takeoverUrl,
     };
   }
   if (postWall.originMatches) {
+    if (postWall.authErrorCode === "invalid_credentials" || postWall.authErrorCode === "rate_limited") {
+      circuitBreaker.recordFailure(profileId, expectedOrigin, postWall.authErrorCode);
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary:
+          postWall.authErrorCode === "invalid_credentials"
+            ? "Identity provider reported invalid email or password."
+            : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+        next_action:
+          "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+        ...(postWall.ssoOptions?.length ? { sso_options: postWall.ssoOptions } : {}),
+      };
+    }
+    if (observeVerification(postWall)) return verificationStep();
     const postBlocker = buildBlockerOutcome(postWall);
     if (postBlocker) return postBlocker;
     if (postWall.blocker === "otp_required") {
       // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
-      if (binding.totpKey && vaultReader.readTotp) {
+      if (postWall.otpMethod !== "sms" && postWall.otpMethod !== "email" && binding.totpKey && vaultReader.readTotp) {
+        if (!credentialTargetIsLive()) return originChanged();
         const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+        if (!credentialTargetIsLive()) return originChanged();
         if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
           const otpOutcome = await executeHeuristicSubmitOtp({
             page,
             expectedOrigin: hostOrigin,
+            credentialOrigin: expectedOrigin,
             code: vaultCode.trim(),
             takeoverUrl,
             challenges,
@@ -1749,7 +1934,7 @@ export async function executeHeuristicSignIn(params: {
         kind: "otp",
         portalKind: "otp",
         accountHandle: binding.descriptor.account_handle,
-        hint: binding.descriptor.label,
+        guidance: verificationGuidance(postWall, hostOrigin, binding, returnOrigin),
       });
       return {
         status: "otp_required",
@@ -1768,44 +1953,35 @@ export async function executeHeuristicSignIn(params: {
         origin: expectedOrigin,
         summary:
           postWall.authErrorCode === "identity_verification_failed"
-            ? "Identity provider rejected automated sign-in (identity verification check failed); 1-try circuit breaker tripped."
-            : "Identity provider rejected automated sign-in (headless/browser security check); 1-try circuit breaker tripped.",
+            ? "Identity provider rejected automated sign-in (identity verification check failed)."
+            : "Identity provider rejected automated sign-in (headless/browser security check).",
         next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
         headless_rejected: true,
       };
     }
+    if (combined && await combined.verificationStillVisible()) return fieldFailure(true);
     if (postWall.hasPassword || postWall.hasUsername) {
-      const errorSummary =
-        postWall.authErrorCode === "invalid_credentials"
-          ? "Identity provider reported invalid email or password; 1-try circuit breaker tripped."
-          : postWall.authErrorCode === "rate_limited"
-            ? "Identity provider rate-limited or temporarily locked sign-in attempts; 1-try circuit breaker tripped."
-            : postWall.ssoOptions?.length
-              ? `Sign-in did not clear the login wall; federated SSO options are available (${postWall.ssoOptions.join(", ")}).`
-              : "Sign-in did not clear the login wall; 1-try circuit breaker tripped.";
+      const errorSummary = postWall.ssoOptions?.length
+        ? `The sign-in form still offers federated SSO (${postWall.ssoOptions.join(", ")}).`
+        : "Credentials were submitted, and the sign-in form is still visible.";
       return {
         status: "blocked",
         challenge_id: null,
         origin: expectedOrigin,
         summary: errorSummary,
         next_action: postWall.ssoOptions?.length
-          ? "If this account uses federated SSO (e.g. Continue with Google/GitHub/Apple), click that SSO button and complete sign-in on the IdP; otherwise use Take Over."
-          : "Complete sign-in manually via Take Over.",
+          ? "If this account uses federated SSO (e.g. Continue with Google/GitHub/Apple), click that SSO button and complete sign-in on the IdP; otherwise inspect the page with read_page."
+          : postWall.authErrorCode
+            ? "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over."
+            : "Inspect this tab with read_page to see whether sign-in completed, moved to verification, or showed an error. Pause and confirm with the operator before retrying.",
         takeover_url: takeoverUrl,
         ...(postWall.ssoOptions?.length ? { sso_options: postWall.ssoOptions } : {}),
       };
     }
-    if (postWall.hasChallengeRoute) {
-      return {
-        status: "blocked",
-        challenge_id: null,
-        origin: expectedOrigin,
-        summary: "Credentials submitted; additional verification method selection is required to finish sign-in.",
-        next_action: "Use read_page to inspect the verification options or complete verification via Take Over.",
-        ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
-        takeover_url: takeoverUrl,
-      };
+    if (postWall.hasChallengeRoute || postWall.isChallengeSelectionPage) {
+      watchVerification();
+      return { ...verificationStep(), summary: "The browser is still on a verification page." };
     }
   } else {
     // Origin changed after submit (e.g. SSO/MFA redirect): verify settled destination has no login/OTP/blocker wall.
@@ -1822,6 +1998,10 @@ export async function executeHeuristicSignIn(params: {
     if (
       !settledWall ||
       !settledWall.originMatches ||
+      settledWall.authErrorCode === "invalid_credentials" ||
+      settledWall.authErrorCode === "rate_limited" ||
+      settledWall.isChallengeSelectionPage ||
+      settledWall.hasChallengeRoute ||
       settledWall.hasPassword ||
       settledWall.hasUsername ||
       settledWall.hasOtp ||
@@ -1829,11 +2009,31 @@ export async function executeHeuristicSignIn(params: {
     ) {
       if (
         settledWall &&
+        (settledWall.authErrorCode === "invalid_credentials" || settledWall.authErrorCode === "rate_limited")
+      ) {
+        circuitBreaker.recordFailure(profileId, expectedOrigin, settledWall.authErrorCode);
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary:
+            settledWall.authErrorCode === "invalid_credentials"
+              ? "Identity provider reported invalid email or password."
+              : "Identity provider rate-limited or temporarily locked sign-in attempts.",
+          next_action:
+            "Do not resubmit credentials. Confirm the account with the operator or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+          ...(settledWall.ssoOptions?.length ? { sso_options: settledWall.ssoOptions } : {}),
+        };
+      }
+      if (
+        settledWall &&
         settledOrigin &&
         settledWall.originMatches &&
         settledOrigin.startsWith("https://") &&
         (!canSurfaceOrigin || canSurfaceOrigin(settledOrigin))
       ) {
+        if (observeVerification(settledWall)) return { ...verificationStep(), origin: settledOrigin };
         if (settledWall.blocker === "qr_required") {
           if (settledWall.qrSuppressed) {
             const isUnclassified = settledWall.qrSuppressionReason === "unclassified";
@@ -1895,6 +2095,8 @@ export async function executeHeuristicSignIn(params: {
             portalKind: "phone_push",
             promptText: "Approve sign-in on your trusted device",
             challengeNumber: settledWall.pushNumber ?? null,
+            accountHandle: binding.descriptor.account_handle,
+            guidance: verificationGuidance(settledWall, settledOrigin, binding, expectedOrigin),
           });
           return {
             status: "push_approval_required",
@@ -1903,7 +2105,6 @@ export async function executeHeuristicSignIn(params: {
             summary: "Push approval required on your trusted device.",
             next_action: "Ask the operator to approve on their device via the Portal challenge card.",
             takeover_url: takeoverUrl,
-            ...(settledWall.pushNumber ? { challenge_number: settledWall.pushNumber } : {}),
           };
         }
         if (settledWall.blocker === "otp_required" || settledWall.hasOtp) {
@@ -1917,7 +2118,7 @@ export async function executeHeuristicSignIn(params: {
             kind: "otp",
             portalKind: "otp",
             accountHandle: binding.descriptor.account_handle,
-            hint: binding.descriptor.label,
+            guidance: verificationGuidance(settledWall, settledOrigin, binding, expectedOrigin),
           });
           return {
             status: "otp_required",
@@ -1934,7 +2135,7 @@ export async function executeHeuristicSignIn(params: {
         status: "blocked",
         challenge_id: null,
         origin: expectedOrigin,
-        summary: "Sign-in redirected to an unverified or still-gated page; 1-try circuit breaker tripped.",
+        summary: "Sign-in redirected to an unverified or still-gated page.",
         next_action: "Complete sign-in manually via Take Over.",
         takeover_url: takeoverUrl,
       };
@@ -1942,7 +2143,8 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Only learn after a direct credential submit and positive same-site identity evidence.
-  if (params.onVerifiedCredentialSubmit && postWall.originMatches && binding.username) {
+  let identity: NonNullable<AgentAuthBlockerPayload["identity_observation"]> = "unknown";
+  if (postWall.originMatches && binding.username) {
     const verified = await page.evaluate(({ origin, username }) => {
       if (location.origin !== origin) return false;
       const normalize = (value: string) => value.trim().toLowerCase();
@@ -1952,20 +2154,26 @@ export async function executeHeuristicSignIn(params: {
       };
       const target = normalize(username);
       let hasIdentity = false;
+      let otherIdentity = false;
       let hasSignOut = false;
-      for (const element of Array.from(document.querySelectorAll("a,button,[role=button],[aria-label],span")).slice(0, 2000)) {
+      for (const element of Array.from(document.querySelectorAll("a,button,[role=button],[aria-label],span,[data-account-email],[data-email]")).slice(0, 2000)) {
         if (!visible(element)) continue;
         const label = normalize(element.getAttribute("aria-label") ?? element.textContent ?? "");
         if (label === target) hasIdentity = true;
+        const explicit = element.getAttribute("data-account-email") ?? element.getAttribute("data-email");
+        if (explicit && normalize(explicit) === target) hasIdentity = true;
+        if (target.includes("@") && explicit && /^[^\s@]+@[^\s@]+$/.test(explicit) &&
+            normalize(explicit) !== target) otherIdentity = true;
         if (
           element.matches("a,button,[role=button]") && /^(sign out|log out|logout)$/.test(label) &&
           (!(element instanceof HTMLAnchorElement) || new URL(element.href).origin === origin)
         ) hasSignOut = true;
-        if (hasIdentity && hasSignOut) return true;
       }
-      return false;
+      if (!hasSignOut) return false;
+      return hasIdentity && !otherIdentity ? "match" : otherIdentity && !hasIdentity ? "mismatch" : false;
     }, { origin: expectedOrigin, username: binding.username }).catch(() => false);
-    if (verified) params.onVerifiedCredentialSubmit();
+    if (verified === "match" || verified === "mismatch") identity = verified;
+    if (identity === "match") params.onVerifiedCredentialSubmit?.();
   }
 
   resetSignInBreakers();
@@ -1973,9 +2181,17 @@ export async function executeHeuristicSignIn(params: {
     status: "signed_in",
     challenge_id: null,
     origin: hostOrigin,
-    summary: `Signed in on ${hostOrigin} using ${binding.descriptor.label}.`,
-    next_action: "Continue browsing on this profile.",
+    identity_observation: identity,
+    ...(combined ? { field_detection: discovery?.reason } : {}),
+    summary: identity === "mismatch" ? "The visible signed-in account differs from the selected vault account."
+      : "Sign-in form cleared on " + hostOrigin + ".",
+    next_action: identity === "mismatch" ? "Verify the active account with the operator before continuing."
+      : "Continue browsing on this profile.",
     takeover_url: takeoverUrl,
   };
+  } finally {
+    await combined?.dispose();
+    circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: !credentialsSubmitted });
+  }
 }
 

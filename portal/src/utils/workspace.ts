@@ -1,3 +1,4 @@
+import { isSsrfBlockedHostname } from "@hansonhub/contracts/ssrf-pure";
 import type {
   DomainAuthState,
   PermissionTier,
@@ -655,6 +656,12 @@ export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
     if (parsedBase.port) {
       return { ok: false, error: "Wildcard rules cannot include a port number." };
     }
+    if (isSsrfBlockedHostname(parsedBase.hostname) || /^\d+\.\d+\.\d+\.\d+$/.test(parsedBase.hostname)) {
+      return {
+        ok: false,
+        error: "Loopback and private network hosts are blocked by SSRF policy by default (set HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1 on the node for local testing).",
+      };
+    }
     return {
       ok: true,
       origin: `${scheme}://*.${parsedBase.hostname}`,
@@ -679,7 +686,13 @@ export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
   if (parsed.username || parsed.password) {
     return { ok: false, error: "Remove embedded credentials from the URL." };
   }
-  if (!parsed.hostname || (!parsed.hostname.includes(".") && parsed.hostname !== "localhost")) {
+  if (isSsrfBlockedHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      error: "Loopback and private network hosts are blocked by SSRF policy by default (set HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1 on the node for local testing).",
+    };
+  }
+  if (!parsed.hostname || !parsed.hostname.includes(".")) {
     return { ok: false, error: "Enter a full domain name such as github.com." };
   }
   const hadPath =
@@ -712,6 +725,11 @@ export function backgroundReview(snapshot: Pick<PortalSnapshot, "blockedOrigins"
 
 // Reuse search targets so links cannot select a different device with the same profile ID.
 export function resolvePortalFocus(snapshot: PortalSnapshot, focusId: string): WorkspaceJumpTarget | null {
+  if (focusId.startsWith("profile:")) {
+    const profileKey = focusId.slice("profile:".length);
+    const match = snapshot.profiles.find(p => makeProfileKey(p.nodeId, p.id) === profileKey);
+    return match ? { tab: "reviewed", profileKey, focusId } : null;
+  }
   if (focusId.startsWith("background:")) return backgroundReview(snapshot, focusId.slice("background:".length));
   if (focusId.startsWith("site:")) {
     const key = focusId.slice(5);

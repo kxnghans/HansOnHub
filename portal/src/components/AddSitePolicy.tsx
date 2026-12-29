@@ -10,12 +10,14 @@ import { ScopePicker, Binary, globalScope, type Scope } from "./ScopePicker";
 
 export function AddSitePolicy({
   snapshot,
+  readOnly = false,
   initial,
   review,
   onClose,
   save,
 }: {
   snapshot: PortalSnapshot;
+  readOnly?: boolean;
   initial: string;
   review?: { site: string; client: string };
   onClose: () => void;
@@ -32,13 +34,21 @@ export function AddSitePolicy({
   const [files, setFiles] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const trimmedSite = site.trim();
   const parsed = normalizeSiteOriginInput(site);
   const exact = parsed.ok && !parsed.isWildcard ? parsed.origin : "";
   const origin = wild ? deriveWildcardBaseOrigin(exact) : exact;
+  const siteError = trimmedSite
+    ? !parsed.ok
+      ? parsed.error
+      : parsed.isWildcard
+        ? 'Enter the domain without "*." and choose "Include subdomains" below.'
+        : ""
+    : "";
   const { targets: candidates, unknownProtection, protectedCount, offline } = reviewSite(snapshot, scope, origin ?? "");
   const targets = review ? candidates.filter((t) => t.clientId === review.client) : candidates;
   const profileCount = new Set(targets.map((t) => t.nodeId + "::" + t.profileId)).size;
-  const canSave = !!origin && targets.length > 0 && !busy;
+  const canSave = !!origin && targets.length > 0 && !busy && !readOnly;
 
   const submit = async () => {
     if (!canSave || !origin) return;
@@ -81,7 +91,7 @@ export function AddSitePolicy({
         <p className="card-sub">
           {review
             ? `Review blocked site for ${targets[0]?.label ?? "this connection"}. Only this connection changes.`
-            : "Set site-specific access rules without overwriting existing policies."}
+            : "Set rules for one site without changing existing policies."}
         </p>
 
         <div className="modal-section-card">
@@ -90,6 +100,7 @@ export function AddSitePolicy({
             <input
               className="text-input mono"
               placeholder="example.com"
+              aria-invalid={Boolean(siteError)}
               readOnly={!!review}
               value={site}
               onChange={(e) => {
@@ -98,6 +109,11 @@ export function AddSitePolicy({
               }}
             />
           </label>
+          {siteError && (
+            <div className="inline-alert is-danger" role="alert">
+              <span>{siteError}</span>
+            </div>
+          )}
           {!review && (
             <SegmentedControl
               ariaLabel="Site domain scope"
@@ -152,7 +168,9 @@ export function AddSitePolicy({
           aria-label="Effective access summary"
         >
           <div className="site-review-head">
-            <strong className="mono">{origin ? formatHost(origin) : "Enter a site domain"}</strong>
+            <strong className="mono">
+              {origin ? formatHost(origin) : siteError ? "Blocked or invalid site" : "Enter a site domain"}
+            </strong>
             <span className="badge is-muted tabular-nums">
               {targets.length} {targets.length === 1 ? "connection" : "connections"}
             </span>

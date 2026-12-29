@@ -1,4 +1,5 @@
 import { version } from "../../package.json";
+import { z } from "zod";
 import {
   SupabaseAnonKeySchema,
   parseSupabaseOrigin,
@@ -20,6 +21,7 @@ import type { InteractMode } from "../contracts/types";
 import {
   ALL_CONFIG_KEYS,
   isAllConfigKey,
+  parsePeerNodeUrl,
   type AllConfigKey,
 } from "../core/config-store";
 import {
@@ -52,7 +54,7 @@ export type ParsedCliCommand =
   | { command: "status"; port?: number; json: boolean }
   | { command: "stop"; port?: number; withBrowsers?: boolean }
   | { command: "profile"; subcommand: "list"; port?: number; json: boolean }
-  | { command: "profile"; subcommand: "sign-in"; profileId: string; port?: number; finish: boolean }
+  | { command: "profile"; subcommand: "sign-in"; profileId: string; port?: number; finish: boolean; account?: string }
   | {
       command: "profile";
       subcommand: "create";
@@ -152,6 +154,19 @@ export type ParsedCliCommand =
   | { command: "config"; subcommand: "get"; key: AllConfigKey; json: boolean }
   | { command: "config"; subcommand: "set"; key: AllConfigKey; value: string; json: boolean }
   | { command: "config"; subcommand: "unset"; key: AllConfigKey; json: boolean }
+  | { command: "peer"; subcommand: "list"; port?: number; json: boolean }
+  | {
+      command: "peer";
+      subcommand: "add";
+      name: string;
+      url: string;
+      id?: string;
+      transport?: "tailscale" | "tunnel" | "lan";
+      token?: string;
+      tokenStdin?: boolean;
+      json: boolean;
+    }
+  | { command: "peer"; subcommand: "remove"; peerId: string; json: boolean }
   | { command: "vault"; subcommand: "status"; json: boolean }
   | {
       command: "vault";
@@ -414,6 +429,41 @@ export const CLI_COMMAND_SPECS = [
     booleanFlags: ["--json"],
     exactPositionals: 1,
   },
+  {
+    id: "peer.list",
+    command: "peer",
+    subcommand: "list",
+    section: "Configuration & Keychain",
+    usage: "hansonhub peer list [--json]",
+    summary: "List off-the-grid peer devices and live status",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "peer.add",
+    command: "peer",
+    subcommand: "add",
+    section: "Configuration & Keychain",
+    usage:
+      "hansonhub peer add <name> --url <url> [--id <id>] [--transport tailscale|tunnel|lan] [--token-stdin | --token <token>] [--json]",
+    helpUsage: "hansonhub peer add <name> --url <url> [--transport tailscale|tunnel|lan] [--token-stdin]",
+    summary: "Save a Tailscale, tunnel, or LAN peer device",
+    valueFlags: ["--url", "--id", "--transport", "--token"],
+    booleanFlags: ["--token-stdin", "--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "peer.remove",
+    command: "peer",
+    subcommand: "remove",
+    section: "Configuration & Keychain",
+    usage: "hansonhub peer remove <id> [--json]",
+    summary: "Remove a saved peer device",
+    valueFlags: [],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
 
   // Password Vaults
   {
@@ -482,9 +532,9 @@ export const CLI_COMMAND_SPECS = [
     command: "profile",
     subcommand: "sign-in",
     section: "Profiles",
-    usage: "hansonhub profile sign-in <id> [--finish]",
+    usage: "hansonhub profile sign-in <id> [--account <email>] [--finish]",
     summary: "Sign in to the mapped Google account on this device",
-    valueFlags: ["--port"],
+    valueFlags: ["--port", "--account"],
     booleanFlags: ["--finish"],
     exactPositionals: 1,
   },
@@ -1248,9 +1298,14 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
     case "sign-in": {
       const { positionals, flags } = parseAgainstSpec(subRest, "profile.sign-in");
+      const account = getStringFlag(flags, "--account")?.trim();
+      if (account !== undefined && !z.email().safeParse(account).success) {
+        throw new HansonError("VALIDATION_ERROR", "--account must be a Google account email address");
+      }
       return {
         command: "profile", subcommand: "sign-in", profileId: parseProfileId(positionals[0] ?? ""),
         port: parseOptionalPort(flags), finish: getBooleanFlag(flags, "--finish"),
+        ...(account !== undefined ? { account } : {}),
       };
     }
     case "list": {
@@ -1549,6 +1604,85 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
   }
 }
 
+/** Parse `hansonhub peer ...` subcommands for off-the-grid multi-node management. */
+function parsePeerCommand(rest: readonly string[]): ParsedCliCommand {
+  const subcommand = rest[0];
+  if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+    return { command: "help" };
+  }
+  const subRest = rest.slice(1);
+
+  switch (subcommand) {
+    case "list": {
+      const { flags } = parseAgainstSpec(subRest, "peer.list");
+      return {
+        command: "peer",
+        subcommand: "list",
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "add": {
+      const { positionals, flags } = parseAgainstSpec(subRest, "peer.add");
+      const rawUrl = getStringFlag(flags, "--url");
+      if (!rawUrl) {
+        throw new HansonError("VALIDATION_ERROR", "Missing required flag --url <https://...>");
+      }
+      const url = parsePeerNodeUrl(rawUrl);
+      const rawId = getStringFlag(flags, "--id");
+      const id = rawId !== undefined ? SafeIdentifierSchema.parse(rawId) : undefined;
+      const rawTransport = getStringFlag(flags, "--transport");
+      let transport: "tailscale" | "tunnel" | "lan" | undefined;
+      if (rawTransport !== undefined) {
+        const normalized = rawTransport.trim().toLowerCase();
+        if (normalized !== "tailscale" && normalized !== "tunnel" && normalized !== "lan") {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            `Invalid --transport "${rawTransport}". Use tailscale, tunnel, or lan.`
+          );
+        }
+        transport = normalized;
+      }
+      const rawToken = getStringFlag(flags, "--token");
+      const tokenStdin = getBooleanFlag(flags, "--token-stdin");
+      if (rawToken !== undefined && tokenStdin) {
+        throw new HansonError("VALIDATION_ERROR", "Use either --token-stdin or --token, not both");
+      }
+      if (rawToken !== undefined && (rawToken.trim().length < 8 || rawToken.trim().length > 512)) {
+        throw new HansonError("VALIDATION_ERROR", "Peer --token must be 8-512 characters");
+      }
+      return {
+        command: "peer",
+        subcommand: "add",
+        name: parseDisplayName(positionals[0] ?? "", "peer name"),
+        url,
+        ...(id !== undefined ? { id } : {}),
+        ...(transport !== undefined ? { transport } : {}),
+        ...(rawToken !== undefined ? { token: rawToken.trim() } : {}),
+        ...(tokenStdin ? { tokenStdin: true } : {}),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "remove": {
+      const { positionals, flags } = parseAgainstSpec(subRest, "peer.remove");
+      return {
+        command: "peer",
+        subcommand: "remove",
+        peerId: SafeIdentifierSchema.parse(positionals[0] ?? ""),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    default:
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Unknown peer subcommand "${subcommand}". Use list, add, or remove.`
+      );
+  }
+}
+
 /** Parse `hansonhub cloud ...` subcommands for optional Phase 2 control-plane diagnostics. */
 function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
@@ -1785,6 +1919,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
     case "config":
       return parseConfigCommand(rest);
+
+    case "peer":
+      return parsePeerCommand(rest);
 
     case "vault":
       return parseVaultCommand(rest);

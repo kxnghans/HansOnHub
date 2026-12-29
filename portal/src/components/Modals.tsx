@@ -1,5 +1,4 @@
 import { AgentPromptPreview } from "./AgentPromptPreview";
-import { CommandSetupActions } from "./CommandSetupActions";
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { buildCommandAgentPrompt, BYO_TUNNELS } from "../data/catalog";
@@ -62,7 +61,7 @@ export function PortalModal({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      returnFocusRef.current?.focus?.();
+      returnFocusRef.current?.focus({ preventScroll: true });
     };
   }, [open]);
 
@@ -248,12 +247,14 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
           {viewMode === "cli" ? (
             <div key={`${selectedId}-cli`} className="cmd-well portal-swap-in">
               <code>{active.cmd}</code>
-              <CommandSetupActions
-                command={active.cmd}
-                label={active.name}
-                action={tunnelAction}
-                onCopy={onCopy}
-              />
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => onCopy(active.cmd, active.name)}
+              >
+                <PortalIcon name="copy" size={14} />
+                <span>Copy</span>
+              </button>
             </div>
           ) : (
             <div key={`${selectedId}-prompt`} className="code-well mcp-prompt-well portal-swap-in">

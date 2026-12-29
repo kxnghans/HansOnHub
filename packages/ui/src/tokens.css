@@ -1,18 +1,18 @@
 /*
  * Canonical HansOnHub token system, mirrored 1:1 with hansonhub-cloud/site/css/tokens.css so the
  * marketing site and Control Portal read as one product.
- * Dark: obsidian + charcoal neutrals with sea-glass teal. Light: cool white + zinc with deep ocean teal.
+ * Dark: black and charcoal neutrals with sea-glass teal. Light: cool white + zinc with deep ocean teal.
  * Teal is the sole brand accent; red / amber / emerald are reserved for functional state.
  */
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b0c0e;
-  --surface: #0f1013;
+  --bg: #000000;
+  --surface: #080808;
   --table-bg: #0d0e11;
   --table-line: #1a1c20;
   --surface-alt: #121417;
-  --surface-elevated: #14161a;
+  --surface-elevated: #111115;
   --surface-hover: #1c1f24;
   --line: rgba(255, 255, 255, 0.075);
   --line-strong: rgba(255, 255, 255, 0.135);
@@ -234,5 +234,52 @@
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* Canonical satin Winged-H materials and recessed globe lining. */
+:root {
+  --hh-mark-mask: #fff;
+  --hh-mark-cut: #000;
+  --hh-mark-teal-hi: #8cf7e0;
+  --hh-mark-teal-mid: #68ebd0;
+  --hh-mark-teal-lo: #3bb89f;
+  --hh-mark-metal-mid: #e0e4e5;
+  --hh-mark-metal-hi: #f2f5f6;
+  --hh-mark-metal-lo: #aeb7ba;
+  --hh-mark-globe-hi: #8cf7e0;
+  --hh-mark-globe-mid: #55ccb4;
+  --hh-mark-globe-lo: #23685b;
+  --hh-mark-globe-core: #328a7a;
+  --hh-mark-core-opacity: 0.38;
+}
+
+:root[data-theme="light"] {
+  --hh-mark-teal-hi: #22b8a8;
+  --hh-mark-teal-mid: #0d9488;
+  --hh-mark-teal-lo: #0a6b63;
+  --hh-mark-metal-mid: #141917;
+  --hh-mark-metal-hi: #2d3331;
+  --hh-mark-metal-lo: #090b0a;
+  --hh-mark-globe-hi: #343b38;
+  --hh-mark-globe-mid: #181e1c;
+  --hh-mark-globe-lo: #080a09;
+  --hh-mark-globe-core: #3c4240;
+  --hh-mark-core-opacity: 0.62;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --hh-mark-teal-hi: #22b8a8;
+    --hh-mark-teal-mid: #0d9488;
+    --hh-mark-teal-lo: #0a6b63;
+    --hh-mark-metal-mid: #141917;
+    --hh-mark-metal-hi: #2d3331;
+    --hh-mark-metal-lo: #090b0a;
+    --hh-mark-globe-hi: #343b38;
+    --hh-mark-globe-mid: #181e1c;
+    --hh-mark-globe-lo: #080a09;
+    --hh-mark-globe-core: #3c4240;
+    --hh-mark-core-opacity: 0.62;
   }
 }

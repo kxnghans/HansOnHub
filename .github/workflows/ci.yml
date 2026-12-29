@@ -83,9 +83,8 @@ jobs:
       - name: Unit tests
         run: bun run test:unit
 
-      - name: End-to-end tests (Linux)
-        if: runner.os == 'Linux'
-        run: bun run test:e2e
+      - name: Browser retention after warmup
+        run: bun scripts/browser-retention.mjs
 
       - name: Windows standalone executable smoke check
         if: runner.os == 'Windows'
@@ -96,3 +95,33 @@ jobs:
             throw "Expected dist/hansonhub.exe to exist after build:exe"
           }
           ./dist/hansonhub.exe --help | Out-Null
+
+  e2e-linux:
+    name: E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Configure browser binary (Linux)
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
+
+      - name: End-to-end tests (Linux)
+        run: bun run test:e2e

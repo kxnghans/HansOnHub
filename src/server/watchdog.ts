@@ -3,7 +3,7 @@
  * Checks resident set size on an interval and triggers a graceful, browser-preserving
  * restart only when the daemon is idle (zero in-flight MCP/admin requests, no active
  * takeover, and quiet past the configured idle duration) and RSS meets or exceeds the
- * configured threshold (default 250 MB after 5m quiet, or 1 GiB after 15s quiet).
+ * configured ceiling or continues growing above 250 MiB after 5m quiet.
  * Detached Chromium stays untouched.
  */
 
@@ -38,6 +38,8 @@ export interface IdleRssWatchdogOptions {
   getLastActivityAt?: () => number;
   now?: () => number;
   runIdleGc?: () => void;
+  onCheck?: (rssBytes: number) => void;
+  recycleAfter?: number;
   onIdleMaintenance?: () => void;
   isIdle: () => boolean;
   onTrigger: (
@@ -58,6 +60,8 @@ export class IdleRssWatchdog {
   private readonly getLastActivityAt?: () => number;
   private readonly now: () => number;
   private readonly runIdleGc: () => void;
+  private readonly onCheck?: (rssBytes: number) => void;
+  private readonly recycleAfter: number;
   private readonly onIdleMaintenance?: () => void;
   private readonly isIdle: () => boolean;
   private readonly onTrigger: (
@@ -69,8 +73,13 @@ export class IdleRssWatchdog {
   private timer: ReturnType<typeof setInterval> | null = null;
   private triggered = false;
   private lastMaintenanceAt: number;
+  private readonly fixedCeiling: boolean;
+  private idleBaseline?: number;
+  private lastGcAt = -Infinity;
 
   constructor(options: IdleRssWatchdogOptions) {
+    // An explicitly configured ceiling is an operator limit. The default is a pressure signal.
+    this.fixedCeiling = options.thresholdBytes !== undefined;
     this.thresholdBytes = Math.max(
       1024 * 1024,
       options.thresholdBytes ?? DEFAULT_IDLE_RSS_THRESHOLD_BYTES
@@ -103,6 +112,8 @@ export class IdleRssWatchdog {
         Bun.gc(true);
       }
     });
+    this.onCheck = options.onCheck;
+    this.recycleAfter = options.recycleAfter ?? 0;
     this.onIdleMaintenance = options.onIdleMaintenance;
     this.isIdle = options.isIdle;
     this.onTrigger = options.onTrigger;
@@ -126,7 +137,10 @@ export class IdleRssWatchdog {
   }
 
   public async checkOnce(): Promise<boolean> {
+    let rssBytes = this.getRssBytes();
+    this.onCheck?.(rssBytes);
     if (this.triggered || !this.isIdle()) {
+      this.idleBaseline = undefined;
       return false;
     }
     const now = this.now();
@@ -135,8 +149,7 @@ export class IdleRssWatchdog {
       ? Math.max(0, now - this.getLastActivityAt())
       : Number.POSITIVE_INFINITY;
 
-    // Periodically run low-cost SQLite maintenance + full GC while idle
-    // to curb Bun/JSC arena growth and WAL buildup before hitting the 250 MiB ceiling.
+    // Periodic SQLite maintenance is independent of memory recovery.
     if (this.onIdleMaintenance && now - this.lastMaintenanceAt >= IDLE_MAINTENANCE_INTERVAL_MS) {
       this.lastMaintenanceAt = now;
       try {
@@ -146,12 +159,13 @@ export class IdleRssWatchdog {
       }
     }
 
-    let rssBytes = this.getRssBytes();
     if (
       idleForMs >= IDLE_GC_MIN_QUIET_MS &&
+      now - this.lastGcAt >= this.minIdleDurationMs &&
       rssBytes >= this.thresholdBytes * IDLE_GC_PRESSURE_RATIO
     ) {
       try {
+        this.lastGcAt = now;
         this.runIdleGc();
       } catch {
         // Best-effort GC hint only.
@@ -159,7 +173,12 @@ export class IdleRssWatchdog {
       rssBytes = this.getRssBytes();
     }
 
-    const hitNormalThreshold =
+    // A warm browser connection can plateau above the soft threshold indefinitely.
+    // Compare post-GC samples within one uninterrupted idle period.
+    if (idleForMs < this.checkIntervalMs || rssBytes < this.thresholdBytes) this.idleBaseline = undefined;
+    const growing = this.idleBaseline !== undefined && rssBytes >= this.idleBaseline + 32 * 1024 * 1024;
+    if (rssBytes >= this.thresholdBytes) this.idleBaseline = Math.min(this.idleBaseline ?? rssBytes, rssBytes);
+    const hitNormalThreshold = (this.fixedCeiling || growing) && now >= this.recycleAfter &&
       rssBytes >= this.thresholdBytes && idleForMs >= this.minIdleDurationMs;
     const hitHardThreshold =
       rssBytes >= this.hardThresholdBytes && idleForMs >= this.hardMinIdleDurationMs;
@@ -167,7 +186,7 @@ export class IdleRssWatchdog {
       return false;
     }
     const triggerReason =
-      hitHardThreshold && !hitNormalThreshold ? "hard_threshold" : "idle_threshold";
+      hitHardThreshold ? "hard_threshold" : "idle_threshold";
     this.triggered = true;
     this.stop();
     let memoryUsage: NodeJS.MemoryUsage | null = null;
@@ -192,5 +211,15 @@ export class IdleRssWatchdog {
       }
     );
     return true;
+  }
+}
+
+/** A lost CDP peer must not prevent a browser-preserving daemon handoff. */
+export async function boundedShutdown(work: Promise<unknown>, timeoutMs = 5_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
+  } finally {
+    clearTimeout(timer);
   }
 }

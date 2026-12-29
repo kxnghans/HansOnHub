@@ -113,6 +113,7 @@ describe("beta.13 built-in set_viewport validation, presets, and always-allowed 
   test("applies viewport size and CDP device metrics override via setPageViewport", async () => {
     const calls: string[] = [];
     const mockPage = {
+      evaluate: async () => null,
       setViewportSize: async (size: { width: number; height: number }) => {
         calls.push(`viewport:${size.width}x${size.height}`);
       },
@@ -128,8 +129,9 @@ describe("beta.13 built-in set_viewport validation, presets, and always-allowed 
       }),
     } as unknown as Page;
 
+    const tab = { profileId: "work", page: mockPage } as never;
     const mobileRes = await setPageViewport({
-      tab: { profileId: "work", page: mockPage } as never,
+      tab,
       options: { preset: "mobile" },
     });
     expect(mobileRes.profile).toBe("work");
@@ -140,11 +142,11 @@ describe("beta.13 built-in set_viewport validation, presets, and always-allowed 
 
     calls.length = 0;
     const resetRes = await setPageViewport({
-      tab: { profileId: "work", page: mockPage } as never,
+      tab,
       options: { preset: "reset" },
     });
     expect(resetRes.reset).toBe(true);
-    expect(calls[1]).toContain("Emulation.clearDeviceMetricsOverride");
+    expect(calls[0]).toContain("Emulation.clearDeviceMetricsOverride");
   });
 
   test("set_viewport MCP tool is always exposed and executable even when write/files/advanced are disabled", async () => {
@@ -522,6 +524,102 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     });
     expect(secretMismatch.status).toBe("blocked");
 
+    // Observing a method picker is not a credential submission or a failed login.
+    let release: () => void = () => { throw new Error("No verification listener"); };
+    const picker = {
+      once: (name: string, listener: typeof release) => { if (name === "close") release = listener; },
+      url: () => "https://app.example/challenge/selection",
+      evaluate: async () => ({
+        originMatches: true, blocker: null, hasUsername: false, hasPassword: false,
+        hasOtp: false, isChallengeSelectionPage: true, hasChallengeRoute: true,
+      }),
+    } as unknown as Page;
+    const { getPageId } = await import("../../../src/browser/local-login");
+    expect(breaker.tryReserve("work", binding.origin, getPageId(picker))).toBe(true);
+    breaker.releaseInFlight("work", binding.origin);
+    breaker.watchVerification("work", binding.origin, "unrelated", () => { throw new Error("Wrong page"); });
+    const progress = await executeHeuristicSignIn({
+      page: picker, binding, expectedOrigin: binding.origin, takeoverUrl: "https://portal.example",
+      clientId: "cli_1", profileId: "work", challenges, circuitBreaker: breaker,
+      vaultReader: { readSecret: async () => { throw new Error("Unexpected vault read"); } },
+    });
+    expect(progress.status).toBe("verification_required");
+    expect(progress.challenge_id).toBeNull();
+    expect(breaker.getAttemptCount("work", binding.origin)).toBe(1);
+    release();
+    expect(breaker.getAttemptCount("work", binding.origin)).toBe(0);
+    expect(breaker.tryReserve("work", binding.origin)).toBe(true);
+    breaker.releaseInFlight("work", binding.origin);
+    release();
+    expect(breaker.getAttemptCount("work", binding.origin)).toBe(1);
+    breaker.reset("work");
+
+    // Post-submit SPA route transition: if URL updates to /challenge/selection while the outgoing
+    // password input is still unmounting, sign_in settles and returns verification_required (not blocked).
+    let transitionStep = 0;
+    let currentTransitionUrl = "https://app.example/v3/signin/challenge/pwd";
+    const spaTransitionPage = {
+      url: () => currentTransitionUrl,
+      once: () => undefined,
+      waitForURL: async () => {
+        currentTransitionUrl = "https://app.example/v3/signin/challenge/selection";
+      },
+      locator: () => ({
+        first: () => ({
+          fill: async () => undefined,
+          inputValue: async () => "s3cr3t",
+          count: async () => 1,
+          click: async () => undefined,
+          press: async () => undefined,
+          waitFor: async ({ state }: { state?: string }) => {
+            if (state === "hidden") {
+              transitionStep = 2;
+              return undefined;
+            }
+            return new Promise(() => undefined);
+          },
+        }),
+      }),
+      evaluate: async (_fn: unknown, arg?: { pSel?: string; checkMode?: string }) => {
+        if (arg && "checkMode" in arg) return true;
+        if (arg && "uSel" in arg && !("otpSel" in arg)) return "password_only_ready";
+        // detectAuthWallHeuristics call #1 (before submit): visible password wall
+        if (transitionStep === 0) {
+          transitionStep = 1;
+          return {
+            originMatches: true, blocker: null, hasUsername: false, hasPassword: true,
+            hasOtp: false, hasNextOrSubmit: true, isChallengeSelectionPage: false, hasChallengeRoute: false,
+          };
+        }
+        // call #2 (right after waitForURL, mid-fade): outgoing password input still momentarily visible
+        if (transitionStep === 1) {
+          return {
+            originMatches: true, blocker: null, hasUsername: false, hasPassword: true,
+            hasOtp: false, hasNextOrSubmit: true, isChallengeSelectionPage: true, hasChallengeRoute: true,
+          };
+        }
+        // call #3 (after passSelector hides): settled 2FA method selection screen
+        return {
+          originMatches: true, blocker: null, hasUsername: false, hasPassword: false,
+          hasOtp: false, hasNextOrSubmit: false, isChallengeSelectionPage: true, hasChallengeRoute: true,
+        };
+      },
+    } as unknown as Page;
+    const settledOutcome = await executeHeuristicSignIn({
+      page: spaTransitionPage,
+      binding,
+      expectedOrigin: binding.origin,
+      takeoverUrl: "https://portal.example",
+      clientId: "cli_1",
+      profileId: "work",
+      challenges,
+      circuitBreaker: breaker,
+      vaultReader: { readSecret: async () => ({ value: "alice\ns3cr3t", locked: false }) },
+    });
+    expect(settledOutcome.status).toBe("verification_required");
+    expect(settledOutcome.challenge_id).toBeNull();
+    breaker.reset("work");
+
     // Vault locked detection on matching origin
     const matchingPage = {
       url: () => "https://app.example/login",
@@ -549,8 +647,8 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     });
     expect(lockedRes.status).toBe("vault_locked");
 
-    // 1-try circuit breaker trips after 1 failed attempt and blocks retry until reset
-    const fail1 = await executeHeuristicSignIn({
+    // Missing vault key never submitted credentials, so it must NOT trip the sign-in guard.
+    const vaultMiss = await executeHeuristicSignIn({
       page: matchingPage,
       binding,
       expectedOrigin: "https://app.example",
@@ -559,9 +657,15 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
       profileId: "work",
       challenges,
       circuitBreaker: breaker,
-      vaultReader: { readSecret: async () => ({ locked: false, value: undefined }) },
+      vaultReader: { readSecret: async () => ({ locked: false, value: undefined, errorCode: "VAULT_SECRET_NOT_FOUND" }) },
     });
-    expect(fail1.status).toBe("blocked");
+    expect(vaultMiss.status).toBe("blocked");
+    expect(vaultMiss.error_code).toBe("VAULT_SECRET_NOT_FOUND");
+    expect(breaker.isTripped("work", "https://app.example")).toBe(false);
+    expect(breaker.getAttemptCount("work", "https://app.example")).toBe(0);
+
+    // Explicit IdP credential rejection DOES trip the guard and blocks retries without re-reading the vault.
+    breaker.recordFailure("work", "https://app.example", "invalid_credentials");
     expect(breaker.isTripped("work", "https://app.example")).toBe(true);
 
     let vaultReads = 0;
@@ -582,8 +686,24 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
       },
     });
     expect(fail2.status).toBe("blocked");
-    expect(fail2.summary).toContain("circuit breaker");
+    expect(fail2.summary).toContain("No credentials were resubmitted");
+    expect(fail2.summary).not.toContain("failed attempt");
     expect(vaultReads).toBe(0);
+    breaker.reset("work");
+
+    // Agent-driven retry: attempt #1 without explicit rejection does NOT hard-lock attempt #2,
+    // while a runaway 3-attempt loop still hits the safety cap.
+    expect(breaker.tryReserve("work", "https://app.example")).toBe(true);
+    breaker.releaseInFlight("work", "https://app.example");
+    expect(breaker.isTripped("work", "https://app.example")).toBe(false);
+    expect(breaker.tryReserve("work", "https://app.example")).toBe(true);
+    breaker.releaseInFlight("work", "https://app.example");
+    expect(breaker.isTripped("work", "https://app.example")).toBe(false);
+    expect(breaker.tryReserve("work", "https://app.example")).toBe(true);
+    breaker.releaseInFlight("work", "https://app.example");
+    expect(breaker.isTripped("work", "https://app.example")).toBe(true);
+    expect(breaker.tryReserve("work", "https://app.example")).toBe(false);
+    breaker.reset("work");
 
     // Subprocess vault_locked detection never leaks stderr (cross-platform via Bun/Node executable)
     const dir = makeTempDir("hansonhub-b13-lock-");

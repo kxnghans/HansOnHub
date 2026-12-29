@@ -1,14 +1,17 @@
-import type { Controls } from "../../src/contracts/controls";
+import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
+import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
+import type { Controls, TriStateControlMode } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
+import type { PermissionTier as SharedPermissionTier, VaultHealthState } from "../../src/contracts/types";
 
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
 export type Navigate=(page:PortalPage,section?:string,device?:string,client?:string)=>void;
 export type PortalPage = "workspace" | "billing" | "privacy" | "account" | "oauth" | "pair";
 export type ThemeMode = "system" | "light" | "dark";
-export type PermissionTier = "auto" | "ask" | "block";
+export type PermissionTier = SharedPermissionTier;
 export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
-export type TriStatePermission = "block" | "ask" | "allow";
+export type TriStatePermission = TriStateControlMode;
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
@@ -29,9 +32,10 @@ export interface PortalHubControls {
   keepAwake: boolean;
 }
 
-export type PortalVaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
+export type PortalVaultHealthState = VaultHealthState;
 
 export interface PortalDetectedVault {
+  diagnostic?: "runtime_error" | "unauthenticated";
   id: string;
   label: string;
   installed: boolean;
@@ -58,6 +62,7 @@ export interface PortalUpdateSummary {
 }
 
 export interface PortalDetectedPayment {
+  diagnostic?: "runtime_error" | "unauthenticated";
   id: string;
   label: string;
   installed: boolean;
@@ -89,6 +94,7 @@ export interface PortalStatusSummary {
   /** Canonical account-level Global Hub controls from migration 0030 (`operator_accounts.hub_controls`). */
   accountHubControls?: ControlState["controls"]["hub"] | null;
   accountHubControlsRevision?: number | null;
+  runtimeWarning?: string;
   notificationSyncWarning?: string | null;
   update?: PortalUpdateSummary | null;
 }
@@ -139,6 +145,11 @@ export interface PortalUsageAnalytics {
 }
 
 export interface PortalNode {
+  liveStatusUnavailable?: boolean;
+  vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
+  vaults?: PortalDetectedVault[];
+  issues?: import("@hansonhub/contracts/provider-issues").ProviderIssue[];
+  loginService?: "installed" | "missing" | "opted_out";
   id: string;
   name: string;
   platform: string;
@@ -146,7 +157,15 @@ export interface PortalNode {
   status: string;
   transport: string;
   lastSeenAt: string | null;
+  pairingTokenExpiresAt?: string | null;
   keepAwake?: boolean;
+  /** True when this device is an off-the-grid peer monitored by the local daemon. */
+  isPeer?: boolean;
+  /** Reachable local, Tailscale, or custom tunnel URL for an off-the-grid peer. */
+  peerUrl?: string;
+  profilesCount?: number;
+  clientsCount?: number;
+  hasAdminToken?: boolean;
 }
 
 export interface PortalProfile {
@@ -155,6 +174,11 @@ export interface PortalProfile {
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
   browserRunning?: boolean;
+  lastReportedRunning?: boolean;
+  watchHost?: string;
+  headless?: boolean;
+  tabCount?: number;
+  browserKind?: string;
   streamMode?: TakeoverMode | null;
   updatedAt?: string | null;
   id: string;
@@ -241,13 +265,18 @@ export interface PortalLiveChallengeBase {
   origin?: string;
   createdAt?: string | null;
   expiresAt?: string;
-  status?: "pending" | "resolved" | "cancelled" | "expired";
+  status?: "pending" | "resolved" | "canceled" | "cancelled" | "expired";
   /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
   e2eePublicKey?: JsonWebKey;
 }
 
 export type PortalLiveChallenge =
   | (PortalLiveChallengeBase & {
+      kind: "takeover_handoff";
+      profileId: string;
+      origin: string;
+    })
+  | (PortalLiveChallengeBase & Partial<VerificationGuidance> & {
       kind: "otp";
       domain: string;
       hint?: string;
@@ -287,7 +316,7 @@ export type PortalLiveChallenge =
       host: string;
       qrDataUrl?: string;
     })
-  | (PortalLiveChallengeBase & {
+  | (PortalLiveChallengeBase & Partial<VerificationGuidance> & {
       kind: "phone_push";
       domain?: string;
       promptText: string;
@@ -386,6 +415,20 @@ export interface PortalAuthState {
   githubEnabled: boolean;
 }
 
+export interface PortalOwnedDevicePairing {
+  id: string;
+  nodeId: string;
+  nodeName: string;
+  requestedNodeName?: string;
+  platform: string;
+  daemonVersion: string;
+  clientIp: string | null;
+  clientGeo: string | null;
+  codeHint: string | null;
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface PortalSnapshot {
   status: PortalStatusSummary;
   hubControls: PortalHubControls;
@@ -402,6 +445,7 @@ export interface PortalSnapshot {
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
   vaultPluginProposals?: PortalVaultPluginProposal[];
+  ownedDevicePairings?: PortalOwnedDevicePairing[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
@@ -497,7 +541,9 @@ export interface TakeoverViewportSpec {
 
 export type TakeoverInputEvent =
   | { type: "click"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number }
-  | { type: "move"; x: number; y: number }
+  | { type: "move"; x: number; y: number; buttons?: number }
+  | { type: "mouse_down"; x: number; y: number; button?: "left" | "right" | "middle" }
+  | { type: "mouse_up"; x: number; y: number; button?: "left" | "right" | "middle" }
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "type"; text: string }
   | { type: "paste"; text: string }
@@ -563,6 +609,7 @@ export type TakeoverCallResult =
   | void;
 
 export interface PortalVaultPluginProposal {
+  nodeId?: string;
   id: string;
   clientId: string;
   profileId: string;
@@ -603,15 +650,15 @@ export interface DevicePairingDecisionResult {
 }
 
 export interface PortalAdapter {
-  getAccessToken?(): string | null;
   createOAuthAuthorizationCode?(
     input: OAuthAuthorizeInput
   ): Promise<{ code: string; mcpClientId?: string; expiresAt?: string }>;
   lookupDevicePair?(userCode: string): Promise<DevicePairingDetails>;
   approveDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   denyDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
+  denyOwnedDevicePairing?(pairingId: string): Promise<{ status: string }>;
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
-  decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
+  decideVaultPluginProposal?(id: string, decision: "approve" | "deny", nodeId?: string): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
   saveHubControls?(
@@ -631,8 +678,10 @@ export interface PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void>;
-  createVaultSetupTicket?(purpose: "connect" | "bind"): Promise<unknown>;
+  ): Promise<void | "stale">;
+  verifyVaultHealth?(): Promise<void>;
+  connectBitwarden?(input: { prepare: true } | { email?: string; password: string }): Promise<void>;
+  createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
   bindVaultKey?(input: {
@@ -670,6 +719,13 @@ export interface PortalAdapter {
   renameProfile?(id:string, name:string): Promise<void>;
   deleteProfile?(id:string): Promise<void>;
   createProfile?(name: string): Promise<void>;
+  addLocalPeer?(input: {
+    name: string;
+    url: string;
+    transport?: "tailscale" | "tunnel" | "lan";
+    adminToken?: string;
+  }): Promise<void>;
+  removeLocalPeer?(peerId: string): Promise<void>;
   createClient?(name: string): Promise<{ token?: string }>;
   revokeClient(clientId: string, nodeId?: string): Promise<void>;
   addReviewedSite(input: ReviewedSite): Promise<void>;

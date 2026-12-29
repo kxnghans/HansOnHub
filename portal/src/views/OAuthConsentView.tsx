@@ -1,3 +1,5 @@
+import { getFallbackRuntimeConfig } from "../utils/runtime-config";
+import { loginCommand } from "../data/catalog";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Badge } from "@hansonhub/ui/components/Badge";
 import { Button } from "@hansonhub/ui/components/Button";
@@ -6,6 +8,7 @@ import { Input } from "@hansonhub/ui/components/Input";
 import { Select } from "@hansonhub/ui/components/Select";
 import { OsIdentityIcon, PortalIcon, resolveOsIdentity } from "../components/Icons";
 import { ClientBadge } from "../components/ClientBadge";
+import { resolveMcpClient } from "../data/catalog";
 import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
 import type { PortalAdapter, PortalNode } from "../types";
 import {
@@ -32,15 +35,8 @@ export interface OAuthConsentViewProps {
 }
 
 function formatClientDisplayName(clientId: string): string {
-  const lower = clientId.toLowerCase();
-  if (lower.includes("claude")) return "Claude Desktop";
-  if (lower.includes("cursor")) return "Cursor IDE";
-  if (lower.includes("vscode") || lower.includes("vs-code")) return "VS Code";
-  if (lower.includes("windsurf")) return "Windsurf";
-  if (lower.includes("gemini")) return "Gemini CLI";
-  if (lower.includes("codex")) return "Codex CLI";
-  if (lower === "demo") return "Local MCP Client";
-  return clientId;
+  if (clientId.trim().toLowerCase() === "demo") return "Local MCP Client";
+  return resolveMcpClient(clientId).displayLabel;
 }
 
 export function OAuthConsentView({
@@ -134,8 +130,8 @@ export function OAuthConsentView({
           <div>
             <h1 className="page-title">Authorize MCP Client</h1>
             <p className="page-sub">
-              Start from your MCP client using{" "}
-              <code className="font-mono text-ink">https://relay.hansonhub.dev/mcp</code>.
+              Start from your MCP client with endpoint{" "}
+              <code className="font-mono text-ink break-all">{getFallbackRuntimeConfig(signInProps?.auth.env ?? "prod").relayUrl}/mcp</code>
             </p>
           </div>
         </div>
@@ -302,7 +298,7 @@ export function OAuthConsentView({
                 <dd className="kv-value">
                   <Badge tone="good" mono>
                     <PortalIcon name="shield" size={12} />
-                    <span>{req.codeChallengeMethod} verified</span>
+                    <span>{req.codeChallengeMethod} PKCE</span>
                   </Badge>
                 </dd>
               </div>
@@ -316,7 +312,7 @@ export function OAuthConsentView({
               {...signInProps}
               title="Sign in to authorize"
               subtitle="Sign in to continue to your Control Portal."
-              footnote="Cookies stay on your machine. Website sign-ins stay local."
+              footnote="Website sign-ins are separate and happen on your device."
             />
           </Card>
         ) : (
@@ -384,7 +380,7 @@ export function OAuthConsentView({
                         <PortalIcon name="alert" size={15} className="mt-0.5 shrink-0" />
                         <span>
                           No paired devices found. Run{" "}
-                          <code className="font-mono font-semibold">hansonhub login</code> in your
+                          <code className="font-mono font-semibold">{loginCommand(signInProps?.auth.env ?? "prod")}</code> in your
                           terminal to pair a workstation first.
                         </span>
                       </div>

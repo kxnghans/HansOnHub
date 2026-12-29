@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 272" width="960" height="272" role="img" aria-label="How HansOnHub connects any MCP client to your signed-in local browser sessions">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 272" width="960" height="272" role="img" aria-label="HansOnHub connection options and policy enforcement on the browser host">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b0c0e"/>
@@ -25,15 +25,15 @@
 
   <!-- Local device boundary -->
   <rect x="474" y="18" width="466" height="208" rx="14" fill="#101517" stroke="#25423d" stroke-width="1.25" stroke-dasharray="5 4"/>
-  <text x="492" y="38" class="t-kicker">YOUR DEVICE · COOKIES &amp; VAULT SECRETS STAY LOCAL</text>
+  <text x="492" y="38" class="t-kicker">BROWSER HOST · PROFILES, COOKIES &amp; VAULTS STAY HERE</text>
 
   <!-- Step 1: Any MCP Client -->
   <rect x="20" y="54" width="206" height="158" rx="12" fill="#14161a" stroke="#272b32" stroke-width="1.25"/>
-  <text x="36" y="78" class="t-kicker">1 · ANY MCP CLIENT</text>
+  <text x="36" y="78" class="t-kicker">1 · MCP CLIENT</text>
   <text x="36" y="100" class="t-title">AI Clients</text>
   <text x="36" y="121" class="t-sub">Claude Code · T3 Code</text>
-  <text x="36" y="139" class="t-sub">Cursor · Codex · Executor</text>
-  <text x="36" y="157" class="t-sub">or any custom MCP client</text>
+  <text x="36" y="139" class="t-sub">Executor · Cursor · Codex</text>
+  <text x="36" y="157" class="t-sub">Compatible custom clients</text>
   <rect x="36" y="174" width="174" height="24" rx="6" fill="#1c1f24" stroke="#272b32"/>
   <text x="123" y="190" text-anchor="middle" class="t-mono">Scoped MCP calls</text>
 
@@ -45,10 +45,10 @@
   <text x="278" y="78" class="t-kicker">2 · TRANSPORT</text>
   <text x="278" y="100" class="t-title">Local or Remote</text>
   <rect x="278" y="114" width="156" height="26" rx="6" fill="#182325" stroke="#2a4440"/>
-  <text x="356" y="131" text-anchor="middle" class="t-mono">127.0.0.1:4321/mcp</text>
+  <text x="356" y="131" text-anchor="middle" class="t-mono">Local HTTP / stdio</text>
   <rect x="278" y="147" width="156" height="26" rx="6" fill="#182325" stroke="#2a4440"/>
-  <text x="356" y="164" text-anchor="middle" class="t-mono">relay.hansonhub.dev</text>
-  <text x="278" y="196" class="t-sub">or Tailscale / cloudflared</text>
+  <text x="356" y="164" text-anchor="middle" class="t-mono">HansOn Relay</text>
+  <text x="278" y="196" class="t-sub">or custom HTTPS tunnel</text>
 
   <!-- Arrow 2 -> 3 -->
   <line x1="450" y1="133" x2="488" y2="133" stroke="#68ebd0" stroke-width="1.75" marker-end="url(#arrow)"/>
@@ -57,11 +57,11 @@
   <rect x="492" y="54" width="214" height="158" rx="12" fill="#14191b" stroke="url(#tealStroke)" stroke-width="1.5"/>
   <text x="508" y="78" class="t-kicker">3 · POLICY GATE</text>
   <text x="508" y="100" class="t-title">HansOnHub Daemon</text>
-  <text x="508" y="121" class="t-sub">Read &amp; Write on by default</text>
-  <text x="508" y="139" class="t-sub">Files &amp; Submit/Delete off</text>
+  <text x="508" y="121" class="t-sub">Site and client scopes</text>
+  <text x="508" y="139" class="t-sub">Allow · Ask · Block</text>
   <text x="508" y="157" class="t-sub">Local vaults (blind injection)</text>
   <rect x="508" y="174" width="182" height="24" rx="6" fill="#192a29" stroke="#2c5951"/>
-  <text x="599" y="190" text-anchor="middle" class="t-mono">1-tap Approve · Take Over</text>
+  <text x="599" y="190" text-anchor="middle" class="t-mono">Approval · Takeover</text>
 
   <!-- Arrow 3 -> 4 -->
   <line x1="706" y1="133" x2="736" y2="133" stroke="#68ebd0" stroke-width="1.75" marker-end="url(#arrow)"/>
@@ -72,10 +72,10 @@
   <text x="756" y="100" class="t-title">Browser Profiles</text>
   <text x="756" y="121" class="t-sub">Real local Chromium tabs</text>
   <text x="756" y="139" class="t-sub">Isolated per client</text>
-  <text x="756" y="157" class="t-sub">Your real residential IP</text>
+  <text x="756" y="157" class="t-sub">Browser host network</text>
   <rect x="756" y="174" width="152" height="24" rx="6" fill="#1c1f24" stroke="#272b32"/>
-  <text x="832" y="190" text-anchor="middle" class="t-mono">Zero raw cookies</text>
+  <text x="832" y="190" text-anchor="middle" class="t-mono">Scoped results</text>
 
   <!-- Footer summary -->
-  <text x="480" y="250" text-anchor="middle" class="t-foot">Policy cascade: Global &gt; Device &gt; Profile &gt; Site / Client  ·  Vaults: 1Password, Bitwarden, Infisical, KeePassXC  ·  Portal: /portal/ or localhost:4321</text>
+  <text x="480" y="250" text-anchor="middle" class="t-foot">Control Portal manages policies and approvals · Global &gt; Device &gt; Profile &gt; Site / Client</text>
 </svg>

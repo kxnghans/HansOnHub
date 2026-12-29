@@ -164,6 +164,9 @@ function main(): void {
 
   const buildResult = spawnSync("bun", ["run", "build:portal-cloud"], {
     cwd: REPO_ROOT,
+    // A packaged artifact must never inherit development JSX or absolute source
+    // paths from the invoking shell (including NODE_ENV=test under bun test).
+    env: { ...process.env, NODE_ENV: "production" },
     stdio: "inherit",
   });
   if (buildResult.status !== 0) {

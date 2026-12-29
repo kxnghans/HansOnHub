@@ -1,3 +1,4 @@
+import { resolveEffectiveSiteTier } from "@hansonhub/policy/site-tier";
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
 import { resolveControls } from "../contracts/controls";
@@ -15,7 +16,6 @@ import type {
   InteractActionType,
   NetworkResourceType,
   OriginPolicyRecord,
-  PermissionTier,
   PolicyDecision,
 } from "../contracts/types";
 
@@ -100,59 +100,6 @@ function classifyOriginRejection(urlOrOrigin: string, allowWebSocket = false): s
   } catch {
     return "INVALID_URL";
   }
-}
-
-/**
- * Resolve the effective `Auto` / `Ask` / `Block` tier for one action category against
- * per-origin overrides, global defaults, and legacy `interactMode`.
- * Enforces the non-escalation invariant: global rules can restrict but never escalate a denied origin.
- */
-function resolveActionPermissionTier(params: {
-  policy: OriginPolicyRecord;
-  category: ActionCategory;
-  globalDefaults: ActionRuleMap;
-}): PermissionTier {
-  const { policy, category, globalDefaults } = params;
-
-  // 1. Explicit per-origin, per-action override wins on that origin.
-  const explicitOverride = policy.actionRules?.[category];
-  if (explicitOverride) {
-    return explicitOverride;
-  }
-
-  // 2. High-risk categories (`password_change`, `account_delete`) default to hard-block.
-  if (category === "password_change" || category === "account_delete") {
-    return globalDefaults[category] ?? "block";
-  }
-
-  // 3. Passive `read` (hover), `wait`, and `scroll` (wheel) are read-only observations unless explicitly restricted.
-  if (category === "read" || category === "wait" || category === "scroll") {
-    return globalDefaults[category] ?? "auto";
-  }
-
-  // 3b. Arbitrary page JS `evaluate` NEVER auto-escalates from `interactMode: "allow"`;
-  // it defaults strictly to `"ask"` unless explicitly overridden per-origin or globally.
-  if (category === "evaluate") {
-    return globalDefaults.evaluate ?? "ask";
-  }
-
-  // 4. Derive base tier from origin `interactMode`, then apply stricter global defaults if configured.
-  const baseTier: PermissionTier =
-    policy.interactMode === "allow"
-      ? "auto"
-      : policy.interactMode === "approve"
-        ? "ask"
-        : "block";
-
-  const globalTier = globalDefaults[category];
-  if (globalTier === "block") {
-    return "block";
-  }
-  if (globalTier === "ask" && baseTier === "auto") {
-    return "ask";
-  }
-
-  return baseTier;
 }
 
 /**
@@ -710,29 +657,10 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       }
     }
 
-    let tier = resolveActionPermissionTier({ policy, category, globalDefaults });
-
-    if (actionCascade?.tier && !policy.actionRules?.[category]) {
-      tier = actionCascade.tier;
-    }
-
-    // Principle #2 & #3: explicit site `interactMode: "allow"` is an intentional lower-scope override,
-    // whereas `approve`/non-allow policies inherit `submitAndDelete: false` unless `actionRules.submit === "auto"`.
-    if (
-      scopedControls &&
-      category === "submit" &&
-      !scopedControls.submitAndDelete &&
-      tier === "auto" &&
-      policy.interactMode !== "allow" &&
-      policy.actionRules?.submit !== "auto"
-    ) {
-      tier = "ask";
-    }
-
-    // Cascade defaults may restrict an agent grant but cannot turn a write into unattended access.
-    if (policy.grantedBy === "agent" && tier === "auto" && category !== "read" && category !== "wait" && category !== "scroll") {
-      tier = "ask";
-    }
+    const tier = resolveEffectiveSiteTier({
+      policy, category, globalDefaults, cascadeTier: actionCascade?.tier,
+      submitAndDelete: scopedControls?.submitAndDelete,
+    });
 
     switch (tier) {
       case "block":

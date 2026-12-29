@@ -46,15 +46,19 @@ function isPrivateLanIpv4(host: string): boolean {
   return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
-export function isLocalDevHostname(hostname: string): boolean {
+export function isLoopbackHostname(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
   return (
     host === "localhost" ||
     host === "127.0.0.1" ||
     host === "::1" ||
-    host === "[::1]" ||
-    isPrivateLanIpv4(host)
+    host === "[::1]"
   );
+}
+
+export function isLocalDevHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return isLoopbackHostname(host) || isPrivateLanIpv4(host);
 }
 
 export function isProductionHostname(hostname: string): boolean {
@@ -72,11 +76,36 @@ export function resolveEnvForHost(hostname: string): CloudEnvKey {
     host.startsWith("beta.") ||
     host.startsWith("qa.") ||
     host.includes("pages.dev") ||
+    host.endsWith(".workers.dev") ||
+    host.endsWith(".ts.net") ||
     isLocalDevHostname(host)
   ) {
     return "qa";
   }
   return "prod";
+}
+
+export type PortalLaneLabel = "Dev" | "Beta" | "Stable";
+
+export function isDevPreviewHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return (
+    host.endsWith(".workers.dev") ||
+    host.includes("pages.dev") ||
+    host.endsWith(".ts.net") ||
+    isLocalDevHostname(host)
+  );
+}
+
+export function resolvePortalLaneLabel(
+  env: CloudEnvKey,
+  hostname?: string,
+): PortalLaneLabel {
+  if (env === "prod") return "Stable";
+  const host =
+    hostname ??
+    (typeof window !== "undefined" ? window.location.hostname : "beta.hansonhub.dev");
+  return isDevPreviewHostname(host) ? "Dev" : "Beta";
 }
 
 export function getFallbackRuntimeConfig(env: CloudEnvKey): RuntimeCloudConfig {
@@ -85,6 +114,10 @@ export function getFallbackRuntimeConfig(env: CloudEnvKey): RuntimeCloudConfig {
     ...FALLBACK_CONFIGS[env],
     source: "fallback",
   };
+}
+
+export function portalHome(env: CloudEnvKey): string {
+  return `${FALLBACK_CONFIGS[env].portalOrigin}/portal/`;
 }
 
 function normalizeEnvName(raw: unknown): CloudEnvKey | null {

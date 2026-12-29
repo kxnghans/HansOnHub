@@ -1,3 +1,4 @@
+import { NotificationAge } from "./NotificationAge";
 import { WorkflowApproval } from "./WorkflowApproval";
 import { Binary } from "./ScopePicker";
 import { writeActions, fileActions } from "../utils/site-policy";
@@ -19,7 +20,6 @@ import {
   formatActionCategoryLabel,
   formatExpiry,
   formatHost,
-  formatRelativeTime,
   formatShortExpiry,
   formatTierLabel,
   getActiveHubClients,
@@ -34,7 +34,7 @@ import { ClientBadge } from "./ClientBadge";
 
 export interface SiteCustomizePayload {
   row: SiteRow;
-  kind: "capabilities" | "client" | "scope" | "revoke-agent";
+  kind: "capabilities" | "client" | "scope" | "revoke-agent" | "remove";
   capabilityPatch?: Record<string, PermissionTier | null>;
   clientId?: string;
   clientEnabled?: boolean;
@@ -50,6 +50,7 @@ export interface ProfilePoliciesProps {
   activeTab: "pending" | "reviewed";
   siteRows: SiteRow[];
   pendingApprovals: PortalApproval[];
+  nowMs?: number;
   visibleProposals: PortalPolicyProposal[];
   highlightId: string | null;
   rowSaveStates: Record<string, "saving" | "saved">;
@@ -192,6 +193,7 @@ export function ProfilePolicies({
   activeTab,
   siteRows,
   pendingApprovals,
+  nowMs,
   visibleProposals,
   highlightId,
   rowSaveStates,
@@ -216,7 +218,14 @@ export function ProfilePolicies({
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
 
   const formatSiteSummary = (row: SiteRow): string => {
-    const parts = row.interactMode === "approve" ? ["Reads auto · writes ask"] : [];
+    const parts: string[] = [];
+    if (row.interactMode === "approve") {
+      const readOn = isCapabilityEnabled(CAPABILITY_GROUPS[0]!, row.actionRules, row.interactMode);
+      const writeOn = isCapabilityEnabled(CAPABILITY_GROUPS[1]!, row.actionRules, row.interactMode);
+      if (readOn && writeOn) parts.push("Reads auto · writes ask");
+      else if (readOn) parts.push("Reads auto");
+      else if (writeOn) parts.push("Writes ask");
+    }
     if (row.interactMode !== "deny" && row.actionRules) {
       const blockedCaps = CAPABILITY_GROUPS.filter(
         (g) => !isCapabilityEnabled(g, row.actionRules, row.interactMode)
@@ -283,11 +292,7 @@ export function ProfilePolicies({
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
                     <div className="notif-card-top-meta">
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatRelativeTime(item.createdAt)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowMs} />
                       <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
@@ -345,11 +350,7 @@ export function ProfilePolicies({
                     </div>
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatRelativeTime(item.createdAt)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowMs} />
                       {item.actionCategory && (
                         <span className="badge is-warn">
                           {formatActionCategoryLabel(item.actionCategory)}
@@ -431,7 +432,7 @@ export function ProfilePolicies({
               ? { label: "Expired", tone: "danger" }
               : row.grantedBy === "agent"
                 ? { label: "Agent-added", tone: "warn" }
-                : row.hasCustomRules
+                : row.hasCustomRules && row.interactMode !== "deny"
                   ? { label: "Custom", tone: "warn" }
                   : authBadgeLabel(row.authState, profile.isProtected);
             const saveState = rowSaveStates[`site:${row.key}`];
@@ -556,10 +557,12 @@ export function ProfilePolicies({
                       </div>
                     </div>
 
-                    <div className="line-row">
-                      <span>Submit &amp; delete</span>
+                    <div className="customize-submit-row">
+                      <span className="customize-submit-label">Submit &amp; delete</span>
                       <SegmentedControl
+                        className="tier-control"
                         ariaLabel="Submit and delete actions"
+                        role="radiogroup"
                         size="sm"
                         equalWidth
                         disabled={row.interactMode === "deny" || saveState === "saving"}
@@ -613,39 +616,55 @@ export function ProfilePolicies({
                       </div>
                     )}
 
-                    {(wildcardCandidate || unwrappedOrigin) && (
+                    {(wildcardCandidate || unwrappedOrigin || row.policies.length > 0) && (
                       <div className="customize-scope-bar">
-                        <span className="customize-heading">Domain scope</span>
-                        {wildcardCandidate ? (
-                          <button
-                            type="button"
-                            className="btn-secondary btn-sm"
-                            onClick={() =>
-                              onCustomizeSite({
-                                row,
-                                kind: "scope",
-                                targetOrigin: wildcardCandidate,
-                              })
-                            }
-                          >
-                            <span>Expand to {formatSiteDisplayHost(wildcardCandidate)}</span>
-                          </button>
-                        ) : (
-                          unwrappedOrigin && (
+                        <div className="row-actions">
+                          {wildcardCandidate ? (
                             <button
                               type="button"
                               className="btn-secondary btn-sm"
+                              disabled={saveState === "saving"}
                               onClick={() =>
                                 onCustomizeSite({
                                   row,
                                   kind: "scope",
-                                  targetOrigin: unwrappedOrigin,
+                                  targetOrigin: wildcardCandidate,
                                 })
                               }
                             >
-                              <span>Narrow to {formatHost(unwrappedOrigin)}</span>
+                              <span>Expand to {formatSiteDisplayHost(wildcardCandidate)}</span>
                             </button>
-                          )
+                          ) : (
+                            unwrappedOrigin && (
+                              <button
+                                type="button"
+                                className="btn-secondary btn-sm"
+                                disabled={saveState === "saving"}
+                                onClick={() =>
+                                  onCustomizeSite({
+                                    row,
+                                    kind: "scope",
+                                    targetOrigin: unwrappedOrigin,
+                                  })
+                                }
+                              >
+                                <span>Narrow to {formatHost(unwrappedOrigin)}</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                        {row.policies.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm is-danger"
+                            disabled={saveState === "saving"}
+                            onClick={() => {
+                              setExpandedSiteKey(null);
+                              onCustomizeSite({ row, kind: "remove" });
+                            }}
+                          >
+                            Remove site
+                          </button>
                         )}
                       </div>
                     )}

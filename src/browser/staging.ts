@@ -2,13 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import type { Download, Page } from "playwright-core";
 import {
   HansonError,
   getProfileStagingDir,
   getStagingRootDir,
   type DownloadReceipt,
+  type ScreenshotEvidenceMetadata,
+  type StagedScreenshotReceipt,
 } from "../contracts";
+import { readScreenshotDimensions, SCREENSHOT_HEADER_LIMIT } from "./screenshot-geometry";
 
 /** Default local node auto-allow per-file threshold (5 GiB). Larger transfers trigger Portal approval; bulk bytes stay on node disk, never on Relay. */
 export const DEFAULT_MAX_STAGING_FILE_BYTES = 5 * 1024 * 1024 * 1024;
@@ -30,6 +34,7 @@ const PROVENANCE_MANIFEST_FILENAME = ".hansonhub-provenance.json";
 const GENERATED_PART_FILENAME_RE =
   /^\.capture-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part$/i;
 const GENERATED_CAPTURE_FILENAME_RE = /^\d{13}-[0-9a-f]{8}-/i;
+const SCREENSHOT_STAGING_FILENAME_RE = /^\d{13}-[0-9a-f]{8}-hh-evidence-[0-9a-f-]{36}\.(jpg|png)$/i;
 
 /**
  * Resolve effective expiration timestamp for a provenance manifest entry.
@@ -110,6 +115,17 @@ export interface StagedFileProvenance {
   status?: "pending" | "published";
   sizeBytes?: number;
   sha256?: string;
+  screenshot?: ScreenshotEvidenceMetadata;
+}
+
+function isScreenshotEvidenceMetadata(value: unknown): value is ScreenshotEvidenceMetadata {
+  if (!value || typeof value !== "object") return false;
+  const meta = value as Partial<ScreenshotEvidenceMetadata>;
+  return (meta.mimeType === "image/png" || meta.mimeType === "image/jpeg") &&
+    typeof meta.width === "number" && Number.isSafeInteger(meta.width) && meta.width > 0 &&
+    typeof meta.height === "number" && Number.isSafeInteger(meta.height) && meta.height > 0 &&
+    (meta.captureMode === "viewport" || meta.captureMode === "fullPage" || meta.captureMode === "element") &&
+    (meta.pathCategory === "root" || meta.pathCategory === "page" || meta.pathCategory === "sensitive");
 }
 
 const MAX_MANIFEST_CACHE_ENTRIES = 256;
@@ -349,6 +365,10 @@ function readProvenanceManifestStrict(realProfileDir: string): ProvenanceReadRes
       if (entry.sha256 !== undefined && (typeof entry.sha256 !== "string" || !SHA256_HEX_RE.test(entry.sha256))) {
         return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
       }
+      const screenshot = entry.screenshot;
+      if (screenshot !== undefined && !isScreenshotEvidenceMetadata(screenshot)) {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
       safe[k] = {
         ...(typeof entry.clientId === "string" ? { clientId: entry.clientId } : {}),
         ...(typeof entry.origin === "string" ? { origin: entry.origin } : {}),
@@ -358,6 +378,13 @@ function readProvenanceManifestStrict(realProfileDir: string): ProvenanceReadRes
         ...(entry.status === "pending" || entry.status === "published" ? { status: entry.status } : {}),
         ...(typeof entry.sizeBytes === "number" ? { sizeBytes: entry.sizeBytes } : {}),
         ...(typeof entry.sha256 === "string" ? { sha256: entry.sha256 } : {}),
+        ...(screenshot ? { screenshot: {
+          mimeType: screenshot.mimeType,
+          width: screenshot.width,
+          height: screenshot.height,
+          captureMode: screenshot.captureMode,
+          pathCategory: screenshot.pathCategory,
+        } } : {}),
       };
     }
     const okRes: ProvenanceReadResult = { ok: true, exists: true, entries: safe };
@@ -709,6 +736,8 @@ export interface StagedFileChunk {
   base64: string;
 }
 
+type StagedFileReadResult = (StagedFileChunk & { evidence?: never }) | { evidence: StagedScreenshotReceipt };
+
 function guessMimeTypeFromFilename(filename: string): string {
   const ext = path.extname(filename).toLowerCase();
   switch (ext) {
@@ -747,6 +776,60 @@ export interface ResolvedStagedUpload {
   absolutePath: string;
   stagingRelativePath: string;
   bytes: number;
+}
+
+function verifyStagedScreenshot(
+  file: ResolvedStagedUpload,
+  meta: StagedFileProvenance | undefined,
+): StagedScreenshotReceipt | undefined {
+  const name = path.basename(file.stagingRelativePath);
+  if (!meta?.screenshot && !SCREENSHOT_STAGING_FILENAME_RE.test(name)) return;
+  const invalid = () => new HansonError("FORBIDDEN", "Staged screenshot failed integrity verification", {
+    reasonCode: "STAGING_EVIDENCE_INVALID",
+  });
+  if (!meta?.screenshot || meta.status !== "published" || meta.managed !== true ||
+      !meta.origin || !meta.clientId || !meta.sha256 || meta.sizeBytes !== file.bytes ||
+      !meta.capturedAt || !Number.isFinite(Date.parse(meta.capturedAt)) ||
+      !meta.expiresAt || !Number.isFinite(Date.parse(meta.expiresAt)) ||
+      meta.screenshot.mimeType !== guessMimeTypeFromFilename(name)) throw invalid();
+
+  const hash = crypto.createHash("sha256");
+  const buffer = Buffer.allocUnsafe(Math.min(file.bytes, SCREENSHOT_HEADER_LIMIT));
+  let total = 0;
+  let dimensions: ReturnType<typeof readScreenshotDimensions> = null;
+  try {
+    const fd = fs.openSync(file.absolutePath, "r");
+    try {
+      if (fs.fstatSync(fd).size !== file.bytes || !buffer.length) throw invalid();
+      const headerBytes = fs.readSync(fd, buffer, 0, buffer.length, null);
+      dimensions = readScreenshotDimensions(buffer.subarray(0, headerBytes), meta.screenshot.mimeType);
+      total = headerBytes;
+      hash.update(buffer.subarray(0, headerBytes));
+      while (total < file.bytes) {
+        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, file.bytes - total), null);
+        if (!count) break;
+        total += count;
+        hash.update(buffer.subarray(0, count));
+      }
+      if (fs.fstatSync(fd).size !== file.bytes) throw invalid();
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    throw invalid();
+  }
+  if (total !== file.bytes || hash.digest("hex") !== meta.sha256 ||
+      dimensions?.width !== meta.screenshot.width || dimensions?.height !== meta.screenshot.height) throw invalid();
+
+  return {
+    ...meta.screenshot,
+    stagingPath: file.stagingRelativePath,
+    origin: meta.origin,
+    byteLength: file.bytes,
+    sha256: meta.sha256,
+    capturedAt: meta.capturedAt,
+    expiresAt: meta.expiresAt,
+  };
 }
 
 export interface StagedUploadAuthScope {
@@ -899,6 +982,7 @@ export function resolveStagedUploadFile(
           { reasonCode: "STAGING_ORIGIN_DENIED" },
         );
       }
+      verifyStagedScreenshot({ absolutePath: realTarget, stagingRelativePath: normalizedRel, bytes: stat.size }, meta);
     } else if (GENERATED_CAPTURE_FILENAME_RE.test(baseName) || (manifestRes.exists && topDirSegment)) {
       // Generated browser captures ALWAYS require verified provenance even if the manifest is missing.
       // Managed profile directories with a manifest also fail closed for unlisted entries.
@@ -972,10 +1056,9 @@ export interface DownloadProgressSnapshot {
   totalBytes: number | null;
 }
 
-interface CaptureOptions {
+interface StagingOptions {
   homeDir: string;
   profileId: string;
-  download: CapturedDownload;
   signal?: AbortSignal;
   stillAuthorized?: () => boolean;
   maxBytes?: number | null;
@@ -986,12 +1069,21 @@ interface CaptureOptions {
   origin?: string;
 }
 
+type CaptureOptions = StagingOptions & { download: CapturedDownload };
+type ScreenshotStagingOptions = StagingOptions & {
+  clientId: string;
+  origin: string;
+  buffer: Buffer;
+  screenshot: ScreenshotEvidenceMetadata;
+  capturedAt: string;
+};
+
 export async function saveCapturedDownload(params: CaptureOptions): Promise<DownloadReceipt> {
   // Also release browser resources when staging validation fails before the stream opens.
   const cancel = () => { void params.download.cancel().catch(() => {}); };
   params.signal?.addEventListener("abort", cancel, { once: true });
   try {
-    return await stageDownload(params);
+    return (await stageCapture(params)).receipt;
   } catch (error) {
     cancel();
     throw error;
@@ -1001,8 +1093,32 @@ export async function saveCapturedDownload(params: CaptureOptions): Promise<Down
   }
 }
 
-async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
-  const { homeDir, profileId, download } = params;
+export async function saveStagedScreenshot(params: ScreenshotStagingOptions): Promise<StagedScreenshotReceipt> {
+  const maxBytes = Math.min(DEFAULT_MAX_STAGING_FILE_BYTES, params.maxBytes ?? DEFAULT_MAX_STAGING_FILE_BYTES);
+  if (params.buffer.length > maxBytes) {
+    throw new HansonError("VALIDATION_ERROR", "Screenshot exceeds staging size limit", {
+      reasonCode: "STAGING_FILE_TOO_LARGE", maxBytes, byteLength: params.buffer.length,
+    });
+  }
+  const { receipt, expiresAt } = await stageCapture({ ...params, maxBytes });
+  return {
+    ...params.screenshot,
+    stagingPath: receipt.stagingRelativePath,
+    origin: params.origin,
+    byteLength: receipt.bytes,
+    sha256: receipt.sha256,
+    capturedAt: params.capturedAt,
+    expiresAt,
+  };
+}
+
+async function stageCapture(params: CaptureOptions | ScreenshotStagingOptions): Promise<{
+  receipt: DownloadReceipt;
+  expiresAt: string;
+}> {
+  const { homeDir, profileId } = params;
+  const download = "download" in params ? params.download : null;
+  const evidence = "buffer" in params ? params : null;
   const maxBytes = clampStagingLimit(params.maxBytes, DEFAULT_MAX_STAGING_FILE_BYTES);
   const reserveBytes = resolveDiskReserveBytes(params.diskReserveBytes);
   const retentionMs = Math.max(60_000, Math.floor(params.retentionMs ?? DEFAULT_STAGING_RETENTION_MS));
@@ -1021,12 +1137,12 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
   // Opportunistically reclaim expired managed captures before checking disk space.
   pruneExpiredStagedFiles(homeDir, profileId);
 
-  const declaredTotal =
-    typeof download.expectedBytes === "number" &&
+  const declaredTotal = evidence?.buffer.length ?? (
+    typeof download?.expectedBytes === "number" &&
     Number.isSafeInteger(download.expectedBytes) &&
     download.expectedBytes > 0
       ? download.expectedBytes
-      : null;
+      : null);
 
   if (declaredTotal !== null && declaredTotal > maxBytes) {
     throw new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
@@ -1041,7 +1157,9 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
   assertSufficientDiskSpace(realProfileDir, initialReservation, reserveBytes);
   activeDiskReservations.set(reservationToken, initialReservation);
 
-  const safeFilename = sanitizeDownloadFilename(download.suggestedFilename() || "download.bin");
+  const safeFilename = evidence
+    ? `hh-evidence-${crypto.randomUUID()}.${evidence.screenshot.mimeType === "image/png" ? "png" : "jpg"}`
+    : sanitizeDownloadFilename(download?.suggestedFilename() || "download.bin");
   const stamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const storedName = `${stamp}-${safeFilename}`;
   const targetPath = path.resolve(realProfileDir, storedName);
@@ -1066,6 +1184,7 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
       throw new HansonError("FEATURE_DISABLED", "Download authorization revoked");
     }
     const openReadStream = async () => {
+      if (!download) return Readable.from([evidence!.buffer]);
       if (download.isStreamingCdp) {
         return await download.createReadStream();
       }
@@ -1229,10 +1348,11 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
       clientId: params.clientId,
       origin: params.origin,
       managed: true,
-      capturedAt: new Date(capturedAtMs).toISOString(),
+      capturedAt: evidence?.capturedAt ?? new Date(capturedAtMs).toISOString(),
       expiresAt: new Date(capturedAtMs + retentionMs).toISOString(),
       sizeBytes: bytes,
       sha256: expectedSha256,
+      ...(evidence ? { screenshot: evidence.screenshot } : {}),
     };
     // HH-56: Write recoverable "pending" provenance BEFORE renaming into the final path so a crash
     // across the rename boundary never orphans a finalized file without ownership metadata.
@@ -1241,10 +1361,13 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
     published = true;
     recordFileProvenance(realProfileDir, storedName, { ...provenancePayload, status: "published" });
     return {
-      filename: safeFilename,
-      bytes,
-      sha256: expectedSha256,
-      stagingRelativePath: path.relative(realStagingRoot, targetPath).replace(/\\/g, "/"),
+      receipt: {
+        filename: safeFilename,
+        bytes,
+        sha256: expectedSha256,
+        stagingRelativePath: path.relative(realStagingRoot, targetPath).replace(/\\/g, "/"),
+      },
+      expiresAt: provenancePayload.expiresAt!,
     };
   } catch (err) {
     fs.rmSync(published ? targetPath : tempPath, { force: true });
@@ -1433,6 +1556,12 @@ export function readProfileStagedFileChunk(params: {
     );
   }
 
+  if (meta?.screenshot || SCREENSHOT_STAGING_FILENAME_RE.test(baseName)) {
+    throw new HansonError("FORBIDDEN", "Staged screenshots are available as evidence receipts", {
+      reasonCode: "STAGING_EVIDENCE_RECEIPT_ONLY",
+    });
+  }
+
   const totalBytes = resolved.bytes;
   const offsetBytes = Math.max(0, Math.floor(params.offsetBytes ?? 0));
   if (offsetBytes > totalBytes) {
@@ -1499,11 +1628,12 @@ export async function readProfileStagedFileChunkAsync(params: {
   stagingPath: string;
   clientId?: string;
   canReadOrigin?: (origin: string) => boolean;
+  canReadScreenshotOrigin?: (origin: string) => boolean;
   resolveMaxFileBytesForOrigin?: (origin: string) => number | null;
   offsetBytes?: number;
   maxBytes?: number;
   maxFileBytes?: number | null;
-}): Promise<StagedFileChunk> {
+}): Promise<StagedFileReadResult> {
   const { homeDir, profileId, stagingPath, clientId, canReadOrigin } = params;
   const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
   const candidateRelative = normalizedInput.startsWith(`${profileId}/`)
@@ -1582,6 +1712,16 @@ export async function readProfileStagedFileChunkAsync(params: {
       "Staged file exceeds maximum allowed file size for this scope",
       { reasonCode: "STAGING_FILE_TOO_LARGE", bytes: resolved.bytes, maxBytes: effectiveMaxFileBytes },
     );
+  }
+
+  if (meta?.screenshot || SCREENSHOT_STAGING_FILENAME_RE.test(baseName)) {
+    if (!clientId || !meta?.origin || !params.canReadScreenshotOrigin?.(meta.origin)) {
+      throw new HansonError("FORBIDDEN", "Current policy does not allow retrieving this screenshot receipt", {
+        reasonCode: "STAGING_ORIGIN_DENIED",
+      });
+    }
+    const evidence = verifyStagedScreenshot(resolved, meta);
+    if (evidence) return { evidence };
   }
 
   const totalBytes = resolved.bytes;

@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { newTabId } from "./task-tabs";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import {
@@ -13,6 +13,7 @@ import {
   getOrAttachPageTelemetry,
   type PageTelemetryBuffer,
 } from "./page/page-telemetry";
+import { withBoundedTimeout } from "./page/common";
 
 export type BlockingTabDescriptor = {
   category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
@@ -47,6 +48,7 @@ export interface OwnedClientTab {
   lastActivityMs: number;
   lastHttpStatus: number | null;
   softAuthRedirectUrl?: string;
+  offline?: boolean;
   errors?: {consoleErrors:number; networkErrors:number};
   telemetry?: PageTelemetryBuffer;
   /** Persistent per-tab CDP session for emulation overrides (offline, timezone, locale, DPR). */
@@ -193,7 +195,7 @@ export class ClientTabManager {
       tab.profileId === profileId && tab.clientId === clientId && !tab.isPopup && !tab.page.isClosed());
   }
 
-  /** Return the most recently active live agent page on `profileId`, if any (used by Watch mode). */
+  /** Return the most recently active live agent page (or its newest live popup) on `profileId`, if any (used by Watch mode). */
   public getMostRecentActivePage(profileId: string): Page | null {
     let best: OwnedClientTab | null = null;
     for (const tab of this.tabsById.values()) {
@@ -202,7 +204,13 @@ export class ClientTabManager {
         best = tab;
       }
     }
-    return best?.page ?? null;
+    if (!best) return null;
+    const popups = best.interceptor?.getAllowedPopups?.() ?? [];
+    for (let i = popups.length - 1; i >= 0; i -= 1) {
+      const popup = popups[i];
+      if (popup && !popup.isClosed()) return popup;
+    }
+    return best.page;
   }
 
   /** Return true if a live (non-closed) tab with `tabId` exists in memory or quarantine. */
@@ -281,7 +289,13 @@ export class ClientTabManager {
 
   public requireOwnedTab(profileId: string, clientId: string, tabId: string): OwnedClientTab {
     const tab = this.tabsById.get(tabId);
-    if (!tab || tab.profileId !== profileId || tab.clientId !== clientId || tab.page.isClosed()) {
+    if (!tab || tab.page.isClosed()) {
+      throw new HansonError(
+        "TAB_OWNERSHIP_VIOLATION",
+        "Requested tab is no longer open (closed or retired). Call manage_tabs(action: 'list') to inspect active tabs, or navigate(action: 'goto') to open a fresh tab.",
+      );
+    }
+    if (tab.profileId !== profileId || tab.clientId !== clientId) {
       throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
     }
     this.assertTabOwnership(tab.page, profileId, clientId);
@@ -298,7 +312,7 @@ export class ClientTabManager {
     profileId: string,
     clientId: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string; taskPrefixOverride?: string },
   ): Promise<OwnedClientTab> {
     if (this.ownedTabs(profileId, clientId).length >= MAX_TABS_PER_CLIENT_PROFILE) {
       throw new HansonError("VALIDATION_ERROR", "Close one of your tabs before opening another.");
@@ -518,9 +532,12 @@ export class ClientTabManager {
     const activePage = this.getExistingTab(profileId, requestingClientId)?.page;
     const pages = contextPages ?? [...this.tabsById.values()]
       .filter(tab => tab.profileId === profileId).map(tab => tab.page);
-    const descriptors: BlockingTabDescriptor[] = [];
-    for (const page of pages) {
-      if (page.isClosed() || page === activePage || page === startupPage) continue;
+    const probeOpener = (page: Page): Promise<boolean> => {
+      if (typeof page.opener !== "function") return Promise.resolve(false);
+      return withBoundedTimeout(1_000, page.opener().then(Boolean), false);
+    };
+    const entries = await Promise.all(pages.map(async (page): Promise<BlockingTabDescriptor | null> => {
+      if (page.isClosed() || page === activePage || page === startupPage) return null;
       const owner = this.getPageOwner(page);
       if (owner?.clientId === requestingClientId && owner.profileId === profileId) {
         const ownedTab = [...this.tabsById.values()].find(
@@ -529,25 +546,22 @@ export class ClientTabManager {
         const ownedPopup = !ownedTab && [...this.tabsById.values()].some(
           (tab) => tab.profileId === profileId && tab.clientId === requestingClientId && tab.interceptor.ownsPopupPage(page),
         );
-        descriptors.push({
+        return {
           category: "extra_owned_tab",
           ...(ownedTab?.tabId ? { tabId: ownedTab.tabId } : {}),
           ...(ownedTab?.isPopup || ownedPopup ? { isPopup: true } : {}),
-        });
-      } else if (owner) {
-        descriptors.push({ category: "another_client" });
-      } else {
-        const hasOpener =
-          typeof page.opener === "function"
-            ? Boolean(await page.opener().catch(() => null))
-            : false;
-        descriptors.push({
-          category: "operator_tab_or_popup",
-          ...(hasOpener ? { isPopup: true } : {}),
-        });
+        };
       }
-    }
-    return descriptors;
+      if (owner) {
+        return { category: "another_client" };
+      }
+      const hasOpener = await probeOpener(page);
+      return {
+        category: "operator_tab_or_popup",
+        ...(hasOpener ? { isPopup: true } : {}),
+      };
+    }));
+    return entries.filter((entry): entry is BlockingTabDescriptor => entry !== null);
   }
 
   /**
@@ -593,7 +607,7 @@ export class ClientTabManager {
     clientId: string,
     key: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean; taskId?: string; taskPrefixOverride?: string },
   ): Promise<OwnedClientTab> {
     const coordinator = this.getOrCreateCoordinator(profileId, context, options?.externalBrowser === true);
     await coordinator.ensureInstalled();
@@ -615,8 +629,11 @@ export class ClientTabManager {
       await interceptor.closeAgentPages().catch(() => {});
       throw new HansonError("BROWSER_UNAVAILABLE", "Could not resolve CDP target ID for new agent tab.");
     }
+    const tabId = options?.taskPrefixOverride
+      ? `${options.taskPrefixOverride}${newTabId(clientId, profileId)}`
+      : newTabId(clientId, profileId, options?.taskId);
     return this.bindOwnedPage({
-      tabId: crypto.randomUUID().slice(0, 12),
+      tabId,
       targetId,
       profileId,
       clientId,
@@ -717,9 +734,9 @@ export class ClientTabManager {
     const onFrameNavigated = (frame: unknown) => {
       if (frame === page.mainFrame()) ownedTab.softAuthRedirectUrl = undefined;
     };
-    const onMainResponse = (response: { frame: () => unknown; status: () => number }) => {
+    const onMainResponse = (response: { frame: () => unknown; status: () => number; request?: () => { isNavigationRequest(): boolean } }) => {
       try {
-        if (response.frame() === page.mainFrame()) {
+        if (response.frame() === page.mainFrame() && response.request?.().isNavigationRequest() !== false) {
           ownedTab.lastHttpStatus = response.status();
         }
       } catch {
@@ -733,6 +750,7 @@ export class ClientTabManager {
       if (disposed) return;
       disposed = true;
       disposePageTelemetry(page);
+      for (const popup of interceptor.getAllowedPopups()) disposePageTelemetry(popup);
       syncErrorCounts();
       if (ownedTab.emulationCdp) {
         const cdp = ownedTab.emulationCdp;

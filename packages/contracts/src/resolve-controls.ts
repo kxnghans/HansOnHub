@@ -315,136 +315,15 @@ export function syncPermissionsPreset(resolved: ResolvedControls): ResolvedContr
   };
 }
 
-function applyScopeLayer(
-  acc: ResolvedControls,
-  layer?: ScopeFlags,
-  options?: { allowDaemonFlags?: boolean },
-): void {
+function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags, daemon = false): void {
   if (!layer) return;
-
-  // --- Runtime Controls (isolated from permissionsPreset) ---
-  const nextAutoLaunchBrowser =
-    normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
-    normalizeAutoLaunchBrowser(layer.autoLaunch);
-  if (nextAutoLaunchBrowser !== undefined) {
-    acc.autoLaunchBrowser = nextAutoLaunchBrowser;
-    acc.autoLaunch = nextAutoLaunchBrowser === "allow";
-  }
-
-  const nextBg =
-    normalizeRunInBackground(layer.runInBackground) ??
-    (layer.headlessMode !== undefined ? (layer.headlessMode ? "on" : "off") : undefined);
-  if (nextBg !== undefined) {
-    acc.runInBackground = nextBg;
-    acc.headlessMode = nextBg !== "off";
-  }
-
-  const nextAwake = normalizeKeepAwake(layer.keepAwake ?? layer.awake);
-  if (nextAwake !== undefined) {
-    acc.keepAwake = nextAwake;
-    acc.awake = nextAwake;
-  }
-
-  if (options?.allowDaemonFlags && layer.autoUpdate !== undefined) {
-    acc.autoUpdate = layer.autoUpdate;
-  }
-
-  // --- Permission Preset (applied before explicit per-control overrides in the same layer) ---
-  if (
-    layer.permissionsPreset === "block" ||
-    layer.permissionsPreset === "ask" ||
-    layer.permissionsPreset === "allow"
-  ) {
-    const presetValues = PERMISSION_PRESET_CONFIGS[layer.permissionsPreset];
-    acc.strictMode = presetValues.strictMode;
-    acc.read = presetValues.read;
-    acc.write = presetValues.write;
-    acc.files = presetValues.files;
-    acc.stagingEnabled = presetValues.files;
-    acc.submitAndDelete = presetValues.submitAndDelete;
-    acc.submitDelete = presetValues.submitAndDelete;
-    acc.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
-    acc.agentSecretsSignIn = presetValues.agentSecretsSignIn;
-  }
-
-  // --- Agent Actions Preset (applied before explicit per-control overrides in the same layer) ---
-  if (
-    layer.agentActionsPreset === "block" ||
-    layer.agentActionsPreset === "ask" ||
-    layer.agentActionsPreset === "allow"
-  ) {
-    const presetValues = AGENT_ACTIONS_PRESET_CONFIGS[layer.agentActionsPreset];
-    acc.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
-    acc.agentSecretsSignIn = presetValues.agentSecretsSignIn;
-    acc.systemManagement = presetValues.systemManagement;
-    acc.securityConfig = presetValues.securityConfig;
-  }
-
-  // --- Explicit Permission Control Overrides ---
-  if (layer.strictMode !== undefined) {
-    acc.strictMode = layer.strictMode;
-  }
-  if (layer.read !== undefined) {
-    acc.read = layer.read;
-  }
-  if (layer.write !== undefined) {
-    acc.write = layer.write;
-  }
-
-  const nextFiles = layer.files ?? layer.filesAndStaging ?? layer.stagingEnabled;
-  if (nextFiles !== undefined) {
-    acc.files = nextFiles;
-    acc.stagingEnabled = nextFiles;
-  }
-
-  if (layer.maxStagingFileBytes !== undefined) {
-    acc.maxStagingFileBytes = layer.maxStagingFileBytes;
-  }
-  if (layer.stagingDiskReserveBytes !== undefined) {
-    acc.stagingDiskReserveBytes = layer.stagingDiskReserveBytes;
-  }
-  if (layer.stagingRetentionMs !== undefined) {
-    acc.stagingRetentionMs = layer.stagingRetentionMs;
-  }
-
-  const nextSubmitAndDelete =
-    layer.submitAndDelete ??
-    layer.submitDelete ??
-    layer.submitAndDestructive ??
-    layer.destructive;
-  if (nextSubmitAndDelete !== undefined) {
-    acc.submitAndDelete = nextSubmitAndDelete;
-    acc.submitDelete = nextSubmitAndDelete;
-  }
-
-  if (layer.allowAgentsToAddSites !== undefined) {
-    acc.allowAgentsToAddSites = layer.allowAgentsToAddSites;
-  }
-
-  const nextSecretsSignIn = normalizeAgentSecretsSignIn(layer.agentSecretsSignIn);
-  if (nextSecretsSignIn !== undefined) {
-    acc.agentSecretsSignIn = nextSecretsSignIn;
-  }
-
-  const nextSystemManagement = normalizeAgentSecretsSignIn(layer.systemManagement);
-  if (nextSystemManagement !== undefined) {
-    acc.systemManagement = nextSystemManagement;
-  }
-
-  const nextSecurityConfig = normalizeSecurityConfig(layer.securityConfig);
-  if (nextSecurityConfig !== undefined) {
-    acc.securityConfig = nextSecurityConfig;
-  }
-
-  const nextAgentPayments = normalizeAgentPayments(layer.agentPayments);
-  if (nextAgentPayments !== undefined) {
-    acc.agentPayments = nextAgentPayments;
-  }
-
-  const nextInternalPages = normalizeAgentSecretsSignIn(layer.internalPages);
-  if (nextInternalPages !== undefined) {
-    acc.internalPages = nextInternalPages;
-  }
+  Object.assign(acc, controlOverrides(layer));
+  if (daemon && layer.autoUpdate !== undefined) acc.autoUpdate = layer.autoUpdate;
+  acc.autoLaunch = acc.autoLaunchBrowser === "allow";
+  acc.headlessMode = acc.runInBackground !== "off";
+  acc.awake = acc.keepAwake;
+  acc.stagingEnabled = acc.files;
+  acc.submitDelete = acc.submitAndDelete;
 }
 
 const TRI_STATE_STRICTNESS = {
@@ -459,13 +338,13 @@ const TRI_STATE_STRICTNESS = {
  * 2. Matching wildcard origin (`https://*.example.com`) with longest pattern wins.
  * 3. Lexicographical tie-break guarantees determinism across object insertion order.
  */
-function findMatchingSiteLayer(
+export function matchingSiteKey(
   sites: Controls["sites"],
   origin: string | undefined,
-): ScopeFlags | undefined {
+): string | undefined {
   if (!sites || !origin) return undefined;
   const exact = sites[origin];
-  if (exact) return exact;
+  if (exact) return origin;
 
   const wildcardMatches = Object.entries(sites)
     .filter(([pattern]) => pattern.includes("*") && matchesPolicyOrigin(pattern, origin))
@@ -474,10 +353,10 @@ function findMatchingSiteLayer(
       return a.localeCompare(b);
     });
 
-  return wildcardMatches[0]?.[1];
+  return wildcardMatches[0]?.[0];
 }
 
-interface ExtractedSiblingOverrides {
+interface ControlOverrides {
   autoLaunchBrowser?: TriStateControlMode;
   runInBackground?: RunInBackgroundMode;
   keepAwake?: KeepAwakeMode;
@@ -497,8 +376,8 @@ interface ExtractedSiblingOverrides {
   internalPages?: TriStateControlMode;
 }
 
-function extractSiblingOverrides(layer?: ScopeFlags): ExtractedSiblingOverrides {
-  const out: ExtractedSiblingOverrides = {};
+export function controlOverrides(layer?: ScopeFlags): ControlOverrides {
+  const out: ControlOverrides = {};
   if (!layer) return out;
 
   const nextAutoLaunchBrowser =
@@ -611,8 +490,8 @@ function applyMergedSiteAndClient(
 ): void {
   if (!siteLayer && !clientLayer) return;
 
-  const site = extractSiblingOverrides(siteLayer);
-  const client = extractSiblingOverrides(clientLayer);
+  const site = controlOverrides(siteLayer);
+  const client = controlOverrides(clientLayer);
 
   // Security & capability controls: deny-wins across sibling Site / Client scopes.
   const autoLaunchBrowser = mergeRestrictiveTriState(site.autoLaunchBrowser, client.autoLaunchBrowser);
@@ -710,12 +589,13 @@ export function resolveControls(
     typeof target === "string" ? { profileId: target } : (target ?? {});
 
   const resolved: ResolvedControls = { ...defaults };
-  applyScopeLayer(resolved, c.hub, { allowDaemonFlags: true });
-  applyScopeLayer(resolved, c.node, { allowDaemonFlags: true });
+  applyScopeLayer(resolved, c.hub, true);
+  applyScopeLayer(resolved, c.node, true);
   if (scopeTarget.profileId) {
     applyScopeLayer(resolved, c.profiles[scopeTarget.profileId]);
   }
-  const siteLayer = findMatchingSiteLayer(c.sites, scopeTarget.origin);
+  const siteKey = matchingSiteKey(c.sites, scopeTarget.origin);
+  const siteLayer = siteKey ? c.sites?.[siteKey] : undefined;
   const clientLayer = scopeTarget.clientId && c.clients ? c.clients[scopeTarget.clientId] : undefined;
   applyMergedSiteAndClient(resolved, siteLayer, clientLayer);
   resolved.permissionsPreset = derivePermissionsPreset(resolved);

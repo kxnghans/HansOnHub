@@ -9,7 +9,7 @@ import {
   type VaultImportStep,
 } from "../data/vault-import";
 import type { PortalMode } from "../types";
-import { PortalIcon, type IconName } from "./Icons";
+import { PortalIcon, VaultIdentityIcon, type IdentityIconSize } from "./Icons";
 import { PortalModal } from "./Modals";
 import { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 
@@ -36,14 +36,6 @@ const SOURCE_SEGMENT_OPTIONS: ReadonlyArray<SegmentedOption<ImportSourceId>> = I
   }),
 );
 
-function vaultBrandIconName(vaultId?: string | null): IconName {
-  if (vaultId === "bitwarden") return "vaultBitwarden";
-  if (vaultId === "1password") return "vault1Password";
-  if (vaultId === "keepassxc") return "vaultKeePassXC";
-  if (vaultId === "infisical") return "vaultInfisical";
-  return "vault";
-}
-
 function SvgVaultMark({
   vaultId,
   x,
@@ -53,7 +45,7 @@ function SvgVaultMark({
   vaultId?: string | null;
   x: number;
   y: number;
-  size?: number;
+  size?: IdentityIconSize;
 }) {
   if (
     vaultId === "bitwarden" ||
@@ -63,7 +55,7 @@ function SvgVaultMark({
   ) {
     return (
       <svg x={x} y={y} width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-        <PortalIcon name={vaultBrandIconName(vaultId)} size={size} />
+        <VaultIdentityIcon vaultId={vaultId} size={size} decorative />
       </svg>
     );
   }

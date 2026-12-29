@@ -3,7 +3,7 @@ import type { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseCliArgs } from "../../../src/cli/args";
+import { CLI_VERSION, parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
 import { HansonAdminClient } from "../../../src/cli/client";
 import { runInit } from "../../../src/cli/init";
@@ -181,7 +181,8 @@ describe("hansonhub config and OS Keychain store", () => {
       };
     }) as unknown as typeof spawnSync;
 
-    const backend = resolveKeychainBackend(homeDir, {}, "darwin", mockSpawn);
+    const defaultDarwinHome = path.join(os.homedir(), "Library", "Application Support", "HansOnHub");
+    const backend = resolveKeychainBackend(defaultDarwinHome, {}, "darwin", mockSpawn);
     expect(backend.kind).toBe("macos_keychain");
 
     const secretWithSpecials = 'hsn_secret_with_"quotes"_and_\\slash';
@@ -200,6 +201,20 @@ describe("hansonhub config and OS Keychain store", () => {
       /newline/i
     );
     expect(calls).toHaveLength(1);
+
+    // Any non-default homeDir (whether set via HANSONHUB_HOME or passed programmatically)
+    // namespaces the macOS Keychain service so Beta / isolated homes never clobber Stable.
+    const betaBackend = resolveKeychainBackend(
+      homeDir,
+      {},
+      "darwin",
+      mockSpawn
+    );
+    betaBackend.setSecret("relaySecret", "beta_tok_123");
+    expect(calls).toHaveLength(2);
+    expect(String(calls[1]?.input)).toMatch(
+      /^add-generic-password -U -s "hansonhub:[a-f0-9]{12}" -a "relaySecret" -w "beta_tok_123"\n$/
+    );
   });
 });
 
@@ -533,8 +548,10 @@ describe("hansonhub update --check", () => {
       upgradeCommands: string[];
     };
     expect(offlinePayload.status).toBe("offline");
-    expect(offlinePayload.upgradeCommands).toContain("npm i -g @hansonhub/cli@latest");
-    expect(offlinePayload.upgradeCommands).toContain("npx @hansonhub/cli@latest up");
+    const tag = CLI_VERSION.includes("-beta") ? "beta" : "latest";
+    expect(offlinePayload.upgradeCommands).toEqual([
+      `npm i -g @hansonhub/cli@${tag}`, `npx @hansonhub/cli@${tag} up`,
+    ]);
   });
 });
 

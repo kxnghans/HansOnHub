@@ -757,7 +757,7 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
     return Array.from(this.runtimes.keys());
   }
 
-  public async detachAll(): Promise<void> {
+  public async detachAll(_options?: { preserveTabs?: boolean }): Promise<void> {
     this.detachAllCalls += 1;
   }
 
@@ -856,6 +856,12 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
       byteLength: Buffer.from(pngBase64, "base64").byteLength,
       width: 1,
       height: 1,
+      captureMode: "viewport",
+      pathCategory: "root",
+      capturedAt: new Date(0).toISOString(),
+      effectiveViewport: null,
+      geometryCheck: "unverified",
+      evidenceMode: false,
     };
   }
 

@@ -2,6 +2,8 @@ import jsQR from "jsqr";
 import type { Page } from "playwright-core";
 import type { AgentAuthBlockerPayload, QrChallengeMetadata } from "../../contracts";
 import {
+  AUTH_METHOD_PATH_SOURCE,
+  AUTH_METHOD_TEXT_SOURCE,
   AUTH_PASSWORD_INPUT_SELECTOR,
   AUTH_USERNAME_INPUT_SELECTOR,
   GENERIC_2FA_TEXT_SOURCE,
@@ -89,6 +91,7 @@ export interface DetectedAuthWall {
   hasUsername: boolean;
   hasPassword: boolean;
   hasOtp: boolean;
+  otpMethod?: "authenticator" | "email" | "sms" | "unknown";
   hasNextOrSubmit: boolean;
   /** True when the page is an IdP account chooser (e.g. Google /v3/signin/accountchooser). */
   hasAccountChooser?: boolean;
@@ -196,6 +199,8 @@ async function detectAuthWallOnTarget(
       otpSel,
       splitOtpSel,
       twoFactorTextSource,
+      methodPathSource,
+      methodTextSource,
       passwordFallbackSource,
       qrSel,
       pushSel,
@@ -209,6 +214,8 @@ async function detectAuthWallOnTarget(
       otpSel: string;
       splitOtpSel: string;
       twoFactorTextSource: string;
+      methodPathSource: string;
+      methodTextSource: string;
       passwordFallbackSource: string;
       qrSel: string;
       pushSel: string;
@@ -224,8 +231,29 @@ async function detectAuthWallOnTarget(
       const isVisible = (el: Element | null): el is HTMLElement => {
         if (!(el instanceof HTMLElement)) return false;
         if (!el.getClientRects().length) return false;
-        const style = getComputedStyle(el);
-        return style.visibility !== "hidden" && style.display !== "none";
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) return false;
+        let cur: Element | null = el;
+        while (cur && cur instanceof HTMLElement) {
+          if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+          const style = getComputedStyle(cur);
+          if (
+            style.visibility === "hidden" ||
+            style.display === "none" ||
+            Number(style.opacity || "1") <= 0.01
+          ) {
+            return false;
+          }
+          if (
+            cur !== el &&
+            (style.overflow === "hidden" || style.overflowY === "hidden" || style.overflow === "clip")
+          ) {
+            const cRect = cur.getBoundingClientRect();
+            if (cRect.height <= 1 || cRect.width <= 1) return false;
+          }
+          cur = cur.parentElement;
+        }
+        return true;
       };
 
       if (document.location.origin !== origin) {
@@ -366,16 +394,14 @@ async function detectAuthWallOnTarget(
       }
 
       const isChallengeSelectionPage =
-        /\/challenge\/(?:selection|challenge-selector)\b/i.test(document.location.pathname) ||
-        /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
-          bodyText,
-        );
+        new RegExp(methodPathSource, "i").test(document.location.pathname) ||
+        new RegExp(methodTextSource, "i").test(bodyText);
 
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
-      const hasPush =
+      const hasPush = !isChallengeSelectionPage && (
         Boolean(pushEl) ||
         new RegExp(pushPathSource, "i").test(document.location.pathname) ||
-        (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(bodyText));
+        new RegExp(pushTextSource, "i").test(bodyText));
       let pushNumber: string | null = null;
       if (hasPush) {
         const attrNum =
@@ -481,6 +507,15 @@ async function detectAuthWallOnTarget(
           bodyText,
         );
 
+      // Classify locally. Multiple channels (e.g. a method picker) are ambiguous.
+      const channels = [
+        /\b(?:authenticator app|authentication app|google authenticator|apple passwords|totp)\b/i.test(bodyText) && "authenticator",
+        /\b(?:sms|text message|texted|sent (?:a |the )?code to your phone)\b/i.test(bodyText) && "sms",
+        /\b(?:check your (?:e-?mail|inbox)|e-?mailed|sent (?:a |the )?(?:verification )?code to your e-?mail|e-?mail code)\b/i.test(bodyText) && "email",
+      ] as const;
+      const methods = channels.filter(method => method !== false);
+      const otpMethod = methods.length === 1 ? methods[0] : "unknown" as const;
+
       const isOtpWall =
         (hasOtp && !hasPassword) ||
         (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText);
@@ -526,6 +561,7 @@ async function detectAuthWallOnTarget(
         hasUsername,
         hasPassword,
         hasOtp: hasOtp || isOtpWall,
+        otpMethod,
         hasNextOrSubmit,
         hasAccountChooser,
         ssoOptions,
@@ -533,7 +569,7 @@ async function detectAuthWallOnTarget(
         availableAuthOptions,
         hasHeadlessRejection,
         hasChallengeRoute,
-        isChallengeSelectionPage,
+        isChallengeSelectionPage: isChallengeSelectionPage && !blocker,
         authErrorCode,
       };
     },
@@ -542,6 +578,8 @@ async function detectAuthWallOnTarget(
       otpSel: OTP_INPUT_SELECTOR,
       splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
       twoFactorTextSource: authFrameRule?.authContext2faTextSource ?? GENERIC_2FA_TEXT_SOURCE,
+      methodPathSource: AUTH_METHOD_PATH_SOURCE,
+      methodTextSource: AUTH_METHOD_TEXT_SOURCE,
       passwordFallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
       qrSel: QR_CHALLENGE_SELECTOR,
       pushSel: PUSH_CHALLENGE_SELECTOR,
@@ -651,6 +689,7 @@ async function detectAuthWallOnTarget(
     hasUsername: raw.hasUsername,
     hasPassword: raw.hasPassword,
     hasOtp: raw.hasOtp,
+    otpMethod: raw.otpMethod,
     hasNextOrSubmit: raw.hasNextOrSubmit,
     hasAccountChooser: raw.hasAccountChooser,
     ssoOptions: raw.ssoOptions,
@@ -671,10 +710,10 @@ async function detectAuthWallOnTarget(
 export async function detectAuthWallHeuristics(
   page: Page,
   expectedOrigin: string,
-  options?: { requiredChildOrigin?: string },
+  options?: { requiredChildOrigin?: string; topLevelOnly?: boolean },
 ): Promise<DetectedAuthWall> {
   const top = await detectAuthWallOnTarget(page, expectedOrigin);
-  if (!top.originMatches) return top;
+  if (!top.originMatches || options?.topLevelOnly) return top;
   if (options?.requiredChildOrigin) {
     const authFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin, options.requiredChildOrigin);
     if (!authFrame) {
@@ -707,6 +746,7 @@ export async function detectAuthWallHeuristics(
     top.hasUsername ||
     top.hasPassword ||
     top.hasOtp ||
+    top.isChallengeSelectionPage ||
     top.hasAccountChooser
   ) {
     return top;
@@ -720,6 +760,7 @@ export async function detectAuthWallHeuristics(
     frameWall.hasUsername ||
     frameWall.hasPassword ||
     frameWall.hasOtp ||
+    frameWall.isChallengeSelectionPage ||
     frameWall.hasAccountChooser ||
     frameWall.ssoOptions?.length ||
     frameWall.availableAuthOptions?.length

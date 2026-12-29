@@ -5,6 +5,26 @@
  * ceilings, constant-time secret comparison, and Web Crypto helpers never drift.
  */
 
+/** Only exact hosted origins identify a Portal. Never infer deployment from a CLI version. */
+export function relayLane(origin?: string | null) {
+  if (!origin) return { lane: "local", relayHost: null, portalOrigin: null } as const;
+  let url: URL;
+  try {
+    url = new URL(origin);
+    if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) throw Error();
+  } catch {
+    return { lane: "custom", relayHost: null, portalOrigin: null } as const;
+  }
+  const relayHost = url.host;
+  if (url.origin === "https://relay.hansonhub.dev") {
+    return { lane: "production", relayHost, portalOrigin: "https://hansonhub.dev" } as const;
+  }
+  if (url.origin === "https://beta-relay.hansonhub.dev" || url.origin === "https://qa-relay.hansonhub.dev") {
+    return { lane: "beta", relayHost, portalOrigin: "https://beta.hansonhub.dev" } as const;
+  }
+  return { lane: "custom", relayHost, portalOrigin: null } as const;
+}
+
 export const RELAY_FREE_MAX_BODY_BYTES = 512 * 1024;
 export const RELAY_MAX_BODY_BYTES = 1024 * 1024;
 export const RELAY_FREE_MONTHLY_CALL_CAP = 1_000;
@@ -66,6 +86,13 @@ const BASE64_ENCODE_CHUNK_BYTES = 32 * 1024;
 
 export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE", "GET"]);
 export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
+export const RELAY_BINARY_DEFLATE_CAPABILITY = "binary_deflate_v1";
+export const RELAY_BINARY_COMPRESS_THRESHOLD_BYTES = 1024;
+const RELAY_BINARY_MAGIC_0 = 0x48; // 'H'
+const RELAY_BINARY_MAGIC_1 = 0x48; // 'H'
+const RELAY_BINARY_VERSION = 0x01;
+const RELAY_BINARY_FLAG_DEFLATE_RAW = 0x01;
+const RELAY_BINARY_MAX_HEADER_BYTES = 64 * 1024;
 export const RELAY_CATALOG_NOTIFY_SSE =
   'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n';
 export const RELAY_CATALOG_IDLE_SSE = "retry: 2000\n: catalog unchanged\n\n";
@@ -147,6 +174,7 @@ export interface RelayPingFrame {
 export interface RelayPongFrame {
   type: "pong";
   ts: number;
+  capabilities?: readonly string[];
 }
 
 export const RELAY_TAKEOVER_ACTIONS = [
@@ -165,6 +193,7 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "challenge_respond",
   "challenge_cancel",
   "vault_setup",
+  "vault_plugin_decision",
 ] as const;
 
 export type RelayTakeoverAction = (typeof RELAY_TAKEOVER_ACTIONS)[number];
@@ -510,7 +539,7 @@ export async function readBoundedBodyBytes(
   return combined;
 }
 
-function isStringRecord(value: unknown): value is Record<string, string> {
+export function isStringRecord(value: unknown): value is Record<string, string> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -661,4 +690,149 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
   }
 
   return null;
+}
+
+/** Return true when a binary WebSocket message carries the HansOnHub binary relay header (`HH\x01`). */
+export function isBinaryRelayFrame(raw: ArrayBuffer | Uint8Array): boolean {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  return (
+    bytes.byteLength >= 8 &&
+    bytes[0] === RELAY_BINARY_MAGIC_0 &&
+    bytes[1] === RELAY_BINARY_MAGIC_1 &&
+    bytes[2] === RELAY_BINARY_VERSION
+  );
+}
+
+async function deflateRawBytes(input: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof CompressionStream === "undefined") return null;
+  try {
+    const stream = new Response(input as BodyInit).body?.pipeThrough(new CompressionStream("deflate-raw"));
+    if (!stream) return null;
+    const out = new Uint8Array(await new Response(stream).arrayBuffer());
+    return out.byteLength < input.byteLength ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+async function inflateRawBounded(input: Uint8Array, maxOutputBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+  if (typeof DecompressionStream === "undefined") {
+    throw new RelayProtocolError("DecompressionStream unavailable for binary relay frame");
+  }
+  const stream = new Response(input as BodyInit).body?.pipeThrough(new DecompressionStream("deflate-raw"));
+  if (!stream) {
+    throw new RelayProtocolError("Failed to initialize deflate-raw decoder");
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxOutputBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new RelayPayloadTooLargeError("Decompressed relay payload exceeds body limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+/**
+ * Encode a relay frame header + raw body bytes into a compact binary WebSocket packet
+ * (`HH\x01<flags><u32BE headerLen><headerJson><bodyBytes>`), transparently applying
+ * `deflate-raw` above 1 KiB only when compression actually shrinks the wire payload.
+ */
+export async function encodeBinaryRelayFrame(
+  header: Record<string, unknown>,
+  body: Uint8Array,
+  options?: { compress?: boolean },
+): Promise<Uint8Array<ArrayBuffer>> {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  if (headerBytes.byteLength > RELAY_BINARY_MAX_HEADER_BYTES) {
+    throw new RelayProtocolError("Binary relay frame header exceeds maximum size");
+  }
+  let flags = 0;
+  let wireBody = body;
+  if (options?.compress !== false && body.byteLength >= RELAY_BINARY_COMPRESS_THRESHOLD_BYTES) {
+    const compressed = await deflateRawBytes(body);
+    if (compressed) {
+      flags |= RELAY_BINARY_FLAG_DEFLATE_RAW;
+      wireBody = compressed;
+    }
+  }
+  const packet = new Uint8Array(8 + headerBytes.byteLength + wireBody.byteLength);
+  packet[0] = RELAY_BINARY_MAGIC_0;
+  packet[1] = RELAY_BINARY_MAGIC_1;
+  packet[2] = RELAY_BINARY_VERSION;
+  packet[3] = flags;
+  new DataView(packet.buffer, packet.byteOffset, 8).setUint32(4, headerBytes.byteLength, false);
+  packet.set(headerBytes, 8);
+  packet.set(wireBody, 8 + headerBytes.byteLength);
+  return packet;
+}
+
+/** Return the parsed JSON header of a binary relay packet without decompressing its body. */
+export function peekBinaryRelayHeader(raw: ArrayBuffer | Uint8Array): Record<string, unknown> | null {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (!isBinaryRelayFrame(bytes)) return null;
+  const headerLen = new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(4, false);
+  if (headerLen === 0 || headerLen > RELAY_BINARY_MAX_HEADER_BYTES || 8 + headerLen > bytes.byteLength) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + headerLen)));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decode a binary relay WebSocket packet with strict header and decompressed body ceilings.
+ * Returns null if the packet is malformed or does not carry the `HH\x01` binary header.
+ */
+export async function decodeBinaryRelayFrame(
+  raw: ArrayBuffer | Uint8Array,
+  maxBodyBytes = RELAY_MAX_BODY_BYTES,
+): Promise<{ header: Record<string, unknown>; body: Uint8Array<ArrayBuffer> } | null> {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (!isBinaryRelayFrame(bytes)) return null;
+  const flags = bytes[3] ?? 0;
+  const headerLen = new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(4, false);
+  if (headerLen === 0 || headerLen > RELAY_BINARY_MAX_HEADER_BYTES || 8 + headerLen > bytes.byteLength) {
+    return null;
+  }
+  let parsedHeader: unknown;
+  try {
+    parsedHeader = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + headerLen)));
+  } catch {
+    return null;
+  }
+  if (typeof parsedHeader !== "object" || parsedHeader === null || Array.isArray(parsedHeader)) {
+    return null;
+  }
+  const rawBody = bytes.subarray(8 + headerLen);
+  if (rawBody.byteLength > maxBodyBytes) {
+    throw new RelayPayloadTooLargeError("Binary relay payload exceeds body limit");
+  }
+  const body =
+    (flags & RELAY_BINARY_FLAG_DEFLATE_RAW) !== 0
+      ? await inflateRawBounded(rawBody, maxBodyBytes)
+      : new Uint8Array(rawBody);
+  return { header: parsedHeader as Record<string, unknown>, body };
 }

@@ -212,8 +212,9 @@ export function reconcileLegacyPolicyTables(db: Database): void {
  * after running `0003_recovery_and_workflows.sql`.
  */
 export function reconcileLegacyRecoveryTable(db: Database): void {
-  ensureLegacyColumn(db, "recovery", "action", "TEXT");
-  ensureLegacyColumn(db, "recovery", "target", "TEXT");
-  ensureLegacyColumn(db, "recovery", "recorded_at", "TEXT");
-  ensureLegacyColumn(db, "recovery", "paused_at", "TEXT");
+  const existing = new Set(db.query<TableColumnInfo, []>("PRAGMA table_info(recovery)").all().map(c => c.name));
+  if (!existing.size) return;
+  for (const column of ["action", "target", "recorded_at", "paused_at"]) {
+    if (!existing.has(column)) db.exec(`ALTER TABLE recovery ADD COLUMN ${column} TEXT`);
+  }
 }

@@ -1,9 +1,31 @@
-import type { FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Button, Card, Input } from "@hansonhub/ui";
 import type { CloudEnvKey, PortalAdapter, PortalAuthState } from "../types";
-import { isProductionHostname } from "../utils/runtime-config";
+import { isLoopbackHostname, isProductionHostname } from "../utils/runtime-config";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
+
+const GUEST_CONSOLE_STORAGE_KEY = "hansonhub.guestConsoleUrl";
+const DEFAULT_GUEST_CONSOLE_URL = "http://localhost:4321";
+
+export function normalizeGuestConsoleUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_GUEST_CONSOLE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)) {
+    return parsed.origin;
+  }
+  return null;
+}
 
 export interface SignInFormProps {
   adapter: PortalAdapter;
@@ -16,6 +38,7 @@ export interface SignInFormProps {
   onPasswordChange: (value: string) => void;
   onSubmit: (event: FormEvent) => void;
   onSwitchEnv?: (env: CloudEnvKey) => void;
+  onCopy?: (text: string, label: string) => void;
 }
 
 export interface SignInCardContentProps extends SignInFormProps {
@@ -167,6 +190,34 @@ export function SignInCardContent({
 }
 
 export function SignInScreen(props: SignInScreenProps) {
+  const [guestOpen, setGuestOpen] = useState(false);
+  const [guestUrl, setGuestUrl] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem(GUEST_CONSOLE_STORAGE_KEY);
+      if (saved && normalizeGuestConsoleUrl(saved)) return saved;
+    } catch {
+      // Ignore unavailable storage.
+    }
+    return DEFAULT_GUEST_CONSOLE_URL;
+  });
+  const [guestError, setGuestError] = useState<string | null>(null);
+
+  const handleOpenGuest = (event: FormEvent) => {
+    event.preventDefault();
+    const safeUrl = normalizeGuestConsoleUrl(guestUrl);
+    if (!safeUrl) {
+      setGuestError("Use http://localhost:4321 or an https:// Tailscale or tunnel URL.");
+      return;
+    }
+    setGuestError(null);
+    try {
+      window.localStorage.setItem(GUEST_CONSOLE_STORAGE_KEY, safeUrl);
+    } catch {
+      // Ignore unavailable storage.
+    }
+    window.open(safeUrl, "_blank", "noopener,noreferrer");
+  };
+
   return (
     <section className="signin-stage">
       <Card heroGrid className="signin-card">
@@ -175,6 +226,83 @@ export function SignInScreen(props: SignInScreenProps) {
           title="Sign in to HansOnHub"
           subtitle="Open your Control Portal."
         />
+
+        <div className="divider-label">
+          <span>Or stay off the grid</span>
+        </div>
+
+        <Button
+          type="button"
+          variant="secondary"
+          className="h-10 w-full"
+          aria-expanded={guestOpen}
+          aria-controls="guest-mode-panel"
+          onClick={() => {
+            setGuestError(null);
+            setGuestOpen((prev) => !prev);
+          }}
+        >
+          <PortalIcon name="laptop" size={15} />
+          <span>Continue as guest</span>
+        </Button>
+
+        {guestOpen && (
+          <div id="guest-mode-panel" className="guest-mode-panel">
+            <p className="card-sub">
+              Manage your local browser, vaults, and Tailscale or tunnel peer devices directly on your machine with no cloud account. On first visit, run <code>hansonhub up</code> and open its printed bootstrap URL to set your local session cookie.
+            </p>
+            {guestError && (
+              <div className="inline-alert is-danger" role="alert">
+                <span>{guestError}</span>
+              </div>
+            )}
+            <form className="form-stack" onSubmit={handleOpenGuest}>
+              <label className="field-group">
+                <span className="field-label">Guest Console URL</span>
+                <Input
+                  type="url"
+                  placeholder={DEFAULT_GUEST_CONSOLE_URL}
+                  value={guestUrl}
+                  onChange={(e) => setGuestUrl(e.target.value)}
+                />
+              </label>
+              <Button type="submit" variant="secondary" className="h-9 w-full">
+                <PortalIcon name="globe" size={14} />
+                <span>Open Guest Console</span>
+              </Button>
+            </form>
+            <div className="guest-cmd-list">
+              <div className="readonly-well">
+                <code className="mono-truncate">hansonhub up</code>
+                {props.onCopy && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => props.onCopy?.("hansonhub up", "Guest launch command")}
+                  >
+                    <PortalIcon name="copy" size={13} />
+                    <span>Copy</span>
+                  </Button>
+                )}
+              </div>
+              <div className="readonly-well">
+                <code className="mono-truncate">hansonhub up --tunnel tailscale</code>
+                {props.onCopy && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => props.onCopy?.("hansonhub up --tunnel tailscale", "Tailscale command")}
+                  >
+                    <PortalIcon name="copy" size={13} />
+                    <span>Copy</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </Card>
     </section>
   );

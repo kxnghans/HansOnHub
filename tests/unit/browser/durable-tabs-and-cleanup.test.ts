@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
 import { PlaywrightBrowserRuntime } from "../../../src/browser/runtime";
+import { forceKillPid, removeTempDirWithRetry } from "../../helpers/test-cleanup";
 import { ClientTabManager } from "../../../src/browser/tab-manager";
 import { HansonError } from "../../../src/contracts";
 import { PolicyEvaluator } from "../../../src/core/policy";
@@ -46,7 +47,14 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
     originBlocked = b.origin;
   });
 
+  const trackedDirs = new Set<string>();
+  const trackedPids = new Set<number>();
+
   afterAll(async () => {
+    for (const pid of trackedPids) await forceKillPid(pid, 1_000);
+    trackedPids.clear();
+    for (const dir of trackedDirs) await removeTempDirWithRetry(dir);
+    trackedDirs.clear();
     if (previousLoopback === undefined) delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
     else process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = previousLoopback;
     await new Promise<void>((resolve) => serverA.close(() => resolve()));
@@ -57,6 +65,7 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
     "re-adopts persisted agent tabs after an ungraceful daemon restart and supports chat-confirmed idle unowned tab cleanup",
     async () => {
       const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-durable-tabs-"));
+      trackedDirs.add(workDir);
       const homeDir = path.join(workDir, "home");
       fs.mkdirSync(homeDir, { recursive: true });
       const dbPath = path.join(homeDir, "state.db");
@@ -65,6 +74,7 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
       const runtime1 = new PlaywrightBrowserRuntime({ homeDir, policy: policy1, store: store1, paceMinIntervalMs: 0 });
       let runtime2: PlaywrightBrowserRuntime | null = null;
       let store2: SqliteStateStore | null = null;
+      let workPid: number | null = null;
 
       try {
         store1.createProfile({
@@ -91,7 +101,9 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
           sites: { ...ctrlSnap.controls.sites, [originBlocked]: { read: false } },
         });
 
-        await runtime1.launchProfile("work", { headless: true });
+        const launchedWork = await runtime1.launchProfile("work", { headless: true });
+        workPid = launchedWork.pid;
+        trackedPids.add(workPid);
 
         // Client A opens two agent tabs PLUS a popup BEFORE daemon restart — all persist to SQLite `agent_tabs`.
         const t1 = await runtime1.openTab(clientA.id, "work", `${originA}/one`);
@@ -388,8 +400,13 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
         } else {
           await runtime1.stopProfileBrowser("work").catch(() => {});
         }
+        if (workPid) {
+          await forceKillPid(workPid, 1_000);
+          trackedPids.delete(workPid);
+        }
         store2?.close();
-        fs.rmSync(workDir, { recursive: true, force: true });
+        await removeTempDirWithRetry(workDir);
+        trackedDirs.delete(workDir);
       }
     },
     45_000,
@@ -397,6 +414,7 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
 
   it("does not leak page listeners across repeated failed re-adoptions (HH-60) and quarantines surviving revoked-client tabs (HH-63)", async () => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-hh60-hh63-"));
+    trackedDirs.add(workDir);
     const store = new SqliteStateStore(path.join(workDir, "state.db"));
     const policy = new PolicyEvaluator(store);
     const tabMgr = new ClientTabManager(policy, undefined, store);
@@ -532,7 +550,8 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
       expect(remainingIds).not.toContain("tab-revoked-gone");
     } finally {
       store.close();
-      fs.rmSync(workDir, { recursive: true, force: true });
+      await removeTempDirWithRetry(workDir);
+      trackedDirs.delete(workDir);
     }
   });
 });

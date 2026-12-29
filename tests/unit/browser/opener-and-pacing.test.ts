@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -255,6 +256,72 @@ describe("InteractionPacer unit invariants", () => {
 });
 
 describe("ContextPolicyCoordinator mock context fallback", () => {
+  test("policy permission alone cannot expose a popup while Fetch guards are attaching", async () => {
+    let arm!: () => void;
+    const gate = new Promise<void>(resolve => { arm = resolve; });
+    const session = Object.assign(new EventEmitter(), {
+      send: async (name: string) => name === "Fetch.enable" ? gate : null, detach: async () => {},
+    });
+    const context = { newCDPSession: async () => session, pages: () => [] } as unknown as BrowserContext;
+    const policy = new MockPolicyEvaluator();
+    policy.grant("client", "work", "https://example.test");
+    const page = Object.assign(new EventEmitter(), { isClosed: () => false }) as unknown as Page;
+    const popup = Object.assign(new EventEmitter(), {
+      isClosed: () => false, url: () => "https://example.test/oauth", addInitScript: async () => {},
+      routeWebSocket: async () => {}, evaluate: async () => false,
+    }) as unknown as Page;
+    const owner = new PagePolicyInterceptor({ page, context, policy, clientId: "client", profileId: "work",
+      coordinator: new ContextPolicyCoordinator(context, policy) });
+    Object.assign(owner, { attached: true });
+    const pending = owner.enforcePopupPage(popup);
+    expect(owner.ownsPopupPage(popup)).toBe(true);
+    expect(owner.getAllowedPopups()).toEqual([]);
+    arm();
+    await pending;
+    expect(owner.getAllowedPopups()).toEqual([popup]);
+    await owner.detach();
+  });
+
+  test("popup setup releases its session and frame owner on failure or close during discovery", async () => {
+    for (const duringLookup of [true, false]) {
+      let closed = false;
+      let detached = 0;
+      let removed = 0;
+      const popup = Object.assign(new EventEmitter(), {
+        isClosed: () => closed, url: () => "about:blank",
+        close: async () => { closed = true; popup.emit("close"); },
+      });
+      const session = Object.assign(new EventEmitter(), {
+        detach: async () => { detached++; },
+        send: async (name: string) => {
+          if (name === "Target.getTargetInfo") {
+            if (duringLookup) await popup.close();
+            return { targetInfo: { targetId: "target" } };
+          }
+          if (name === "Page.getFrameTree") return { frameTree: { frame: { id: "frame" } } };
+          if (name === "Fetch.enable") throw Error("interrupted");
+        },
+      });
+      const context = { pages: () => [], newCDPSession: async () => session } as unknown as BrowserContext;
+      const policy = new MockPolicyEvaluator();
+      const coordinator = new ContextPolicyCoordinator(context, policy);
+      const page = Object.assign(new EventEmitter(), { isClosed: () => false }) as unknown as Page;
+      const owner = new PagePolicyInterceptor({ profileId: "work", clientId: "client", page, context,
+        policy, coordinator, onPopupClosed: () => { removed++; } });
+      Object.assign(owner, { attached: true });
+      const child = popup as unknown as Page;
+      coordinator.registerPopupOwner(child, owner);
+      await owner.enforcePopupPage(child);
+      expect(closed).toBe(true);
+      expect(detached).toBe(1);
+      expect(removed).toBe(duringLookup ? 0 : 1);
+      expect(popup.listenerCount("download")).toBe(0);
+      expect((coordinator as unknown as { ownedFrameOwners: Map<string, unknown> }).ownedFrameOwners.size).toBe(0);
+      await owner.detach();
+      expect(detached).toBe(1);
+    }
+  });
+
   test("falls back safely to fail-closed enforcement when context.browser() is null", async () => {
     let installedRoute: ((route: Route) => Promise<void>) | null = null;
     const fakeContext = {

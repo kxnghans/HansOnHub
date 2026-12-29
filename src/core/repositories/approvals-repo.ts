@@ -6,6 +6,7 @@ import {
   parseCanonicalOrigin,
 } from "../../contracts/schemas";
 import type {
+  ApprovalDecision,
   InteractActionType,
   OriginPolicyRecord,
   WriteApprovalRecord,
@@ -167,6 +168,8 @@ export class ApprovalsRepository {
     };
   }
 
+  // Migration 0007 prunes obsolete rows on policy writes. Still require the exact
+  // version, origin and target on every read, independently of that cleanup.
   remembers(policy: OriginPolicyRecord, origin: string, target: string): boolean {
     return !!this.db
       .query("SELECT 1 FROM workflows WHERE policy=? AND version=? AND origin=? AND target=?")
@@ -204,7 +207,7 @@ export class ApprovalsRepository {
       .immediate();
   }
 
-  decideApproval(approvalId: string, decision: "approved" | "denied"): WriteApprovalRecord {
+  decideApproval(approvalId: string, decision: ApprovalDecision): WriteApprovalRecord {
     const now = nowIso();
     this.expireStaleApprovals(now);
 

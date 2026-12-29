@@ -2,7 +2,7 @@ import { controlsSchema, type Controls } from "../contracts/controls";
 import { z } from "zod";
 import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
-  CloudActionTypeSchema,
+  ApprovalActionTypeSchema,
   CloudApprovalDecisionSchema,
   CloudCascadeRuleSchema,
   CloudPolicyProposalDecisionSchema,
@@ -32,6 +32,8 @@ import { parsePolicyOrigin } from "../contracts/origin-scope";
 import {
   ActionRuleMapSchema,
   ActionCategorySchema,
+  ApprovalDecisionSchema,
+  CanonicalPermissionTierSchema,
   ProposableActionCategorySchema,
   ClientScopeModeSchema,
   HansonError,
@@ -154,9 +156,10 @@ const PostgrestApprovalRowSchema = z.object({
   client_id: z.string(),
   profile_id: z.string(),
   origin: z.string(),
-  action_type: CloudActionTypeSchema,
+  // Validate the enum per row so a future action cannot invalidate other decisions.
+  action_type: z.string(),
   target_summary: z.string(),
-  status: z.enum(["approved", "denied"]),
+  status: ApprovalDecisionSchema,
   decided_at: z.string(),
   expires_at: z.string(),
 });
@@ -237,10 +240,10 @@ const PostgrestPolicyProposalRowSchema = z.object({
   profile_id: z.string(),
   origin: z.string(),
   action_category: ProposableActionCategorySchema.nullable().optional(),
-  requested_tier: z.enum(["auto", "ask", "block"]),
-  decided_tier: z.enum(["auto", "ask", "block"]).nullable().optional(),
+  requested_tier: CanonicalPermissionTierSchema,
+  decided_tier: CanonicalPermissionTierSchema.nullable().optional(),
   reason: z.string(),
-  status: z.enum(["approved", "denied"]),
+  status: ApprovalDecisionSchema,
   decided_at: z.string(),
   expires_at: z.string(),
 });
@@ -256,7 +259,7 @@ const PostgrestSettingProposalRowSchema = z.object({
   profile_id: z.string().nullable().optional(),
   requested_value: z.boolean(),
   reason: z.string(),
-  status: z.enum(["approved", "denied"]),
+  status: ApprovalDecisionSchema,
   decided_at: z.string(),
   expires_at: z.string(),
 });
@@ -271,7 +274,7 @@ const PostgrestCascadeRuleRowSchema = z.object({
   profile_id: z.string().nullable(),
   origin: z.string().nullable(),
   action_category: ActionCategorySchema.nullable(),
-  tier: z.enum(["auto", "ask", "block"]),
+  tier: CanonicalPermissionTierSchema,
   locked: z.boolean(),
   note: z.string().nullable().optional(),
   updated_at: z.string(),
@@ -555,7 +558,7 @@ export class SupabaseControlPlaneClient {
     >
   ): Promise<void> {
     const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
-    const vaultHealth = this.buildVaultHealthPayload(snapshot);
+    const vaultHealth = isPairingToken(trimmedToken) ? this.buildVaultHealthPayload(snapshot) : null;
     const { response: nodeRes, json: nodeJson } = await this.request(
       `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
       {
@@ -703,6 +706,7 @@ export class SupabaseControlPlaneClient {
               ...(typeof profile.browserRunning === "boolean"
                 ? { browser_running: profile.browserRunning }
                 : {}),
+              browser_kind: profile.browserKind ?? null,
               ...(profile.streamMode !== undefined ? { stream_mode: profile.streamMode } : {}),
             }
           : {}),
@@ -1028,17 +1032,19 @@ export class SupabaseControlPlaneClient {
       if (row.node_id !== configuredNodeId) {
         continue;
       }
+      const action = ApprovalActionTypeSchema.safeParse(row.action_type);
+      if (!action.success) continue;
       const parsedDecision = CloudApprovalDecisionSchema.parse({
         id: row.id,
         nodeId: row.node_id,
         clientId: row.client_id,
         profileId: row.profile_id,
         origin: parseCanonicalOrigin(row.origin),
-        actionType: row.action_type,
+        actionType: action.data,
         targetSummary: sanitizeBoundedText(
           row.target_summary,
           CLOUD_TARGET_SUMMARY_MAX_CHARS,
-          buildCloudApprovalSummary(row.action_type)
+          buildCloudApprovalSummary(action.data)
         ),
         status: row.status,
         decidedAt: row.decided_at,

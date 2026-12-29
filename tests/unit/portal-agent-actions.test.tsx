@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
+import { sessionAvailability } from "../../portal/src/components/LiveSessions";
 import { LiveChallengeBanner } from "../../portal/src/components/LiveChallengeBanner";
 import { VaultBindingForm } from "../../portal/src/components/VaultBindingForm";
 import { agentActionsPreset, writeAgentActions } from "../../portal/src/utils/agent-actions";
@@ -23,6 +24,14 @@ describe("Portal Agent Actions", () => {
     expect(effective.write).toBe(false);
     expect(effective.strictMode).toBe(true);
     expect(agentActionsPreset(effective)).toBe("allow");
+  });
+
+  test("partial updates preserve omitted controls and the existing preset in place", () => {
+    const layer: Controls["hub"] = { agentActionsPreset: "block", systemManagement: "block", securityConfig: "block" };
+    const partial = { allowAgentsToAddSites: true, agentSecretsSignIn: "ask" as const };
+    expect(agentActionsPreset(partial)).toBe("ask");
+    writeAgentActions(layer, partial);
+    expect(layer).toEqual({ ...partial, agentActionsPreset: "block", systemManagement: "block", securityConfig: "block" });
   });
 
   test("reads device inheritance and mixed settings without adding grants or mutating the parent", () => {
@@ -61,6 +70,32 @@ describe("Local vault binding picker", () => {
   test("hides unavailable bindings rather than inventing availability", () => {
     expect(render([{ ...profile, isProtected: true }])).toBe("");
     expect(render([profile], [keys[1]!])).toBe("");
+  });
+
+  test("explains unavailable active profiles without exposing a host or a watch button", () => {
+    const snapshot = {
+      auth: {}, status: {}, nodes: [{ id: "mac", name: "Mac", status: "online" }],
+      profiles: [
+        { ...profile, nodeId: "mac", browserRunning: true, isProtected: true, watchHost: "private.example" },
+        { ...profile, id: "offline", nodeId: "away", browserRunning: false, lastReportedRunning: true },
+        { ...profile, id: "stopped", nodeId: "mac", browserRunning: false },
+      ],
+    } as Parameters<typeof sessionAvailability>[0];
+    const state = sessionAvailability(snapshot);
+    expect(state.sessions).toHaveLength(0);
+    expect(state.unavailable.map(item => item.reason)).toEqual(["Protected profile", "Device offline"]);
+    expect(JSON.stringify(state)).not.toContain("private.example");
+  });
+
+  test("OTP banner gives the account, sequence, expiry and recovery instructions", () => {
+    const html = renderToStaticMarkup(createElement(LiveChallengeBanner, {
+      challenges: [{ id: "otp", kind: "otp", domain: "login.example", method: "authenticator",
+        source: "Bitwarden", account: "member@example.test", returnHost: "shop.example",
+        action: "Enter the current code.", expiresAt: new Date(Date.now() + 60000).toISOString() }],
+      adapter: { mode: "cloud" } as PortalAdapter, formatClientName: String, onRefresh() {},
+    }));
+    for (const text of ["Bitwarden", "member@example.test", "return to shop.example", "Request expires",
+      "30-second", "share codes in chat", "Paste"]) expect(html).toContain(text);
   });
 
   test("renders exact restart and stop titles on system management approval cards", () => {

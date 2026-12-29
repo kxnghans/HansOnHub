@@ -90,7 +90,12 @@ function makeFakePage(url: string, title = "Test Page") {
       return { status: () => 200 };
     },
     waitForLoadState: async () => {},
-    screenshot: async () => Buffer.from("fake-jpeg"),
+    screenshot: async () => {
+      const buf = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0, 0, 0, 0, 0x01, 0x01, 0x11, 0x00]);
+      buf.writeUInt16BE(800, 7);
+      buf.writeUInt16BE(1280, 9);
+      return buf;
+    },
     evaluate: async (fn: unknown) => {
       if (typeof fn === "function") {
         const src = fn.toString();
@@ -121,15 +126,20 @@ function makeFakePage(url: string, title = "Test Page") {
       }
       return { secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false };
     },
-    locator: () => ({
-      count: async () => 1,
-      first: () => ({
+    locator: () => {
+      const loc = {
+        count: async () => 1,
+        filter: () => loc,
         elementHandle: async () => handle,
-        waitFor: async () => {},
-        scrollIntoViewIfNeeded: async () => {},
-      }),
-      ariaSnapshot: async () => `- heading "${title}"`,
-    }),
+        first: () => ({
+          elementHandle: async () => handle,
+          waitFor: async () => {},
+          scrollIntoViewIfNeeded: async () => {},
+        }),
+        ariaSnapshot: async () => `- heading "${title}"`,
+      };
+      return loc;
+    },
     keyboard: {
       press: async (key: string) => {
         presses.push(key);
@@ -315,7 +325,7 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
         NavigateInputSchema.parse({ profileId: "work", url: "https://a.example.com" }).tabId,
       ).toBeUndefined();
       expect(MCP_RECOVERY_INSTRUCTIONS).toContain("tabId");
-      expect(MCP_RECOVERY_INSTRUCTIONS).toContain("1–10 items");
+      expect(MCP_RECOVERY_INSTRUCTIONS).toContain("up to 8 owned tabs/profile");
     });
 
     it("targets explicit tabId without mutating active tab pointer and enforces caller ownership", async () => {
@@ -524,6 +534,12 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
             byteLength: 3,
             width: 100,
             height: 100,
+            captureMode: "viewport",
+            pathCategory: "root",
+            capturedAt: new Date(0).toISOString(),
+            effectiveViewport: null,
+            geometryCheck: "unverified",
+            evidenceMode: false,
           };
         },
         sessionStatus: async () => {

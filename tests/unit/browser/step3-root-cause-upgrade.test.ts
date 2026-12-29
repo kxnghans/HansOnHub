@@ -1038,19 +1038,41 @@ describe("Step 3: screenshot & set_viewport popupIndex and color_scheme", () => 
   test("targets popupIndex and applies emulateMedia colorScheme", async () => {
     const popupMedia: Array<unknown> = [];
     const mainMedia: Array<unknown> = [];
-    const makePage = (url: string, mediaSink: Array<unknown>) =>
-      ({
+    const makePage = (url: string, mediaSink: Array<unknown>) => {
+      let vp = { width: 800, height: 600, dpr: 1 };
+      return {
         url: () => url,
         isClosed: () => false,
-        setViewportSize: async () => {},
+        setViewportSize: async (size: { width: number; height: number }) => {
+          vp = { width: size.width, height: size.height, dpr: size.width === 390 ? 2 : 1 };
+        },
         emulateMedia: async (opts: unknown) => {
           mediaSink.push(opts);
         },
-        evaluate: async () => ({ width: 800, height: 600 }),
-        viewportSize: () => ({ width: 800, height: 600 }),
+        evaluate: async () => ({
+          width: vp.width,
+          height: vp.height,
+          visualWidth: vp.width,
+          visualHeight: vp.height,
+          visualScale: 1,
+          devicePixelRatio: vp.dpr,
+          scrollableWidth: vp.width,
+          scrollableHeight: vp.height,
+        }),
+        viewportSize: () => ({ width: vp.width, height: vp.height }),
+        once: () => {},
+        context: () => ({
+          newCDPSession: async () => ({ send: async () => {}, detach: async () => {} }),
+        }),
         locator: () => ({}),
-        screenshot: async () => Buffer.from("jpegdata"),
-      }) as unknown as Page;
+        screenshot: async () => {
+          const buf = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0, 0, 0, 0, 0x01, 0x01, 0x11, 0x00]);
+          buf.writeUInt16BE(vp.height * vp.dpr, 7);
+          buf.writeUInt16BE(vp.width * vp.dpr, 9);
+          return buf;
+        },
+      } as unknown as Page;
+    };
 
     const mainPage = makePage("https://main.example", mainMedia);
     const popupPage = makePage("https://popup.example", popupMedia);
@@ -1117,6 +1139,7 @@ describe("Step 3: 1Password card blind fill & challenge createdAt", () => {
         async (_src, args) => {
           expect(args).toEqual(["item", "get", "item_abc123", "--format", "json"]);
           return JSON.stringify({
+            id: "item_abc123",
             category: "CREDIT_CARD",
             fields: [
               { id: "ccnum", label: "number", value: "4242 4242 4242 4242" },

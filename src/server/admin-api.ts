@@ -1,3 +1,5 @@
+import { providerIssues } from "@hansonhub/contracts/provider-issues";
+import { setupPurpose } from "../contracts/vault-setup";
 import type { VaultSetupEnrollment } from "./vault-setup";
 import { PolicyEvaluator } from "../core/policy";
 import { allowedVaultPluginScope, clearVaultPluginRequests, decideVaultPluginProposal, listVaultPluginProposals, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
@@ -16,6 +18,7 @@ import {
   bindScopedInfisicalKey,
   configureInfisicalApiProvider,
   configureInfisicalCliScope,
+  ensureVaultProviderConfig,
   inspectPaymentHealth,
   inspectVaultHealth,
   listVaultKeyNamesForPortal,
@@ -24,10 +27,25 @@ import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } f
 import type { LocalNotificationEventBus, LocalNotificationEventKind } from "./event-bus";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  listLocalPeerNodes,
+  parseAllowedHostsList,
+  parsePeerNodeUrl,
+  peerAdminTokenKey,
+  readLocalConfig,
+  removeLocalPeerNode,
+  resolveKeychainBackend,
+  upsertLocalPeerNode,
+} from "../core/config-store";
+import { invalidatePeerProbeCache, PEER_PROBE_HEADER, probeLocalPeerNodes } from "./peer-probe";
+import {
   ApplyCompanionPresetInputSchema,
+  ApprovalStatusSchema,
+  CanonicalPermissionTierSchema,
+  ProposalStatusSchema,
   AttachProfileInputSchema,
   COMPANION_ORIGIN_PRESETS,
   ClearCookiesInputSchema,
@@ -73,7 +91,7 @@ import {
   buildClearedAdminSessionCookie,
   constantTimeTokenEquals,
   errorResponse,
-  isAllowedExactOriginHeader,
+  isAllowedAdminOriginHeader,
   isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
   jsonResponse,
@@ -81,7 +99,6 @@ import {
   readJsonBody,
 } from "./http.ts";
 
-const ApprovalStatusQuerySchema = z.enum(["pending", "approved", "denied", "consumed", "expired"]);
 const AuthSessionInputSchema = z.object({
   token: z.string().trim().min(1).optional(),
 });
@@ -106,7 +123,14 @@ const PrivacySettingsUpdateInputSchema = z
     "At least one setting (telemetryEnabled or keepAwake) must be provided"
   );
 const PolicyProposalDecisionInputSchema = z.object({
-  grantedTier: z.enum(["auto", "ask", "block"]).optional(),
+  grantedTier: CanonicalPermissionTierSchema.optional(),
+});
+const UpsertLocalPeerInputSchema = z.object({
+  id: SafeIdentifierSchema.optional(),
+  name: z.string().trim().min(1).max(80),
+  url: z.string().trim().min(1).max(512),
+  transport: z.enum(["tailscale", "tunnel", "lan"]).optional(),
+  adminToken: z.string().trim().min(8).max(512).optional(),
 });
 
 export interface AdminApiOptions {
@@ -124,9 +148,12 @@ export interface AdminApiOptions {
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
   vaultSetupEnrollment?: VaultSetupEnrollment;
+  refreshVaultHealth?: () => Promise<void>;
+  bitwardenSession?: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getVaultHealth?: () => DetectedVaultSummary[];
   getPaymentHealth?: () => DetectedPaymentSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
+  getRuntimeWarning?: () => string | undefined;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
   eventBus?: LocalNotificationEventBus;
@@ -186,10 +213,13 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/privacy/settings",
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
+  "POST /api/vaults/verify",
+  "POST /api/vaults/bitwarden",
   "POST /api/vaults/bindings",
   "POST /api/vaults/setup-ticket",
   "POST /api/vaults/infisical-api",
   "POST /api/vaults/infisical-cli",
+  "POST /api/peers",
 ]);
 
 /**
@@ -352,12 +382,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      // Guard all mutating requests against cross-origin and cross-port loopback CSRF.
+      // Guard all mutating requests against cross-origin and cross-port loopback CSRF,
+      // while permitting exact-origin HTTPS mutations from explicitly allowlisted remote hosts
+      // (such as Tailscale Serve or a configured custom tunnel).
       if (method !== "GET" && method !== "HEAD") {
-        const expectedHost = request.headers.get("host")?.trim();
-        const expectedOrigin = expectedHost
-          ? `http://${expectedHost}`
-          : formatLoopbackUrl(getHost(), getPort());
+        const expectedHost = request.headers.get("host")?.trim() ?? null;
+        const fallbackLoopbackOrigin = formatLoopbackUrl(getHost(), getPort());
+        const allowedHostsRaw = readLocalConfig(homeDir).allowedHosts;
+        const extraAllowedHosts = allowedHostsRaw
+          ? new Set(parseAllowedHostsList(allowedHostsRaw))
+          : undefined;
         const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
         const hasValidHeaderToken =
           headerToken.length > 0 && constantTimeTokenEquals(headerToken, getAdminToken());
@@ -365,9 +399,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         if (
           !isAllowedSecFetchSiteHeader(request.headers.get("sec-fetch-site")) ||
-          !isAllowedExactOriginHeader(
+          !isAllowedAdminOriginHeader(
             request.headers.get("origin"),
-            expectedOrigin,
+            expectedHost,
+            fallbackLoopbackOrigin,
+            extraAllowedHosts,
             requireExactOrigin
           )
         ) {
@@ -456,11 +492,54 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return eventBus.createEventStreamResponse(request.signal);
       }
 
-      // --- Daemon Status & Onboarding ---
-      if (pathname === "/api/status" && method === "GET") {
-        const [browserDiscovery, activeProfileIds] = await Promise.all([
+      // Shared builders for /api/status, /api/profiles, and aggregate /api/snapshot
+      // so Local Portal reads complete in 1 loopback call with a single profile runtime pass.
+      const buildEnrichedProfiles = async () => {
+        const profiles = store.listProfiles();
+        const controlsSnapshot = store.controls?.read();
+        const vaults = controlsSnapshot?.controls.vaults;
+        const controlsRev = controlsSnapshot?.revision ?? 0;
+        return Promise.all(
+          profiles.map(async (profile) => {
+            const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
+            const live = runtimeStatus.running ? browser.getWatchStatus?.(profile.id) : undefined;
+            return {
+              ...profile,
+              ...browser.localErrors?.(profile.id),
+              browserKind: runtimeStatus.runtime?.browserKind ?? profile.browserKind,
+              fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
+                runtimeStatus.runtime?.browserKind === "playwright-chromium",
+              recovery: store.recovery?.state(profile.id),
+              streamMode: browser.getTakeoverStreamMode?.(profile.id) ?? null,
+              loginOrigin: store
+                .listPolicies({ profileId: profile.id, activeOnly: true })
+                .find(
+                  (p) =>
+                    p.readAllowed &&
+                    p.actionRules?.read !== "block" &&
+                    cachedLoginSite(profile.id, p.origin, vaults, controlsRev),
+                )?.origin,
+              browserRunning: runtimeStatus.running,
+              watchHost: live?.host,
+              tabCount: live?.tabCount,
+              attached: runtimeStatus.attached,
+              cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
+              headless: runtimeStatus.runtime?.headless ?? null,
+            };
+          })
+        );
+      };
+
+      const buildStatusPayload = async (opts?: {
+        skipPeers?: boolean;
+        precomputedActiveProfileIds?: string[];
+      }) => {
+        const [browserDiscovery, activeProfileIds, peers] = await Promise.all([
           browser.discoverBrowser(),
-          browser.listActiveProfileIds(),
+          opts?.precomputedActiveProfileIds !== undefined
+            ? Promise.resolve(opts.precomputedActiveProfileIds)
+            : browser.listActiveProfileIds(),
+          opts?.skipPeers ? Promise.resolve([]) : probeLocalPeerNodes(homeDir).catch(() => []),
         ]);
 
         const profiles = store.listProfiles();
@@ -474,20 +553,38 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         );
         const host = getHost();
         const port = getPort();
+        const localConfig = readLocalConfig(homeDir);
+        const allowedHosts = localConfig.allowedHosts
+          ? parseAllowedHostsList(localConfig.allowedHosts)
+          : [];
+        const transport: DaemonStatusResponse["transport"] = allowedHosts.some((h) => h.endsWith(".ts.net"))
+          ? "tailscale"
+          : allowedHosts.length > 0
+            ? "custom_tunnel"
+            : "local";
+        const nodeName = localConfig.nodeName || localConfig.relayNodeId || os.hostname();
 
         const settings = store.getSettings();
         const keepAwake = store.getKeepAwake();
         const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
+        const providerControls = store.controls?.read().controls;
         const detectedPayments: DetectedPaymentSummary[] = getPaymentHealth?.() ?? inspectPaymentHealth(homeDir);
+        const { loginServiceState } = await import("../cli/service");
+        const loginService = loginServiceState({ homeDir, port });
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
           pid: process.pid,
           host,
           port,
+          nodeName,
+          platform: process.platform,
+          transport,
+          allowedHosts,
           startedAt,
           uptimeSeconds,
           rssBytes: process.memoryUsage().rss,
+          runtimeWarning: options.getRuntimeWarning?.(),
           browserDiscovery,
           profilesCount: profiles.length,
           activeBrowsersCount: activeProfileIds.length,
@@ -508,11 +605,140 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           detectedVaults,
           detectedPayments,
+          peers,
+          loginService,
+          issues: providerIssues(detectedVaults, providerControls?.vaults, detectedPayments, providerControls?.payments),
           update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),
         };
+        return status;
+      };
 
+      // --- Aggregate Local Portal Snapshot (1 loopback call, single runtime probe pass) ---
+      if (pathname === "/api/snapshot" && method === "GET") {
+        const enrichedProfiles = await buildEnrichedProfiles();
+        const activeProfileIds = enrichedProfiles
+          .filter((p) => p.browserRunning)
+          .map((p) => p.id);
+        const status = await buildStatusPayload({ precomputedActiveProfileIds: activeProfileIds });
+        const settings = store.getSettings();
+        return jsonResponse({
+          status,
+          hubControls: {
+            agentAutoApprove: settings.agentAutoApprove ?? false,
+            agentAutoApproveExpiresAt: settings.agentAutoApproveExpiresAt ?? null,
+            headlessMode: settings.headlessMode !== false,
+          },
+          profiles: enrichedProfiles,
+          clients: store.listClients(),
+          policies: store.listPolicies({ activeOnly: false }),
+          approvals: store.listApprovals({}),
+          challenges: browser.listAuthChallenges?.() ?? [],
+          proposals: store.listPolicyChangeRequests?.() ?? [],
+          settingProposals: store.listSettingChangeRequests?.() ?? [],
+          blockedOrigins: browser.listBlockedOrigins?.({ includeTrackers: true }) ?? [],
+          auditLogs: store.listAudit(100),
+          vaultPluginProposals: listVaultPluginProposals(homeDir,
+            (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope)),
+        });
+      }
+
+      // --- Daemon Status & Onboarding ---
+      if (pathname === "/api/status" && method === "GET") {
+        const skipPeers =
+          url.searchParams.get("includePeers") === "0" ||
+          request.headers.get(PEER_PROBE_HEADER) === "1";
+        const status = await buildStatusPayload({ skipPeers });
         return jsonResponse(status);
+      }
+
+      // --- Off-the-Grid Peer Nodes (Local / Tailscale / Tunnel Fleet) ---
+      if (pathname === "/api/peers" && method === "GET") {
+        const force = url.searchParams.get("force") === "1";
+        const peers = await probeLocalPeerNodes(homeDir, { force });
+        return jsonResponse({ peers });
+      }
+
+      if (pathname === "/api/peers" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(UpsertLocalPeerInputSchema, rawBody);
+        const cleanUrl = parsePeerNodeUrl(parsed.url);
+        const inferredTransport =
+          parsed.transport ??
+          (new URL(cleanUrl).hostname.toLowerCase().endsWith(".ts.net")
+            ? "tailscale"
+            : new URL(cleanUrl).protocol === "http:"
+              ? "lan"
+              : "tunnel");
+        const keychain = resolveKeychainBackend(homeDir);
+        const existingPeers = listLocalPeerNodes(homeDir);
+        const existingForId = parsed.id ? existingPeers.find((entry) => entry.id === parsed.id) : undefined;
+        if (existingForId && existingForId.url !== cleanUrl && !parsed.adminToken) {
+          const hadCredential = Boolean(
+            keychain.getSecret(peerAdminTokenKey(existingForId.id, existingForId.url)) ??
+              keychain.getSecret(peerAdminTokenKey(existingForId.id))
+          );
+          if (hadCredential) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              "Peer URL changed; provide a new adminToken for the replacement endpoint or remove and re-add the peer."
+            );
+          }
+        }
+        const { peer, urlChanged, previousUrl } = upsertLocalPeerNode(homeDir, {
+          ...(parsed.id ? { id: parsed.id } : {}),
+          name: parsed.name,
+          url: cleanUrl,
+          transport: inferredTransport,
+        });
+        if (urlChanged && previousUrl) {
+          try {
+            keychain.deleteSecret(peerAdminTokenKey(peer.id, previousUrl));
+            keychain.deleteSecret(peerAdminTokenKey(peer.id));
+          } catch {
+            // Best-effort cleanup of previous endpoint credential.
+          }
+        }
+        if (parsed.adminToken) {
+          keychain.setSecret(peerAdminTokenKey(peer.id, peer.url), parsed.adminToken);
+        }
+        invalidatePeerProbeCache(homeDir);
+        const peers = await probeLocalPeerNodes(homeDir, { force: true });
+        store.appendAudit({
+          action: "admin.peer.upsert",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        eventBus?.publish("status");
+        return jsonResponse({ peer: peers.find((p) => p.id === peer.id) ?? peer, peers }, 201);
+      }
+
+      const peerMatch = /^\/api\/peers\/([^/]+)$/.exec(pathname);
+      if (peerMatch && method === "DELETE") {
+        const peerId = SafeIdentifierSchema.parse(safeDecodePathParam(peerMatch[1], "peerId"));
+        const existingPeer = listLocalPeerNodes(homeDir).find((entry) => entry.id === peerId);
+        const removed = removeLocalPeerNode(homeDir, peerId);
+        if (!removed) {
+          return jsonResponse({ error: { code: "NOT_FOUND", message: "Peer device not found" } }, 404);
+        }
+        try {
+          const keychain = resolveKeychainBackend(homeDir);
+          if (existingPeer) {
+            keychain.deleteSecret(peerAdminTokenKey(peerId, existingPeer.url));
+          }
+          keychain.deleteSecret(peerAdminTokenKey(peerId));
+        } catch {
+          // Best-effort keychain cleanup.
+        }
+        invalidatePeerProbeCache(homeDir);
+        const peers = await probeLocalPeerNodes(homeDir, { force: true });
+        store.appendAudit({
+          action: "admin.peer.remove",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        eventBus?.publish("status");
+        return jsonResponse({ removed: true, id: peerId, peers });
       }
 
       // --- Global Pause All Nodes Kill Switch ---
@@ -554,36 +780,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({profiles:await discoverLocalProfiles()});
       }
       if (pathname === "/api/profiles" && method === "GET") {
-        const profiles = store.listProfiles();
-        const controlsSnapshot = store.controls?.read();
-        const vaults = controlsSnapshot?.controls.vaults;
-        const controlsRev = controlsSnapshot?.revision ?? 0;
-        const enriched = await Promise.all(
-          profiles.map(async (profile) => {
-            const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
-            return {
-              ...profile,
-              ...browser.localErrors?.(profile.id),
-              browserKind: runtimeStatus.runtime?.browserKind ?? profile.browserKind,
-              fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
-                runtimeStatus.runtime?.browserKind === "playwright-chromium",
-              recovery: store.recovery?.state(profile.id),
-              streamMode: browser.getTakeoverStreamMode?.(profile.id) ?? null,
-              loginOrigin: store
-                .listPolicies({ profileId: profile.id, activeOnly: true })
-                .find(
-                  (p) =>
-                    p.readAllowed &&
-                    p.actionRules?.read !== "block" &&
-                    cachedLoginSite(profile.id, p.origin, vaults, controlsRev),
-                )?.origin,
-              browserRunning: runtimeStatus.running,
-              attached: runtimeStatus.attached,
-              cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
-              headless: runtimeStatus.runtime?.headless ?? null,
-            };
-          })
-        );
+        const enriched = await buildEnrichedProfiles();
         return jsonResponse({ profiles: enriched });
       }
 
@@ -1521,7 +1718,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const statusParam = url.searchParams.get("status")?.trim();
         let status: ApprovalStatus | undefined;
         if (statusParam) {
-          status = parseInput(ApprovalStatusQuerySchema, statusParam);
+          status = parseInput(ApprovalStatusSchema, statusParam);
         }
         const clientId = url.searchParams.get("clientId")?.trim() || undefined;
         const approvals = store.listApprovals({ status, clientId });
@@ -1566,13 +1763,46 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ ...screenshot, screenshot }, 200);
       }
 
+      if (method === "POST" && (pathname === "/api/vaults/verify" || pathname === "/api/vaults/bitwarden")) {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host) || !options.refreshVaultHealth) {
+          throw new HansonError("FORBIDDEN", "Use the local Guest Console on the browser device.");
+        }
+        if (pathname === "/api/vaults/bitwarden") {
+          const current = () => !request.signal.aborted && !store.getSettings().paused &&
+            !store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
+          if (!current() || !options.bitwardenSession) throw new HansonError("FORBIDDEN", "Bitwarden access is unavailable.");
+          const input = parseInput(z.union([
+            z.object({ prepare: z.literal(true) }).strict(),
+            z.object({
+              email: z.string().trim().email().max(254).refine(value => !value.startsWith("-")).optional(),
+              password: z.string().min(1).max(2048).refine(value => !value.includes("\0")),
+            }).strict(),
+          ]), await readJsonBody(request));
+          try {
+            if (!current()) throw new Error();
+            if ("prepare" in input) {
+              const result = ensureVaultProviderConfig(homeDir, "bitwarden");
+              if (!result.changed && !inspectVaultHealth(homeDir).some(row => row.id === "bitwarden" && row.configured)) {
+                throw new Error();
+              }
+            } else await options.bitwardenSession(input, current);
+          } catch {
+            throw new HansonError("VALIDATION_ERROR", "Bitwarden did not confirm access. Check the CLI login and device keychain.");
+          }
+          store.appendAudit({ action: "admin.vault.bitwarden", decision: "allow", reasonCode: "OK" });
+        }
+        await options.refreshVaultHealth();
+        return jsonResponse({ checked: true }, 200);
+      }
+
       if (pathname === "/api/vaults/setup-ticket" && method === "POST") {
         if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
             !isAllowedLoopbackHostHeader(url.host) || !options.vaultSetupEnrollment ||
             getRelayStatus?.().state !== "connected") {
           throw new HansonError("FORBIDDEN", "Generate a setup code on the paired device while its Relay is connected.");
         }
-        const input = parseInput(z.object({ purpose: z.enum(["connect", "bind"]) }).strict(), await readJsonBody(request));
+        const input = parseInput(z.object({ purpose: setupPurpose }).strict(), await readJsonBody(request));
         return jsonResponse(await options.vaultSetupEnrollment.issue(input.purpose), 201);
       }
 
@@ -1695,12 +1925,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
         });
         if (result?.ok) notifyChange("challenge");
-        const failStatus =
-          result?.status === "invalid_action" ||
-          result?.status === "invalid_otp_response" ||
-          result?.status === "invalid_selection"
-            ? 400
-            : 404;
+        const failStatus = !result || result.status === "not_found" ? 404 : 400;
         return jsonResponse(result ?? { ok: false, status: "not_found", challengeId }, result?.ok ? 200 : failStatus);
       }
 
@@ -1888,14 +2113,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       // --- Out-of-Band `request_policy_change` Proposals ---
       if (pathname === "/api/policy-proposals" && method === "GET") {
-        const statusParam = url.searchParams.get("status");
+        const status = ProposalStatusSchema.safeParse(url.searchParams.get("status"));
         const proposals = store.listPolicyChangeRequests?.(
-          statusParam === "pending" ||
-            statusParam === "approved" ||
-            statusParam === "denied" ||
-            statusParam === "expired"
-            ? { status: statusParam }
-            : undefined
+          status.success ? { status: status.data } : undefined
         ) ?? [];
         return jsonResponse({ proposals });
       }
@@ -1972,14 +2192,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       // --- Out-of-Band `request_setting_change` Proposals ---
       if (pathname === "/api/setting-proposals" && method === "GET") {
-        const statusParam = url.searchParams.get("status");
+        const status = ProposalStatusSchema.safeParse(url.searchParams.get("status"));
         const proposals = store.listSettingChangeRequests?.(
-          statusParam === "pending" ||
-            statusParam === "approved" ||
-            statusParam === "denied" ||
-            statusParam === "expired"
-            ? { status: statusParam }
-            : undefined
+          status.success ? { status: status.data } : undefined
         ) ?? [];
         return jsonResponse({ proposals });
       }

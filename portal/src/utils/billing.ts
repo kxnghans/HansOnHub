@@ -29,7 +29,7 @@ export function billingPresentation(mode: PortalMode, planTier: string | undefin
       hasHostedEntitlement ? "Plan access" : knownNoSubscription ? "Free" : "Billing status unavailable",
     // The subscription record contains status/dates, not amount, currency, or interval.
     rateNote: hasActiveSubscription && !isTrial ? "See Manage billing for your subscription rate." : null,
-    accessDetail: hasUnresolvedBilling ? "Confirm your hosted billing status before changing plans." :
+    accessDetail: hasUnresolvedBilling ? "Billing details are temporarily unavailable. Refresh before changing plans." :
       hasHostedEntitlement ? "Included access · No active paid subscription" :
       "$0/mo · Local daemon and Custom tunnels are uncapped.",
     relayBadge: relayIsCurrent ? (hasActiveSubscription ? "Current plan" : hasUnresolvedBilling ? "Current access" : "Included access") : canStartRelay ? "Recommended" : "Plan",

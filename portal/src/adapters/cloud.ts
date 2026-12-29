@@ -1,5 +1,55 @@
+import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { RELAY_MAX } from "../data/catalog";
+
+const PAYMENT_PROVIDER_IDS = new Set(["bitwarden", "1password", "stripe_link", "custom"]);
+const VAULT_HEALTH_STATES = new Set(["not_installed", "needs_setup", "locked", "ready"]);
+const PAYMENT_VERIFICATIONS = new Set(["verified", "locked", "disconnected", "unverified"]);
+const PAYMENT_ALLOWED_KEYS = new Set(["id", "state", "configured", "cardCount", "verification"]);
+
+function parseDetectedPaymentHealthSummary(entry: unknown): {
+  id: "bitwarden" | "1password" | "stripe_link" | "custom";
+  state: "not_installed" | "needs_setup" | "locked" | "ready";
+  configured: boolean;
+  cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
+} | null {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const rec = entry as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!PAYMENT_ALLOWED_KEYS.has(key)) return null;
+  }
+  if (
+    typeof rec.id !== "string" ||
+    !PAYMENT_PROVIDER_IDS.has(rec.id) ||
+    typeof rec.state !== "string" ||
+    !VAULT_HEALTH_STATES.has(rec.state) ||
+    typeof rec.configured !== "boolean"
+  ) {
+    return null;
+  }
+  if (
+    rec.cardCount !== undefined &&
+    (typeof rec.cardCount !== "number" || !Number.isInteger(rec.cardCount) || rec.cardCount < 0 || rec.cardCount > 10_000)
+  ) {
+    return null;
+  }
+  if (
+    rec.verification !== undefined &&
+    (typeof rec.verification !== "string" || !PAYMENT_VERIFICATIONS.has(rec.verification))
+  ) {
+    return null;
+  }
+  return {
+    id: rec.id as "bitwarden" | "1password" | "stripe_link" | "custom",
+    state: rec.state as "not_installed" | "needs_setup" | "locked" | "ready",
+    configured: rec.configured,
+    ...(rec.cardCount !== undefined ? { cardCount: rec.cardCount } : {}),
+    ...(rec.verification !== undefined
+      ? { verification: rec.verification as "verified" | "locked" | "disconnected" | "unverified" }
+      : {}),
+  };
+}
 import { isDevicePairLocation, savePendingAuthReturn } from "../utils/auth-handoff";
 import { bytesToBase64Url } from "../utils/challenge-e2ee";
 import { sanitizeControlsForDaemon } from "../utils/controls-compat";
@@ -23,7 +73,9 @@ import type {
   PortalAuditEvent,
   PortalHubControls,
   PortalLiveChallenge,
+  PortalVaultPluginProposal,
   PortalSettingKey,
+  PortalProfile,
   PortalSnapshot,
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
@@ -85,6 +137,9 @@ function writeCachedWaitlist(
 interface StoredSession {
   access_token: string;
   refresh_token?: string;
+  expires_at?: number;
+  expires_in?: number;
+  token_type?: string;
   user?: {
     id?: string;
     email?: string;
@@ -146,6 +201,9 @@ function toStoredSession(session: Session | null): StoredSession | null {
   return {
     access_token: session.access_token,
     refresh_token: session.refresh_token || undefined,
+    ...(typeof session.expires_at === "number" ? { expires_at: session.expires_at } : {}),
+    ...(typeof session.expires_in === "number" ? { expires_in: session.expires_in } : {}),
+    ...(typeof session.token_type === "string" ? { token_type: session.token_type } : {}),
     user: session.user
       ? {
           id: session.user.id,
@@ -527,6 +585,30 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
   private accountHubColumnsUnsupported = false;
   private profileStreamColumnsUnsupported = false;
+  private nodeExpiryColumnUnsupported = false;
+  private ownedPairingsRpcUnsupported = false;
+  private snapshotRpcUnsupported = false;
+  private billingUnavailableUntil = 0;
+
+  private async supaFallback<T>(
+    paths: readonly string[],
+    onUnsupported?: { match: RegExp; mark: () => void },
+    fallback?: () => T
+  ): Promise<T> {
+    let lastErr: unknown;
+    for (let i = 0; i < paths.length; i += 1) {
+      try {
+        return await this.supa<T>(paths[i]!);
+      } catch (err) {
+        lastErr = err;
+        if (i === 0 && onUnsupported && onUnsupported.match.test(String(err))) {
+          onUnsupported.mark();
+        }
+      }
+    }
+    if (fallback) return fallback();
+    throw lastErr;
+  }
 
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
@@ -563,6 +645,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       p_node:node,p_revision:state.revision,p_controls:safeControls
     })});
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     return result;
   }
   async saveHubControls(
@@ -583,6 +666,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         },
       );
       this.historyCache = null;
+      this.snapshotRpcCache = null;
       return {
         ...(typeof res?.hub_revision === "number" ? { hubRevision: res.hub_revision } : {}),
         ...(typeof res?.updated_nodes === "number" ? { updatedNodes: res.updated_nodes } : {}),
@@ -809,11 +893,22 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return null;
   }
 
+  public async decideVaultPluginProposal(id: string, decision: "approve" | "deny", nodeId?: string) {
+    const token = this.session?.access_token;
+    if (!token || !nodeId) throw new Error("Select the paired device for this request.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/vault-plugin-decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id, decision }),
+    });
+    if (!res.ok || (await res.json()).complete !== true) throw new Error("Device did not confirm the decision.");
+  }
+
   public async respondChallenge(
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void> {
+  ): Promise<void | "stale"> {
     const token = this.session?.access_token;
     if (!token || !nodeId) {
       throw new Error("Select a paired device to respond to this challenge.");
@@ -830,13 +925,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         body: JSON.stringify(payload),
       },
     );
+    if (res.status === 404) return "stale";
     if (!res.ok) {
       throw new Error(`Challenge response failed (${res.status})`);
     }
+    if (action === "cancel" && (await res.json().catch(() => null))?.canceled === false) return "stale";
   }
 
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
+  private explicitEnvOverride = false;
   private runtimeConfig: RuntimeCloudConfig = getFallbackRuntimeConfig(this.env);
   private runtimeConfigLoaded = false;
   private supabaseClients = new Map<string, SupabaseClient>();
@@ -847,7 +945,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private prefillEmail: string | null = null;
   private lastKnownNodeIds: string[] = [];
   private lastKnownProfiles: Array<{ nodeId: string; profileId: string }> = [];
-  private consecutiveChallengeFailures = 0;
   // Cache slow-changing endpoints across background polls (invalidated on force refresh or session change) (HH-49).
   private slowCache: {
     gen: number;
@@ -868,11 +965,30 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       top_origins?: Array<{ origin?: string; calls?: number }>;
     } | null;
     subRaw: PortalSubscriptionInfo | null;
+    authUser?: StoredSession["user"];
   } | null = null;
-  // Cache non-pending history reads across fast background polls (30s TTL; bypassed on force refresh).
+  // Cache raw DB rows by conditional RPC hash so unchanged polls transfer ~55 bytes while still running live relay/presence checks.
+  private snapshotRpcCache: {
+    gen: number;
+    coreHash?: string;
+    fullHash?: string;
+    raw: {
+      accounts: Array<Record<string, unknown>>;
+      nodes: Array<Record<string, unknown>>;
+      profiles: Array<Record<string, unknown>>;
+      clients: Array<Record<string, unknown>>;
+      policies: Array<Record<string, unknown>>;
+      pending_approvals: Array<Record<string, unknown>>;
+      pending_proposals: Array<Record<string, unknown>>;
+      pending_setting_proposals: Array<Record<string, unknown>>;
+      owned_device_pairings: Array<Record<string, unknown>>;
+    };
+  } | null = null;
+  // Cache non-pending history and observed profile domains across fast background polls (30s TTL; bypassed on force refresh).
   private historyCache: {
     gen: number;
     fetchedAt: number;
+    profileDomainsRaw: Array<Record<string, unknown>>;
     reviewedApprovalsRaw: Array<Record<string, unknown>>;
     reviewedProposalsRaw: Array<Record<string, unknown>>;
     reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
@@ -882,10 +998,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public constructor() {
     this.consumeAccountSwitchParams();
-  }
-
-  public getAccessToken(): string | null {
-    return this.session?.access_token ?? null;
   }
 
   public getPrefillEmail(): string | null {
@@ -906,7 +1018,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       auth: {
         flowType: "pkce",
         persistSession: true,
-        autoRefreshToken: true,
+        // CloudSupabaseAdapter owns single-flight token refresh with sessionGeneration fencing;
+        // disabling GoTrue's background ticker avoids refresh-token races and stale storage removal.
+        autoRefreshToken: false,
         detectSessionInUrl: shouldDetectUrl,
         storageKey: `${SESSION_PREFIX}${env}`,
         storage: createSessionStorageAdapter(),
@@ -926,11 +1040,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const loaded = await loadRuntimeConfig({ hostname });
     this.runtimeConfigLoaded = true;
     if (loaded.source === "runtime") {
-      // Runtime /config.json is authoritative and prevents any cross-env drift.
+      // Runtime /config.json is authoritative unless local dev explicitly switched environments.
       if (loaded.env !== this.env && isProductionHostname(hostname)) {
         this.env = loaded.env;
         this.session = loadStoredSession(this.env);
-      } else if (loaded.env === this.env || !isProductionHostname(hostname)) {
+      } else if (!this.explicitEnvOverride && (loaded.env === this.env || !isProductionHostname(hostname))) {
         this.env = loaded.env;
         this.session = loadStoredSession(this.env);
       }
@@ -1051,6 +1165,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return data;
   }
 
+  public async denyOwnedDevicePairing(pairingId: string): Promise<{ status: string }> {
+    if (!this.session?.access_token) throw new Error("Sign in to deny this device pairing request.");
+    const res = await this.supa<{ status?: string }>("/rest/v1/rpc/deny_owned_device_pairing_request", {
+      method: "POST",
+      body: JSON.stringify({ p_pairing_id: pairingId }),
+    });
+    this.snapshotRpcCache = null;
+    return { status: typeof res?.status === "string" ? res.status : "denied" };
+  }
+
   private emitEvent(
     event: PortalTelemetryEvent,
     properties: Record<string, string | boolean>
@@ -1070,6 +1194,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (hasSwitch) {
       this.sessionGeneration += 1;
       this.refreshPromises.clear();
+      this.slowCache = null;
+      this.historyCache = null;
+      this.snapshotRpcCache = null;
       this.accountTelemetryEnabled = null;
       this.session = null;
       saveStoredSession(this.env, null);
@@ -1079,6 +1206,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       if (this.session && currentEmail !== requestedAccount.toLowerCase()) {
         this.sessionGeneration += 1;
         this.refreshPromises.clear();
+        this.slowCache = null;
+        this.historyCache = null;
         this.accountTelemetryEnabled = null;
         this.session = null;
         saveStoredSession(this.env, null);
@@ -1150,7 +1279,25 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           refresh_token: refreshToken,
         });
         if (error || !data.session?.access_token) {
-          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
+          // Only clear stored session on definitive auth rejection (400/401/403 or invalid_grant),
+          // never on transient network drops / wake-from-sleep fetch failures.
+          const errStatus = typeof (error as { status?: unknown } | null)?.status === "number"
+            ? (error as { status: number }).status
+            : null;
+          const errName = typeof (error as { name?: unknown } | null)?.name === "string"
+            ? (error as { name: string }).name
+            : "";
+          const errMsg = typeof error?.message === "string" ? error.message : "";
+          const isTransientNetworkError =
+            errName === "AuthRetryableFetchError" ||
+            errStatus === 0 ||
+            (errStatus !== null && errStatus >= 500) ||
+            /failed to fetch|load failed|network|timed? ?out|abort/i.test(errMsg);
+          if (
+            !isTransientNetworkError &&
+            this.sessionGeneration === gen &&
+            this.session?.refresh_token === refreshToken
+          ) {
             this.session = null;
             this.accountTelemetryEnabled = null;
             saveStoredSession(env, null);
@@ -1165,6 +1312,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         const merged: StoredSession = {
           access_token: refreshed.access_token,
           refresh_token: refreshed.refresh_token ?? refreshToken,
+          ...(typeof refreshed.expires_at === "number" ? { expires_at: refreshed.expires_at } : {}),
+          ...(typeof refreshed.expires_in === "number" ? { expires_in: refreshed.expires_in } : {}),
+          ...(typeof refreshed.token_type === "string" ? { token_type: refreshed.token_type } : {}),
           user: refreshed.user ?? this.session?.user,
         };
         this.session = merged;
@@ -1193,20 +1343,54 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   ): Promise<T> {
     const env = this.env;
     const gen = this.sessionGeneration;
-    const session = overrideSession ?? this.session;
+    let session = overrideSession ?? this.session;
     if (!session?.access_token) {
       throw new Error("Sign in required.");
     }
+    if (
+      !hasRetried &&
+      typeof session.expires_at === "number" &&
+      session.expires_at * 1000 - Date.now() < 30_000 &&
+      session.refresh_token
+    ) {
+      const refreshed = await this.refreshSessionOnce(env, gen, session.refresh_token);
+      if (this.sessionGeneration !== gen) {
+        throw new StaleSessionError();
+      }
+      if (refreshed?.access_token) {
+        session = refreshed;
+      }
+    }
     const cfg = this.cfg(env);
-    const res = await fetch(`${cfg.url}${path}`, {
-      ...init,
-      headers: {
-        apikey: cfg.publishableKey,
-        Authorization: `Bearer ${session.access_token}`,
-        "Content-Type": "application/json",
-        ...(init?.headers ?? {}),
-      },
-    });
+    const reqMethod = (init?.method ?? "GET").toUpperCase();
+    const fetchOnce = () =>
+      fetch(`${cfg.url}${path}`, {
+        signal: AbortSignal.timeout(10_000),
+        ...init,
+        headers: {
+          apikey: cfg.publishableKey,
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+          ...(init?.headers ?? {}),
+        },
+      });
+    let res: Response;
+    try {
+      res = await fetchOnce();
+    } catch (firstErr) {
+      // On mobile/desktop wake-from-sleep, an idle HTTP/2 socket often drops the first GET with
+      // TypeError ("Load failed" / "Failed to fetch") or AbortError. Retry safe idempotent GETs once
+      // before surfacing an outage banner; never retry mutations or when offline.
+      const online = typeof navigator === "undefined" || navigator.onLine !== false;
+      if (reqMethod !== "GET" || !online || this.sessionGeneration !== gen) {
+        throw firstErr;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (this.sessionGeneration !== gen) {
+        throw new StaleSessionError();
+      }
+      res = await fetchOnce();
+    }
     if (this.sessionGeneration !== gen) {
       throw new StaleSessionError();
     }
@@ -1266,6 +1450,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     try {
       const cfg = this.cfg(env);
       const res = await fetch(`${cfg.url}/auth/v1/settings`, {
+        signal: AbortSignal.timeout(8_000),
         headers: { apikey: cfg.publishableKey },
       });
       if (!res.ok) return { googleEnabled: false, githubEnabled: false };
@@ -1283,7 +1468,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.sessionGeneration += 1;
     this.refreshPromises.clear();
     this.takeoverE2eeKeys.clear();
+    this.slowCache = null;
+    this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.accountTelemetryEnabled = null;
+    this.explicitEnvOverride = true;
     this.env = env;
     this.runtimeConfig = getFallbackRuntimeConfig(env);
     this.runtimeConfigLoaded = false;
@@ -1319,7 +1508,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public startOAuth(provider: "google" | "github"): void {
     const hostname = window.location.hostname.toLowerCase();
     const returnPath = `${window.location.pathname}${window.location.search}`;
-    if (returnPath.includes("/oauth") || returnPath.includes("/pair")) {
+    if (returnPath.includes("/oauth") || returnPath.includes("/pair") || new URLSearchParams(window.location.search).has("focus")) {
       savePendingAuthReturn(returnPath);
     }
     const isProd = isProductionHostname(hostname);
@@ -1354,6 +1543,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.takeoverE2eeKeys.clear();
     this.accountTelemetryEnabled = null;
     this.prefillEmail = null;
+    this.slowCache = null;
+    this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.session = null;
     saveStoredSession(env, null);
     try {
@@ -1463,6 +1655,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
     const nowIsoEncoded = encodeURIComponent(new Date().toISOString());
 
+    // Resolve parallel reads before checking session generation. Only a successful
+    // empty inventory can clear previously verified pairings in the query cache.
+    let inventoryUnavailable = false;
+    const failedInventory = (): Array<Record<string, unknown>> => {
+      inventoryUnavailable = true;
+      return [];
+    };
     const failedNotificationSources: string[] = [];
     const recordNotificationFailure = (label: string) => {
       if (!failedNotificationSources.includes(label)) {
@@ -1470,182 +1669,95 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     };
 
+    const includeHistory = !reuseHistory;
+    const canReuseRpcRows =
+      options?.force !== true &&
+      this.snapshotRpcCache !== null &&
+      this.snapshotRpcCache.gen === gen &&
+      (!includeHistory || this.historyCache !== null && this.historyCache.gen === gen);
+    const sinceHash = canReuseRpcRows
+      ? includeHistory
+        ? this.snapshotRpcCache!.fullHash ?? null
+        : this.snapshotRpcCache!.coreHash ?? null
+      : null;
+
+    type BundledPortalSnapshotRpc = {
+      unchanged?: boolean;
+      version_hash?: string;
+      accounts?: Array<Record<string, unknown>>;
+      nodes?: Array<Record<string, unknown>>;
+      profiles?: Array<Record<string, unknown>>;
+      clients?: Array<Record<string, unknown>>;
+      policies?: Array<Record<string, unknown>>;
+      pending_approvals?: Array<Record<string, unknown>>;
+      pending_proposals?: Array<Record<string, unknown>>;
+      pending_setting_proposals?: Array<Record<string, unknown>>;
+      owned_device_pairings?: Array<Record<string, unknown>>;
+      profile_domains?: Array<Record<string, unknown>>;
+      reviewed_approvals?: Array<Record<string, unknown>>;
+      reviewed_proposals?: Array<Record<string, unknown>>;
+      reviewed_setting_proposals?: Array<Record<string, unknown>>;
+      blocked_origins?: Array<Record<string, unknown>>;
+      audit?: Array<Record<string, unknown>>;
+    };
+
+    let bundledRpc: BundledPortalSnapshotRpc | null = null;
+    let bundledRpcUnchanged = false;
+    if (!this.snapshotRpcUnsupported) {
+      try {
+        const res = await this.supa<BundledPortalSnapshotRpc>("/rest/v1/rpc/get_portal_snapshot", {
+          method: "POST",
+          body: JSON.stringify({
+            p_include_history: includeHistory,
+            p_since_hash: sinceHash,
+          }),
+        });
+        if (res && typeof res === "object" && typeof res.version_hash === "string") {
+          if (res.unchanged === true && canReuseRpcRows) {
+            bundledRpcUnchanged = true;
+            if (includeHistory && this.historyCache && this.historyCache.gen === gen) {
+              this.historyCache.fetchedAt = Date.now();
+            }
+            bundledRpc = {
+              version_hash: res.version_hash,
+              ...this.snapshotRpcCache!.raw,
+              ...(includeHistory && this.historyCache
+                ? {
+                    profile_domains: this.historyCache.profileDomainsRaw,
+                    reviewed_approvals: this.historyCache.reviewedApprovalsRaw,
+                    reviewed_proposals: this.historyCache.reviewedProposalsRaw,
+                    reviewed_setting_proposals: this.historyCache.reviewedSettingProposalsRaw,
+                    blocked_origins: this.historyCache.blockedOriginsRaw,
+                    audit: this.historyCache.auditRaw,
+                  }
+                : {}),
+            };
+          } else if (Array.isArray(res.nodes) && Array.isArray(res.profiles)) {
+            bundledRpc = res;
+          }
+        }
+      } catch (err) {
+        if (/404|PGRST202|get_portal_snapshot|not found/i.test(String(err))) {
+          this.snapshotRpcUnsupported = true;
+        }
+      }
+    }
+
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    if (!this.session?.access_token) {
+      return this.signedOutSnapshot(env, providers);
+    }
+
     const [
       authUser,
-      accounts,
-      nodes,
-      profiles,
-      profileDomains,
-      clients,
-      policies,
-      pendingApprovalsRaw,
-      reviewedApprovalsRaw,
-      pendingProposalsRaw,
-      reviewedProposalsRaw,
-      pendingSettingProposalsRaw,
-      reviewedSettingProposalsRaw,
-      blocked,
-      audit,
       waitlistRaw,
       analyticsRaw,
     ] = await Promise.all([
-      this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
-      (this.accountHubColumnsUnsupported
-        ? Promise.reject(new Error("hub_controls_cached_unsupported"))
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_controls,hub_controls_revision,stripe_subscription_status,created_at&limit=1"
-          ).catch((err) => {
-            if (/400|42703|hub_controls/i.test(String(err))) this.accountHubColumnsUnsupported = true;
-            throw err;
-          })
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
-        ).catch(() =>
-          this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
-            ).catch(() => [])
-          )
-        )
-      ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
-        ).catch(() => [])
-      ),
-      (this.profileStreamColumnsUnsupported
-        ? Promise.reject(new Error("profile_stream_cached_unsupported"))
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
-          ).catch((err) => {
-            if (/400|42703|browser_running|stream_mode/i.test(String(err))) {
-              this.profileStreamColumnsUnsupported = true;
-            }
-            throw err;
-          })
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
-        )
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
-        ).catch(() => [])
-      ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
-      ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
-      ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at&order=updated_at.desc&limit=500"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at&order=updated_at.desc&limit=500"
-        ).catch(() =>
-          this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500"
-          ).catch(() => [])
-        )
-      ),
-      // Query unexpired pending rows separately so newer reviewed history never crowds them out.
-      this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-        ).catch(() => {
-          recordNotificationFailure("approvals");
-          return [];
-        })
-      ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.reviewedApprovalsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-            ).catch(() => [])
-          ),
-      this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-        ).catch(() => {
-          recordNotificationFailure("policy requests");
-          return [];
-        })
-      ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.reviewedProposalsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-            ).catch(() => [])
-          ),
-      this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() => {
-        recordNotificationFailure("setting requests");
-        return [];
-      }),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.reviewedSettingProposalsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-          ).catch(() => []),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.blockedOriginsRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
-          ).catch(() =>
-            this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-            ).catch(() =>
-              this.supa<Array<Record<string, unknown>>>(
-                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-              ).catch(() => [])
-            )
-          ),
-      reuseHistory
-        ? Promise.resolve(this.historyCache!.auditRaw)
-        : this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
-          ).catch(() => []),
+      reuseSlow && this.slowCache!.authUser !== undefined
+        ? Promise.resolve(this.slowCache!.authUser)
+        : this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
       reuseSlow
         ? Promise.resolve(this.slowCache!.waitlistRaw)
         : this.supa<Array<{ plan_tier?: string; created_at?: string }>>(
@@ -1672,6 +1784,196 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           }).catch(() => null),
     ]);
 
+    let accounts: Array<Record<string, unknown>>;
+    let nodes: Array<Record<string, unknown>>;
+    let profiles: Array<Record<string, unknown>>;
+    let profileDomains: Array<Record<string, unknown>>;
+    let clients: Array<Record<string, unknown>>;
+    let policies: Array<Record<string, unknown>>;
+    let pendingApprovalsRaw: Array<Record<string, unknown>>;
+    let reviewedApprovalsRaw: Array<Record<string, unknown>>;
+    let pendingProposalsRaw: Array<Record<string, unknown>>;
+    let reviewedProposalsRaw: Array<Record<string, unknown>>;
+    let pendingSettingProposalsRaw: Array<Record<string, unknown>>;
+    let reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
+    let blocked: Array<Record<string, unknown>>;
+    let audit: Array<Record<string, unknown>>;
+    let ownedPairingsRaw: Array<Record<string, unknown>>;
+
+    if (bundledRpc) {
+      accounts = bundledRpc.accounts ?? [];
+      nodes = bundledRpc.nodes ?? [];
+      profiles = bundledRpc.profiles ?? [];
+      clients = bundledRpc.clients ?? [];
+      policies = bundledRpc.policies ?? [];
+      pendingApprovalsRaw = bundledRpc.pending_approvals ?? [];
+      pendingProposalsRaw = bundledRpc.pending_proposals ?? [];
+      pendingSettingProposalsRaw = bundledRpc.pending_setting_proposals ?? [];
+      ownedPairingsRaw = bundledRpc.owned_device_pairings ?? [];
+      profileDomains = includeHistory ? (bundledRpc.profile_domains ?? []) : this.historyCache!.profileDomainsRaw;
+      reviewedApprovalsRaw = includeHistory ? (bundledRpc.reviewed_approvals ?? []) : this.historyCache!.reviewedApprovalsRaw;
+      reviewedProposalsRaw = includeHistory ? (bundledRpc.reviewed_proposals ?? []) : this.historyCache!.reviewedProposalsRaw;
+      reviewedSettingProposalsRaw = includeHistory
+        ? (bundledRpc.reviewed_setting_proposals ?? [])
+        : this.historyCache!.reviewedSettingProposalsRaw;
+      blocked = includeHistory ? (bundledRpc.blocked_origins ?? []) : this.historyCache!.blockedOriginsRaw;
+      audit = includeHistory ? (bundledRpc.audit ?? []) : this.historyCache!.auditRaw;
+    } else {
+      const accountPaths = [
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_controls,hub_controls_revision,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1",
+        "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1",
+      ];
+      const nodePaths = [
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health,pairing_token_expires_at&order=created_at.desc",
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc",
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc",
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc",
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc",
+      ];
+      const profilePaths = [
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc",
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc",
+      ];
+
+      [
+        accounts,
+        nodes,
+        profiles,
+        profileDomains,
+        clients,
+        policies,
+        pendingApprovalsRaw,
+        reviewedApprovalsRaw,
+        pendingProposalsRaw,
+        reviewedProposalsRaw,
+        pendingSettingProposalsRaw,
+        reviewedSettingProposalsRaw,
+        blocked,
+        audit,
+        ownedPairingsRaw,
+      ] = await Promise.all([
+        this.supaFallback(
+          this.accountHubColumnsUnsupported ? accountPaths.slice(1) : accountPaths,
+          { match: /400|42703|hub_controls/i, mark: () => { this.accountHubColumnsUnsupported = true; } },
+          failedInventory
+        ),
+        this.supaFallback(
+          this.nodeExpiryColumnUnsupported ? nodePaths.slice(1) : nodePaths,
+          { match: /400|403|42501|42703|pairing_token_expires_at/i, mark: () => { this.nodeExpiryColumnUnsupported = true; } },
+          failedInventory
+        ),
+        this.supaFallback(
+          this.profileStreamColumnsUnsupported ? profilePaths.slice(1) : profilePaths,
+          { match: /400|42703|browser_running|stream_mode/i, mark: () => { this.profileStreamColumnsUnsupported = true; } },
+          failedInventory
+        ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.profileDomainsRaw)
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
+            ).catch(() => []),
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
+        ).catch(failedInventory),
+        this.supaFallback(
+          [
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at&order=updated_at.desc&limit=500",
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at&order=updated_at.desc&limit=500",
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500",
+          ],
+          undefined,
+          failedInventory
+        ),
+        this.supaFallback(
+          [
+            `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+            `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+          ],
+          undefined,
+          () => {
+            recordNotificationFailure("approvals");
+            return [];
+          }
+        ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.reviewedApprovalsRaw)
+          : this.supaFallback(
+              [
+                "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+                "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+              ],
+              undefined,
+              () => []
+            ),
+        this.supaFallback(
+          [
+            `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+            `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`,
+          ],
+          undefined,
+          () => {
+            recordNotificationFailure("policy requests");
+            return [];
+          }
+        ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.reviewedProposalsRaw)
+          : this.supaFallback(
+              [
+                "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+                "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50",
+              ],
+              undefined,
+              () => []
+            ),
+        this.supa<Array<Record<string, unknown>>>(
+          `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        ).catch(() => {
+          recordNotificationFailure("setting requests");
+          return [];
+        }),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.reviewedSettingProposalsRaw)
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+            ).catch(() => []),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.blockedOriginsRaw)
+          : this.supaFallback(
+              [
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100",
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50",
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50",
+              ],
+              undefined,
+              () => []
+            ),
+        reuseHistory
+          ? Promise.resolve(this.historyCache!.auditRaw)
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+            ).catch(() => []),
+        this.ownedPairingsRpcUnsupported
+          ? Promise.resolve([])
+          : this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/rpc/list_owned_pending_device_pairings",
+              { method: "POST", body: JSON.stringify({}) }
+            ).catch((err) => {
+              if (/404|PGRST202|list_owned_pending_device_pairings|not found/i.test(String(err))) {
+                this.ownedPairingsRpcUnsupported = true;
+              }
+              return [];
+            }),
+      ]);
+    }
+
     if (this.sessionGeneration !== gen) {
       throw new StaleSessionError();
     }
@@ -1679,15 +1981,35 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       return this.signedOutSnapshot(env, providers);
     }
 
+    if (inventoryUnavailable || ![accounts, nodes, profiles, clients, policies].every(Array.isArray)) {
+      throw new Error("Could not refresh devices, profiles or clients.");
+    }
+
     // Read the freshest JWT AFTER parallel this.supa() calls so a rotated token is always used.
     const freshToken = this.session.access_token;
+    const skipBillingDuringBackoff = Date.now() < this.billingUnavailableUntil;
     const subRaw = reuseSlow
       ? this.slowCache!.subRaw
-      : await fetch("/api/billing/subscription", {
-          headers: { Authorization: `Bearer ${freshToken}` },
-        })
-          .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
-          .catch(() => null);
+      : skipBillingDuringBackoff
+        ? null
+        : await fetch("/api/billing/subscription", {
+            signal: AbortSignal.timeout(8_000),
+            headers: { Authorization: `Bearer ${freshToken}` },
+          })
+            .then((r) => {
+              if (r.ok) {
+                this.billingUnavailableUntil = 0;
+                return r.json() as Promise<PortalSubscriptionInfo>;
+              }
+              if (r.status === 503 || r.status === 404) {
+                this.billingUnavailableUntil = Date.now() + 5 * 60_000;
+              }
+              return null;
+            })
+            .catch(() => {
+              this.billingUnavailableUntil = Date.now() + 60_000;
+              return null;
+            });
 
     if (!reuseSlow && this.sessionGeneration === gen) {
       this.slowCache = {
@@ -1697,6 +2019,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         waitlistRaw,
         analyticsRaw,
         subRaw,
+        authUser,
       };
     }
 
@@ -1704,6 +2027,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       this.historyCache = {
         gen,
         fetchedAt: Date.now(),
+        profileDomainsRaw: profileDomains,
         reviewedApprovalsRaw,
         reviewedProposalsRaw,
         reviewedSettingProposalsRaw,
@@ -1730,7 +2054,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : null;
     const account = accountRow ?? {};
     const now = Date.now();
-    const portalNodes = nodes.map((n) => {
+    const pairedNodes = nodes.filter(n => n.status !== "revoked");
+    const pairedIds = new Set(pairedNodes.map(n => String(n.id)));
+    const revokedIds = new Set(nodes.filter(n => n.status === "revoked").map(n => String(n.id)));
+    const keepForActiveNode = (nodeId: unknown): boolean =>
+      typeof nodeId !== "string" || !revokedIds.has(nodeId);
+    const portalNodes: import("../types").PortalNode[] = pairedNodes.map((n) => {
       const nodeId = String(n.id);
       const version = String(n.daemon_version || "");
       this.nodeVersions.set(nodeId, version);
@@ -1742,6 +2071,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
         transport: typeof n.transport === "string" ? n.transport : "relay",
         lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+        pairingTokenExpiresAt:
+          typeof n.pairing_token_expires_at === "string" ? n.pairing_token_expires_at : null,
         keepAwake: n.keep_awake === true,
       };
     });
@@ -1840,13 +2171,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
-    let challengeFetchHadError = false;
-    let challengeFetchHadTransient = false;
     const onlineNodes = portalNodes.filter((node) => node.status === "online");
+    const vaultPluginProposals: PortalVaultPluginProposal[] = [];
+    type WatchStatus = Pick<PortalProfile, "watchHost" | "headless" | "tabCount">;
+    const watchHosts = new Map<string, Map<string, WatchStatus>>();
     const liveChallengesByNode = await Promise.all(
       onlineNodes.map(async (node) => {
         const fetchNodeChallenges = async (token: string) =>
-          fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`, {
+          fetch(`${this.cfg(env).relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`, {
+            signal: AbortSignal.timeout(8_000),
             method: "GET",
             headers: { Authorization: `Bearer ${token}` },
           });
@@ -1860,36 +2193,68 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               res = await fetchNodeChallenges(tokenToUse);
             }
           }
-          if (res.status === 503) {
-            return [] as PortalLiveChallenge[];
-          }
-          if (res.status === 502 || res.status === 504) {
-            challengeFetchHadTransient = true;
-            return [] as PortalLiveChallenge[];
-          }
           if (!res.ok) {
-            challengeFetchHadError = true;
+            node.liveStatusUnavailable = true;
+            recordNotificationFailure("live challenges");
             return [] as PortalLiveChallenge[];
           }
-          const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+          const data = safeJsonParse(await res.text()) as {
+            vaultStates?: LiveVault[];
+            issues?: ProviderIssue[];
+            loginService?: import("../types").PortalNode["loginService"];
+            watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
+            challenges?: PortalLiveChallenge[]; vaultPluginProposals?: PortalVaultPluginProposal[];
+          } | null;
+          if (!Array.isArray(data?.challenges)) {
+            node.liveStatusUnavailable = true;
+            recordNotificationFailure("live challenges");
+          }
+          if (Array.isArray(data?.vaultStates)) {
+            node.vaultStates = data.vaultStates.flatMap(row =>
+              vaultIds.includes(row?.id) && vaultStates.includes(row.state) ? [{ id: row.id, state: row.state }] : []
+            ).slice(0, vaultIds.length);
+          }
+          if (Array.isArray(data?.issues)) {
+            node.issues = data.issues.filter(item => typeof item?.id === "string" &&
+              Object.hasOwn(providerLabels, item.id) && typeof item.reason === "string" &&
+              Object.hasOwn(providerActions, item.reason)).slice(0, 6);
+          }
+          if (data?.loginService === "installed" || data?.loginService === "missing" || data?.loginService === "opted_out") {
+            node.loginService = data.loginService;
+          }
+          if (Array.isArray(data?.watchHosts)) {
+            const hosts = new Map<string, WatchStatus>();
+            for (const entry of data.watchHosts) {
+              if (typeof entry?.profileId !== "string") continue;
+              hosts.set(entry.profileId, {
+                watchHost: typeof entry.host === "string" && /^[a-zA-Z0-9.-]{1,253}$/.test(entry.host) ? entry.host : undefined,
+                headless: typeof entry.headless === "boolean" ? entry.headless : undefined,
+                tabCount: typeof entry.tabCount === "number" && Number.isSafeInteger(entry.tabCount) && entry.tabCount >= 0
+                  ? entry.tabCount : undefined,
+              });
+            }
+            watchHosts.set(node.id, hosts);
+          }
+          if (Array.isArray(data?.vaultPluginProposals)) {
+            for (const item of data.vaultPluginProposals.slice(0, 64)) {
+              if (item && [item.id, item.adapterId, item.clientId, item.profileId, item.origin, item.expiresAt]
+                .every(value => typeof value === "string" && value.length <= 320)) {
+                vaultPluginProposals.push({ ...item, nodeId: node.id });
+              }
+            }
+          }
           return Array.isArray(data?.challenges)
-            ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+            ? data.challenges.map((ch) => ({ ...ch, nodeId: node.id }))
             : [];
         } catch {
-          challengeFetchHadTransient = true;
+          node.liveStatusUnavailable = true;
+          recordNotificationFailure("live challenges");
           return [] as PortalLiveChallenge[];
         }
       }),
     );
-    if (challengeFetchHadError || challengeFetchHadTransient) {
-      this.consecutiveChallengeFailures += 1;
-      // Avoid flashing a scary warning banner on a single transient 502/504 hiccup.
-      if (challengeFetchHadError || this.consecutiveChallengeFailures >= 2) {
-        recordNotificationFailure("live challenges");
-      }
-    } else {
-      this.consecutiveChallengeFailures = 0;
-    }
+    if (this.sessionGeneration !== gen) throw new StaleSessionError();
+    if (!this.session?.access_token) return this.signedOutSnapshot(env, providers);
     const liveChallenges = liveChallengesByNode.flat();
     const notificationSyncWarning =
       failedNotificationSources.length === 0
@@ -1907,6 +2272,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       bitwarden: "Bitwarden",
       keepassxc: "KeePassXC",
       stripe_link: "Stripe Link",
+      custom: "Custom payment bridges",
     };
     const vaultStateRank: Record<"not_installed" | "needs_setup" | "locked" | "ready", number> = {
       not_installed: 0,
@@ -1919,8 +2285,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ? raw
         : "needs_setup";
 
-    const nodesWithHealth = nodes
-      .map((n, idx) => ({ node: n, online: portalNodes[idx]?.status === "online" }))
+    const nodesWithHealth = pairedNodes
+      .map((n, idx) => ({ node: n, device: portalNodes[idx], online: portalNodes[idx]?.status === "online" }))
       .filter(({ node }) => node.vault_health && typeof node.vault_health === "object")
       .sort((a, b) => Number(b.online) - Number(a.online));
 
@@ -1933,6 +2299,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         state: "not_installed" | "needs_setup" | "locked" | "ready";
         configured: boolean;
         mappedCount?: number;
+        custom?: boolean;
         online: boolean;
       }
     >();
@@ -1945,11 +2312,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         state: "not_installed" | "needs_setup" | "locked" | "ready";
         configured: boolean;
         cardCount?: number;
+        verification?: "verified" | "locked" | "disconnected" | "unverified";
         online: boolean;
       }
     >();
 
-    for (const { node, online } of nodesWithHealth) {
+    for (const { node, device, online } of nodesWithHealth) {
       const rawVaultHealth = node.vault_health as Record<string, unknown>;
       if (Array.isArray(rawVaultHealth.detected_vaults)) {
         for (const entry of rawVaultHealth.detected_vaults) {
@@ -1959,46 +2327,36 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           const state = normalizeHealthState(rec.state);
           const configured = rec.configured === true;
           const mappedCount = typeof rec.mappedCount === "number" ? rec.mappedCount : undefined;
+          const custom = rec.custom === true || (!Object.hasOwn(healthLabelMap, id) && id !== "stripe_link");
+          const label =
+            typeof rec.label === "string" && rec.label.trim()
+              ? rec.label.trim()
+              : (healthLabelMap[id] ?? id);
+          // Never use another device's cached success for an offline or locked vault.
+          if (!online || !device) continue;
+          const issue = device.issues?.find(item => item.id === id);
+          const effective: typeof state = issue ? (issue.reason === "locked" ? "locked" : "needs_setup") : state;
+          const row = {
+            id, label, installed: state !== "not_installed",
+            state: effective, configured,
+            ...(mappedCount !== undefined ? { mappedCount } : {}),
+            ...(custom ? { custom: true } : {}),
+          };
+          (device.vaults ??= []).push(row);
           const prev = mergedVaults.get(id);
-          if (!prev) {
-            mergedVaults.set(id, {
-              id,
-              label: healthLabelMap[id] ?? id,
-              installed: state !== "not_installed",
-              state,
-              configured,
-              ...(mappedCount !== undefined ? { mappedCount } : {}),
-              online,
-            });
-          } else {
-            const betterState =
-              vaultStateRank[state] > vaultStateRank[prev.state] ||
-              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
-            const nextState = betterState ? state : prev.state;
-            const nextMapped =
-              mappedCount !== undefined && prev.mappedCount !== undefined
-                ? Math.max(prev.mappedCount, mappedCount)
-                : (mappedCount ?? prev.mappedCount);
-            mergedVaults.set(id, {
-              id,
-              label: prev.label,
-              installed: nextState !== "not_installed",
-              state: nextState,
-              configured: prev.configured || configured,
-              ...(nextMapped !== undefined ? { mappedCount: nextMapped } : {}),
-              online: prev.online || online,
-            });
+          if (!prev || vaultStateRank[effective] > vaultStateRank[prev.state]) {
+            mergedVaults.set(id, { ...row, online });
           }
         }
       }
-      if (Array.isArray(rawVaultHealth.detected_payments)) {
+      if (online && Array.isArray(rawVaultHealth.detected_payments)) {
         for (const entry of rawVaultHealth.detected_payments) {
-          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
-          const rec = entry as Record<string, unknown>;
-          const id = String(rec.id);
-          const state = normalizeHealthState(rec.state);
-          const configured = rec.configured === true;
-          const cardCount = typeof rec.cardCount === "number" ? rec.cardCount : undefined;
+          const parsed = parseDetectedPaymentHealthSummary(entry);
+          if (!parsed) continue;
+          const { id, state, configured } = parsed;
+          const cardCount = state === "ready" ? parsed.cardCount : undefined;
+          // Backward-compatible honesty guard: custom bridges from older nodes without verification stay unverified.
+          const verification = id === "custom" ? "unverified" : parsed.verification;
           const prev = mergedPayments.get(id);
           if (!prev) {
             mergedPayments.set(id, {
@@ -2008,25 +2366,27 @@ export class CloudSupabaseAdapter implements PortalAdapter {
               state,
               configured,
               ...(cardCount !== undefined ? { cardCount } : {}),
+              ...(verification !== undefined ? { verification } : {}),
               online,
             });
           } else {
-            const betterState =
-              vaultStateRank[state] > vaultStateRank[prev.state] ||
-              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
-            const nextState = betterState ? state : prev.state;
-            const nextCards =
-              cardCount !== undefined && prev.cardCount !== undefined
-                ? Math.max(prev.cardCount, cardCount)
-                : (cardCount ?? prev.cardCount);
+            const betterState = online === prev.online
+              ? vaultStateRank[state] > vaultStateRank[prev.state]
+              : online;
+            const best = betterState ? { state, cardCount, verification, online } : prev;
+            const comparable = online === prev.online && state === prev.state;
+            const nextCards = comparable && cardCount !== undefined
+              ? Math.max(prev.cardCount ?? 0, cardCount)
+              : best.cardCount;
             mergedPayments.set(id, {
               id,
               label: prev.label,
-              installed: nextState !== "not_installed",
-              state: nextState,
+              installed: best.state !== "not_installed",
+              state: best.state,
               configured: prev.configured || configured,
               ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
-              online: prev.online || online,
+              ...(best.verification !== undefined ? { verification: best.verification } : {}),
+              online: best.online,
             });
           }
         }
@@ -2042,6 +2402,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             state: entry.state,
             configured: entry.configured,
             ...(entry.mappedCount !== undefined ? { mappedCount: entry.mappedCount } : {}),
+            ...(entry.custom ? { custom: true } : {}),
           }))
         : undefined;
     const detectedPayments =
@@ -2053,15 +2414,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             state: entry.state,
             configured: entry.configured,
             ...(entry.cardCount !== undefined ? { cardCount: entry.cardCount } : {}),
+            ...(entry.verification !== undefined ? { verification: entry.verification } : {}),
           }))
         : undefined;
 
-    return {
+    const builtSnapshot: PortalSnapshot = {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: `${this.cfg().relayUrl}/mcp`,
+        endpoint: `${this.cfg(env).relayUrl}/mcp`,
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
         planTier,
@@ -2144,22 +2506,48 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })(),
       usageAnalytics,
       nodes: portalNodes,
-      profiles: profiles.map((p) => {
+      ownedDevicePairings: (Array.isArray(ownedPairingsRaw) ? ownedPairingsRaw : [])
+        .filter(
+          (row) =>
+            typeof row.id === "string" &&
+            typeof row.node_id === "string" &&
+            typeof row.expires_at === "string" &&
+            pairedIds.has(String(row.node_id))
+        )
+        .map((row) => ({
+          id: String(row.id),
+          nodeId: String(row.node_id),
+          nodeName: String(row.node_name || row.node_id),
+          ...(typeof row.requested_node_name === "string"
+            ? { requestedNodeName: row.requested_node_name }
+            : {}),
+          platform: String(row.platform || "unknown"),
+          daemonVersion: String(row.daemon_version || "0.1.0"),
+          clientIp: typeof row.client_ip === "string" ? row.client_ip : null,
+          clientGeo: typeof row.client_geo === "string" ? row.client_geo : null,
+          codeHint: typeof row.code_hint === "string" ? row.code_hint : null,
+          createdAt: typeof row.created_at === "string" ? row.created_at : new Date().toISOString(),
+          expiresAt: String(row.expires_at),
+        })),
+      profiles: profiles.filter(p => pairedIds.has(String(p.node_id))).map((p) => {
         const nodeId = String(p.node_id);
         const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
         const healthStatus = String(p.health_status || "unknown");
-        const browserRunning =
-          typeof p.browser_running === "boolean"
-            ? p.browser_running
-            : nodeOnline && healthStatus !== "browser_stopped";
-        const streamMode =
-          p.stream_mode === "watch" || p.stream_mode === "control" ? p.stream_mode : null;
+        // Heartbeat data may outlive a disconnected browser. Only active devices can be live.
+        const browserRunning = nodeOnline && (typeof p.browser_running === "boolean"
+          ? p.browser_running
+          : healthStatus === "unknown" || healthStatus === "authenticated");
+        const streamMode = browserRunning && (p.stream_mode === "watch" || p.stream_mode === "control")
+          ? p.stream_mode : null;
         return {
           id: String(p.profile_id),
           nodeId,
           name: String(p.display_name || p.profile_id),
           healthStatus,
           browserRunning,
+          ...(!nodeOnline && p.browser_running === true ? { lastReportedRunning: true } : {}),
+          ...(browserRunning && !p.is_protected ? watchHosts.get(nodeId)?.get(String(p.profile_id)) : {}),
+          browserKind: typeof p.browser_kind === "string" ? p.browser_kind : undefined,
           streamMode,
           updatedAt:
             typeof p.health_changed_at === "string"
@@ -2172,20 +2560,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
         };
       }),
-      profileDomains: profileDomains.map((d) => ({
+      profileDomains: profileDomains
+        .filter((d) => keepForActiveNode(d.node_id))
+        .map((d) => ({
         nodeId: String(d.node_id),
         profileId: String(d.profile_id),
         origin: String(d.origin),
         authState: (d.auth_state as DomainAuthState) || "unknown",
         lastSeenAt: typeof d.last_seen_at === "string" ? d.last_seen_at : null,
       })),
-      clients: clients.map((c) => ({
+      clients: clients.filter(c => pairedIds.has(String(c.node_id))).map((c) => ({
         id: String(c.client_id),
         nodeId: String(c.node_id),
         name: String(c.name || c.client_id),
         revokedAt: typeof c.revoked_at === "string" ? c.revoked_at : null,
       })),
-      policies: policies.map((p) => ({
+      policies: policies
+        .filter((p) => keepForActiveNode(p.node_id))
+        .map((p) => ({
         id: String(p.id),
         nodeId: String(p.node_id),
         clientId: String(p.client_id),
@@ -2198,7 +2590,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         expiresAt: typeof p.expires_at === "string" ? p.expires_at : null,
         revokedAt: typeof p.revoked_at === "string" ? p.revoked_at : null,
       })),
-      approvals: approvals.map((a) => ({
+      approvals: approvals
+        .filter((a) => keepForActiveNode(a.node_id))
+        .map((a) => ({
         id: String(a.id),
         nodeId: String(a.node_id),
         clientId: String(a.client_id),
@@ -2212,7 +2606,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         expiresAt: String(a.expires_at),
       })),
       challenges: liveChallenges,
-      proposals: proposals.map((pr) => ({
+      vaultPluginProposals,
+      proposals: proposals
+        .filter((pr) => keepForActiveNode(pr.node_id))
+        .map((pr) => ({
         id: String(pr.id),
         nodeId: String(pr.node_id),
         clientId: String(pr.client_id),
@@ -2229,7 +2626,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         createdAt: typeof pr.created_at === "string" ? pr.created_at : null,
         expiresAt: String(pr.expires_at),
       })),
-      settingProposals: settingProposals.map((sp) => ({
+      settingProposals: settingProposals
+        .filter((sp) => keepForActiveNode(sp.node_id))
+        .map((sp) => ({
         id: String(sp.id),
         nodeId: typeof sp.node_id === "string" ? sp.node_id : null,
         clientId: String(sp.client_id),
@@ -2241,7 +2640,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         createdAt: typeof sp.created_at === "string" ? sp.created_at : null,
         expiresAt: String(sp.expires_at),
       })),
-      blockedOrigins: blocked.map((b) => ({
+      blockedOrigins: blocked
+        .filter((b) => keepForActiveNode(b.node_id))
+        .map((b) => ({
         nodeId: String(b.node_id),
         clientId: String(b.client_id),
         profileId: String(b.profile_id),
@@ -2255,6 +2656,28 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })),
       audit: mappedAudit,
     };
+    if (bundledRpc?.version_hash && this.sessionGeneration === gen) {
+      if (!bundledRpcUnchanged) {
+        // Fresh DB rows invalidate the complementary hash so coreHash and fullHash never diverge.
+        this.snapshotRpcCache = {
+          gen,
+          coreHash: includeHistory ? undefined : bundledRpc.version_hash,
+          fullHash: includeHistory ? bundledRpc.version_hash : undefined,
+          raw: {
+            accounts,
+            nodes,
+            profiles,
+            clients,
+            policies,
+            pending_approvals: pendingApprovalsRaw,
+            pending_proposals: pendingProposalsRaw,
+            pending_setting_proposals: pendingSettingProposalsRaw,
+            owned_device_pairings: ownedPairingsRaw,
+          },
+        };
+      }
+    }
+    return builtSnapshot;
   }
 
   public async setPaused(paused: boolean): Promise<void> {
@@ -2262,6 +2685,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({ p_paused: paused }),
     });
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_pause_toggled", { paused });
   }
 
@@ -2320,6 +2744,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (this.session?.user?.email) {
       rememberAccountDirectory(this.session.user.email, cleanUser, "Personal Workspace");
     }
+    this.slowCache = null;
   }
 
   public async updatePassword(newPassword: string): Promise<void> {
@@ -2331,6 +2756,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (error) {
       throw new Error(error.message || "Could not update password.");
     }
+    this.slowCache = null;
   }
 
   public async joinWaitlist(planTier: "cloud" | "team", note?: string): Promise<void> {
@@ -2345,6 +2771,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     writeCachedWaitlist(email, planTier, "join");
+    this.slowCache = null;
     this.emitEvent("site_waitlist_submitted", { plan_tier: planTier });
   }
 
@@ -2355,6 +2782,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       body: JSON.stringify({ p_plan_tier: planTier }),
     }).catch(() => undefined);
     writeCachedWaitlist(email, planTier, "leave");
+    this.slowCache = null;
   }
 
   public async revokeClient(clientId: string, nodeId?: string): Promise<void> {
@@ -2500,6 +2928,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       throw new Error("This approval is no longer pending.");
     }
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_approval_decided", { decision });
   }
 
@@ -2517,6 +2946,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 
@@ -2532,6 +2962,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.historyCache = null;
+    this.snapshotRpcCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 

@@ -131,6 +131,8 @@ export const RelayStatusSummarySchema = z.object({
   enabled: z.boolean(),
   state: RelayConnectionStateSchema,
   relayOrigin: z.string().nullable(),
+  /** Absent before a pong or on older daemons. An empty list means JSON fallback. */
+  negotiatedRelayCapabilities: z.array(z.enum(["catalog_listen", "binary_deflate_v1"])).optional(),
   nodeId: z.string().nullable(),
   remoteMcpUrl: z.string().nullable(),
   lastConnectedAt: z.string().nullable(),
@@ -164,6 +166,7 @@ export const RelayPingFrameSchema = z.object({
 export const RelayPongFrameSchema = z.object({
   type: z.literal("pong"),
   ts: z.number().finite().nonnegative(),
+  capabilities: z.array(z.string().min(1).max(64)).max(32).optional(),
 });
 
 export const RelayTakeoverActionSchema = z.enum(RELAY_TAKEOVER_ACTIONS);

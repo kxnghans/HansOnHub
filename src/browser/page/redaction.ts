@@ -1,4 +1,6 @@
 import type { Page } from "playwright-core";
+import type { ScreenshotPathCategory } from "../../contracts";
+import { redactSensitiveValue } from "../../core/redaction";
 import {
   PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
@@ -8,6 +10,165 @@ import {
   isTrustedAuthFrameOrigin,
 } from "../local-login";
 import { retryOnContextDestroyed, safeCanonicalOrigin } from "./common";
+
+const EVIDENCE_MARKER = "data-hansonhub-evidence-redact";
+export const EVIDENCE_MASK_SELECTOR = `[${EVIDENCE_MARKER}],iframe,frame,object,embed`;
+const EVIDENCE_STATE = "hansonhub.screenshotEvidence";
+const EVIDENCE_PATTERNS = {
+  sensitivePath: String.raw`(?:^|/)(?:invites?|invitations?|access[-_]?links?|magic[-_]?links?|reset[-_]?(?:password)?|verify[-_]?email|personal[-_]?access(?:[-_]?tokens?)?)/[^/?#]+`,
+  sensitiveParam: String.raw`(?:[?&#]|^)(?:[a-z0-9_-]*(?:token|secret|password|credential|signature|invite)[a-z0-9_-]*|code|key|auth|otp|sig|ticket)=`,
+  token: String.raw`(?:^|[^a-z0-9_~-])(?:hsn_[a-z0-9_-]{8,}|[a-f0-9]{24,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|eyJ[a-z0-9_.-]{16,}|(?=[a-z0-9_~-]{24,}(?:$|[^a-z0-9_~-]))(?=[a-z0-9_~-]*[0-9])[a-z0-9_~-]{24,})(?=$|[^a-z0-9_~-])`,
+};
+
+export function screenshotLocation(url: string, origin: string): { url: string; pathCategory: ScreenshotPathCategory } {
+  try {
+    const parsed = new URL(url);
+    const decoded = decodeURIComponent(parsed.pathname);
+    // Encoded route values may include characters that look like query or fragment
+    // separators after decoding. Only the original, safe pathname is ever returned.
+    const sensitive = parsed.username || parsed.password || /[?#\s\\]/.test(decoded) ||
+      new RegExp(EVIDENCE_PATTERNS.sensitivePath, "i").test(decoded) ||
+      new RegExp(EVIDENCE_PATTERNS.token, "i").test(decoded) ||
+      new RegExp(EVIDENCE_PATTERNS.sensitiveParam, "i").test(decodeURIComponent(parsed.search + parsed.hash)) ||
+      redactSensitiveValue(decoded) !== decoded || decoded.length > 160;
+    if (sensitive) return { url: origin, pathCategory: "sensitive" };
+    return { url: origin + parsed.pathname, pathCategory: decoded === "/" ? "root" : "page" };
+  } catch {
+    return { url: origin, pathCategory: "sensitive" };
+  }
+}
+
+export async function installScreenshotEvidenceMasks(page: Page): Promise<void> {
+  await page.evaluate(({ marker, stateKey, patterns }) => {
+    const key = Symbol.for(stateKey);
+    const scope = globalThis as Record<symbol, { finish: () => boolean } | undefined>;
+    scope[key]?.finish();
+    const sensitivePath = new RegExp(patterns.sensitivePath, "i");
+    const sensitiveParam = new RegExp(patterns.sensitiveParam, "i");
+    const token = new RegExp(patterns.token, "i");
+    const sensitiveField = /password|passwd|passcode|secret|token|otp|api[-_\s]?key|credential|one-time-code|cc-(?:number|csc|exp)|security[-_\s]?code/i;
+    const sensitiveUrl = (raw: string): boolean => {
+      try {
+        const url = new URL(raw, document.baseURI);
+        if (!["http:", "https:"].includes(url.protocol)) return false;
+        const path = decodeURIComponent(url.pathname);
+        const params = decodeURIComponent(url.search + url.hash);
+        return Boolean(url.username || url.password) || sensitivePath.test(path) ||
+          sensitiveParam.test(params) || token.test(path) || token.test(params);
+      } catch {
+        return true;
+      }
+    };
+    const marked = new Set<Element>();
+    const observedRoots = new WeakSet<Document | ShadowRoot>();
+    let failed = false;
+    const mark = (element: Element) => {
+      if (marked.has(element)) return;
+      element.setAttribute(marker, "1");
+      marked.add(element);
+    };
+    const isIgnoredTextParent = (el: Element | null) => {
+      if (!el) return true;
+      const tag = el.tagName.toUpperCase();
+      return tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE";
+    };
+    const checkText = (node: Text) => {
+      const parent = node.parentElement;
+      if (isIgnoredTextParent(parent) || marked.has(parent!)) return;
+      const text = node.nodeValue ?? "";
+      if (text.length < 8) return;
+      if (token.test(text) || (text.includes("://") && (text.match(/https?:\/\/[^\s"'<>]+/gi) ?? []).some(sensitiveUrl))) {
+        mark(parent!);
+      }
+    };
+    const checkElementAttrs = (element: Element) => {
+      if (marked.has(element)) return;
+      if (element.hasAttribute("data-sensitive")) return mark(element);
+      const tag = element.tagName.toUpperCase();
+      if (tag === "A" || tag === "AREA") {
+        const href =
+          element.getAttribute("href") ??
+          element.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+        if (href && sensitiveUrl(href)) return mark(element);
+      }
+      if (tag === "INPUT" || tag === "TEXTAREA" || element.hasAttribute("contenteditable")) {
+        for (const attr of ["type", "name", "id", "autocomplete", "aria-label", "placeholder"]) {
+          const val = element.getAttribute(attr);
+          if (val && sensitiveField.test(val)) return mark(element);
+        }
+      }
+    };
+    const scanSubtree = (root: Document | ShadowRoot | Element) => {
+      if (root instanceof Element) {
+        checkElementAttrs(root);
+        if (root.shadowRoot) observe(root.shadowRoot);
+      }
+      const candidates = root.querySelectorAll(
+        "a,area,input,textarea,[contenteditable],[data-sensitive]",
+      );
+      for (let i = 0; i < candidates.length; i += 1) {
+        checkElementAttrs(candidates[i]!);
+      }
+      const textWalker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let t = textWalker.nextNode(); t; t = textWalker.nextNode()) {
+        checkText(t as Text);
+      }
+      const elWalker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let n = elWalker.nextNode(); n; n = elWalker.nextNode()) {
+        const el = n as Element;
+        if (el.shadowRoot) observe(el.shadowRoot);
+      }
+    };
+    const observe = (root: Document | ShadowRoot) => {
+      if (observedRoots.has(root)) return;
+      observedRoots.add(root);
+      observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true,
+        attributeFilter: ["href", "xlink:href", "type", "name", "id", "autocomplete", "aria-label", "placeholder",
+          "contenteditable", "data-sensitive"] });
+      scanSubtree(root);
+    };
+    const observer = new MutationObserver((records) => {
+      try {
+        for (const record of records) {
+          if (record.type === "characterData") {
+            if (record.target.nodeType === Node.TEXT_NODE) checkText(record.target as Text);
+          } else if (record.type === "attributes" && record.target instanceof Element) {
+            checkElementAttrs(record.target);
+          } else {
+            for (let i = 0; i < record.addedNodes.length; i += 1) {
+              const node = record.addedNodes[i]!;
+              if (node instanceof Element) scanSubtree(node);
+              else if (node.nodeType === Node.TEXT_NODE) checkText(node as Text);
+            }
+          }
+        }
+      } catch {
+        failed = true;
+      }
+    });
+    scope[key] = {
+      finish: () => {
+        observer.disconnect();
+        for (const element of marked) element.removeAttribute(marker);
+        delete scope[key];
+        return !failed;
+      },
+    };
+    try {
+      observe(document);
+    } catch (error) {
+      scope[key]?.finish();
+      throw error;
+    }
+  }, { marker: EVIDENCE_MARKER, stateKey: EVIDENCE_STATE, patterns: EVIDENCE_PATTERNS });
+}
+
+export async function finishScreenshotEvidenceMasks(page: Page): Promise<boolean> {
+  return page.evaluate((stateKey) => {
+    const scope = globalThis as Record<symbol, { finish: () => boolean } | undefined>;
+    return scope[Symbol.for(stateKey)]?.finish() === true;
+  }, EVIDENCE_STATE).catch(() => false);
+}
 
 export interface PageRedactionScan {
   secrets: string[];

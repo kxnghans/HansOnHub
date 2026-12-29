@@ -1,14 +1,15 @@
 import { useState } from "react";
 import { Select } from "@hansonhub/ui";
 import { CommandSetupActions } from "./CommandSetupActions";
-import { LAUNCH_COMMAND } from "../data/catalog";
+import { OtherPortalLink } from "./OtherPortalLink";
+import { loginCommand } from "../data/catalog";
 import { verifiedRead } from "../utils/access";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { siteRules } from "../utils/site-policy";
 import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
 import type { PortalAdapter, PortalSnapshot } from "../types";
-import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
+import { getActiveHubClients, formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 
 interface Props {
   adapter: PortalAdapter;
@@ -28,7 +29,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const clients = snapshot.clients.filter((c) => !c.revokedAt);
+  const clients = getActiveHubClients(snapshot.clients);
   const clientKey = (c: PortalSnapshot["clients"][number]) => c.nodeId + "::" + c.id;
   const client = clients.find((c) => clientKey(c) === clientId) ?? clients[0];
   const profiles = snapshot.profiles.filter((p) => p.nodeId === client?.nodeId && !p.isProtected);
@@ -126,7 +127,10 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
         {!task ? (
           <>
             <p className="card-sub">
-              Pair a device, connect an AI client, and verify your first live browser check.
+              {snapshot.status.mode === "cloud" ? <>
+                {pairedNode ? "Run setup on the new device." : `No devices paired with ${snapshot.auth.env === "qa" ? "Beta" : "Stable"}.`}{" "}
+                Pairing replaces the device’s current connection. <OtherPortalLink env={snapshot.auth.env} />
+              </> : "Connect an AI client and verify your first browser read."}
             </p>
 
             <ol className="wizard-stepper">
@@ -136,16 +140,14 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
                 </span>
                 <div className="wizard-step-body">
                   <div className="wizard-step-head">
-                    <strong>Pair a device</strong>
-                    <span className={pairedNode ? "badge is-good" : "badge is-muted"}>
-                      {pairedNode?.name ?? "Pending"}
-                    </span>
+                    <strong>{pairedNode && snapshot.status.mode === "cloud" ? "Pair another device" : "Pair a device"}</strong>
+                    {pairedNode && <small>{pairedNode.name}</small>}
                   </div>
-                  {!snapshot.nodes.length && (
+                  {snapshot.status.mode === "cloud" && (
                     <div className="cmd-well">
-                      <code>{LAUNCH_COMMAND}</code>
+                      <code>{loginCommand(snapshot.auth.env)}</code>
                       <CommandSetupActions
-                        command={LAUNCH_COMMAND}
+                        command={loginCommand(snapshot.auth.env)}
                         label="HansOnHub launch"
                         action="Help me pair the intended device with HansOnHub."
                         onCopy={onCopy}
@@ -162,9 +164,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
                 <div className="wizard-step-body">
                   <div className="wizard-step-head">
                     <strong>Connect an AI client</strong>
-                    <span className={client ? "badge is-good" : "badge is-muted"}>
-                      {client?.name ?? "Pending"}
-                    </span>
+                    {client && <small>{client.name}</small>}
                   </div>
                 </div>
               </li>

@@ -44,3 +44,10 @@ Signed-in sessions are the core asset. HansOnHub protects them by pinning each p
 
 ## 8. Solve root causes across the whole ecosystem
 Never ship a one-off band-aid for a single site, vault app, device, or environment. Design every architectural, UX, and bug-fix decision for multiple operators, operating systems, browser engines, web apps, and vaults from first principles—and propagate each decision cleanly across shared contracts, policy evaluation, daemon runtime, relay, cloud schema, Portal UI, and documentation in lockstep.
+
+## 9. Enforce security boundaries; let agents drive judgment
+Hard runtime blocks belong strictly on real security, privacy, and destructive boundaries—exact HTTPS origin binding, zero-leak vault custody, `Block`/`Ask`/`Allow` Hub Controls, `Protected` profile locks, SSRF prevention, `password_change`/`account_delete` hard-blocks, single-use approvals, and bounded anti-runaway safety caps.
+
+- **Observe, don’t second-guess:** The daemon reports factual browser state (observed stage, explicit provider errors, attempt counts) rather than declaring heuristic failures or locking an agent out after a single sign-in attempt when a site moves to 2FA, SSO, or a multi-step flow.
+- **Guide with anti-prompt-injection framing:** Pair factual tool observations with trusted agent guidance clearly separated from untrusted page content, screenshots, DOM labels, and filenames—reminding the agent to inspect the live tab, pause before retrying when an outcome is unclear, continue verification without resubmitting credentials, and never repeat an explicit rejection or rate limit.
+- **Agent judgment over brittle heuristics:** When a step is ambiguous or conversational (choosing a verification method, deciding whether sign-in succeeded, picking an account handle), let the agent reason from live observations and ask the operator when needed instead of dead-ending behind arbitrary client-side blocks.

@@ -1,19 +1,24 @@
+import { providerActions, providerLabels } from "@hansonhub/contracts/provider-issues";
 import "./workspace-notifications.css";
+import { NotificationAge } from "../components/NotificationAge";
+import { PageHeading } from "../components/PageHeading";
 import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
+import { resolvePortalLaneLabel } from "../utils/runtime-config";
 import { ReadReceipt } from "../components/ReadReceipt";
+import { browserMode, SessionIcons, WatchLive } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
 import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
 import type { Navigate } from "../types";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   buildCommandAgentPrompt,
-  LAUNCH_COMMAND,
-  QUICK_START_COMMAND,
+  loginCommand,
   SAMPLE_PREVIEW_SITES,
 } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PermissionTier,
   PortalAccountInfo,
   PortalApproval,
@@ -25,6 +30,7 @@ import type {
   PortalMode,
   PortalNode,
   PortalOriginPolicy,
+  PortalOwnedDevicePairing,
   PortalPolicyProposal,
   PortalProfile,
   PortalProfileDomain,
@@ -36,7 +42,6 @@ import {
   buildProfileSiteRows,
   formatExpiry,
   formatHost,
-  formatNotificationTimestamp,
   formatSettingLabel,
   formatTierLabel,
   getRecoveryNotificationState,
@@ -52,15 +57,19 @@ import {
 } from "../utils/workspace";
 import {
   derivePortalNotifications,
+  loadDismissedAdvisoryIds,
   loadDismissedNotificationSignatures,
   recoverySignature,
+  saveDismissedAdvisoryIds,
   saveDismissedNotificationSignatures,
   type DerivedPortalNotifications,
+  type PortalSystemAdvisory,
 } from "../utils/notifications";
 import { jsonEqual } from "../utils/snapshot-diff";
-import { PortalIcon } from "../components/Icons";
+import { OsIdentityIcon, PortalIcon } from "../components/Icons";
 import { SiteFavicon } from "../components/SiteFavicon";
 import { ScopedControls } from "../components/ScopedControls";
+import { OtherPortalLink } from "../components/OtherPortalLink";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
 import { SegmentedControl, type SegmentedOption } from "../components/SegmentedControl";
@@ -74,6 +83,7 @@ interface WorkspaceViewProps {
   target: { device?: string; client?: string; takeover?: string; takeoverHandoffId?: string };
   adapter: import("../types").PortalAdapter;
   mode: PortalMode;
+  env: CloudEnvKey;
   account: PortalAccountInfo;
   status: PortalStatusSummary;
   nodes: PortalNode[];
@@ -88,6 +98,7 @@ interface WorkspaceViewProps {
   blockedOrigins: PortalBlockedOrigin[];
   audit: PortalAuditEvent[];
   busy: boolean;
+  readOnly?: boolean;
   selectedProfileKey: string;
   onSelectProfileKey: (key: string) => void;
   activeTab: "pending" | "reviewed";
@@ -139,6 +150,10 @@ interface WorkspaceViewProps {
   onVaultPluginProposalsChange?: (items: PortalVaultPluginProposal[]) => void;
   dismissedRecoverySignatures?: ReadonlySet<string>;
   onDismissedRecoverySignaturesChange?: (next: Set<string>) => void;
+  dismissedAdvisoryIds?: ReadonlySet<string>;
+  onDismissedAdvisoryIdsChange?: (next: Set<string>) => void;
+  ownedDevicePairings?: PortalOwnedDevicePairing[];
+  onDismissOwnedPairing?: (id: string) => void;
   resolvedChallengeIds?: Record<string, true>;
   onChallengeResolved?: (id: string) => void;
   browserAlertsEnabled?: boolean;
@@ -222,6 +237,7 @@ export function WorkspaceView({
   navigate,
   target,
   mode,
+  env,
   account,
   status,
   adapter,
@@ -237,6 +253,7 @@ export function WorkspaceView({
   blockedOrigins,
   audit,
   busy,
+  readOnly = false,
   selectedProfileKey,
   onSelectProfileKey,
   nowTick,
@@ -267,6 +284,10 @@ export function WorkspaceView({
   onVaultPluginProposalsChange,
   dismissedRecoverySignatures: controlledDismissedSignatures,
   onDismissedRecoverySignaturesChange,
+  dismissedAdvisoryIds: controlledDismissedAdvisoryIds,
+  onDismissedAdvisoryIdsChange,
+  ownedDevicePairings = [],
+  onDismissOwnedPairing,
   resolvedChallengeIds: controlledResolvedChallengeIds,
   onChallengeResolved: onExternalChallengeResolved,
   browserAlertsEnabled = false,
@@ -277,7 +298,7 @@ export function WorkspaceView({
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx" | "prompt">("pair");
   const [strictMode, setStrictMode] = useState<boolean>(false);
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
-  const [watchingProfileKey, setWatchingProfileKey] = useState<string | null>(null);
+  const [signInHandoff, setSignInHandoff] = useState<{ profileKey: string; id: string } | null>(null);
   const [showAllAudit, setShowAllAudit] = useState(false);
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
   const [localDismissedSignatures, setLocalDismissedSignatures] = useState<Set<string>>(() =>
@@ -293,6 +314,21 @@ export function WorkspaceView({
       setLocalDismissedSignatures(next);
     }
   };
+  const [localDismissedAdvisoryIds, setLocalDismissedAdvisoryIds] = useState<Set<string>>(() =>
+    loadDismissedAdvisoryIds()
+  );
+  const dismissedAdvisoryIds = controlledDismissedAdvisoryIds ?? localDismissedAdvisoryIds;
+  const updateDismissedAdvisoryIds = (updater: (prev: ReadonlySet<string>) => Set<string>) => {
+    const next = updater(dismissedAdvisoryIds);
+    saveDismissedAdvisoryIds(next);
+    if (onDismissedAdvisoryIdsChange) {
+      onDismissedAdvisoryIdsChange(next);
+    } else {
+      setLocalDismissedAdvisoryIds(next);
+    }
+  };
+  const [localDismissedPairings, setLocalDismissedPairings] = useState<Record<string, true>>({});
+  const [denyingPairingId, setDenyingPairingId] = useState<string | null>(null);
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
     Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
   );
@@ -320,6 +356,7 @@ export function WorkspaceView({
   const clientNameById = useMemo(() => new Map(clients.map((c) => [c.id, c.name])), [clients]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const profileIndex = useMemo(() => buildProfileLookupIndex(profiles), [profiles]);
+  const signInProfile = signInHandoff ? profileIndex.byExactKey.get(signInHandoff.profileKey) : undefined;
 
   const formatClientName = (clientId: string) => clientNameById.get(clientId) ?? clientId;
 
@@ -348,7 +385,7 @@ export function WorkspaceView({
     if (target.device) setSelection({ level: "node", node: target.device, profile: "" });
   }, [target.device]);
   useLayoutEffect(() => {
-    if (highlightId?.startsWith("site:") && activeProfile)
+    if ((highlightId?.startsWith("site:") || highlightId?.startsWith("profile:")) && activeProfile)
       setSelection({ level: "profile", node: activeProfile.nodeId ?? "", profile: activeProfile.id });
   }, [highlightId, activeProfileKey]);
   const scopedProfiles = useMemo(
@@ -359,13 +396,6 @@ export function WorkspaceView({
           (!selection.profile || p.id === selection.profile)
       ),
     [profiles, selection.node, selection.profile],
-  );
-  const watchingProfile = useMemo(
-    () =>
-      watchingProfileKey
-        ? profiles.find((p) => makeProfileKey(p.nodeId, p.id) === watchingProfileKey) ?? null
-        : null,
-    [profiles, watchingProfileKey],
   );
   /* Partition all pending requests by exact ownership so every request has one unmistakable home. */
   const ownershipBuckets = useMemo(() => {
@@ -563,11 +593,16 @@ export function WorkspaceView({
       challenges,
       profiles,
       nodes,
+      status,
+      env,
+      ownedDevicePairings,
       vaultPluginProposals,
       resolvedProposalIds: resolvedProposals,
       resolvedSettingIds: resolvedSettings,
       resolvedChallengeIds,
+      dismissedPairingIds: localDismissedPairings,
       dismissedRecoverySignatures: dismissedSignatures,
+      dismissedAdvisoryIds,
       manualTakeoverProfile: manualTakeover,
       nowMs: nowTick,
     });
@@ -579,11 +614,16 @@ export function WorkspaceView({
     challenges,
     profiles,
     nodes,
+    status,
+    env,
+    ownedDevicePairings,
     vaultPluginProposals,
     resolvedProposals,
     resolvedSettings,
     resolvedChallengeIds,
+    localDismissedPairings,
     dismissedSignatures,
+    dismissedAdvisoryIds,
     manualTakeover,
     nowTick,
   ]);
@@ -594,6 +634,9 @@ export function WorkspaceView({
     liveRecoveries,
     clearableRecoveries,
     vaultPluginProposals: pendingVaultPlugins,
+    ownedDevicePairings: pendingOwnedPairings,
+    actionAdvisories,
+    infoAdvisories,
     actionableIds: notificationIds,
   } = derivedNotifications;
 
@@ -618,8 +661,42 @@ export function WorkspaceView({
     Object.values(resolvedSettings).some(({item, state}) => state === "saved" &&
       !settingProposals.some((proposal) => proposal.id === item.id && proposal.status === "pending"))
   );
+  const dismissAdvisory = (advisory: PortalSystemAdvisory) => {
+    if (!advisory.dismissible) return;
+    updateDismissedAdvisoryIds((prev) => {
+      const next = new Set(prev);
+      next.add(advisory.id);
+      return next;
+    });
+  };
+  const denyOwnedPairing = async (item: PortalOwnedDevicePairing) => {
+    if (!adapter.denyOwnedDevicePairing || denyingPairingId) return;
+    setDenyingPairingId(item.id);
+    try {
+      const res = await adapter.denyOwnedDevicePairing(item.id);
+      const status = typeof res?.status === "string" ? res.status : "denied";
+      setLocalDismissedPairings((prev) => (prev[item.id] ? prev : { ...prev, [item.id]: true }));
+      onDismissOwnedPairing?.(item.id);
+      if (status === "approved" || status === "consumed") {
+        onNotify?.(
+          `Re-pair request for ${item.nodeName} was already approved — revoke this device in Account & Devices if unexpected.`,
+          "danger"
+        );
+      } else if (status === "expired") {
+        onNotify?.(`Re-pair request for ${item.nodeName} already expired.`, "info");
+      } else {
+        onNotify?.(`Denied re-pair request for ${item.nodeName}`, "info");
+      }
+      onRefresh();
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : "Could not deny pairing request.", "danger");
+    } finally {
+      setDenyingPairingId(null);
+    }
+  };
+  const dismissibleAdvisories = derivedNotifications.systemAdvisories.filter((item) => item.dismissible);
   const clearAllNotifications = () => {
-    // Protect live paused/pending takeovers: only dismiss informational/stale recoveries and confirmed resolved items.
+    // Protect live paused/pending takeovers: only dismiss informational/stale recoveries, dismissible advisories, and confirmed resolved items.
     if (clearableRecoveries.length > 0) {
       updateDismissedSignatures((prev) => {
         const next = new Set(prev);
@@ -629,25 +706,36 @@ export function WorkspaceView({
         return next;
       });
     }
+    if (dismissibleAdvisories.length > 0) {
+      updateDismissedAdvisoryIds((prev) => {
+        const next = new Set(prev);
+        for (const advisory of dismissibleAdvisories) {
+          next.add(advisory.id);
+        }
+        return next;
+      });
+    }
     if (confirmedResolved) {
       onClearResolved();
     }
   };
-  const decideVaultPlugin = async (id: string, decision: "approve" | "deny") => {
+  const decideVaultPlugin = async ({ id, nodeId }: PortalVaultPluginProposal, decision: "approve" | "deny") => {
     if (!adapter.decideVaultPluginProposal || vaultPluginDecision) return;
     setVaultPluginDecision(id);
     setVaultPluginError(false);
     try {
-      await adapter.decideVaultPluginProposal(id, decision);
+      await adapter.decideVaultPluginProposal(id, decision, nodeId);
+      setVaultPluginProposals((items) => items.filter((entry) => entry.id !== id));
       onRefresh();
     } catch {
       setVaultPluginError(true);
     } finally {
-      setVaultPluginProposals((items) => items.filter((item) => item.id !== id));
       setVaultPluginDecision(null);
     }
   };
-  const hasClearableNotifications = clearableRecoveries.length > 0 || confirmedResolved;
+  const hasClearableNotifications =
+    clearableRecoveries.length > 0 || dismissibleAdvisories.length > 0 || confirmedResolved;
+  const notificationListId = useId();
   const [notificationsOpen, setNotificationsOpen] = useState(
     visibleRecoveries.length > 0 || notificationIds.length > 0 || Boolean(target.takeover),
   );
@@ -664,7 +752,7 @@ export function WorkspaceView({
   }, [notificationIds, target.takeover, visibleRecoveries.length]);
   const [blockedOpen, setBlockedOpen] = useState(false);
   useLayoutEffect(() => {
-    if (highlightId && /^(approval|proposal|setting|challenge):/.test(highlightId)) setNotificationsOpen(true);
+    if (highlightId && /^(approval|proposal|setting|challenge|device-pair|advisory):/.test(highlightId)) setNotificationsOpen(true);
     if (highlightId?.startsWith("blocked:")) setBlockedOpen(true);
   }, [highlightId]);
 
@@ -679,7 +767,7 @@ export function WorkspaceView({
   const step3Done = policies.some((p) => !p.revokedAt) || profileDomains.length > 0;
   const step4Done = clients.some((c) => !c.revokedAt);
   const completedSteps = [step1Done, step2Done, step3Done, step4Done].filter(Boolean).length;
-  const activeLaunchCmd = cmdVariant === "npx" ? QUICK_START_COMMAND : LAUNCH_COMMAND;
+  const activeLaunchCmd = mode === "cloud" ? loginCommand(env, cmdVariant === "npx") : "hansonhub up";
   const activeLaunchPrompt = buildCommandAgentPrompt(
     "Help me pair the intended device with HansOnHub.",
     activeLaunchCmd,
@@ -717,11 +805,7 @@ export function WorkspaceView({
             <strong>{settingLabel}</strong>
             {renderInlineStatus(resolved?.state)}
             <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
-            {item.createdAt && (
-              <span className="notif-age" title={item.createdAt}>
-                {formatNotificationTimestamp(item.createdAt, nowTick)}
-              </span>
-            )}
+            <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
             {expiry && <span className="muted-tag">{expiry}</span>}
           </div>
         </div>
@@ -759,7 +843,9 @@ export function WorkspaceView({
     );
   };
 
-  const hasUrgentTier = liveRecoveries.length > 0 || pendingChallenges.length > 0;
+  const urgentChallenges = pendingChallenges.filter((challenge) => challenge.kind !== "auto_launch");
+  const systemRequests = pendingChallenges.filter((challenge) => challenge.kind === "auto_launch");
+  const hasUrgentTier = derivedNotifications.counts.hasUrgent;
   const hasProfilePendingRequests = profiles.some((profile) => {
     const pKey = makeProfileKey(profile.nodeId, profile.id);
     return (
@@ -768,96 +854,178 @@ export function WorkspaceView({
     );
   });
   const hasRequestsTier =
+    systemRequests.length > 0 ||
+    pendingOwnedPairings.length > 0 ||
+    actionAdvisories.length > 0 ||
+    derivedNotifications.providerIssues.length > 0 ||
     pendingVaultPlugins.length > 0 ||
     hasProfilePendingRequests ||
     ownershipBuckets.otherSettings.length > 0 ||
     ownershipBuckets.otherProposals.length > 0 ||
     ownershipBuckets.otherApprovals.length > 0;
   const showTierHeaders =
-    [hasUrgentTier, hasRequestsTier, clearableRecoveries.length > 0].filter(Boolean).length > 1;
+    [hasUrgentTier, hasRequestsTier, infoAdvisories.length > 0, clearableRecoveries.length > 0].filter(Boolean).length > 1;
+
+  const renderAdvisoryRow = (advisory: PortalSystemAdvisory) => {
+    const isSyncNotice = advisory.kind === "sync_warning" || advisory.kind === "runtime_warning";
+    return (
+    <div
+      key={advisory.id}
+      data-focus-id={advisory.id}
+      className={
+        [
+          "line-row notif-advisory-row",
+          isSyncNotice ? "is-sync-notice" : "",
+          highlightId === advisory.id ? "is-search-highlight" : "",
+        ].filter(Boolean).join(" ")
+      }
+    >
+      <div className="person notif-advisory-body">
+        {isSyncNotice && (
+          <span className="notif-advisory-icon" aria-hidden="true">
+            <PortalIcon name="alert" size={14} />
+          </span>
+        )}
+        <div className="notif-advisory-copy">
+          <strong>{advisory.title}</strong>
+          <small>{advisory.message}</small>
+        </div>
+      </div>
+      <div className="notif-card-actions">
+        {advisory.kind === "sync_warning" && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={onRefresh}
+          >
+            Retry
+          </button>
+        )}
+        {advisory.copyCommand && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => onCopyCommand(advisory.copyCommand!, advisory.copyLabel ?? "command")}
+          >
+            Copy command
+          </button>
+        )}
+        {advisory.externalUrl && (
+          <a
+            className="btn-ghost btn-sm"
+            href={advisory.externalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Release
+          </a>
+        )}
+        {advisory.actionTarget && advisory.actionLabel && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() =>
+              navigate(
+                advisory.actionTarget!.page,
+                advisory.actionTarget!.section,
+                advisory.actionTarget!.device,
+              )
+            }
+          >
+            {advisory.actionLabel}
+          </button>
+        )}
+        {advisory.dismissible && (
+          <button
+            type="button"
+            className="icon-btn notif-dismiss"
+            aria-label={`Dismiss ${advisory.title}`}
+            title="Dismiss"
+            onClick={() => dismissAdvisory(advisory)}
+          >
+            <PortalIcon name="close" size={13} />
+          </button>
+        )}
+      </div>
+    </div>
+    );
+  };
 
   /* Compact disclosure for account-level or unowned/ambiguous pending requests. */
+  const lane = resolvePortalLaneLabel(env);
   const notifications = (
-      <details className="panel-card disclosure-card workspace-notifications" open={notificationsOpen} onToggle={(e) => setNotificationsOpen(e.currentTarget.open)}>
-
-        <summary className="disclosure-summary is-compact">
-          <div className="disclosure-title-inline">
+    <div className="panel-card workspace-notifications">
+      <div className="notif-header">
+        <button type="button" className="notif-toggle" aria-expanded={notificationsOpen}
+          aria-controls={notificationListId} onClick={() => setNotificationsOpen(open => !open)}>
+          <span className="disclosure-title-inline">
             <strong>Notifications</strong>
             <span
               className={
                 notificationIds.length > 0
-                  ? liveRecoveries.length > 0 || pendingChallenges.some((c) => c.kind !== "auto_launch")
+                  ? hasUrgentTier
                     ? "notif-count is-urgent tabular-nums"
                     : "notif-count tabular-nums"
                   : "notif-count is-empty tabular-nums"
               }
             >
-              {notificationIds.length}
+              {status.notificationSyncWarning && !notificationIds.length ? "—" : notificationIds.length}
             </span>
             {liveRecoveries.length > 0 && (
               <span className="notif-active-pill tabular-nums">
                 {liveRecoveries.length} active
               </span>
             )}
-          </div>
-          <div className="notif-header-right">
-            {onToggleBrowserAlerts && browserAlertsPermission !== "unsupported" && (
-              <button
-                type="button"
-                className={
-                  browserAlertsEnabled
-                    ? "notif-alert-toggle is-on"
-                    : browserAlertsPermission === "denied"
-                      ? "notif-alert-toggle is-blocked"
-                      : "notif-alert-toggle"
-                }
-                aria-pressed={browserAlertsEnabled}
-                aria-label={browserAlertsEnabled ? "Disable browser alerts" : "Enable browser alerts"}
-                title={
-                  browserAlertsEnabled
-                    ? "Desktop & chime alerts active"
-                    : browserAlertsPermission === "denied"
-                      ? "Notifications blocked in browser settings"
-                      : "Enable instant browser & chime alerts"
-                }
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onToggleBrowserAlerts();
-                }}
-              >
-                <PortalIcon name={browserAlertsEnabled ? "bell" : "bellOff"} size={12} />
-                <span>
-                  {browserAlertsEnabled
-                    ? "Alerts on"
-                    : browserAlertsPermission === "denied"
-                      ? "Alerts blocked"
-                      : "Browser alerts"}
-                </span>
-              </button>
-            )}
-            {hasClearableNotifications && (
-              <button
-                type="button"
-                className="btn-ghost btn-sm notif-clear-all"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  clearAllNotifications();
-                }}
-              >
-                Clear all
-              </button>
-            )}
-            <PortalIcon name="chevronDown" size={15} className="disclosure-caret" />
-          </div>
-        </summary>
-        <div className="disclosure-body">
-          {status.notificationSyncWarning && (
-            <p className="inline-notice is-warn" role="status" aria-live="polite">
-              {status.notificationSyncWarning}
-            </p>
+          </span>
+          <PortalIcon name="chevronDown" size={15} className="disclosure-caret" />
+        </button>
+        <div className="notif-header-right">
+          {onToggleBrowserAlerts && browserAlertsPermission !== "unsupported" && (
+            <button
+              type="button"
+              className={
+                browserAlertsEnabled
+                  ? "notif-alert-toggle is-on"
+                  : browserAlertsPermission === "denied"
+                    ? "notif-alert-toggle is-blocked"
+                    : "notif-alert-toggle"
+              }
+              aria-pressed={browserAlertsEnabled}
+              aria-label={browserAlertsEnabled ? "Disable browser alerts" : "Enable browser alerts"}
+              title={
+                browserAlertsEnabled
+                  ? "Desktop & chime alerts active"
+                  : browserAlertsPermission === "denied"
+                    ? "Notifications blocked in browser settings"
+                    : "Enable instant browser & chime alerts"
+              }
+              onClick={onToggleBrowserAlerts}
+            >
+              <PortalIcon name={browserAlertsEnabled ? "bell" : "bellOff"} size={12} />
+              <span>
+                {browserAlertsEnabled
+                  ? "Alerts on"
+                  : browserAlertsPermission === "denied"
+                    ? "Alerts blocked"
+                    : "Browser alerts"}
+              </span>
+            </button>
           )}
+          {hasClearableNotifications && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm notif-clear-all"
+              disabled={readOnly}
+              onClick={clearAllNotifications}
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+      </div>
+      <SessionIcons label="Active sessions" showNames />
+      <div id={notificationListId} hidden={!notificationsOpen}>
+        <fieldset disabled={readOnly} className="workspace-guard disclosure-body">
           {vaultPluginError && (
             <p className="inline-notice is-danger" role="alert">
               The local adapter could not be authorized. Request fresh review.
@@ -883,18 +1051,24 @@ export function WorkspaceView({
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
                 refresh={onRefresh}
+                nowMs={nowTick}
                 onDismiss={isLockedLive ? undefined : () => dismissRecovery(profile)}
               />
             );
           })}
           {/* Urgency 1b: Live interactive challenges (OTP / Push / QR / Payments / Account Select) */}
           <LiveChallengeBanner
-            challenges={pendingChallenges}
+            challenges={urgentChallenges}
+            nowMs={nowTick}
             adapter={adapter}
             formatClientName={formatClientName}
             highlightId={highlightId}
             onRefresh={onRefresh}
             onChallengeResolved={markChallengeResolved}
+            onOpenTakeover={(challenge) => {
+              if (!challenge.nodeId) return;
+              setSignInHandoff({ profileKey: makeProfileKey(challenge.nodeId, challenge.profileId), id: challenge.id });
+            }}
             onNotify={onNotify}
           />
           {showTierHeaders && hasRequestsTier && (
@@ -902,26 +1076,98 @@ export function WorkspaceView({
               <span>Approvals &amp; requests</span>
             </div>
           )}
-          {/* Urgency 2: Vault plugin proposals, profile approvals, and policy/setting requests */}
+          {/* Urgency 2: Approvals and requests */}
+          <LiveChallengeBanner
+            challenges={systemRequests}
+            nowMs={nowTick}
+            adapter={adapter}
+            formatClientName={formatClientName}
+            highlightId={highlightId}
+            onRefresh={onRefresh}
+            onChallengeResolved={markChallengeResolved}
+            onNotify={onNotify}
+          />
+          {pendingOwnedPairings.map((item) => {
+            const expiry = formatExpiry(item.expiresAt);
+            const isDenying = denyingPairingId === item.id;
+            return (
+              <div
+                key={item.id}
+                data-focus-id={`device-pair:${item.id}`}
+                className={
+                  highlightId === `device-pair:${item.id}`
+                    ? "pending-row is-search-highlight"
+                    : "pending-row"
+                }
+              >
+                <div className="pending-row-info">
+                  <div className="site-origin-line">
+                    <OsIdentityIcon platform={item.platform} size={14} decorative />
+                    <strong>Re-pair request · {item.nodeName}</strong>
+                    <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
+                    {item.codeHint && <span className="badge is-muted mono">{item.codeHint}</span>}
+                    {expiry && <span className="muted-tag">{expiry}</span>}
+                  </div>
+                  <div className="muted-tag">
+                    {[
+                      item.nodeId,
+                      item.clientGeo || item.clientIp,
+                      `v${item.daemonVersion}`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}{" "}
+                    — confirm the 8-character code shown in your terminal.
+                  </div>
+                </div>
+                <div className="row-actions">
+                  {adapter.denyOwnedDevicePairing && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      disabled={isDenying}
+                      onClick={() => void denyOwnedPairing(item)}
+                    >
+                      {isDenying ? "Denying…" : "Deny"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    disabled={isDenying}
+                    onClick={() => navigate("pair")}
+                  >
+                    Enter code
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {actionAdvisories.map(renderAdvisoryRow)}
+          {derivedNotifications.providerIssues.map(issue => (
+            <div className="line-row" key={issue.focusId}>
+              <div className="person">
+                <strong>{providerLabels[issue.id]} · {nodeById.get(issue.nodeId)?.name}</strong>
+                <small>{providerActions[issue.reason]}</small>
+              </div>
+              <button type="button" className="btn-secondary btn-sm"
+                onClick={() => navigate("account", "vault-detail-" + issue.id, issue.nodeId)}>Review</button>
+            </div>
+          ))}
           {pendingVaultPlugins.map((item) => (
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
                 <div className="site-origin-line">
                   <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
-                  {item.createdAt && (
-                    <span className="notif-age" title={item.createdAt}>
-                      {formatNotificationTimestamp(item.createdAt, nowTick)}
-                    </span>
-                  )}
+                  <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
-                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, undefined, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
-                <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
+                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
+                <div className="muted-tag">{item.nodeId ? nodeById.get(item.nodeId)?.name ?? item.nodeId : "This device"} only. Expires shortly. Your Secrets & sign-in setting governs each fill.</div>
               </div>
               <div className="row-actions">
                 <button type="button" className="btn-secondary btn-sm" disabled={vaultPluginDecision !== null}
-                  onClick={() => void decideVaultPlugin(item.id, "deny")}>Deny</button>
+                  onClick={() => void decideVaultPlugin(item, "deny")}>Deny</button>
                 <button type="button" className="btn-primary btn-sm" disabled={vaultPluginDecision !== null}
-                  onClick={() => void decideVaultPlugin(item.id, "approve")}>Approve</button>
+                  onClick={() => void decideVaultPlugin(item, "approve")}>Approve</button>
               </div>
             </div>
           ))}
@@ -937,16 +1183,21 @@ export function WorkspaceView({
                     decidingApprovals, formatClientName, onClearResolved, onSelectSiteMode, onCustomizeSite,
                     onDecideProposalTier, onDecideApproval, pendingApprovals, visibleProposals }}
                   activeTab="pending"
+                  nowMs={nowTick}
                   siteRows={[]}
                   resolvedInProfileCount={0}
                 />
               </section>
             ) : null;
           })}
-          {notificationIds.length === 0 && visibleRecoveries.length === 0 && (
+          {notificationIds.length === 0 && visibleRecoveries.length === 0 && infoAdvisories.length === 0 && (
             <div className="notif-empty-state">
-              <PortalIcon name="check" size={14} className="good-icon" />
-              <span>You’re all caught up.</span>
+              {(mode === "local" || nodes.some(n => n.status === "online")) && <PortalIcon name="check" size={14} className="good-icon" />}
+              <span>{mode === "local" ? "You’re all caught up."
+                : !nodes.length ? `No devices paired with ${lane}.`
+                : status.paused || nodes.every(n => n.status === "paused") ? "Resume devices to receive live alerts."
+                : nodes.some(n => n.status === "online") ? `No pending notifications on ${lane}.`
+                : "No pending requests. Live alerts resume when a device reconnects."}</span>
             </div>
           )}
           <div className="pending-list" role="list">
@@ -970,11 +1221,7 @@ export function WorkspaceView({
                     </div>
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatNotificationTimestamp(item.createdAt, nowTick)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
@@ -1029,11 +1276,7 @@ export function WorkspaceView({
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
                     <div className="notif-card-top-meta">
-                      {item.createdAt && (
-                        <span className="notif-age" title={item.createdAt}>
-                          {formatNotificationTimestamp(item.createdAt, nowTick)}
-                        </span>
-                      )}
+                      <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                       <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
                     </div>
                   </div>
@@ -1059,6 +1302,13 @@ export function WorkspaceView({
               );
             })}
           </div>
+          {/* Quiet system & device advisories (dismissible individually or via Clear all; no urgent chime) */}
+          {showTierHeaders && infoAdvisories.length > 0 && (
+            <div className="notif-tier-label is-muted">
+              <span>System &amp; devices</span>
+            </div>
+          )}
+          {infoAdvisories.map(renderAdvisoryRow)}
           {/* Urgency 3: Expired, offline, or informational takeover notifications (clearable individually or via Clear all) */}
           {showTierHeaders && clearableRecoveries.length > 0 && (
             <div className="notif-tier-label is-muted">
@@ -1077,12 +1327,14 @@ export function WorkspaceView({
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
                 refresh={onRefresh}
+                nowMs={nowTick}
                 onDismiss={() => dismissRecovery(profile)}
               />
             );
           })}
-        </div>
-      </details>
+        </fieldset>
+      </div>
+    </div>
   );
 
   const blockedSuggestions = (ownershipBuckets.otherBlocked.length > 0 || ownershipBuckets.blockedByProfile.size > 0) && (
@@ -1140,17 +1392,30 @@ export function WorkspaceView({
     </details>
   );
 
+  if (mode === "cloud" && !profiles.length && nodes.some(node => node.status !== "revoked")) {
+    return (
+      <div className="page-stack">
+        <PageHeading title="Workspace &amp; Policies" showSessions={false} />
+        {notifications}
+        <OperatorPassCard {...{ mode, env, account, status, nodes, clients, navigate }} onEditAccount={onOpenAccount} />
+        <section className="panel-card">
+          <p className="card-sub">No browser profiles have synced with {lane} yet.</p>
+          <button className="link-action" onClick={() => navigate("account", "devices")}>View devices</button>
+        </section>
+      </div>
+    );
+  }
+
   if (profiles.length === 0) {
     return (
       <div className="page-stack">
-        <div className="page-head">
-          <h1 className="page-title">Workspace &amp; Policies</h1>
-        </div>
+        <PageHeading title="Workspace &amp; Policies" showSessions={false} />
         {notifications}
-        {blockedSuggestions}
+        {blockedSuggestions && <fieldset className="workspace-guard" disabled={readOnly}>{blockedSuggestions}</fieldset>}
 
         <section className="profiles-launch-stage" aria-label="Operator pass and local launch">
           <OperatorPassCard
+            env={env}
             mode={mode}
             account={account}
             status={status}
@@ -1168,18 +1433,17 @@ export function WorkspaceView({
                 </h2>
                 <p className="card-sub">
                   {mode === "cloud"
-                    ? "Run the CLI on your device to sync browser profiles while cookies stay on localhost."
+                    ? <>Pair a device with {lane} to sync profiles. Pairing replaces the current connection. <OtherPortalLink env={env} /></>
                     : "Create or load a local browser profile to manage domain permissions."}
                 </p>
               </div>
               {mode === "cloud" && (
                 <SegmentedControl
-                  className="compact-seg"
+                  className="launch-format-seg"
                   ariaLabel="Launch command format"
                   role="tablist"
                   display="text-only"
                   size="sm"
-                  equalWidth
                   value={cmdVariant}
                   onChange={setCmdVariant}
                   options={[
@@ -1193,13 +1457,13 @@ export function WorkspaceView({
 
             {mode === "cloud" ? (
               cmdVariant === "prompt" ? (
-                <div className="launch-cmd-box portal-swap-in">
+                <div className="code-well mcp-prompt-well portal-swap-in">
                   <AgentPromptPreview
                     lead="Help me pair the intended device with HansOnHub:"
                     steps={[
                       {
                         title: "Verify target",
-                        body: "Confirm the intended device and prerequisites first.",
+                        body: "Confirm the device and check its existing pairing. Ask before switching accounts or environments.",
                       },
                       {
                         title: "Run command",
@@ -1207,22 +1471,22 @@ export function WorkspaceView({
                       },
                       {
                         title: "Guardrails",
-                        body: "Explain and ask approval before changing network or device permissions, and never ask for raw credentials or tokens.",
+                        body: "Ask before changing permissions. Keep credentials and tokens out of chat.",
                       },
                     ]}
                   />
-                  <div className="launch-cmd-actions">
+                  <div className="code-well-actions launch-prompt-actions">
+                    <button type="button" className="btn-secondary btn-sm" onClick={onOpenConnectClient}>
+                      <PortalIcon name="terminal" size={14} />
+                      <span>Connect AI client</span>
+                    </button>
                     <button
                       type="button"
-                      className="btn-primary"
+                      className="btn-primary btn-sm copy-corner"
                       onClick={() => onCopyCommand(activeLaunchPrompt, "HansOnHub launch agent prompt")}
                     >
                       <PortalIcon name="copy" size={14} />
                       <span>Copy prompt</span>
-                    </button>
-                    <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
-                      <PortalIcon name="terminal" size={14} />
-                      <span>Connect AI client</span>
                     </button>
                   </div>
                 </div>
@@ -1237,7 +1501,7 @@ export function WorkspaceView({
                   <div className="launch-cmd-actions">
                     <CommandSetupActions command={activeLaunchCmd} label="HansOnHub launch"
                       action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
-                    <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
+                    <button type="button" className="btn-secondary btn-sm" onClick={onOpenConnectClient}>
                       <PortalIcon name="terminal" size={14} />
                       <span>Connect AI client</span>
                     </button>
@@ -1362,14 +1626,25 @@ export function WorkspaceView({
 
   return (
     <div className="page-stack">
-      <div className="page-head">
-        <h1 className="page-title">Workspace &amp; Policies</h1>
-      </div>
+      <PageHeading title="Workspace &amp; Policies" showSessions={false} />
       {notifications}
+      {signInHandoff && signInProfile && !signInProfile.isProtected && (
+        <Recovery
+          key={signInHandoff.id}
+          studioOnly
+          handoffId={signInHandoff.id}
+          {...{ adapter, clients, nodes, policies }}
+          profiles={[signInProfile]}
+          focus={signInProfile.id}
+          refresh={onRefresh}
+          onStudioClose={() => setSignInHandoff(null)}
+        />
+      )}
       {legacyFocusMatches.length > 1 && <p className="empty-inline">
         More than one device has this profile. Open the exact device and profile from Account &amp; Devices.
       </p>}
       <OperatorPassCard
+        env={env}
         mode={mode}
         account={account}
         status={status}
@@ -1382,7 +1657,7 @@ export function WorkspaceView({
       <section id="scope" tabIndex={-1} className="panel-card" aria-label="Hub controls">
         <h2 className="card-title">Scope</h2>
         <ScopePicker
-          nodes={nodes}
+          nodes={nodes.filter((n) => !n.isPeer)}
           profiles={profiles}
           value={selection}
           change={(next) => {
@@ -1390,17 +1665,17 @@ export function WorkspaceView({
             if (next.profile) onSelectProfileKey(makeProfileKey(next.node, next.profile));
           }}
         />
-        <div className="hub-controls-body">
+        <fieldset className="workspace-guard hub-controls-body" disabled={readOnly}>
           <ScopedControls
-            {...{ adapter, nodes, profiles, clients, policies, status, selection }}
+            readOnly={readOnly}
+            {...{ adapter, nodes: nodes.filter((n) => !n.isPeer), profiles, clients, policies, status, selection }}
             onStrictModeChange={setStrictMode}
             refresh={onRefresh}
           />
-        </div>
-
+        </fieldset>
       </section>
 
-      <section id="policies" tabIndex={-1} className="panel-card" aria-label="Policies">
+      <fieldset id="policies" tabIndex={-1} disabled={readOnly} className="panel-card" aria-label="Policies">
         <div className="line-row">
           <h2 className="card-title">
             Site Policies{" "}
@@ -1442,23 +1717,9 @@ export function WorkspaceView({
           const pKey = makeProfileKey(profile.nodeId, profile.id);
           const profileSites = siteRowsByProfileKey.get(pKey) ?? [];
           const ownerNode = profile.nodeId ? nodeById.get(profile.nodeId) : undefined;
-          const isRunning =
-            profile.browserRunning === true ||
-            profile.healthStatus === "authenticated" ||
-            profile.healthStatus === "waiting_for_login" ||
-            profile.streamMode === "watch" ||
-            profile.streamMode === "control";
-          const canWatchLive = Boolean(
-            !status.paused &&
-              !profile.isProtected &&
-              adapter.takeover &&
-              isRunning &&
-              (!ownerNode || ownerNode.status === "online"),
-          );
+          const liveMode = browserMode(profile);
           const statusTone =
-            profile.browserRunning === true ||
-            profile.streamMode === "watch" ||
-            profile.healthStatus === "authenticated"
+            profile.browserRunning
               ? "is-good"
               : profile.healthStatus === "waiting_for_login" || profile.healthStatus === "needs_reauth"
                 ? "is-warn"
@@ -1479,22 +1740,23 @@ export function WorkspaceView({
                       Protected
                     </span>
                   )}
+                  {liveMode && (
+                    <span className="badge is-muted">
+                      {liveMode}{profile.tabCount !== undefined && ` · ${profile.tabCount} ${profile.tabCount === 1 ? "tab" : "tabs"}`}
+                    </span>
+                  )}
                   {profile.streamMode === "watch" && (
                     <span className="badge is-good">Live</span>
                   )}
                 </div>
-                {canWatchLive && (
-                  <button
-                    type="button"
-                    className="btn-watch-live"
-                    aria-label={`Watch ${profile.name} live`}
-                    onClick={() => setWatchingProfileKey(pKey)}
-                  >
-                    <PortalIcon name="radio" size={13} />
-                    <span>Watch live</span>
-                  </button>
-                )}
+                <WatchLive profile={profile} />
               </div>
+              {selection.level === "profile" && profile.browserRunning && !profile.isProtected && (
+                <p className="card-sub">
+                  {profile.watchHost && `Active site: ${profile.watchHost}. `}
+                  Restarting affects every tab. Use a separate profile to run another mode.
+                </p>
+              )}
               {!profile.isProtected && (
                 <ProfilePolicies
                   adapter={adapter}
@@ -1523,22 +1785,8 @@ export function WorkspaceView({
           );
         })}
         </div>
-        {watchingProfile && (
-          <Recovery
-            studioOnly
-            initialMode="watch"
-            adapter={adapter}
-            clients={clients}
-            nodes={nodes}
-            policies={policies}
-            profiles={[watchingProfile]}
-            focus={watchingProfile.id}
-            refresh={onRefresh}
-            onStudioClose={() => setWatchingProfileKey(null)}
-          />
-        )}
         {blockedSuggestions}
-      </section>
+      </fieldset>
       {/* Workspace-wide disclosures outside individual devices */}
       <div className="workspace-disclosures">
         <details className="panel-card disclosure-card" open>
@@ -1592,6 +1840,32 @@ export function WorkspaceView({
                         ? row.action === "mcp.sign_in" ? "Signed in"
                           : row.action === "mcp.insert_secret" ? "Secret filled" : "Allowed"
                         : row.decision);
+                    const formatAuditAction = (action: string): string => {
+                      const map: Record<string, string> = {
+                        "admin.profile.create": "Created profile",
+                        "admin.profile.attach": "Attached profile",
+                        "admin.profile.update": "Updated profile",
+                        "admin.profile.delete": "Deleted profile",
+                        "admin.client.create": "Created client",
+                        "admin.client.rotate": "Rotated client token",
+                        "admin.client.revoke": "Revoked client",
+                        "admin.policy.grant": "Added site policy",
+                        "admin.policy.revoke": "Removed site policy",
+                        "cloud.policy.grant": "Synced site policy",
+                        "cloud.policy.revoke": "Removed site policy",
+                        "admin.nodes.pause": "Updated pause state",
+                        "admin.auth.bootstrap": "Guest console opened",
+                        "admin.auth.session": "Guest console session",
+                        "admin.peer.upsert": "Saved peer device",
+                        "admin.peer.remove": "Removed peer device",
+                        "daemon.recovered": "Daemon started",
+                        "daemon.watchdog.restart": "Memory recycle",
+                        "cloud.pairing.auto_rotate": "Rotated pairing key",
+                      };
+                      if (map[action]) return map[action];
+                      const clean = action.replace(/^(admin|cloud|mcp|relay)\./, "").replace(/[._]+/g, " ").trim();
+                      return clean ? clean[0]!.toUpperCase() + clean.slice(1) : "Local event";
+                    };
                     return (
                       <div key={row.id} className="audit-row">
                         {row.clientId ? (
@@ -1602,7 +1876,7 @@ export function WorkspaceView({
                             className="audit-client-icon"
                           />
                         ) : (
-                          <span className="audit-client-icon" aria-label="No client recorded">
+                          <span className="audit-client-icon" aria-label="System or operator event">
                             <PortalIcon name="layers" size={15} />
                           </span>
                         )}
@@ -1620,11 +1894,13 @@ export function WorkspaceView({
                             <span className="mono-truncate">{formatHost(row.origin)} ›</span>
                           </button>
                         ) : (
-                          <span className="audit-origin audit-origin-with-icon" title={row.origin || undefined}>
+                          <span className="audit-origin audit-origin-with-icon" title={row.origin || row.action}>
                             {row.origin && (
                               <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
                             )}
-                            <span className="mono-truncate">{row.origin ? formatHost(row.origin) : "local"}</span>
+                            <span className="mono-truncate">
+                              {row.origin ? formatHost(row.origin) : formatAuditAction(row.action)}
+                            </span>
                           </span>
                         )}
                         <span className={("badge " + badgeTone).trim()}>{label}</span>

@@ -166,7 +166,7 @@ export async function startLocalDaemon(
     const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
     for (const signal of signals) {
       const handler = () => {
-        void stop({ stopBrowsers: false }).finally(() => {
+        void stop({ stopBrowsers: false, reason: "signal" }).finally(() => {
           process.exit(0);
         });
       };

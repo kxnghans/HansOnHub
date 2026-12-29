@@ -481,3 +481,21 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
     30_000
   );
 });
+
+test("50 navigate, read and capture cycles keep one owned tab and bounded resident memory", async () => {
+  const { store, runtime, profileId, clientId } = await ensureSharedSpaStack();
+  store.upsertPolicy({ clientId, profileId, origin: sites.siteAOrigin, readAllowed: true, interactMode: "deny" });
+  const samples: NodeJS.MemoryUsage[] = [];
+  for (let i = 0; i < 55; i++) {
+    const nav = await runtime.navigate(clientId, profileId, sites.siteAOrigin + "/public-info");
+    expect(nav.httpStatus).toBe(200);
+    await runtime.readPage(clientId, profileId, { includeSnapshot: true });
+    await runtime.screenshot(clientId, profileId);
+    if ((i + 1) % 5 === 0) samples.push(process.memoryUsage());
+  }
+  const tabs = await runtime.listTabs(clientId, profileId);
+  expect(tabs.tabs).toHaveLength(1);
+  const delta = (key: "rss" | "heapUsed" | "external") => (samples.at(-1)![key] - samples[0]![key]) / 1048576;
+  console.info("Hub growth after warmup (MiB)", { rss: delta("rss"), heapUsed: delta("heapUsed"), external: delta("external") });
+  expect(delta("rss")).toBeLessThan(128);
+}, 120_000);

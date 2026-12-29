@@ -1,5 +1,9 @@
 # HansOnHub product requirements
 
+## Build and product maturity
+
+The `0.1.0-beta.18` source package and pinned Portal artifact identify the self-hosted beta build. npm distribution, signing, and physical acceptance have separate [release gates](launch-release-handoff.md). The hosted Control Portal manages paired nodes and HansOn Relay connects to browsers on those nodes. HansOn Cloud and HansOn Teams remain waitlist offerings. Billing test-mode evidence and live onboarding have separate acceptance criteria.
+
 ## Users and problem
 
 HansOnHub ("Hands-off, policy-scoped browser sessions for AI agents") is built for developers running AI agents across local workstations and remote hosts who need safe access to logged-in websites that have no usable API.
@@ -36,7 +40,7 @@ The local daemon enforces the policy model across both the local and hosted Cont
 
 - **Three permission modes (global default plus per-domain and per-action overrides)**:
   - **Auto (Always Allow)**: Runs hands-off with no popups for low-risk workflows (such as unattended reads or media downloads on `labs.google` or `gemini.google.com`).
-  - **Ask (1-Tap Approval)**: Pauses for human confirmation on sensitive portals or actions (such as file uploads, form submits, or payments on `mychart.org` or banking sites), handled via the local or hosted Control Portal and optional `approvalWebhookUrl` today, with MCP Elicitation, Discord, Telegram, and PWA push planned.
+  - **Ask (1-Tap Approval)**: Pauses for human confirmation on sensitive portals or actions (such as file uploads, form submits, or payments on `mychart.org` or banking sites), handled via the local or hosted Control Portal and optional `approvalWebhookUrl`. Trusted MCP clients with form support can also receive permission proposal review forms. Discord, Telegram, and PWA push remain planned.
   - **Block (Hard Deny)**: Blocked regardless of agent request (password or 2FA changes, account deletions, and unapproved domains).
 - **Unified 4-tier control inheritance (`src/contracts/controls.ts`, `src/contracts/resolve-controls.ts`, `src/contracts/site-policy.ts`)**: Evaluates `Global -> Device -> Profile -> Site / Client` with blocklist defaults (`strictMode: false`, `Read` and `Write` **On**, `Files` and `Submit & delete` **Off**, `Allow agents to add sites` **On**) and one-toggle **Strict Mode** (`strictMode: true`) for per-domain allowlisting. Runtime controls use `Off / Auto / On` (`runInBackground`, default `Auto` with `--headless=new`) and `Off / While running / Always` (`keepAwake`, default `While running`); site policy rules use canonical `Allow / Ask / Block` (with backward-compatible legacy alias mapping). Internal non-tracker subresources are auto-allowed in blocklist mode without surfacing companion noise. See [Product principles](PRINCIPLES.md).
 - **Prompt-injection-safe agent proposals (shipped)**: Agents may inspect policies and submit `request_policy_change` proposals when asked by the user, but can never silently modify allowlists or self-upgrade `Ask` to `Auto`. Every proposal requires out-of-band 1-tap human confirmation in `hansonhub.dev/portal/` or the local Control Portal.
@@ -45,9 +49,9 @@ The local daemon enforces the policy model across both the local and hosted Cont
 
 ### Control plane vs. data plane (uploads, downloads, and real-world actions)
 
-To cover everyday web workflows without breaking zero data custody on the relay:
+The hosted management plane persists limited metadata. Relay forwards permitted MCP traffic transiently. The node enforces file access and controls custody:
 
-- **Control-plane relay only**: `relay.hansonhub.dev` bridges cloud AI clients to browsers running on your own machines by passing small signed JSON commands and receipts (`512 KiB` Free / `1 MiB` Paid control-plane ceiling). Cookies stay local and heavy files never transit Cloudflare Workers.
+- **Control-plane relay only**: `relay.hansonhub.dev` bridges cloud AI clients to browsers running on your own machines by forwarding permitted MCP commands, bounded page results, and receipts (`512 KiB` Free / `1 MiB` Paid control-plane ceiling). Cookies stay local and heavy files never transit Cloudflare Workers.
 - **Sandboxed Files + verified storage handoff**: Allowlisted per profile (`stagingEnabled`, disabled by default) and strictly confined to `HANSONHUB_HOME/staging/` with path-traversal and symlink guards:
   - **Sandboxed file uploads (`upload_file`)**: Local node attaches a staged file to the browser file chooser on a ~1 KB relay command (gated by `Ask` approval on sensitive portals).
   - **Download capture (`capture_download`)**: Intercepts browser downloads (such as `.mp4` outputs from Google Flow, Gemini, or Vids, or portal PDFs/CSVs) locally into staging with streaming SHA-256 receipts, async jobs, immediate cancellation on revoke, and verified local handoff to approved user-owned storage (**Drive, iCloud, S3**).
@@ -97,7 +101,7 @@ Live relay `/health` baseline latency (`24ms` min, `35ms` p50, `48ms` p90, `57ms
 
 ## Open-core licensing, monetization, and launch economics
 
-Product arc: build, dogfood, and launch publicly for **$0/mo fixed cost** as MIT open-core on Cloudflare Free (unlimited static Workers Static Assets + SQLite Durable Objects with WebSocket Hibernation) + Supabase Free + Stripe, then self-fund production upgrades from the first two subscribers (**Subscriber #1 ($15 MRR)** funds Cloudflare Workers Paid at $5/mo; **Subscriber #2 ($30 MRR)** funds Supabase Pro at $25/mo). Brand name is **HansOnHub**, live at `https://hansonhub.dev` and `https://relay.hansonhub.dev`, with npm package `@hansonhub/cli` (`0.1.0-beta.17` published on npm and GitHub Releases via OIDC).
+Modeled launch economics: build, dogfood, and launch publicly for **$0/mo fixed cost** as MIT open-core on Cloudflare Free (unlimited static Workers Static Assets + SQLite Durable Objects with WebSocket Hibernation) + Supabase Free + Stripe, then self-fund production upgrades from the first two subscribers (**Subscriber #1 ($15 MRR)** funds Cloudflare Workers Paid at $5/mo; **Subscriber #2 ($30 MRR)** funds Supabase Pro at $25/mo). Brand name is **HansOnHub**, live at `https://hansonhub.dev` and `https://relay.hansonhub.dev`, with npm package `@hansonhub/cli` (npm distribution and artifact proof are tracked in the release handoff).
 
 ### Licensing boundary
 

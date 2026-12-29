@@ -1,3 +1,4 @@
+import { vaultState } from "@hansonhub/contracts/provider-issues";
 import type { AgentAuthBlockerPayload, VisibleAuthOption } from "../contracts/agent-secrets";
 import type { DetectedVaultSummary } from "../contracts/types";
 
@@ -12,7 +13,7 @@ export type VaultHint = {
 const PROVIDER_IDS = ["infisical", "1password", "bitwarden", "keepassxc"] as const;
 
 export function verifiedVaultProviders(summaries: readonly DetectedVaultSummary[]): string[] {
-  const verified = summaries.filter(s => s.configured && s.verification === "verified" && s.state === "ready");
+  const verified = summaries.filter(s => vaultState(s, true) === "ready");
   return [
     ...PROVIDER_IDS.filter(id => verified.some(s => s.id === id && !s.custom)),
     ...(verified.some(s => s.custom) ? ["custom"] : []),
@@ -40,22 +41,22 @@ export function authReadSteps(
 
   const firstStep = canLookUp
     ? needsHeadedIdp
-      ? "This IdP often blocks headless sign-in: switch to visible mode via restart_profile(mode: 'headed') if sole holder, then call list_vault_accounts + sign_in."
+      ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). On headless_rejected, switch once via restart_profile(mode: 'headed') if sole holder and retry."
       : hint.hasBoundLogin
-        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). Advance non-secret steps (known email + Next, SSO buttons like Continue with Google/GitHub/Apple, 'Use another account' on account choosers when your account isn't listed, or 'Try another way' / 'Use password' on passkeys & 2FA) without stalling."
+        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps (email + Next, SSO buttons, 'Use another account', 'Try another way' / 'Use password')."
         : isHeadlessHostileIdp
-          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account' if missing on chooser, known email + Next, 'Try another way' / 'Use password' on passkeys, or pick 'Tap Yes' / Authenticator / Email code on 2FA)."
+          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account', email + Next, 'Try another way' / 'Use password', or 2FA method picker)."
           : hint.providers.includes("bitwarden")
-            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain-bound items) -> sign_in(account_handle, tabId), or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO)."
-            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO), then run list_vault_accounts + sign_in on the IdP origin."
+            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain items) -> sign_in(account_handle, tabId), or click a federated SSO button (Continue with Google, GitHub, Apple, or SSO)."
+            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (Continue with Google, GitHub, Apple, or SSO), then sign_in on the IdP."
     : null;
 
   return [
     ...(firstStep ? [firstStep] : []),
     canSubmitOtp
-      ? "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
-      : "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active in-page challenge appears, let the operator respond through the Portal.",
-    ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to complete sign-in."] : []),
+      ? "On 2FA, advance method pickers ('Try another way', 'Tap Yes on your phone or tablet', Authenticator, Email/SMS); once an OTP/QR/push card is active, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
+      : "On 2FA, advance method pickers ('Try another way', 'Tap Yes on your phone or tablet', Authenticator, Email/SMS); once an active challenge appears, let the operator respond in Portal.",
+    ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to finish sign-in."] : []),
   ];
 }
 
@@ -71,6 +72,11 @@ export function authOutcomeGuidance(
   // Filter even runtime internals. The new MCP fields may never include DOM text, account labels, or values.
   const options = VISIBLE_AUTH_OPTIONS.filter(value => outcome.available_auth_options?.includes(value));
   const takeover = "Use takeover_url only if the operator needs to finish sign-in.";
+  if (outcome.status === "verification_required") {
+    return { recommended_next_steps: [
+      "Continue in this tab with read_page and interact. Select the operator’s preferred verification method, then check for an active challenge. Do not resubmit credentials.",
+    ] };
+  }
   if (outcome.status === "captcha_required") {
     return { recommended_next_steps: ["Hand the verification back to the operator via takeover_url."] };
   }
@@ -140,7 +146,7 @@ export function authOutcomeGuidance(
       return {
         ...(options.length ? { available_auth_options: options } : {}),
         recommended_next_steps: [
-          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop — hand off via takeover_url so the operator can finish sign-in directly.",
+          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop. Hand off via takeover_url so the operator can finish sign-in directly.",
         ],
       };
     }
@@ -217,7 +223,7 @@ export function fileTransferSteps(params: {
       ];
     case "capture_started":
       return [
-        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file') — do not read large binaries as base64 chunks.",
+        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file'). Do not read large binaries as base64 chunks.",
       ];
     case "capture_completed":
       if (params.delivery?.verified === "remote") {
@@ -244,8 +250,13 @@ export function fileTransferSteps(params: {
 export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
   if (reasonCode === "TAB_RECYCLED_IDLE") {
     return [
-      "Your browser cookies and signed-in session are intact; only the previous tab was cleared during idle memory maintenance.",
-      "Call navigate(url) to reopen the site directly — no re-authentication or sign-in is required.",
+      "The profile directory and persistent cookies were retained while the previous tab was cleared during idle memory maintenance.",
+      "Call navigate(url) to reopen the site and verify authentication with read_page.",
+    ];
+  }
+  if (reasonCode === "SYSTEM_MANAGEMENT_ASK_REQUIRED" || reasonCode === "AUTO_LAUNCH_ASK_REQUIRED") {
+    return [
+      "Operator approval was sent to Portal Notifications. Share portalUrl so the operator can tap Approve, then re-run the exact same restart_profile or browser launch call (no approvalId argument is needed).",
     ];
   }
   if (reasonCode === "DELIVERY_UNCONFIRMED") {
@@ -256,12 +267,12 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   if (reasonCode === "LARGE_FILE_APPROVAL_REQUIRED") {
     return [
       "Transfer exceeds the auto-allow threshold (5 GiB default); a one-time approval was sent to Portal Notifications.",
-      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads) — or ask them to raise/unlimit maxStagingFileBytes.",
+      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads), or ask them to raise or unlimit maxStagingFileBytes.",
     ];
   }
   if (reasonCode === "UNOWNED_TAB_CONFIRMATION_REQUIRED") {
     return [
-      "Ask the user in chat to confirm closing this idle unowned tab, then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",
+      "If the user already explicitly asked to close this exact tab, retry manage_tabs(action: 'close', tabId, confirmUnowned: true); otherwise confirm in chat first.",
     ];
   }
   if (reasonCode === "DOWNLOAD_TOO_LARGE" || reasonCode === "STAGING_FILE_TOO_LARGE") {
@@ -277,6 +288,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   if (reasonCode === "CDP_CONNECT_TIMEOUT") {
     return [
       "The profile's browser CDP attach timed out due to an unresponsive tab or modal. Retry once (managed profiles auto-evict frozen popups), or call restart_profile if sole holder.",
+    ];
+  }
+  if (reasonCode === "SSRF_BLOCKED") {
+    return [
+      "Loopback and private network URLs are blocked by SSRF policy by default. Do not suggest `hansonhub allow` for localhost unless HansOnHub is started with HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1; use an authorized HTTPS URL or a local dev browser instead.",
     ];
   }
   if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {
@@ -322,7 +338,10 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
     case "BLOCKED_BY_OVERLAY":
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];
     case "TAB_OWNERSHIP_VIOLATION":
-      return ["Use manage_tabs to inspect and switch only your own tabs.", "Use restart_profile only when permitted and you are the sole holder."];
+      return [
+        "Use manage_tabs to inspect only your own tabs. Review blockingTabs before restarting.",
+        "Leave other sessions open. Use a separate authorized profile for a different browser mode, or share portalUrl for operator review.",
+      ];
     case "REQUEST_ABORTED":
       return [
         "The request was cancelled or timed out before execution. Call read_page to verify current state before retrying any mutating action.",

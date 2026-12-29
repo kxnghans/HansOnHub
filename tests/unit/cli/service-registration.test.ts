@@ -64,3 +64,15 @@ test("a failed uninstall can restore the absence of its own Windows stop marker"
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("login services retain runtime paths without relative shims or command expansion", () => {
+  const base = { homeDir: "/Users/test/Hub", port: 4321, runtimePath: "/opt/node/bin:/foo&bar/100%:.:/project/node_modules/.bin" };
+  const mac = buildServicePlan({ ...base, platform: "darwin" });
+  expect(mac.content).toContain("<key>PATH</key>");
+  expect(mac.content).toContain("/opt/node/bin:/foo&amp;bar/100%");
+  expect(mac.content).not.toContain(":/project/node_modules/.bin");
+  const linux = buildServicePlan({ ...base, platform: "linux" });
+  expect(linux.content).toContain('Environment="PATH=/opt/node/bin:/foo&bar/100%%');
+  const windows = buildServicePlan({ ...base, platform: "win32", runtimePath: "C:\\Node;.;C:\\Tools" });
+  expect(windows.launcherContent).toContain('env("PATH") = "C:\\Node;C:\\Tools;');
+});
