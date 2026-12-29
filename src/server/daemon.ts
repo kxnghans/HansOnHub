@@ -207,7 +207,10 @@ export class DaemonServer implements IDaemonServer {
   private boundPort: number;
   private startedAt: string | null = null;
   private bunServer: ReturnType<typeof Bun.serve<LocalTakeoverWsData>> | null = null;
-  private readonly takeoverStreamTickets = new Map<string, { profileId: string; expiresAt: number }>();
+  private readonly takeoverStreamTickets = new Map<
+    string,
+    { profileId: string; sessionGen: number; expiresAt: number }
+  >();
   private mcpHandler: McpHttpHandler | null = null;
   private adminHandler: AdminApiHandler | null = null;
   private relayClient: NodeRelayClient | null = null;
@@ -435,6 +438,7 @@ export class DaemonServer implements IDaemonServer {
             subscribeTakeoverFrames?: (
               id: string,
               listener: (frame: TakeoverFrameSnapshot) => void,
+              options?: { onClose?: () => void },
             ) => () => void;
           };
           if (!browserExt.subscribeTakeoverFrames) {
@@ -454,9 +458,26 @@ export class DaemonServer implements IDaemonServer {
               ws.data.inFlight = false;
             }
           };
-          ws.data.unsub = browserExt.subscribeTakeoverFrames(profileId, (snap) => {
-            sendOrQueue(snapshotToStreamPacket(snap));
-          });
+          try {
+            ws.data.unsub = browserExt.subscribeTakeoverFrames(
+              profileId,
+              (snap) => {
+                sendOrQueue(snapshotToStreamPacket(snap));
+              },
+              {
+                onClose: () => {
+                  ws.data.pendingPacket = null;
+                  try {
+                    ws.close(1000, "Session ended");
+                  } catch {
+                    // Ignore already-closed WebSocket.
+                  }
+                },
+              },
+            );
+          } catch {
+            ws.close(1008, "Takeover stream forbidden");
+          }
         },
         message: (ws, message) => {
           const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
@@ -1151,17 +1172,30 @@ export class DaemonServer implements IDaemonServer {
               return { status, ok: false, error: { code, message } };
             }
           }, { countsAsActivity: frame.action !== "challenges_list" }),
-        subscribeTakeoverStream: (profileId, onPacket) => {
+        subscribeTakeoverStream: (profileId, onPacket, onClose) => {
           const browserExt = this.browser as typeof this.browser & {
             subscribeTakeoverFrames?: (
               id: string,
               listener: (frame: TakeoverFrameSnapshot) => void,
+              options?: { onClose?: () => void },
             ) => () => void;
           };
-          if (!browserExt.subscribeTakeoverFrames) return () => {};
-          return browserExt.subscribeTakeoverFrames(profileId, (snap) => {
-            onPacket(snapshotToStreamPacket(snap));
-          });
+          if (!browserExt.subscribeTakeoverFrames) {
+            onClose?.();
+            return () => {};
+          }
+          try {
+            return browserExt.subscribeTakeoverFrames(
+              profileId,
+              (snap) => {
+                onPacket(snapshotToStreamPacket(snap));
+              },
+              { onClose },
+            );
+          } catch {
+            onClose?.();
+            return () => {};
+          }
         },
         onTakeoverViewerRtt: (profileId, rttMs) => {
           const browserExt = this.browser as typeof this.browser & {
@@ -1464,8 +1498,14 @@ export class DaemonServer implements IDaemonServer {
 
   private issueTakeoverStreamTicket(profileId: string): { streamTicket: string; streamPath: string } {
     const now = Date.now();
+    const browserExt = this.browser as typeof this.browser & {
+      getTakeoverSessionGeneration?: (id: string) => number | null;
+    };
+    const sessionGen = browserExt.getTakeoverSessionGeneration?.(profileId) ?? 0;
     for (const [k, entry] of this.takeoverStreamTickets.entries()) {
-      if (entry.expiresAt <= now) this.takeoverStreamTickets.delete(k);
+      if (entry.expiresAt <= now || (entry.profileId === profileId && entry.sessionGen !== sessionGen)) {
+        this.takeoverStreamTickets.delete(k);
+      }
     }
     while (this.takeoverStreamTickets.size >= 64) {
       const oldest = this.takeoverStreamTickets.keys().next().value;
@@ -1473,7 +1513,7 @@ export class DaemonServer implements IDaemonServer {
       this.takeoverStreamTickets.delete(oldest);
     }
     const streamTicket = crypto.randomBytes(24).toString("hex");
-    this.takeoverStreamTickets.set(streamTicket, { profileId, expiresAt: now + 30_000 });
+    this.takeoverStreamTickets.set(streamTicket, { profileId, sessionGen, expiresAt: now + 30_000 });
     return {
       streamTicket,
       streamPath: `/api/profiles/${encodeURIComponent(profileId)}/takeover/stream`,
@@ -1485,7 +1525,16 @@ export class DaemonServer implements IDaemonServer {
     const entry = this.takeoverStreamTickets.get(ticket);
     if (!entry) return false;
     this.takeoverStreamTickets.delete(ticket);
-    return entry.expiresAt > now && entry.profileId === profileId;
+    if (entry.expiresAt <= now || entry.profileId !== profileId) return false;
+    if (this.store.getPaused() || this.store.getProfile(profileId)?.isProtected) return false;
+    const browserExt = this.browser as typeof this.browser & {
+      getTakeoverSessionGeneration?: (id: string) => number | null;
+    };
+    if (typeof browserExt.getTakeoverSessionGeneration === "function") {
+      const currentGen = browserExt.getTakeoverSessionGeneration(profileId);
+      if (currentGen === null || currentGen !== entry.sessionGen) return false;
+    }
+    return true;
   }
 
   private async handleServerFetch(

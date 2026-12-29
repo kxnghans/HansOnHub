@@ -353,6 +353,7 @@ interface ScreencastFramePayload {
 
 interface ActiveTakeoverSession {
   profileId: string;
+  sessionGeneration: number;
   page: Page;
   cdp: CDPSession;
   lockId: string;
@@ -407,6 +408,7 @@ interface ActiveTakeoverSession {
   onPopup: (popup: Page) => void;
   parentPages: Page[];
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
+  closeListeners: Set<() => void>;
 }
 
 const DEFAULT_OPERATOR_ID = "operator";
@@ -767,6 +769,7 @@ export interface TakeoverSessionExpiredEvent {
 
 export class TakeoverSessionManager {
   private readonly sessions = new Map<string, ActiveTakeoverSession>();
+  private nextSessionGeneration = 1;
   private readonly expiredProfiles = new Set<string>();
   private readonly defaultScreencastIdlePauseMs: number;
   private readonly onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
@@ -1379,16 +1382,28 @@ export class TakeoverSessionManager {
     );
   }
 
+  public getSessionGeneration(profileId: string): number | null {
+    return this.isActive(profileId) ? (this.sessions.get(profileId)?.sessionGeneration ?? null) : null;
+  }
+
   public subscribe(
     profileId: string,
     listener: (frame: TakeoverFrameSnapshot) => void,
-    options?: { emitLatest?: boolean },
+    options?: { emitLatest?: boolean; onClose?: () => void },
   ): () => void {
     const session = this.sessions.get(profileId);
     if (!session) {
+      try {
+        options?.onClose?.();
+      } catch {
+        // Isolate observer callback errors.
+      }
       return () => {};
     }
     session.listeners.add(listener);
+    if (options?.onClose) {
+      session.closeListeners.add(options.onClose);
+    }
     const isStreamSub = options?.emitLatest === true;
     if (isStreamSub) {
       session.streamSubscribers += 1;
@@ -1408,6 +1423,9 @@ export class TakeoverSessionManager {
       if (unsubscribed) return;
       unsubscribed = true;
       session.listeners.delete(listener);
+      if (options?.onClose) {
+        session.closeListeners.delete(options.onClose);
+      }
       if (isStreamSub) {
         session.streamSubscribers = Math.max(0, session.streamSubscribers - 1);
         if (session.streamSubscribers === 0) {
@@ -1674,6 +1692,7 @@ export class TakeoverSessionManager {
     const cdp = await page.context().newCDPSession(page);
     const session: ActiveTakeoverSession = {
       profileId,
+      sessionGeneration: this.nextSessionGeneration++,
       page,
       cdp,
       lockId,
@@ -1726,6 +1745,7 @@ export class TakeoverSessionManager {
       pressedMouseButton: null,
       parentPages: [],
       listeners: new Set(),
+      closeListeners: new Set(),
       onClose: () => {
         if (this.sessions.get(profileId) !== session || !session.page.isClosed()) return;
         // If an active OAuth popup closes, return seamlessly to its parent (or another live page) when still open.
@@ -2602,6 +2622,15 @@ export class TakeoverSessionManager {
     session.page.off?.("popup", session.onPopup);
     session.parentPages.length = 0;
     session.listeners.clear();
+    const closeCallbacks = Array.from(session.closeListeners);
+    session.closeListeners.clear();
+    for (let i = 0; i < closeCallbacks.length; i += 1) {
+      try {
+        closeCallbacks[i]!();
+      } catch {
+        // Isolate subscriber close errors during teardown.
+      }
+    }
     try {
       await session.cdp.send("Page.stopScreencast");
     } catch {
@@ -2784,17 +2813,76 @@ export class TakeoverSessionManager {
   }
 }
 
+const MAX_STREAM_IMAGE_BYTES = 920 * 1024;
+
+/** Strip query strings, fragments, and embedded credentials from URLs transmitted over WS stream headers. */
+export function sanitizeTakeoverStreamUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (trimmed === "about:blank") return "about:blank";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    return `${parsed.protocol}//`;
+  } catch {
+    const idx = trimmed.search(/[?#]/);
+    return idx >= 0 ? trimmed.slice(0, idx) : trimmed;
+  }
+}
+
 /**
  * Convert a `TakeoverFrameSnapshot` into a zero-base64 uncompressed binary push packet (`HH\x01\x00`)
- * shared verbatim by the local daemon WS, Cloudflare Relay DO fan-out, and Portal WS decoder.
+ * with allowlisted metadata, stripped query/fragment URLs, and a strict producer payload cap below 1 MiB.
  */
 export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Array<ArrayBuffer> {
-  const { base64, ...meta } = snapshot;
-  const imageBytes = base64 ? Uint8Array.from(Buffer.from(base64, "base64")) : new Uint8Array(0);
+  const decodedBytes = snapshot.base64
+    ? Uint8Array.from(Buffer.from(snapshot.base64, "base64"))
+    : new Uint8Array(0);
+  // Keep every frame strictly below the 1 MiB Relay limit so mailboxes never stall on oversized JPEGs.
+  const imageBytes = decodedBytes.byteLength <= MAX_STREAM_IMAGE_BYTES ? decodedBytes : new Uint8Array(0);
+  const safeOpenPages = snapshot.openPages?.map((entry) => ({
+    index: entry.index,
+    origin: entry.origin,
+    title: entry.title.slice(0, 120),
+    active: entry.active,
+    isPopup: entry.isPopup,
+  }));
+  const safeActiveInput =
+    snapshot.activeInput && typeof snapshot.activeInput === "object"
+      ? {
+          editable: Boolean(snapshot.activeInput.editable),
+          ...(typeof snapshot.activeInput.inputType === "string"
+            ? { inputType: snapshot.activeInput.inputType.slice(0, 40) }
+            : {}),
+        }
+      : snapshot.activeInput === null
+        ? null
+        : undefined;
   return encodeTakeoverStreamPacket(
     {
       type: "takeover_frame_push",
-      ...meta,
+      profileId: snapshot.profileId,
+      mimeType: snapshot.mimeType,
+      width: snapshot.width,
+      height: snapshot.height,
+      url: sanitizeTakeoverStreamUrl(snapshot.url),
+      origin: snapshot.origin,
+      title: snapshot.title.slice(0, 160),
+      timestamp: snapshot.timestamp,
+      hasVaultEntry: snapshot.hasVaultEntry,
+      ...(snapshot.mode ? { mode: snapshot.mode } : {}),
+      ...(snapshot.suspendedAgents !== undefined ? { suspendedAgents: snapshot.suspendedAgents } : {}),
+      ...(snapshot.agentAction !== undefined ? { agentAction: snapshot.agentAction } : {}),
+      ...(snapshot.frameHash ? { frameHash: snapshot.frameHash } : {}),
+      ...(snapshot.frameRevision !== undefined ? { frameRevision: snapshot.frameRevision } : {}),
+      ...(snapshot.lockId ? { lockId: snapshot.lockId } : {}),
+      ...(snapshot.lockExpiresAt ? { lockExpiresAt: snapshot.lockExpiresAt } : {}),
+      ...(snapshot.bandwidthProfile ? { bandwidthProfile: snapshot.bandwidthProfile } : {}),
+      ...(snapshot.barrier !== undefined ? { barrier: snapshot.barrier } : {}),
+      ...(safeActiveInput !== undefined ? { activeInput: safeActiveInput } : {}),
+      ...(safeOpenPages ? { openPages: safeOpenPages } : {}),
     },
     imageBytes,
   );

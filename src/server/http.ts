@@ -17,7 +17,7 @@ const EXTRA_HOST_HEADER_PATTERN = /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a
 const DEFAULT_MAX_JSON_BODY_BYTES = 256 * 1024;
 
 export const DASHBOARD_CSP =
-  "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'";
+  "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 const embeddedGzipCache = new Map<EmbeddedDashboardAssetName, Uint8Array<ArrayBuffer>>();
 const embeddedRawCache = new Map<EmbeddedDashboardAssetName, Uint8Array<ArrayBuffer>>();

@@ -1265,7 +1265,7 @@ export function AccountView({
         )}
         {reorderingDevices && (
           <p className="card-sub device-reorder-hint">
-            Drag devices or use arrows to set agent priority. Agents start on #1 and fall back in order if offline.
+            Order devices by preference. New OAuth connections default to your #1 online device.
           </p>
         )}
         {mode === "local" && peerFormOpen && adapter.addLocalPeer && (

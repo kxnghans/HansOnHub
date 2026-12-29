@@ -713,16 +713,78 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.takeoverSessions.getMode(id);
   }
 
+  public getTakeoverSessionGeneration(id: string): number | null {
+    return this.takeoverSessions.getSessionGeneration(assertSafeProfileId(id));
+  }
+
+  public async revokeDisallowedTakeoverSessions(): Promise<void> {
+    const paused = this.store?.getPaused() === true;
+    const attachedIds =
+      typeof this.launcher.listAttachedProfileIds === "function"
+        ? this.launcher.listAttachedProfileIds()
+        : [];
+    const candidateIds = new Set<string>(attachedIds);
+    for (const profile of this.store?.listProfiles() ?? []) {
+      candidateIds.add(profile.id);
+    }
+    for (const profileId of candidateIds) {
+      if (!this.takeoverSessions.isActive(profileId)) continue;
+      const profile = this.store?.getProfile(profileId);
+      if (paused || !profile || profile.isProtected) {
+        this.takeoverPages.delete(profileId);
+        await this.takeoverSessions.stop(profileId).catch(() => {});
+      }
+    }
+  }
+
   public subscribeTakeoverFrames(
     id: string,
     listener: (frame: TakeoverFrameSnapshot) => void,
+    options?: { onClose?: () => void },
   ): () => void {
     const safeId = assertSafeProfileId(id);
-    return this.takeoverSessions.subscribe(safeId, listener, { emitLatest: true });
+    this.assertTakeoverAllowed(safeId);
+    let unsub: () => void = () => {};
+    let closed = false;
+    const closeOnce = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        options?.onClose?.();
+      } catch {
+        // Isolate subscriber close errors.
+      }
+    };
+    const isStillAllowed = (): boolean => {
+      if (this.store?.getPaused()) return false;
+      const profile = this.store?.getProfile(safeId);
+      if (!profile || profile.isProtected) return false;
+      return true;
+    };
+    unsub = this.takeoverSessions.subscribe(
+      safeId,
+      (frame) => {
+        if (!isStillAllowed()) {
+          unsub();
+          closeOnce();
+          void this.takeoverSessions.stop(safeId).catch(() => {});
+          return;
+        }
+        listener(frame);
+      },
+      { emitLatest: true, onClose: closeOnce },
+    );
+    return () => {
+      unsub();
+    };
   }
 
   public touchTakeoverViewer(id: string): boolean {
     const safeId = assertSafeProfileId(id);
+    if (this.store?.getPaused() || this.store?.getProfile(safeId)?.isProtected) {
+      void this.takeoverSessions.stop(safeId).catch(() => {});
+      return false;
+    }
     return this.takeoverSessions.touchStreamViewer(safeId);
   }
 
@@ -1250,6 +1312,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       const handle = this.launcher.getAttachedHandle(profileId);
       if (!handle) continue;
+      const getLatestHumanEventAt = (): number => {
+        let latest = this.tabs.getLastHumanEventAtOnProfile(profileId);
+        for (const page of handle.context.pages()) {
+          if (page.isClosed()) continue;
+          const ts = this.unownedActivityTrackers.get(page)?.getState(page).lastHumanEventAt ?? 0;
+          if (ts > latest) latest = ts;
+        }
+        return latest;
+      };
+      const humanEventBefore = getLatestHumanEventAt();
+      if (humanEventBefore > (this.profileLastActivityAt.get(profileId) ?? 0)) {
+        this.profileLastActivityAt.set(profileId, humanEventBefore);
+      }
       if (this.tabs.isAnyHumanActiveOnProfile(profileId) || this.isAnyUnownedHumanActiveOnContext(handle.context)) {
         this.profileLastActivityAt.set(profileId, nowMs);
         continue;
@@ -1275,13 +1350,32 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         }
       }
 
-      // Tier 2: Hibernate completely idle managed browser after idleBrowserShutdownMs.
+      // Tier 2: Re-check all guards after async tab pruning before hibernating idle managed browser.
       if (this.idleBrowserShutdownMs <= 0) continue;
+      if (!this.isProfileIdle(profileId) || this.hasActiveBackgroundWork()) continue;
+      if (this.profileRestarts.has(profileId)) continue;
+      if (this.takeoverSessions.isActive(profileId) || this.getDedicatedTakeoverPage(profileId)) continue;
+      if (this.store?.getPaused()) continue;
+      const freshRecovery = this.store?.recovery?.state(profileId);
+      if (freshRecovery?.paused || freshRecovery?.pending) continue;
+      if (this.authChallenges.listPending().some((c) => c.profileId === profileId)) continue;
+      const freshProfile = this.store?.getProfile(profileId);
+      if (!freshProfile || freshProfile.isProtected || freshProfile.unmanaged || this.isExternalAttachOnlyProfile(freshProfile)) {
+        continue;
+      }
+      if (this.tabs.isAnyHumanActiveOnProfile(profileId) || this.isAnyUnownedHumanActiveOnContext(handle.context)) {
+        this.profileLastActivityAt.set(profileId, nowMs);
+        continue;
+      }
       const startedAtMs = Date.parse(handle.state.startedAt);
-      const lastActivityAt =
-        this.profileLastActivityAt.get(profileId) ??
-        (Number.isFinite(startedAtMs) ? startedAtMs : nowMs);
-      if (nowMs - lastActivityAt < this.idleBrowserShutdownMs) continue;
+      const lastHumanAt = getLatestHumanEventAt();
+      const recordedActivity = this.profileLastActivityAt.get(profileId) ?? 0;
+      const baseActivity =
+        recordedActivity > 0 ? recordedActivity : Number.isFinite(startedAtMs) ? startedAtMs : 0;
+      const effectiveLastActivityAt = Math.max(baseActivity, lastHumanAt);
+      if (effectiveLastActivityAt === 0 || nowMs - effectiveLastActivityAt < this.idleBrowserShutdownMs) {
+        continue;
+      }
 
       const livePages = handle.context.pages().filter((p) => !p.isClosed());
       const ownedPages = new Set<Page>();
@@ -1310,7 +1404,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       });
       this.profileRestarts.set(profileId, barrier);
       try {
-        const shutdown = await this.stopProfileBrowserDetailed(profileId);
+        const shutdown = await this.stopProfileBrowserDetailed(profileId, { preserveDurableTabs: true });
         if (shutdown.exited) {
           this.store?.appendAudit({
             profileId,
@@ -1914,7 +2008,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return result.exited;
   }
 
-  public async stopProfileBrowserDetailed(profileId: string): Promise<GracefulShutdownResult> {
+  public async stopProfileBrowserDetailed(
+    profileId: string,
+    options?: { preserveDurableTabs?: boolean },
+  ): Promise<GracefulShutdownResult> {
     const safeId = assertSafeProfileId(profileId);
     this.autoEscalatedProfiles.delete(safeId);
     this.profileLastActivityAt.delete(safeId);
@@ -1932,7 +2029,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.authChallenges.revokeByProfile(safeId);
     this.takeoverPages.delete(safeId);
     await this.takeoverSessions.stop(safeId);
-    await this.tabs.releaseProfile(safeId);
+    if (options?.preserveDurableTabs) {
+      await this.tabs.releaseProfileInMemory(safeId);
+    } else {
+      await this.tabs.releaseProfile(safeId);
+    }
     if (typeof this.launcher.stopProfileBrowserDetailed === "function") {
       return this.launcher.stopProfileBrowserDetailed(safeId);
     }

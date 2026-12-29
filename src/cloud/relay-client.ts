@@ -131,7 +131,11 @@ export interface NodeRelayClientOptions {
   config: RelayConfig;
   dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   dispatchTakeover?: RelayTakeoverDispatcher;
-  subscribeTakeoverStream?: (profileId: string, onPacket: (packet: Uint8Array) => void) => () => void;
+  subscribeTakeoverStream?: (
+    profileId: string,
+    onPacket: (packet: Uint8Array) => void,
+    onClose?: () => void,
+  ) => () => void;
   onTakeoverViewerRtt?: (profileId: string, rttMs: number) => void;
   onStatusChange?: (status: RelayStatusSummary) => void;
   connectTimeoutMs?: number;
@@ -786,18 +790,39 @@ export class NodeRelayClient {
         }
         return;
       }
-      if (!this.subscribeTakeoverStream || this.takeoverStreamUnsubs.has(frame.profileId)) {
+      if (!this.subscribeTakeoverStream) {
         return;
       }
-      const unsub = this.subscribeTakeoverStream(frame.profileId, (packet) => {
-        if (!this.safeSend(ws, packet)) {
-          const current = this.takeoverStreamUnsubs.get(frame.profileId);
-          if (current === unsub) {
-            this.takeoverStreamUnsubs.delete(frame.profileId);
-            try { unsub(); } catch { /* ignore */ }
-          }
+      const existing = this.takeoverStreamUnsubs.get(frame.profileId);
+      if (existing) {
+        // Re-subscribing after session replacement replaces any stale listener handle cleanly.
+        this.takeoverStreamUnsubs.delete(frame.profileId);
+        try { existing(); } catch { /* ignore */ }
+      }
+      let unsub: () => void = () => {};
+      const handleStreamClosed = () => {
+        if (this.takeoverStreamUnsubs.get(frame.profileId) === unsub) {
+          this.takeoverStreamUnsubs.delete(frame.profileId);
         }
-      });
+        this.safeSend(ws, {
+          type: "takeover_stream_ended",
+          profileId: frame.profileId,
+          reason: "session_ended",
+        });
+      };
+      unsub = this.subscribeTakeoverStream(
+        frame.profileId,
+        (packet) => {
+          if (!this.safeSend(ws, packet)) {
+            const current = this.takeoverStreamUnsubs.get(frame.profileId);
+            if (current === unsub) {
+              this.takeoverStreamUnsubs.delete(frame.profileId);
+              try { unsub(); } catch { /* ignore */ }
+            }
+          }
+        },
+        handleStreamClosed,
+      );
       this.takeoverStreamUnsubs.set(frame.profileId, unsub);
       return;
     }

@@ -769,6 +769,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const rawBody = await readJsonBody(request);
         const parsed = parseInput(PauseNodesInputSchema, rawBody);
         const settings = store.setPaused(parsed.paused);
+        if (parsed.paused) {
+          await (browser as { revokeDisallowedTakeoverSessions?: () => Promise<void> })
+            .revokeDisallowedTakeoverSessions?.()
+            .catch(() => {});
+        }
         onPauseChange?.();
         eventBus?.publish("pause");
 
@@ -1242,6 +1247,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const parsed = parseInput(UpdateProfileInputSchema, rawBody);
 
         const profile = store.updateProfile(profileId, parsed);
+        if (profile.isProtected) {
+          await (browser as { revokeDisallowedTakeoverSessions?: () => Promise<void> })
+            .revokeDisallowedTakeoverSessions?.()
+            .catch(() => {});
+        }
         store.appendAudit({
           profileId: profile.id,
           action: "admin.profile.update",

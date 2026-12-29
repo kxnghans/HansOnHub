@@ -232,12 +232,19 @@ export interface RelayTakeoverSubscribeFrame {
   rttMs?: number;
 }
 
+export interface RelayTakeoverStreamEndedFrame {
+  type: "takeover_stream_ended";
+  profileId: string;
+  reason?: string;
+}
+
 export type RelayFrame =
   | RelayMcpRequestFrame
   | RelayMcpResponseFrame
   | RelayTakeoverRequestFrame
   | RelayTakeoverResponseFrame
   | RelayTakeoverSubscribeFrame
+  | RelayTakeoverStreamEndedFrame
   | RelayPingFrame
   | RelayPongFrame;
 
@@ -717,6 +724,21 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
       profileId: record.profileId,
       active: record.active,
       ...(rttMs !== undefined ? { rttMs } : {}),
+    };
+  }
+
+  if (frameType === "takeover_stream_ended") {
+    if (typeof record.profileId !== "string" || record.profileId.length === 0 || record.profileId.length > 128) {
+      return null;
+    }
+    const reason =
+      typeof record.reason === "string" && record.reason.length > 0 && record.reason.length <= 128
+        ? record.reason
+        : undefined;
+    return {
+      type: "takeover_stream_ended",
+      profileId: record.profileId,
+      ...(reason ? { reason } : {}),
     };
   }
 

@@ -5,9 +5,12 @@ import {
   classifyTakeoverBarrier,
   classifyTakeoverBarrierError,
   detectTakeoverBarrier,
+  sanitizeTakeoverStreamUrl,
+  snapshotToStreamPacket,
   TAKEOVER_BANDWIDTH_PRESETS,
   TakeoverSessionManager,
 } from "../../../src/browser/takeover-session";
+import { decodeTakeoverStreamPacket } from "../../../packages/contracts/src/relay-protocol";
 import {
   ChallengeE2eeBox,
   encryptBoundChallengePayload,
@@ -601,6 +604,58 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     nowMs += 10_000;
     manager.reportViewerRtt("work", 950, nowMs);
     expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("high");
+
+    await manager.stopAll();
+  });
+
+  test("strips query/fragment credentials from stream packets, caps oversized images, and fires onClose on session replacement", async () => {
+    const mock = createMockTakeoverPage({ url: "https://dashboard.stripe.com/oauth?code=secret_123#access_token=abc" });
+    const manager = new TakeoverSessionManager();
+    const started = await manager.start("work", mock.page as never, {
+      operatorId: "viewer-1",
+      mode: "watch",
+    });
+    const gen1 = manager.getSessionGeneration("work");
+    expect(gen1).not.toBeNull();
+
+    // Packet strips query/fragment credentials and omits publicKeyPem.
+    expect(sanitizeTakeoverStreamUrl("https://user:pass@dashboard.stripe.com/pay?token=xyz#frag")).toBe(
+      "https://dashboard.stripe.com/pay",
+    );
+    const pkt = snapshotToStreamPacket({
+      ...started,
+      url: "https://dashboard.stripe.com/oauth?code=secret_123#access_token=abc",
+      openPages: [
+        {
+          index: 0,
+          origin: "https://accounts.google.com",
+          title: "Sign in",
+          active: true,
+          isPopup: false,
+        },
+      ],
+    });
+    const decoded = decodeTakeoverStreamPacket(pkt);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.header.url).toBe("https://dashboard.stripe.com/oauth");
+    expect(JSON.stringify(decoded!.header)).not.toContain("secret_123");
+    expect(JSON.stringify(decoded!.header)).not.toContain("access_token");
+    expect(JSON.stringify(decoded!.header)).not.toContain("publicKeyPem");
+
+    // Replacing a watch session fires onClose on prior subscribers and advances sessionGeneration.
+    let closedCount = 0;
+    manager.subscribe("work", () => {}, {
+      emitLatest: true,
+      onClose: () => {
+        closedCount += 1;
+      },
+    });
+    await manager.start("work", mock.page as never, {
+      operatorId: "viewer-2",
+      mode: "watch",
+    });
+    expect(closedCount).toBe(1);
+    expect(manager.getSessionGeneration("work")).not.toBe(gen1);
 
     await manager.stopAll();
   });

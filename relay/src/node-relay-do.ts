@@ -416,7 +416,11 @@ export class NodeRelayDO {
     RelayDurableSocket,
     { profileId: string; inFlight: boolean; pendingPacket: Uint8Array | null; lastSentAt: number; lastRttSentAt: number }
   >();
-  private readonly viewerStreamTickets = new Map<string, { profileId: string; expiresAt: number }>();
+  private readonly viewerStreamTickets = new Map<
+    string,
+    { profileId: string; streamGen: number; expiresAt: number }
+  >();
+  private readonly viewerStreamGenerations = new Map<string, number>();
   private readonly tokenCache = new Map<string, CachedDoNodeToken>();
   private currentGeneration = 0;
   private catalogWaiters = 0;
@@ -665,8 +669,20 @@ export class NodeRelayDO {
     });
   }
 
+  private advanceViewerStreamGeneration(profileId: string): number {
+    const next = (this.viewerStreamGenerations.get(profileId) ?? 0) + 1;
+    this.viewerStreamGenerations.set(profileId, next);
+    for (const [key, entry] of this.viewerStreamTickets.entries()) {
+      if (entry.profileId === profileId) {
+        this.viewerStreamTickets.delete(key);
+      }
+    }
+    return next;
+  }
+
   private issueViewerStreamTicket(profileId: string): string {
     const now = this.now();
+    const streamGen = this.advanceViewerStreamGeneration(profileId);
     for (const [key, entry] of this.viewerStreamTickets.entries()) {
       if (entry.expiresAt <= now) this.viewerStreamTickets.delete(key);
     }
@@ -678,17 +694,19 @@ export class NodeRelayDO {
     const bytes = new Uint8Array(24);
     crypto.getRandomValues(bytes);
     const ticket = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-    this.viewerStreamTickets.set(ticket, { profileId, expiresAt: now + 30_000 });
+    this.viewerStreamTickets.set(ticket, { profileId, streamGen, expiresAt: now + 30_000 });
     return ticket;
   }
 
-  private consumeViewerStreamTicket(ticket: string): { profileId: string } | null {
+  private consumeViewerStreamTicket(ticket: string): { profileId: string; streamGen: number } | null {
     const now = this.now();
     const entry = this.viewerStreamTickets.get(ticket);
     if (!entry) return null;
     this.viewerStreamTickets.delete(ticket);
     if (entry.expiresAt <= now) return null;
-    return { profileId: entry.profileId };
+    const currentGen = this.viewerStreamGenerations.get(entry.profileId) ?? 0;
+    if (entry.streamGen !== currentGen) return null;
+    return { profileId: entry.profileId, streamGen: entry.streamGen };
   }
 
   private notifyNodeTakeoverSubscribe(profileId: string, active: boolean, rttMs?: number): void {
@@ -903,6 +921,12 @@ export class NodeRelayDO {
       clearTimeout(pendingEntry.timer);
       this.pending.delete(frame.id);
       pendingEntry.resolve(frame);
+      return;
+    }
+
+    if (frame.type === "takeover_stream_ended") {
+      this.advanceViewerStreamGeneration(frame.profileId);
+      this.closeViewerSockets(frame.profileId, 1000, frame.reason ?? "Session ended");
       return;
     }
 
@@ -1846,9 +1870,14 @@ export class NodeRelayDO {
         !response.ok && typeof responseRecord?.outcome === "string"
           ? responseRecord.outcome
           : undefined;
-      if (rec.action === "stop" && response.ok) {
+      if ((rec.action === "stop" || rec.action === "resume") && response.ok) {
+        this.advanceViewerStreamGeneration(frame.profileId);
         this.closeViewerSockets(frame.profileId, 1000, "Takeover stopped");
         this.notifyNodeTakeoverSubscribe(frame.profileId, false);
+      }
+      if (rec.action === "start" && response.ok) {
+        // Close any viewer sockets bound to a previous session generation before issuing the new ticket.
+        this.closeViewerSockets(frame.profileId, 1000, "Session replaced");
       }
       const nodeIdHeader = request.headers.get("x-hansonhub-node-id")?.trim() ?? "";
       const withStreamTicket =

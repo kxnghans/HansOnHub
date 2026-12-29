@@ -120,6 +120,17 @@ export class ClientTabManager {
     return false;
   }
 
+  /** Return the most recent hardware human input timestamp (ms) observed across owned tabs on `profileId`. */
+  public getLastHumanEventAtOnProfile(profileId: string): number {
+    let latest = 0;
+    for (const tab of this.tabsById.values()) {
+      if (tab.profileId !== profileId || tab.page.isClosed()) continue;
+      const ts = tab.humanActivity?.getState(tab.page).lastHumanEventAt ?? 0;
+      if (ts > latest) latest = ts;
+    }
+    return latest;
+  }
+
   public localErrors(profileId: string) {
     const totals = {consoleErrors:0, networkErrors:0};
     for (const tab of this.tabsById.values()) {

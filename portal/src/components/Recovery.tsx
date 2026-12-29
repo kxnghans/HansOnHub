@@ -669,6 +669,7 @@ export function Recovery({
   const [magnified, setMagnified] = useState(false);
   const [streamMode, setStreamMode] = useState<TakeoverMode>(initialMode ?? "control");
   const [switchingMode, setSwitchingMode] = useState(false);
+  const manualBandwidthRef = useRef<TakeoverBandwidthProfile | null>(null);
   const [bandwidthProfile, setBandwidthProfile] = useState<TakeoverBandwidthProfile>(() => {
     if (typeof navigator === "undefined") return "balanced";
     const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
@@ -1193,8 +1194,17 @@ export function Recovery({
     if (takeoverSessionSeqRef.current !== seq) return;
     const wsUrl = adapter.resolveTakeoverStreamUrl(path, ticket);
     if (!wsUrl) return;
+    try {
+      const parsedWs = new URL(wsUrl);
+      if (parsedWs.protocol !== "ws:" && parsedWs.protocol !== "wss:") return;
+    } catch {
+      return;
+    }
 
     let closed = false;
+    let firstFrameSeen = false;
+    let firstFrameTimer: number | null = null;
+    let livenessTimer: number | null = null;
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl);
@@ -1203,6 +1213,43 @@ export function Recovery({
       return;
     }
     streamWsRef.current = ws;
+
+    const clearTimers = () => {
+      if (firstFrameTimer !== null) {
+        window.clearTimeout(firstFrameTimer);
+        firstFrameTimer = null;
+      }
+      if (livenessTimer !== null) {
+        window.clearTimeout(livenessTimer);
+        livenessTimer = null;
+      }
+    };
+
+    const fallbackToHttp = (reason: string) => {
+      if (closed) return;
+      clearTimers();
+      streamWsActiveRef.current = false;
+      if (streamWsRef.current === ws) streamWsRef.current = null;
+      try {
+        ws.close(1000, reason);
+      } catch {
+        // Ignore already-closed WebSocket.
+      }
+      if (takeoverSessionSeqRef.current === seq) {
+        frameKickRef.current?.();
+      }
+    };
+
+    const armLivenessTimer = () => {
+      if (livenessTimer !== null) window.clearTimeout(livenessTimer);
+      livenessTimer = window.setTimeout(() => {
+        if (!closed && takeoverSessionSeqRef.current === seq) {
+          // Probe once via HTTP polling without tearing down a quiet static page unnecessarily;
+          // if the session is still alive, WS continues receiving repaints.
+          frameKickRef.current?.();
+        }
+      }, 12_000);
+    };
 
     const sendAck = (rev?: number) => {
       if (closed || ws.readyState !== WebSocket.OPEN) return;
@@ -1218,17 +1265,35 @@ export function Recovery({
         ws.close(1000, "Stale session");
         return;
       }
-      streamWsActiveRef.current = true;
-      setConnState("connected");
+      // Keep HTTP fallback armed until the first valid WS binary frame arrives.
+      firstFrameTimer = window.setTimeout(() => {
+        if (!firstFrameSeen) {
+          fallbackToHttp("First frame timeout");
+        }
+      }, 4_000);
     };
 
     ws.onmessage = (evt) => {
       if (closed || takeoverSessionSeqRef.current !== seq) return;
-      if (!(evt.data instanceof ArrayBuffer)) return;
+      if (!(evt.data instanceof ArrayBuffer)) {
+        fallbackToHttp("Unexpected frame type");
+        return;
+      }
       const decoded = decodeTakeoverStreamPacket(evt.data);
-      if (!decoded) return;
+      if (!decoded || decoded.header.type !== "takeover_frame_push") {
+        fallbackToHttp("Frame decode error");
+        return;
+      }
+      if (!firstFrameSeen) {
+        firstFrameSeen = true;
+        if (firstFrameTimer !== null) {
+          window.clearTimeout(firstFrameTimer);
+          firstFrameTimer = null;
+        }
+        streamWsActiveRef.current = true;
+      }
+      armLivenessTimer();
       const hdr = decoded.header;
-      if (hdr.type !== "takeover_frame_push") return;
       const mimeType = hdr.mimeType === "image/jpeg" ? "image/jpeg" : "image/jpeg";
       const nextUrl =
         decoded.imageBytes.byteLength > 0
@@ -1289,6 +1354,7 @@ export function Recovery({
 
     const handleDrop = () => {
       if (closed) return;
+      clearTimers();
       streamWsActiveRef.current = false;
       if (streamWsRef.current === ws) streamWsRef.current = null;
       // Silently resume adaptive HTTP polling if WS drops while session is still active.
@@ -1301,6 +1367,7 @@ export function Recovery({
 
     return () => {
       closed = true;
+      clearTimers();
       streamWsActiveRef.current = false;
       if (streamWsRef.current === ws) streamWsRef.current = null;
       try {
@@ -1560,7 +1627,12 @@ export function Recovery({
         nodeId: p.nodeId,
         origin: kind === "start" && (handoffId || requestedMode === "watch") ? undefined : effectiveOrigin,
         ...(kind === "start" && handoffId ? { handoffId } : {}),
-        ...(kind === "start" ? { mode: requestedMode, bandwidthProfile } : {}),
+        ...(kind === "start"
+          ? {
+              mode: requestedMode,
+              ...(manualBandwidthRef.current ? { bandwidthProfile: manualBandwidthRef.current } : {}),
+            }
+          : {}),
         ...(initialViewport ? { viewport: initialViewport } : {}),
         ...(kind !== "start" && lockIdRef.current ? { lockId: lockIdRef.current } : {}),
         sessionId: viewerSessionId,
@@ -1721,6 +1793,8 @@ export function Recovery({
     const idx = BANDWIDTH_CYCLE.findIndex((item) => item.id === bandwidthProfile);
     const nextEntry = BANDWIDTH_CYCLE[(idx + 1) % BANDWIDTH_CYCLE.length]!;
     const prevBw = bandwidthProfile;
+    const prevManual = manualBandwidthRef.current;
+    manualBandwidthRef.current = nextEntry.id;
     setBandwidthProfile(nextEntry.id);
     setStatusNote(`Stream quality: ${nextEntry.label}`);
     try {
@@ -1732,6 +1806,7 @@ export function Recovery({
       });
       frameKickRef.current?.();
     } catch {
+      manualBandwidthRef.current = prevManual;
       setBandwidthProfile(prevBw);
       setStatusNote("");
     }
