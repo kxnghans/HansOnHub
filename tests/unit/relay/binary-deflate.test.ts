@@ -143,7 +143,7 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(JSON.parse(String(pairRef.sentToClient[0]))).toEqual({
       type: "pong",
       ts: 0,
-      capabilities: [RELAY_BINARY_DEFLATE_CAPABILITY],
+      capabilities: [RELAY_BINARY_DEFLATE_CAPABILITY, "catalog_listen"],
     });
 
     const mcpBody = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list", params: {} });

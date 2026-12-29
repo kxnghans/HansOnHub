@@ -1,3 +1,4 @@
+import { relayLane } from "./protocol";
 import { VaultSetupEnvelopeSchema, VaultPluginDecisionSchema } from "@hansonhub/contracts/vault-setup";
 import {
   MIN_COMPATIBLE_PROTOCOL_VERSION,
@@ -1109,7 +1110,10 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         { Allow: "GET" }
       );
     }
-    return jsonSecurityResponse({ ok: true, service: "hansonhub-relay" }, 200, {
+    return jsonSecurityResponse({
+      ok: true, service: "hansonhub-relay", lane: relayLane(c.req.url).lane,
+      protocolVersion: PROTOCOL_VERSION, capabilities: PROTOCOL_CAPABILITIES,
+    }, 200, {
       "Access-Control-Allow-Origin": "*",
     });
   });

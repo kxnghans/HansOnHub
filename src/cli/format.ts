@@ -3,7 +3,7 @@ import {
   buildOnboardingConfig,
 } from "../contracts/onboarding";
 import type { CloudSyncStatus } from "../contracts/cloud";
-import type { RelayStatusSummary } from "../contracts/relay";
+import { relayDiagnostics, type RelayStatusSummary } from "../contracts/relay";
 import type {
   BlockedOriginSummary,
   ClientRecord,
@@ -62,17 +62,26 @@ function formatRssBytes(bytes: number): string {
   return `${mb.toFixed(1)} MB RSS`;
 }
 
+export function formatConnection(info: ReturnType<typeof relayDiagnostics>) {
+  return [
+    "Daemon " + info.daemonVersion, info.lane + (info.relayHost ? " (" + info.relayHost + ")" : ""),
+    info.portalOrigin && "Portal " + info.portalOrigin,
+    info.capabilitySkew ?? (info.negotiatedRelayCapabilities?.join(", ") || info.relayCompatibility),
+  ].filter(Boolean).join(" · ");
+}
+
 /** Format daemon status cleanly for terminal display or `--json` output. */
 export function formatStatus(
   status: DaemonStatusResponse & { paused?: boolean },
   json = false,
   diagnostics?: StatusDiagnostics
 ): string {
+  const connection = status.relay ? relayDiagnostics(status.relay, status.version) : undefined;
   if (json) {
     if (diagnostics && (diagnostics.warnings.length > 0 || diagnostics.relayHealth)) {
-      return formatJson({ ...status, diagnostics });
+      return formatJson({ ...status, connection, diagnostics });
     }
-    return formatJson(status);
+    return formatJson({ ...status, connection });
   }
 
   const browserLine = status.browserDiscovery
@@ -92,6 +101,7 @@ export function formatStatus(
     `Clients:   ${status.clientsCount} | Active grants: ${status.activePoliciesCount} | Pending approvals: ${status.pendingApprovalsCount}`,
   ];
 
+  if (connection) lines.push(formatConnection(connection));
   if (diagnostics?.loginService) lines.push(`Login service: ${diagnostics.loginService}`);
   if (diagnostics?.relayOrigin && diagnostics.relayHealth) {
     const healthLabel = diagnostics.relayHealth.ok

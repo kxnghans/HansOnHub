@@ -59,6 +59,25 @@ function extractUrlHost(rawUrl: string, fallbackHost?: string): string {
   }
 }
 
+function VerificationDetails({ challenge }: {
+  challenge: Extract<PortalLiveChallenge, { kind: "otp" | "phone_push" }>;
+}) {
+  const otp = challenge.kind === "otp";
+  return (
+    <div className="needs-you-detail">
+      {challenge.returnHost && <div>First verify {challenge.domain}, then return to {challenge.returnHost}.</div>}
+      <strong>{challenge.source ?? (otp ? "Code source unknown" : "Trusted device")}</strong>
+      {" · "}{challenge.account ?? "Account unconfirmed"}
+      {challenge.expiresAt && <> · Request expires {new Date(challenge.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</>}
+      {otp && <>
+        <div>{challenge.action ?? "Check the site’s instructions in Take Over."}</div>
+        <small>Code rejected? Check the site and account. For rotating codes, wait for a fresh 30-second window.
+          Don’t repeat submissions or share codes in chat.</small>
+      </>}
+    </div>
+  );
+}
+
 function ChallengeCard({
   challenge,
   adapter,
@@ -108,8 +127,13 @@ function ChallengeCard({
     setBusy(true);
     setError("");
     try {
-      await adapter.respondChallenge(challenge.id, payload, challenge.nodeId);
+      const result = await adapter.respondChallenge(challenge.id, payload, challenge.nodeId);
       onResolved(challenge.id);
+      if (result === "stale") {
+        onNotify?.("That request already expired or was handled.", "info");
+        onRefresh();
+        return;
+      }
       const toastMsg =
         payload.decision === "approve"
           ? challenge.kind === "payment_fill"
@@ -123,6 +147,13 @@ function ChallengeCard({
       onNotify?.(toastMsg, payload.decision === "approve" || payload.decision === "submit" ? "good" : "info");
       onRefresh();
     } catch (err) {
+      if (challenge.kind === "otp" && payload.decision === "submit") {
+        setOtpCode("");
+        setError("Verification wasn’t confirmed. Check the site before trying a fresh code.");
+        onNotify?.("Verification wasn’t confirmed. Check the site before retrying.", "info");
+        onRefresh();
+        return;
+      }
       setError(err instanceof Error && err.message ? err.message : "Could not send response. Try again.");
     } finally {
       setBusy(false);
@@ -192,6 +223,7 @@ function ChallengeCard({
           )}
         </div>
 
+        <VerificationDetails challenge={challenge} />
         <form
           className="needs-you-otp-row"
           onSubmit={(e) => {
@@ -675,7 +707,7 @@ function ChallengeCard({
   /* 09: Phone Push Approval */
   if (challenge.kind === "phone_push") {
     const promptLine =
-      challenge.promptText ||
+      challenge.action || challenge.promptText ||
       (challenge.challengeNumber && challenge.appName
         ? `Tap ${challenge.challengeNumber} in your ${challenge.appName}`
         : "Approve sign-in on your phone");
@@ -701,6 +733,7 @@ function ChallengeCard({
           </div>
         )}
 
+        <VerificationDetails challenge={challenge} />
         <div className="needs-you-inner-box needs-you-push-box">
           {challenge.challengeNumber && (
             <span className="needs-you-push-num mono">{challenge.challengeNumber}</span>

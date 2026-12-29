@@ -443,6 +443,33 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
     45_000
   );
 
+  test("a stalled renderer times out without holding a different owned tab or passive status hostage", async () => {
+    const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
+    store.upsertPolicy({ clientId, profileId, origin: originA, readAllowed: true, interactMode: "allow" });
+    const healthy = await runtime.openTab(clientId, profileId, originA + "/settled");
+    const stuck = await runtime.openTab(clientId, profileId, originA + "/overlay-fixture");
+    const page = runtime.getClientTabManager().requireOwnedTab(profileId, clientId, stuck.tabId).page;
+    const original = page.evaluate;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const internal = runtime as unknown as { opQueueTimeoutMs: number };
+    const originalTimeout = internal.opQueueTimeoutMs;
+    try {
+      internal.opQueueTimeoutMs = 150;
+      page.evaluate = (async () => { await gate; throw Error("renderer recovered"); }) as typeof page.evaluate;
+      const status = runtime.sessionStatus(clientId, profileId);
+      await expect(runtime.readPage(clientId, profileId)).rejects.toMatchObject({
+        code: "UNKNOWN_OUTCOME", details: { reasonCode: "CDP_OPERATION_TIMEOUT", phase: "dom_probe" },
+      });
+      expect(await status).toMatchObject({ status: "unknown", probe: { phase: "dom_probe" } });
+      expect(await runtime.switchTab(clientId, profileId, healthy.tabId, { focus: true })).toMatchObject({ active: true });
+    } finally {
+      internal.opQueueTimeoutMs = originalTimeout;
+      page.evaluate = original;
+      release();
+    }
+  }, 15000);
+
   test("switches and closes only caller-owned tabs and never reveals foreign tab metadata", async () => {
     const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
     const otherId = store.createClient("Other agent").client.id;

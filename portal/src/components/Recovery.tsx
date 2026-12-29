@@ -1,6 +1,6 @@
 import { NotificationAge } from "./NotificationAge";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@hansonhub/ui";
 import type {
   PortalSnapshot,
@@ -604,6 +604,30 @@ function mapPointerToRemoteCoords(
   };
 }
 
+function mapRemoteToStagePx(
+  stageWidth: number,
+  stageHeight: number,
+  frameWidth: number,
+  frameHeight: number,
+  remoteX: number,
+  remoteY: number,
+): { left: number; top: number; scale: number } {
+  const targetW = frameWidth > 0 ? frameWidth : 1280;
+  const targetH = frameHeight > 0 ? frameHeight : 800;
+  const stageW = Math.max(1, stageWidth);
+  const stageH = Math.max(1, stageHeight);
+  const scale = Math.min(stageW / targetW, stageH / targetH);
+  const renderedW = targetW * scale;
+  const renderedH = targetH * scale;
+  const offsetX = (stageW - renderedW) / 2;
+  const offsetY = (stageH - renderedH) / 2;
+  return {
+    left: offsetX + Math.max(0, Math.min(targetW, remoteX)) * scale,
+    top: offsetY + Math.max(0, Math.min(targetH, remoteY)) * scale,
+    scale,
+  };
+}
+
 function inputModeForRemoteType(inputType?: string): React.HTMLAttributes<HTMLTextAreaElement>["inputMode"] {
   switch (inputType) {
     case "email":
@@ -653,6 +677,11 @@ export function Recovery({
     return "balanced";
   });
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
+  const [trackpadMode, setTrackpadMode] = useState(false);
+  const [pagesExpanded, setPagesExpanded] = useState(false);
+  const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const [cursorDragging, setCursorDragging] = useState(false);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
   const [remoteInputType, setRemoteInputType] = useState<string | undefined>(undefined);
   const [visualHeight, setVisualHeight] = useState<number | null>(null);
   const [swipeOffset, setSwipeOffset] = useState(0);
@@ -662,7 +691,8 @@ export function Recovery({
   const [statusNote, setStatusNote] = useState("");
   useEffect(() => {
     if (!statusNote) return;
-    const timer = window.setTimeout(() => setStatusNote(""), 3000);
+    const ms = statusNote.length > 26 ? 4500 : 2200;
+    const timer = window.setTimeout(() => setStatusNote(""), ms);
     return () => window.clearTimeout(timer);
   }, [statusNote]);
   const [pasteFallbackOpen, setPasteFallbackOpen] = useState(false);
@@ -709,6 +739,60 @@ export function Recovery({
     accY: number;
     moved: boolean;
   } | null>(null);
+  const cursorPosRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressClickUntilRef = useRef(0);
+  const chipHoldTimerRef = useRef<number | null>(null);
+  const chipLongPressedRef = useRef(false);
+  const trackpadRef = useRef<{
+    mode: "idle" | "one" | "two";
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    startTs: number;
+    moved: boolean;
+    dragActive: boolean;
+    holdTimer: number | null;
+    lastMoveSentAt: number;
+    lastScrollSentAt: number;
+    accScrollX: number;
+    accScrollY: number;
+    lastTapTs: number;
+    lastTapPos: { x: number; y: number } | null;
+  }>({
+    mode: "idle",
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    startTs: 0,
+    moved: false,
+    dragActive: false,
+    holdTimer: null,
+    lastMoveSentAt: 0,
+    lastScrollSentAt: 0,
+    accScrollX: 0,
+    accScrollY: 0,
+    lastTapTs: 0,
+    lastTapPos: null,
+  });
+
+  useEffect(() => {
+    if (!open || !takeover || !trackpadMode) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const sync = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageSize({ width: rect.width, height: rect.height });
+      }
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open, takeover, trackpadMode, fullscreen]);
 
   const p =
     profiles.find((item) => item.id === focus) ??
@@ -1189,18 +1273,24 @@ export function Recovery({
   const pending = remoteRecovery?.pending ?? p?.recovery?.pending;
   const optional =
     !handoffId && !pending && !p?.recovery?.paused && !["waiting_for_login", "needs_reauth"].includes(p?.healthStatus ?? "");
-  const readable = policies.filter(
-    (r) =>
-      r.profileId === p?.id &&
-      r.nodeId === p?.nodeId &&
-      r.readAllowed &&
-      !r.revokedAt &&
-      (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()) &&
-      r.origin.startsWith("https://") &&
-      r.actionRules?.read !== "block"
-  );
-  const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))].sort();
-  const wildcard = readable.some((r) => r.origin.includes("*"));
+  const { readable, sites, wildcard } = useMemo(() => {
+    const now = Date.now();
+    const list = policies.filter(
+      (r) =>
+        r.profileId === p?.id &&
+        r.nodeId === p?.nodeId &&
+        r.readAllowed &&
+        !r.revokedAt &&
+        (!r.expiresAt || Date.parse(r.expiresAt) > now) &&
+        r.origin.startsWith("https://") &&
+        r.actionRules?.read !== "block"
+    );
+    return {
+      readable: list,
+      sites: [...new Set(list.filter((r) => !r.origin.includes("*")).map((r) => r.origin))].sort(),
+      wildcard: list.some((r) => r.origin.includes("*")),
+    };
+  }, [policies, p?.id, p?.nodeId]);
   const needsHost = wildcard || sites.length === 0;
   const fixedOrigin = remoteRecovery?.origin ?? (pending || p?.recovery?.paused ? p?.recovery?.origin : undefined);
   const parsed = normalizeSiteOriginInput(destination);
@@ -1213,17 +1303,57 @@ export function Recovery({
     fixedOrigin ??
     (destination ? selected : p?.loginOrigin ?? (sites.length === 1 ? sites[0] : undefined));
   const invalidSite = !fixedOrigin && !!destination && !selected;
-  const device = nodes.find((n) => n.id === p?.nodeId);
-  const matches = policies.filter(
-    (r) => r.nodeId === p?.nodeId && r.profileId === p?.id && r.origin === origin && !r.revokedAt
-  );
-  const client =
-    matches.length === 1
+  const device = useMemo(() => nodes.find((n) => n.id === p?.nodeId), [nodes, p?.nodeId]);
+  const client = useMemo(() => {
+    const matches = policies.filter(
+      (r) => r.nodeId === p?.nodeId && r.profileId === p?.id && r.origin === origin && !r.revokedAt
+    );
+    return matches.length === 1
       ? clients.find((c) => c.nodeId === p?.nodeId && c.id === matches[0]?.clientId)
       : undefined;
+  }, [policies, clients, p?.nodeId, p?.id, origin]);
   const canTakeover = Boolean(adapter.takeover);
 
+  const clearTrackpadHoldTimer = () => {
+    if (trackpadRef.current.holdTimer !== null) {
+      window.clearTimeout(trackpadRef.current.holdTimer);
+      trackpadRef.current.holdTimer = null;
+    }
+  };
+
+  const clearChipHoldTimer = () => {
+    if (chipHoldTimerRef.current !== null) {
+      window.clearTimeout(chipHoldTimerRef.current);
+      chipHoldTimerRef.current = null;
+    }
+  };
+
   const handleClose = () => {
+    clearTrackpadHoldTimer();
+    clearChipHoldTimer();
+    const hadActiveDrag = trackpadRef.current.dragActive;
+    const dragPos = cursorPosRef.current;
+    trackpadRef.current.mode = "idle";
+    trackpadRef.current.dragActive = false;
+    setCursorDragging(false);
+    setTrackpadMode(false);
+    setPagesExpanded(false);
+    setCursorPos(null);
+    cursorPosRef.current = null;
+    if (hadActiveDrag && dragPos && profileRef.current && adapter.takeover) {
+      const target = profileRef.current;
+      const activeLockId = lockIdRef.current;
+      cleanupRef.current = cleanupRef.current
+        .then(() =>
+          adapter.takeover?.(target.id, "input", {
+            nodeId: target.nodeId,
+            ...(activeLockId ? { lockId: activeLockId } : {}),
+            sessionId: viewerSessionId,
+            event: { type: "mouse_up", x: dragPos.x, y: dragPos.y, button: "left" },
+          }),
+        )
+        .then(() => {}, () => {});
+    }
     dispatchStop();
     setRemoteRecovery(null);
     setFullscreen(false);
@@ -1355,7 +1485,25 @@ export function Recovery({
     setMagnified(false);
     setStreamMode(nextMode);
     setError("");
-    setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back to agent…");
+    setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back…");
+    if (nextMode === "watch") {
+      clearTrackpadHoldTimer();
+      const shouldReleaseDrag = trackpadRef.current.dragActive && cursorPosRef.current;
+      const dragPos = cursorPosRef.current;
+      trackpadRef.current.mode = "idle";
+      trackpadRef.current.dragActive = false;
+      setCursorDragging(false);
+      setTrackpadMode(false);
+      if (shouldReleaseDrag && dragPos) {
+        await adapter.takeover(p.id, "input", {
+          nodeId: p.nodeId,
+          ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+          sessionId: viewerSessionId,
+          event: { type: "mouse_up", x: dragPos.x, y: dragPos.y, button: "left" },
+        }).catch(() => {});
+        if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      }
+    }
     if (nextMode === "watch" && touchKeyboardOpen) {
       setTouchKeyboardOpen(false);
       kbdProxyRef.current?.blur();
@@ -1384,7 +1532,7 @@ export function Recovery({
       } else {
         frameKickRef.current?.();
       }
-      setStatusNote(confirmedMode === "control" ? "You're in control" : "Agent resumed · Watching live");
+      setStatusNote(confirmedMode === "control" ? "In control" : "Watching live");
       refresh();
     } catch (err) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
@@ -1600,10 +1748,70 @@ export function Recovery({
 
   const isWatchMode = streamMode === "watch";
 
+  const releaseTrackpadDrag = () => {
+    clearTrackpadHoldTimer();
+    const tp = trackpadRef.current;
+    if (tp.dragActive && cursorPosRef.current) {
+      tp.dragActive = false;
+      setCursorDragging(false);
+      void sendInput({ type: "mouse_up", x: cursorPosRef.current.x, y: cursorPosRef.current.y, button: "left" });
+    } else {
+      tp.dragActive = false;
+      setCursorDragging(false);
+    }
+    tp.mode = "idle";
+  };
+
+  const setTrackpadEnabled = (nextEnabled: boolean) => {
+    if (!takeover || isWatchMode || nextEnabled === trackpadMode) return;
+    if (!nextEnabled) {
+      releaseTrackpadDrag();
+      setTrackpadMode(false);
+      setStatusNote("Direct touch");
+      return;
+    }
+    const fw = frame?.width ?? 1280;
+    const fh = frame?.height ?? 800;
+    const initial = cursorPosRef.current
+      ? {
+          x: Math.max(0, Math.min(fw, cursorPosRef.current.x)),
+          y: Math.max(0, Math.min(fh, cursorPosRef.current.y)),
+        }
+      : { x: Math.round(fw / 2), y: Math.round(fh / 2) };
+    cursorPosRef.current = initial;
+    setCursorPos(initial);
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      setStageSize({ width: rect.width, height: rect.height });
+    }
+    setTrackpadMode(true);
+    setStatusNote("Trackpad|Tap click|Hold drag|2-finger right-click");
+    void sendInput({ type: "move", x: initial.x, y: initial.y, buttons: 0 });
+  };
+
+  const syncEditableKeyboard = (snap: TakeoverFrameSnapshot | null, coarseTouch: boolean) => {
+    if (!coarseTouch) return;
+    const activeInput = snap?.activeInput;
+    if (activeInput?.editable) {
+      setRemoteInputType(activeInput.inputType);
+      setTouchKeyboardOpen(true);
+      window.setTimeout(() => {
+        kbdProxyRef.current?.focus({ preventScroll: true });
+      }, 0);
+    } else if (activeInput && !activeInput.editable && touchKeyboardOpen) {
+      setTouchKeyboardOpen(false);
+      kbdProxyRef.current?.blur();
+    }
+  };
+
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (pagesExpanded) setPagesExpanded(false);
     if (!takeover) return;
     if (isWatchMode) {
-      setStatusNote("Watching live — click Take control to interact");
+      setStatusNote("Watching live · tap Take over to interact");
+      return;
+    }
+    if (trackpadMode || Date.now() < suppressClickUntilRef.current) {
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
@@ -1621,23 +1829,69 @@ export function Recovery({
       e.currentTarget.focus({ preventScroll: true });
     }
     void sendInput({ type: "click", x, y, button: "left", clickCount: e.detail > 1 ? 2 : 1 }).then((snap) => {
-      if (!coarseTouch) return;
-      const activeInput = snap?.activeInput;
-      if (activeInput?.editable) {
-        setRemoteInputType(activeInput.inputType);
-        setTouchKeyboardOpen(true);
-        window.setTimeout(() => {
-          kbdProxyRef.current?.focus({ preventScroll: true });
-        }, 0);
-      } else if (activeInput && !activeInput.editable && touchKeyboardOpen) {
-        setTouchKeyboardOpen(false);
-        kbdProxyRef.current?.blur();
-      }
+      syncEditableKeyboard(snap, coarseTouch);
     });
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!takeover || isWatchMode || e.touches.length !== 1) return;
+    if (pagesExpanded) setPagesExpanded(false);
+    if (!takeover || isWatchMode) return;
+    if (trackpadMode) {
+      const tp = trackpadRef.current;
+      const fw = frame?.width ?? 1280;
+      const fh = frame?.height ?? 800;
+      if (!cursorPosRef.current) {
+        const center = { x: Math.round(fw / 2), y: Math.round(fh / 2) };
+        cursorPosRef.current = center;
+        setCursorPos(center);
+      }
+      if (e.touches.length === 2) {
+        releaseTrackpadDrag();
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        tp.mode = "two";
+        tp.startX = midX;
+        tp.startY = midY;
+        tp.lastX = midX;
+        tp.lastY = midY;
+        tp.startTs = Date.now();
+        tp.moved = false;
+        tp.accScrollX = 0;
+        tp.accScrollY = 0;
+        return;
+      }
+      if (e.touches.length === 1 && tp.mode === "idle") {
+        const t = e.touches[0]!;
+        tp.mode = "one";
+        tp.startX = t.clientX;
+        tp.startY = t.clientY;
+        tp.lastX = t.clientX;
+        tp.lastY = t.clientY;
+        tp.startTs = Date.now();
+        tp.moved = false;
+        tp.dragActive = false;
+        clearTrackpadHoldTimer();
+        tp.holdTimer = window.setTimeout(() => {
+          tp.holdTimer = null;
+          if (tp.mode !== "one" || tp.moved || !cursorPosRef.current) return;
+          tp.dragActive = true;
+          setCursorDragging(true);
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            navigator.vibrate(12);
+          }
+          void sendInput({
+            type: "mouse_down",
+            x: cursorPosRef.current.x,
+            y: cursorPosRef.current.y,
+            button: "left",
+          });
+        }, 320);
+      }
+      return;
+    }
+    if (e.touches.length !== 1) return;
     const t = e.touches[0]!;
     touchDragRef.current = {
       startX: t.clientX,
@@ -1651,7 +1905,71 @@ export function Recovery({
   };
 
   const handleViewportTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!takeover || !touchDragRef.current || e.touches.length !== 1) return;
+    if (!takeover || isWatchMode) return;
+    if (trackpadMode) {
+      const tp = trackpadRef.current;
+      const fw = frame?.width ?? 1280;
+      const fh = frame?.height ?? 800;
+      if (tp.mode === "two" && e.touches.length === 2) {
+        const t0 = e.touches[0]!;
+        const t1 = e.touches[1]!;
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        const dx = tp.lastX - midX;
+        const dy = tp.lastY - midY;
+        tp.lastX = midX;
+        tp.lastY = midY;
+        if (Math.hypot(midX - tp.startX, midY - tp.startY) > 12) {
+          tp.moved = true;
+        }
+        if (tp.moved) {
+          tp.accScrollX += dx;
+          tp.accScrollY += dy;
+          const now = Date.now();
+          if (now - tp.lastScrollSentAt >= 65 && cursorPosRef.current) {
+            const deltaX = Math.round(tp.accScrollX * 1.4);
+            const deltaY = Math.round(tp.accScrollY * 1.4);
+            tp.accScrollX = 0;
+            tp.accScrollY = 0;
+            tp.lastScrollSentAt = now;
+            if (deltaX !== 0 || deltaY !== 0) {
+              void sendInput({ type: "scroll", x: cursorPosRef.current.x, y: cursorPosRef.current.y, deltaX, deltaY });
+            }
+          }
+        }
+        return;
+      }
+      if (tp.mode === "one" && e.touches.length === 1 && cursorPosRef.current) {
+        const t = e.touches[0]!;
+        const dx = t.clientX - tp.lastX;
+        const dy = t.clientY - tp.lastY;
+        tp.lastX = t.clientX;
+        tp.lastY = t.clientY;
+        const totalDist = Math.hypot(t.clientX - tp.startX, t.clientY - tp.startY);
+        if (!tp.dragActive && totalDist > 8) {
+          clearTrackpadHoldTimer();
+          tp.moved = true;
+        }
+        if (tp.moved || tp.dragActive) {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const { scale } = mapRemoteToStagePx(rect.width, rect.height, fw, fh, 0, 0);
+          const gain = 1.35 / Math.max(0.2, scale);
+          const next = {
+            x: Math.max(0, Math.min(fw, Math.round(cursorPosRef.current.x + dx * gain))),
+            y: Math.max(0, Math.min(fh, Math.round(cursorPosRef.current.y + dy * gain))),
+          };
+          cursorPosRef.current = next;
+          setCursorPos(next);
+          const now = Date.now();
+          if (now - tp.lastMoveSentAt >= 48) {
+            tp.lastMoveSentAt = now;
+            void sendInput({ type: "move", x: next.x, y: next.y, buttons: tp.dragActive ? 1 : 0 });
+          }
+        }
+      }
+      return;
+    }
+    if (!touchDragRef.current || e.touches.length !== 1) return;
     const t = e.touches[0]!;
     const drag = touchDragRef.current;
     const dx = drag.lastX - t.clientX;
@@ -1667,6 +1985,60 @@ export function Recovery({
   };
 
   const handleViewportTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (trackpadMode) {
+      if (e.touches.length > 0) return;
+      e.preventDefault();
+      suppressClickUntilRef.current = Date.now() + 450;
+      const tp = trackpadRef.current;
+      const cur = cursorPosRef.current;
+      clearTrackpadHoldTimer();
+      if (tp.mode === "two") {
+        const elapsed = Date.now() - tp.startTs;
+        if (!tp.moved && elapsed <= 320 && cur) {
+          setStatusNote("Right-click");
+          void sendInput({ type: "click", x: cur.x, y: cur.y, button: "right", clickCount: 1 });
+        } else if (tp.moved && cur && (Math.abs(tp.accScrollX) > 2 || Math.abs(tp.accScrollY) > 2)) {
+          void sendInput({
+            type: "scroll",
+            x: cur.x,
+            y: cur.y,
+            deltaX: Math.round(tp.accScrollX * 1.4),
+            deltaY: Math.round(tp.accScrollY * 1.4),
+          });
+        }
+        tp.accScrollX = 0;
+        tp.accScrollY = 0;
+        tp.mode = "idle";
+        return;
+      }
+      if (tp.mode === "one" && cur) {
+        if (tp.dragActive) {
+          tp.dragActive = false;
+          setCursorDragging(false);
+          void sendInput({ type: "mouse_up", x: cur.x, y: cur.y, button: "left" });
+        } else if (!tp.moved) {
+          const now = Date.now();
+          const isDouble =
+            now - tp.lastTapTs <= 280 &&
+            tp.lastTapPos !== null &&
+            Math.hypot(cur.x - tp.lastTapPos.x, cur.y - tp.lastTapPos.y) <= 24;
+          tp.lastTapTs = isDouble ? 0 : now;
+          tp.lastTapPos = isDouble ? null : cur;
+          void sendInput({
+            type: "click",
+            x: cur.x,
+            y: cur.y,
+            button: "left",
+            clickCount: isDouble ? 2 : 1,
+          }).then((snap) => syncEditableKeyboard(snap, true));
+        } else {
+          // Flush final cursor position on lift so hover state stays exact.
+          void sendInput({ type: "move", x: cur.x, y: cur.y, buttons: 0 });
+        }
+      }
+      tp.mode = "idle";
+      return;
+    }
     const drag = touchDragRef.current;
     touchDragRef.current = null;
     if (!takeover || !drag || !drag.moved) return;
@@ -1684,6 +2056,11 @@ export function Recovery({
     if (deltaX !== 0 || deltaY !== 0) {
       void sendInput({ type: "scroll", x, y, deltaX, deltaY });
     }
+  };
+
+  const handleViewportTouchCancel = () => {
+    touchDragRef.current = null;
+    if (trackpadMode) releaseTrackpadDrag();
   };
 
   const toggleTouchKeyboard = () => {
@@ -1873,6 +2250,55 @@ export function Recovery({
       ? ({ ["--takeover-vvh" as string]: `${visualHeight}px` } as React.CSSProperties)
       : undefined;
 
+  const openPages = frame?.openPages ?? [];
+  const otherPages = openPages.filter((pg) => !pg.active);
+  const visibleOtherPages = otherPages.slice(0, 2);
+  const overflowPageCount = Math.max(0, otherPages.length - visibleOtherPages.length);
+  const hasMultiplePages = takeover && openPages.length > 1;
+
+  const beginTabChipHold = () => {
+    clearChipHoldTimer();
+    chipLongPressedRef.current = false;
+    chipHoldTimerRef.current = window.setTimeout(() => {
+      chipHoldTimerRef.current = null;
+      chipLongPressedRef.current = true;
+      setPagesExpanded(true);
+      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+        navigator.vibrate(10);
+      }
+    }, 350);
+  };
+
+  const endTabChipHold = () => {
+    clearChipHoldTimer();
+  };
+
+  const handleTabChipClick = (pg: TakeoverOpenPageSummary) => {
+    clearChipHoldTimer();
+    if (chipLongPressedRef.current) {
+      chipLongPressedRef.current = false;
+      return;
+    }
+    if (isWatchMode) {
+      setPagesExpanded((prev) => !prev);
+      return;
+    }
+    setPagesExpanded(false);
+    void sendInput({ type: "switch_page", pageIndex: pg.index });
+  };
+
+  const virtualCursorPx =
+    trackpadMode && takeover && !isWatchMode && cursorPos && stageSize
+      ? mapRemoteToStagePx(
+          stageSize.width,
+          stageSize.height,
+          frame?.width ?? 1280,
+          frame?.height ?? 800,
+          cursorPos.x,
+          cursorPos.y,
+        )
+      : null;
+
   const takeoverOverlay =
     open && typeof document !== "undefined"
       ? createPortal(
@@ -1889,7 +2315,7 @@ export function Recovery({
             }}
           >
             <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
-              {/* Minimal Muse-inspired floating glassmorphic top HUD */}
+              {/* Single-row floating glassmorphic top HUD with inline favicon tab/popup switcher */}
               <div className="takeover-floating-top">
                 <button
                   ref={closeBtnRef}
@@ -1902,19 +2328,138 @@ export function Recovery({
                 </button>
 
                 <div className="takeover-hud-center">
-                  <div className="takeover-glass-pill" title={frame?.url || origin || p.name}>
-                    <span className={statusDotClass} aria-hidden="true" />
-                    <span className="takeover-pill-host mono">{displayHost}</span>
-                    {takeover && (
-                      <span className="takeover-pill-state">
-                        {isWatchMode ? "Watching" : "In control"}
-                      </span>
-                    )}
-                    {device?.name && (
-                      <span className="takeover-pill-sub">{device.name}</span>
+                  <div className={hasMultiplePages ? "takeover-glass-pill has-tabs" : "takeover-glass-pill"}>
+                    <button
+                      type="button"
+                      className="takeover-pill-main"
+                      title={frame?.url || origin || p.name}
+                      aria-expanded={hasMultiplePages ? pagesExpanded : undefined}
+                      aria-haspopup={hasMultiplePages ? "menu" : undefined}
+                      disabled={!hasMultiplePages}
+                      onClick={() => {
+                        if (hasMultiplePages) setPagesExpanded((prev) => !prev);
+                      }}
+                    >
+                      <span className={statusDotClass} aria-hidden="true" />
+                      <SiteFavicon
+                        originOrHost={frame?.origin || origin || ""}
+                        mode={adapter.mode}
+                        size={14}
+                        className="site-favicon-inline takeover-pill-favicon"
+                      />
+                      <span className="takeover-pill-host mono">{displayHost}</span>
+                      {takeover && (
+                        <span className="takeover-pill-state">
+                          {isWatchMode ? "Watching" : "In control"}
+                        </span>
+                      )}
+                      {device?.name && (
+                        <span className="takeover-pill-sub">{device.name}</span>
+                      )}
+                      {hasMultiplePages && (
+                        <PortalIcon
+                          name={pagesExpanded ? "chevronUp" : "chevronDown"}
+                          size={12}
+                          className="takeover-pill-chevron"
+                        />
+                      )}
+                    </button>
+
+                    {hasMultiplePages && visibleOtherPages.length > 0 && (
+                      <>
+                        <span className="takeover-pill-divider" aria-hidden="true" />
+                        <div className="takeover-tab-chips" role="group" aria-label="Switch tabs and popups">
+                          {visibleOtherPages.map((pg) => {
+                            const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
+                            const label = pg.isPopup ? `Popup · ${hostLabel}` : hostLabel;
+                            const parts = hostLabel.split(".").filter(Boolean);
+                            const siteCore = parts.length >= 2 ? parts[parts.length - 2]! : (parts[0] ?? "?");
+                            const monogram = siteCore.charAt(0).toUpperCase() || "?";
+                            return (
+                              <button
+                                key={pg.index}
+                                type="button"
+                                className={pg.isPopup ? "takeover-tab-chip is-popup" : "takeover-tab-chip"}
+                                aria-label={isWatchMode ? `${label} (tap to view tabs)` : `Switch to ${label} (hold to expand)`}
+                                title={isWatchMode ? label : `${label} — tap to switch, hold to expand`}
+                                disabled={busy}
+                                onPointerDown={beginTabChipHold}
+                                onPointerUp={endTabChipHold}
+                                onPointerLeave={endTabChipHold}
+                                onPointerCancel={endTabChipHold}
+                                onClick={() => handleTabChipClick(pg)}
+                              >
+                                {adapter.mode === "cloud" ? (
+                                  <SiteFavicon
+                                    originOrHost={pg.origin || ""}
+                                    mode="cloud"
+                                    size={14}
+                                    className="site-favicon-inline"
+                                  />
+                                ) : (
+                                  <span className="takeover-tab-monogram mono" aria-hidden="true">{monogram}</span>
+                                )}
+                                {pg.isPopup && <span className="takeover-tab-popup-dot" aria-hidden="true" />}
+                              </button>
+                            );
+                          })}
+                          {overflowPageCount > 0 && (
+                            <button
+                              type="button"
+                              className="takeover-tab-chip is-more mono"
+                              aria-label={`Show ${overflowPageCount} more open tabs`}
+                              onClick={() => setPagesExpanded((prev) => !prev)}
+                            >
+                              +{overflowPageCount}
+                            </button>
+                          )}
+                        </div>
+                      </>
                     )}
                   </div>
                 </div>
+
+                {hasMultiplePages && pagesExpanded && (
+                  <div className="takeover-pages-popover" role="menu" aria-label="Open tabs and popups">
+                    {openPages.map((pg) => {
+                      const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
+                      return (
+                        <button
+                          key={pg.index}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={pg.active}
+                          className={pg.active ? "takeover-pages-row is-active" : "takeover-pages-row"}
+                          disabled={busy || (isWatchMode && !pg.active)}
+                          onClick={() => {
+                            setPagesExpanded(false);
+                            if (!pg.active && !isWatchMode) {
+                              void sendInput({ type: "switch_page", pageIndex: pg.index });
+                            }
+                          }}
+                        >
+                          <SiteFavicon
+                            originOrHost={pg.origin || ""}
+                            mode={adapter.mode}
+                            size={15}
+                            className="site-favicon-inline"
+                          />
+                          <span className="takeover-pages-row-meta">
+                            <span className="takeover-pages-row-host mono">{hostLabel}</span>
+                            <small className="takeover-pages-row-sub">
+                              {pg.isPopup ? "Popup" : "Main tab"}
+                              {pg.title && pg.title !== hostLabel ? ` · ${pg.title}` : ""}
+                            </small>
+                          </span>
+                          {pg.active && <PortalIcon name="check" size={14} className="takeover-pages-check" />}
+                        </button>
+                      );
+                    })}
+                    {isWatchMode && (
+                      <small className="takeover-pages-hint">Tap Take over to switch tabs</small>
+                    )}
+                  </div>
+                )}
 
                 <div className="takeover-top-actions">
                   {takeover && (
@@ -2014,53 +2559,42 @@ export function Recovery({
                 </div>
               ) : (
                 <>
-                  {takeover && frame?.openPages && frame.openPages.length > 1 && (
-                    <div className="takeover-page-strip" role="tablist" aria-label="Open tabs and popups">
-                      {frame.openPages.map((pg) => {
-                        const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
-                        return (
-                          <button
-                            key={pg.index}
-                            type="button"
-                            role="tab"
-                            aria-selected={pg.active}
-                            className={pg.active ? "takeover-page-pill is-active" : "takeover-page-pill"}
-                            disabled={busy || isWatchMode}
-                            onClick={() => {
-                              if (!isWatchMode) {
-                                void sendInput({ type: "switch_page", pageIndex: pg.index });
-                              }
-                            }}
-                          >
-                            {pg.isPopup ? `Popup · ${hostLabel}` : hostLabel}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
                   <div
                   ref={stageRef}
                   className={
                     takeover
                       ? isWatchMode
                         ? `takeover-canvas-stage is-watching${magnified ? " is-magnified" : ""}`
-                        : "takeover-canvas-stage is-interactive"
+                        : `takeover-canvas-stage is-interactive${trackpadMode ? " is-trackpad" : ""}`
                       : "takeover-canvas-stage"
                   }
                   tabIndex={0}
                   role="application"
                   aria-label={
                     isWatchMode
-                      ? "Live read-only browser watch stream. Agents remain active. Choose Take control to interact."
-                      : "Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
+                      ? "Live read-only browser watch stream. Agents remain active. Choose Take over to interact."
+                      : trackpadMode
+                        ? "Trackpad cursor mode. Drag to move pointer, tap to click, hold and drag to select or move, two-finger tap to right-click, two-finger drag to scroll."
+                        : "Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
                   }
                   onClick={handleViewportClick}
                   onTouchStart={handleViewportTouchStart}
                   onTouchMove={handleViewportTouchMove}
                   onTouchEnd={handleViewportTouchEnd}
+                  onTouchCancel={handleViewportTouchCancel}
                   onWheel={handleViewportWheel}
                   onKeyDown={handleViewportKeyDown}
                 >
+                  {virtualCursorPx && (
+                    <div
+                      className={cursorDragging ? "takeover-virtual-cursor is-dragging" : "takeover-virtual-cursor"}
+                      style={{ transform: `translate3d(${virtualCursorPx.left}px, ${virtualCursorPx.top}px, 0)` }}
+                      aria-hidden="true"
+                    >
+                      {cursorDragging && <span className="takeover-cursor-ring" />}
+                      <PortalIcon name="mousePointerFilled" size={19} className="takeover-cursor-arrow" />
+                    </div>
+                  )}
                   {takeover && !isWatchMode && (
                     <span className="takeover-stage-hint" aria-hidden="true">
                       Press Esc to exit viewport
@@ -2167,7 +2701,25 @@ export function Recovery({
                     className={error ? "takeover-toast is-error" : "takeover-toast"}
                     role={error ? "alert" : "status"}
                   >
-                    {error || statusNote}
+                    <span className="takeover-toast-text">
+                      {(error || statusNote).split("|").map((part, idx) => (
+                        <span key={idx} className="takeover-toast-seg">
+                          {idx > 0 && <span className="takeover-toast-sep" aria-hidden="true" />}
+                          <span>{part}</span>
+                        </span>
+                      ))}
+                    </span>
+                    <button
+                      type="button"
+                      className="takeover-toast-close"
+                      aria-label="Dismiss notice"
+                      onClick={() => {
+                        setError("");
+                        setStatusNote("");
+                      }}
+                    >
+                      <PortalIcon name="close" size={11} />
+                    </button>
                   </div>
                 )}
                 {pasteFallbackOpen && takeover && !isWatchMode && (
@@ -2231,7 +2783,7 @@ export function Recovery({
                       disabled={busy || switchingMode || !takeover || !canTakeover}
                       onClick={() => void switchStreamMode("control")}
                     >
-                      <PortalIcon name="hand" size={15} />
+                      <PortalIcon name="takeControl" size={15} />
                       <span>Take over</span>
                     </button>
                   </div>
@@ -2268,12 +2820,41 @@ export function Recovery({
                     >
                       <PortalIcon name="keyboard" size={15} />
                     </button>
-                    {origin && (
+                    <div
+                      className={trackpadMode ? "takeover-input-toggle is-trackpad" : "takeover-input-toggle"}
+                      role="group"
+                      aria-label="Pointer input mode"
+                    >
+                      <span className="takeover-input-thumb" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className={!trackpadMode ? "takeover-input-opt is-active" : "takeover-input-opt"}
+                        aria-label="Direct touch mode"
+                        aria-pressed={!trackpadMode}
+                        title="Direct touch"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => setTrackpadEnabled(false)}
+                      >
+                        <PortalIcon name="touchPointer" size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className={trackpadMode ? "takeover-input-opt is-active" : "takeover-input-opt"}
+                        aria-label="Trackpad cursor mode"
+                        aria-pressed={trackpadMode}
+                        title="Trackpad cursor (tap click, hold drag, 2-finger right-click)"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => setTrackpadEnabled(true)}
+                      >
+                        <PortalIcon name="mousePointer" size={14} />
+                      </button>
+                    </div>
+                    {origin && frame?.hasVaultEntry !== false && (
                       <button
                         type="button"
                         className="takeover-dock-icon-btn"
-                        aria-label="Autofill from local vault"
-                        title="Vault autofill"
+                        aria-label="Autofill saved login from local vault"
+                        title="Autofill saved login from vault"
                         disabled={busy || !takeover || !canTakeover}
                         onClick={() => void runAction("autofill")}
                       >
@@ -2290,7 +2871,7 @@ export function Recovery({
                         disabled={busy || switchingMode || !takeover || !canTakeover}
                         onClick={() => void switchStreamMode("watch")}
                       >
-                        <PortalIcon name="radio" size={15} />
+                        <PortalIcon name="handBack" size={15} />
                         <span>Hand back</span>
                       </button>
                     ) : (
@@ -2304,7 +2885,7 @@ export function Recovery({
                             disabled={busy || switchingMode || !takeover || !canTakeover}
                             onClick={() => void switchStreamMode("watch")}
                           >
-                            <PortalIcon name="radio" size={15} />
+                            <PortalIcon name="handBack" size={15} />
                           </button>
                         )}
                         <button

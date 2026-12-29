@@ -15,6 +15,7 @@ import {
 import {
   diagnoseMappedAccount,
   listResolvedVaultBindings,
+  listResolvedVaultBindingsAsync,
   readCredentialFromProviders,
 } from "./credential-provider";
 import { signInGoogle } from "./google-login";
@@ -23,7 +24,7 @@ import { cancelDownloads, hasActiveDownloadJobs } from "./download-jobs";
 import { resolveEffectiveFilePolicy } from "./file-policy";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
-import { OperationQueue, withOperationDeadline } from "./runtime/operation-queue";
+import { markOperationPhase, OperationQueue, withOperationDeadline } from "./runtime/operation-queue";
 import { assertRequestNotAborted, getActiveRequestSignal } from "../core/recovery";
 import { recoverDestination } from "./page/navigation-recovery";
 import { summarizeNodeHealth } from "../server/node-health";
@@ -1970,15 +1971,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<ReadPageResult> {
     assertRequestNotAborted("read_page");
     const safeId = assertSafeProfileId(profileId);
-    const tabId = options?.tabId;
+    // Pin an implicit read before queueing. A stalled renderer must only occupy its owning tab.
+    const tabId = options?.tabId ?? this.tabs.getExistingTab(safeId, clientId)?.tabId;
     return this.enqueueClientOp(safeId, clientId, async () => {
       assertRequestNotAborted("read_page");
+      markOperationPhase("attach_guard");
       let tab = await this.requireExistingClientTab(clientId, safeId, tabId);
       let targetPage: Page = tab.page;
       const onTargetPage = (page: Page) => { targetPage = page; };
+      markOperationPhase("dom_probe");
       let result = await readPage({ tab, policy: this.policy, options, onTargetPage });
+      assertRequestNotAborted("read_page");
       // Skip headless-to-visible fallback on popup reads, targeted parallel tabs, or OTP login inputs so we never destroy active popups/tabs/logins.
-      if (options?.popupIndex === undefined && !tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1) {
+      if (options?.popupIndex === undefined && !options?.tabId && this.tabs.ownedTabs(safeId, clientId).length <= 1) {
         const isBotChallenge = await this.isHeadlessBlock(tab, result.classification === "empty_dom");
         const headedTab = await this.tryAutoHeadedFallback(clientId, safeId, {
           origin: result.origin,
@@ -2226,6 +2231,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   public listAuthChallenges(): ReadonlyArray<Record<string, unknown>> {
+    this.takeoverTargets.deleteMatching(({ page, url }) => page.isClosed() || page.url() !== url);
     const handoffs = this.takeoverTargets.entries().flatMap(([id, { target, createdAt, expiresAt }]) => {
       const { tab, page, url, dismissed } = target;
       if (dismissed || !this.isTakeoverTargetAvailable(tab, page, url)) return [];
@@ -2282,20 +2288,29 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     target?: Pick<ReadPageOptions, "tabId" | "popupIndex">,
   ): Promise<SessionStatusResult> {
     const safeId = assertSafeProfileId(profileId);
-    const storedProfile = this.store?.getProfile(safeId);
-    const runtimeStatus = await this.getProfileRuntimeStatus(safeId);
-    // Keep unmanaged everyday-browser status checks strictly passive (never initiate a CDP
-    // WebSocket handshake that could pop up Chrome's remote-debugging authorization prompt).
-    if (runtimeStatus.running && !runtimeStatus.attached && !this.isExternalAttachOnlyProfile(storedProfile)) {
-      await this.attachProfile(safeId);
-    } else if (runtimeStatus.attached) {
-      const existingHandle = this.launcher.getAttachedHandle(safeId);
-      if (existingHandle) {
-        await this.ensureContextReconciled(safeId, existingHandle);
-      }
-    }
-
+    // Passive health never opens a CDP connection or reconciles a whole context.
+    // Only probe an already owned page, and keep a stalled renderer out of the control lane.
     const refreshed = await this.getProfileRuntimeStatus(safeId);
+    try {
+      return await withOperationDeadline(Math.min(3500, this.opQueueTimeoutMs), () =>
+        this.probeSession(clientId, safeId, refreshed, targetOrigin, target));
+    } catch (error) {
+      if (!(error instanceof HansonError) || error.details?.reasonCode !== "CDP_OPERATION_TIMEOUT") throw error;
+      return {
+        profileId: safeId, browserRunning: refreshed.running, attached: refreshed.attached,
+        activeUrl: null, activeOrigin: null, status: "unknown",
+        operatorMessage: "The live session probe timed out. Inspect another owned tab or use Take Over.",
+        probe: { phase: "dom_probe", elapsedMs: Number(error.details.phaseMs) },
+      };
+    }
+  }
+
+  private async probeSession(
+    clientId: string, safeId: string, refreshed: { running: boolean; attached: boolean },
+    targetOrigin?: string, target?: Pick<ReadPageOptions, "tabId" | "popupIndex">,
+  ): Promise<SessionStatusResult> {
+    markOperationPhase("dom_probe");
+    const storedProfile = this.store?.getProfile(safeId);
     const existingTab = target?.tabId && refreshed.running
       ? this.tabs.requireOwnedTab(safeId, clientId, target.tabId)
       : this.tabs.getExistingTab(safeId, clientId);
@@ -2321,6 +2336,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       targetOrigin,
       ...(stoppedOperatorMessage ? { stoppedOperatorMessage } : {}),
     });
+    assertRequestNotAborted("session_status");
     if (!existingTab || !page) return statusResult;
     if (statusResult.activeUrl && statusResult.activeOrigin) {
       if (statusResult.status === "authenticated" && !page.isClosed() && page.url() === statusResult.activeUrl) {
@@ -2358,7 +2374,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<InteractResult> {
     assertRequestNotAborted(`interact.${action.type}`);
     const safeId = assertSafeProfileId(profileId);
-    const tabId = action.tabId;
+    const tabId = action.tabId ?? (action.popupIndex !== undefined ? this.tabs.getExistingTab(safeId, clientId)?.tabId : undefined);
     // Pure read-only interact actions (wait/scroll/hover/copy) only serialize per tab queue so
     // a 20s wait on Tab A never stalls mutating clicks or tab operations on Tab B.
     const isReadOnlyInteract =
@@ -2493,10 +2509,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if ((this.policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin).mode ?? "ask") === "block") {
       return null;
     }
+    const owner = this.resolveBoundChallengeTabAndPage(clientId, profileId, getPageId(page))?.tab;
+    const opener = owner && owner.page !== page ? this.policy.normalizeOrigin(owner.page.url()) : null;
     const surfaced = await detectAndSurfaceActiveChallenge({
       page,
+      returnOrigin: opener?.startsWith("https://") && this.policy.evaluateNavigation(clientId, profileId, opener).allowed
+        ? opener : undefined,
       expectedUrl: page.url(),
       expectedOrigin: origin,
+      lookupLogins: () => withBoundedTimeout(1200, listResolvedVaultBindingsAsync(
+        this.homeDir, profileId, origin, "login", this.store?.controls?.read().controls.vaults,
+      ), []),
       clientId,
       profileId,
       challenges: this.authChallenges,
@@ -3059,7 +3082,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     options?: { focus?: boolean },
   ): Promise<{ tabId: string; origin: string; active: true; focused?: boolean }> {
     const safeId = this.canonicalTabProfileId(profileId);
-    return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
+    // Selection only changes the client's pointer. Keep actual writes serialized, but
+    // don't queue a healthy tab behind an unrelated popup's pending CDP command.
+    return this.enqueueClientOp(safeId, clientId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, true);
       const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
       const result = this.describeOwnedTab(tab);
@@ -3072,13 +3097,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           Boolean(handle && !handle.state.headless) &&
           !this.tabs.isAnyHumanActiveOnProfile(safeId) &&
           !this.isAnyUnownedHumanActiveOnContext(handle!.context);
-        if (canFocus) {
-          await tab.page.bringToFront().catch(() => {});
-        }
-        return { ...result, active: true as const, focused: canFocus };
+        markOperationPhase("cdp_focus");
+        const focused = canFocus && await tab.page.bringToFront().then(() => true, () => false);
+        return { ...result, active: true as const, focused };
       }
       return { ...result, active: true as const };
-    }));
+    }, { tabId, timeoutMs: Math.min(this.opQueueTimeoutMs, 3500) });
   }
 
   public async closeTab(

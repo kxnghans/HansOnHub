@@ -237,7 +237,8 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     expect(healthRes.headers.get("cache-control")).toBe("no-store");
     expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(healthRes.headers.get("x-frame-options")).toBe("DENY");
-    expect(await healthRes.json()).toEqual({ ok: true, service: "hansonhub-relay" });
+    expect(await healthRes.json()).toMatchObject({ ok: true, service: "hansonhub-relay", lane: "custom",
+      protocolVersion: 1, capabilities: expect.arrayContaining(["binary_deflate_v1"]) });
 
     const notFoundRes = await relayWorker.fetch(new Request("https://relay.example/unknown"), env);
     expect(notFoundRes.status).toBe(404);

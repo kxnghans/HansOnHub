@@ -15,6 +15,7 @@ async function connectTestMcp(options: {
   onPendingRequestCreated?: () => void;
   browserOverrides?: Partial<IBrowserRuntime>;
   pairedNodeId?: string;
+  relayOrigin?: string;
   getVaultHealth?: McpToolsOptions["getVaultHealth"];
 }) {
   const store = new FakeStateStore();
@@ -46,7 +47,8 @@ async function connectTestMcp(options: {
     pairedNodeId: options.pairedNodeId,
     getDiagnosticsContext: options.pairedNodeId ? () => ({
       nodeId: options.pairedNodeId!, startedAt: null, cloudSync: null,
-      relayStatus: { ...createDisabledRelayStatus(), relayOrigin: "https://beta-relay.hansonhub.dev" },
+      relayStatus: { ...createDisabledRelayStatus(), relayOrigin: options.relayOrigin ?? "https://beta-relay.hansonhub.dev",
+        enabled: true, state: "connected", negotiatedRelayCapabilities: [] },
     }) : undefined,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -207,6 +209,25 @@ describe("Step 3: MCP P1 polish", () => {
       expect((await status("http://plain.example")).vaultAccess).toBeUndefined();
       expect((await status("https://denied.example")).vaultAccess).toBeUndefined();
     } finally { await ctx.close(); fs.rmSync(homeDir, { recursive: true, force: true }); }
+  });
+
+  test("mixed deployments report observed fallback without blocking and use the paired Portal", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-lanes-"));
+    const ctx = await connectTestMcp({ homeDir, pairedNodeId: "fixture", relayOrigin: "https://relay.hansonhub.dev" });
+    try {
+      for (const name of ["read_daemon_logs", "list_profiles", "session_status"]) {
+        const result = JSON.parse(firstText(await ctx.client.callTool({ name,
+          arguments: name === "session_status" ? { profileId: "work" } : {} })));
+        expect(result.connection).toMatchObject({ lane: "production", relayHost: "relay.hansonhub.dev",
+          portalOrigin: "https://hansonhub.dev", negotiatedRelayCapabilities: [], relayCompatibility: "json_fallback" });
+        expect(result.connection.daemonVersion).toBeTruthy();
+        expect(result.connection.capabilitySkew).toContain("binary_deflate_v1");
+        if (name === "session_status") expect(new URL(result.takeoverUrl).origin).toBe("https://hansonhub.dev");
+      }
+    } finally {
+      await ctx.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 
   test("paired recovery routes a disconnected vault and profile review to the right device", async () => {

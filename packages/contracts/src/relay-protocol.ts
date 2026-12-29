@@ -5,6 +5,26 @@
  * ceilings, constant-time secret comparison, and Web Crypto helpers never drift.
  */
 
+/** Only exact hosted origins identify a Portal. Never infer deployment from a CLI version. */
+export function relayLane(origin?: string | null) {
+  if (!origin) return { lane: "local", relayHost: null, portalOrigin: null } as const;
+  let url: URL;
+  try {
+    url = new URL(origin);
+    if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) throw Error();
+  } catch {
+    return { lane: "custom", relayHost: null, portalOrigin: null } as const;
+  }
+  const relayHost = url.host;
+  if (url.origin === "https://relay.hansonhub.dev") {
+    return { lane: "production", relayHost, portalOrigin: "https://hansonhub.dev" } as const;
+  }
+  if (url.origin === "https://beta-relay.hansonhub.dev" || url.origin === "https://qa-relay.hansonhub.dev") {
+    return { lane: "beta", relayHost, portalOrigin: "https://beta.hansonhub.dev" } as const;
+  }
+  return { lane: "custom", relayHost, portalOrigin: null } as const;
+}
+
 export const RELAY_FREE_MAX_BODY_BYTES = 512 * 1024;
 export const RELAY_MAX_BODY_BYTES = 1024 * 1024;
 export const RELAY_FREE_MONTHLY_CALL_CAP = 1_000;

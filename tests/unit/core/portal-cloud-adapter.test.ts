@@ -338,6 +338,18 @@ describe("CloudSupabaseAdapter", () => {
     expect(resolvePortalFocus(snapshot, "site:old::work::https://example.org")).toBeNull();
   });
 
+  test("expired challenge responses clear on both adapters, other failures remain actionable", async () => {
+    installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
+    for (const adapter of [new CloudSupabaseAdapter(), new LocalDaemonAdapter()]) {
+      setMockFetch(async () => jsonRes({}, 404));
+      expect(await adapter.respondChallenge("old", { decision: "approve" }, "live")).toBe("stale");
+      setMockFetch(async () => jsonRes({ canceled: false }));
+      expect(await adapter.respondChallenge("old", { decision: "cancel" }, "live")).toBe("stale");
+      setMockFetch(async () => jsonRes({}, 400));
+      await expect(adapter.respondChallenge("live", { decision: "approve" }, "live")).rejects.toThrow();
+    }
+  });
+
   test("sends one batch per pack, explicit expiry clearing and targeted revocations", async () => {
     installMockWindow({
       sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) },

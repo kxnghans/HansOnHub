@@ -517,6 +517,7 @@ export type ScreenshotResult = ScreenshotEvidenceMetadata & {
 } & ({ base64: string; evidence?: never } | { evidence: StagedScreenshotReceipt; base64?: never });
 
 export interface SessionStatusResult extends Partial<ReadPageAuthAdvisory> {
+  probe?: { phase: "dom_probe"; elapsedMs: number };
   profileId: string;
   browserRunning: boolean;
   attached: boolean;

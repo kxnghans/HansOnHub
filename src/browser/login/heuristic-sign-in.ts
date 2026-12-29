@@ -1,3 +1,4 @@
+import { discoverCombinedForm } from "./combined-form";
 import { getActiveRequestSignal } from "../../core/recovery";
 import type { Frame, Page } from "playwright-core";
 import {
@@ -15,7 +16,7 @@ import {
   detectAuthWallHeuristics,
   type DetectedAuthWall,
 } from "./auth-wall-detection";
-import { executeHeuristicSubmitOtp } from "./heuristic-otp";
+import { executeHeuristicSubmitOtp, verificationGuidance } from "./heuristic-otp";
 import type {
   SignInChallengeRegistry,
   SignInCircuitBreaker,
@@ -62,6 +63,7 @@ export async function executeHeuristicSignIn(params: {
   binding: ResolvedVaultBinding;
   expectedOrigin: string;
   requestedOrigin?: string;
+  returnOrigin?: string;
   authorize?: () => boolean;
   takeoverUrl: string;
   clientId: string;
@@ -77,6 +79,7 @@ export async function executeHeuristicSignIn(params: {
     binding,
     expectedOrigin,
     requestedOrigin = expectedOrigin,
+    returnOrigin = requestedOrigin,
     authorize,
     takeoverUrl,
     clientId,
@@ -214,9 +217,9 @@ export async function executeHeuristicSignIn(params: {
   const targetOrigin = expectedOrigin;
   const credentialTargetIsLive = () => {
     if (getActiveRequestSignal()?.aborted || authorize?.() === false || getPageOrigin() !== hostOrigin) return false;
-    if (!requiredChildOrigin) return activeTarget === page;
+    if (!requiredChildOrigin && activeTarget === page) return true;
     return activeTarget !== page &&
-      isLiveTrustedAuthFrame(page, hostOrigin, activeTarget as Frame, requiredChildOrigin);
+      isLiveTrustedAuthFrame(page, hostOrigin, activeTarget as Frame, expectedOrigin);
   };
   if (!credentialTargetIsLive()) return originChanged();
 
@@ -456,6 +459,34 @@ export async function executeHeuristicSignIn(params: {
     return verificationStep();
   }
 
+  // The ordinary wall probe only sees light DOM. Before assuming a single-field flow,
+  // look for one complete, visible pair without ever combining separate documents.
+  const discovery = !wall.blocker && !wall.hasHeadlessRejection && (!wall.hasUsername || !wall.hasPassword) &&
+    !binding.usernameSelector && !binding.passwordSelector && !binding.submitSelector &&
+    typeof page.frames === "function" && typeof activeTarget.evaluateHandle === "function"
+      ? await discoverCombinedForm(page, expectedOrigin, activeTarget)
+      : null;
+  const combined = discovery?.form;
+  const fieldFailure = (submitted = false): AgentAuthBlockerPayload => ({
+    status: "blocked", challenge_id: null, origin: expectedOrigin, takeover_url: takeoverUrl,
+    field_detection: discovery?.reason ?? "no-match",
+    summary: (submitted ? "Sign-in still needs verification for " : "Could not verify the login fields for ") +
+      (binding.username || binding.descriptor.label) + " on " + new URL(expectedOrigin).host +
+      (submitted ? " after the submission attempt." : " before submission."),
+    next_action: "Use Take Over to finish signing in on this tab.",
+  });
+  if (combined) {
+    activeTarget = combined.target;
+    wall = { ...wall, hasUsername: true, hasPassword: true };
+  } else if (discovery?.reason === "ambiguous") return fieldFailure();
+  else if (discovery) {
+    if (!credentialTargetIsLive()) return originChanged();
+    wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
+    if (!wall.originMatches) return originChanged();
+    if (wall.authErrorCode) return fieldFailure();
+    if (wall.isChallengeSelectionPage) return verificationStep();
+  }
+
   // Avoid tripping the 1-try circuit breaker when no login input fields or blockers exist on the page.
   if (!wall.blocker && !wall.hasUsername && !wall.hasPassword) {
     if (wall.hasHeadlessRejection) {
@@ -469,18 +500,15 @@ export async function executeHeuristicSignIn(params: {
         headless_rejected: true,
       };
     }
+    if (!wall.ssoOptions?.length) return fieldFailure();
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: wall.ssoOptions?.length
-        ? `No password form detected; SSO options available (${wall.ssoOptions.join(", ")}).`
-        : "No compatible sign-in form fields detected on this page.",
-      next_action: wall.ssoOptions?.length
-        ? "Click an approved SSO option via interact or sign in via Take Over."
-        : "Navigate to the sign-in form or sign in manually via Take Over.",
+      summary: `No password form detected. SSO options available (${wall.ssoOptions.join(", ")}).`,
+      next_action: "Click an approved SSO option via interact or sign in via Take Over.",
       takeover_url: takeoverUrl,
-      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+      sso_options: wall.ssoOptions,
       ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
     };
   }
@@ -574,6 +602,8 @@ export async function executeHeuristicSignIn(params: {
         portalKind: "phone_push",
         promptText: "Approve sign-in on your trusted device",
         challengeNumber: activeWall.pushNumber ?? null,
+        accountHandle: binding.descriptor.account_handle,
+        guidance: verificationGuidance(activeWall, hostOrigin, binding, returnOrigin),
       });
       return {
         status: "push_approval_required",
@@ -582,7 +612,6 @@ export async function executeHeuristicSignIn(params: {
         summary: "Push approval required on your trusted device.",
         next_action: "Ask the operator to review the Portal challenge card and approve sign-in on their trusted device, then resume.",
         takeover_url: takeoverUrl,
-        ...(activeWall.pushNumber ? { challenge_number: activeWall.pushNumber } : {}),
       };
     }
     return null;
@@ -593,7 +622,7 @@ export async function executeHeuristicSignIn(params: {
 
   if (wall.blocker === "otp_required") {
     // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the attempt guard.
-    if (binding.totpKey && vaultReader.readTotp) {
+    if (wall.otpMethod !== "sms" && wall.otpMethod !== "email" && binding.totpKey && vaultReader.readTotp) {
       if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) return duplicateAttempt();
       try {
         if (!credentialTargetIsLive()) {
@@ -637,7 +666,7 @@ export async function executeHeuristicSignIn(params: {
       kind: "otp",
       portalKind: "otp",
       accountHandle: binding.descriptor.account_handle,
-      hint: binding.descriptor.label,
+      guidance: verificationGuidance(wall, hostOrigin, binding, returnOrigin),
     });
     return {
       status: "otp_required",
@@ -651,7 +680,10 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Atomically reserve an in-flight sign-in slot BEFORE reading or filling so concurrent calls cannot double-fill.
-  if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) return duplicateAttempt();
+  if (!circuitBreaker.tryReserve(profileId, expectedOrigin, pageId)) {
+    await combined?.dispose();
+    return duplicateAttempt();
+  }
   let credentialsSubmitted = false;
   try {
 
@@ -712,7 +744,12 @@ export async function executeHeuristicSignIn(params: {
   const userSelector = binding.usernameSelector ?? AUTH_USERNAME_INPUT_SELECTOR;
   const passSelector = binding.passwordSelector ?? AUTH_PASSWORD_INPUT_SELECTOR;
 
-  const fillAndSubmitCombined = await activeTarget.evaluate(
+  if (combined && !await combined.fill(username, password, credentialTargetIsLive, () => {
+    credentialsSubmitted = true;
+  }).catch(() => false)) {
+    return fieldFailure(credentialsSubmitted);
+  }
+  const fillAndSubmitCombined = combined ? "submitted_combined" : await activeTarget.evaluate(
     ({
       origin,
       uSel,
@@ -764,8 +801,10 @@ export async function executeHeuristicSignIn(params: {
         }
         return true;
       };
-      const uEl = Array.from(document.querySelectorAll(uSel)).find(isVisible) ?? null;
-      const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
+      const users = Array.from(document.querySelectorAll(uSel)).filter(isVisible).filter(el => !el.matches(pSel));
+      const passwords = Array.from(document.querySelectorAll(pSel)).filter(isVisible);
+      const uEl = users[0], pEl = passwords[0];
+      if (users.length > 1 || passwords.length > 1 || (uEl && pEl && uEl.form !== pEl.form)) return "ambiguous";
 
       const findSubmitButton = (inputEl: HTMLInputElement): HTMLElement | null => {
         const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
@@ -1139,6 +1178,7 @@ export async function executeHeuristicSignIn(params: {
   // Execute Step 1 using trusted Playwright events on real browsers so behavioral fraud shields
   // (Apple idmsa `shld/v2/verify.js`) and controlled React/Ember forms (Cloudflare, Stripe, Okta)
   // observe genuine `isTrusted: true` events.
+  if (fillAndSubmitCombined === "ambiguous") return { ...fieldFailure(), field_detection: "ambiguous" };
   let step1Status = fillAndSubmitCombined;
   if (step1Status === "two_step_continue_ready" || step1Status === "step1_user_ready" || step1Status === "missing_next") {
     const wasMountedPassContinue = step1Status === "two_step_continue_ready";
@@ -1862,7 +1902,7 @@ export async function executeHeuristicSignIn(params: {
     if (postBlocker) return postBlocker;
     if (postWall.blocker === "otp_required") {
       // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
-      if (binding.totpKey && vaultReader.readTotp) {
+      if (postWall.otpMethod !== "sms" && postWall.otpMethod !== "email" && binding.totpKey && vaultReader.readTotp) {
         if (!credentialTargetIsLive()) return originChanged();
         const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
         if (!credentialTargetIsLive()) return originChanged();
@@ -1894,7 +1934,7 @@ export async function executeHeuristicSignIn(params: {
         kind: "otp",
         portalKind: "otp",
         accountHandle: binding.descriptor.account_handle,
-        hint: binding.descriptor.label,
+        guidance: verificationGuidance(postWall, hostOrigin, binding, returnOrigin),
       });
       return {
         status: "otp_required",
@@ -1920,6 +1960,7 @@ export async function executeHeuristicSignIn(params: {
         headless_rejected: true,
       };
     }
+    if (combined && await combined.verificationStillVisible()) return fieldFailure(true);
     if (postWall.hasPassword || postWall.hasUsername) {
       const errorSummary = postWall.ssoOptions?.length
         ? `The sign-in form still offers federated SSO (${postWall.ssoOptions.join(", ")}).`
@@ -2054,6 +2095,8 @@ export async function executeHeuristicSignIn(params: {
             portalKind: "phone_push",
             promptText: "Approve sign-in on your trusted device",
             challengeNumber: settledWall.pushNumber ?? null,
+            accountHandle: binding.descriptor.account_handle,
+            guidance: verificationGuidance(settledWall, settledOrigin, binding, expectedOrigin),
           });
           return {
             status: "push_approval_required",
@@ -2062,7 +2105,6 @@ export async function executeHeuristicSignIn(params: {
             summary: "Push approval required on your trusted device.",
             next_action: "Ask the operator to approve on their device via the Portal challenge card.",
             takeover_url: takeoverUrl,
-            ...(settledWall.pushNumber ? { challenge_number: settledWall.pushNumber } : {}),
           };
         }
         if (settledWall.blocker === "otp_required" || settledWall.hasOtp) {
@@ -2076,7 +2118,7 @@ export async function executeHeuristicSignIn(params: {
             kind: "otp",
             portalKind: "otp",
             accountHandle: binding.descriptor.account_handle,
-            hint: binding.descriptor.label,
+            guidance: verificationGuidance(settledWall, settledOrigin, binding, expectedOrigin),
           });
           return {
             status: "otp_required",
@@ -2101,7 +2143,8 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Only learn after a direct credential submit and positive same-site identity evidence.
-  if (params.onVerifiedCredentialSubmit && postWall.originMatches && binding.username) {
+  let identity: NonNullable<AgentAuthBlockerPayload["identity_observation"]> = "unknown";
+  if (postWall.originMatches && binding.username) {
     const verified = await page.evaluate(({ origin, username }) => {
       if (location.origin !== origin) return false;
       const normalize = (value: string) => value.trim().toLowerCase();
@@ -2111,20 +2154,26 @@ export async function executeHeuristicSignIn(params: {
       };
       const target = normalize(username);
       let hasIdentity = false;
+      let otherIdentity = false;
       let hasSignOut = false;
-      for (const element of Array.from(document.querySelectorAll("a,button,[role=button],[aria-label],span")).slice(0, 2000)) {
+      for (const element of Array.from(document.querySelectorAll("a,button,[role=button],[aria-label],span,[data-account-email],[data-email]")).slice(0, 2000)) {
         if (!visible(element)) continue;
         const label = normalize(element.getAttribute("aria-label") ?? element.textContent ?? "");
         if (label === target) hasIdentity = true;
+        const explicit = element.getAttribute("data-account-email") ?? element.getAttribute("data-email");
+        if (explicit && normalize(explicit) === target) hasIdentity = true;
+        if (target.includes("@") && explicit && /^[^\s@]+@[^\s@]+$/.test(explicit) &&
+            normalize(explicit) !== target) otherIdentity = true;
         if (
           element.matches("a,button,[role=button]") && /^(sign out|log out|logout)$/.test(label) &&
           (!(element instanceof HTMLAnchorElement) || new URL(element.href).origin === origin)
         ) hasSignOut = true;
-        if (hasIdentity && hasSignOut) return true;
       }
-      return false;
+      if (!hasSignOut) return false;
+      return hasIdentity && !otherIdentity ? "match" : otherIdentity && !hasIdentity ? "mismatch" : false;
     }, { origin: expectedOrigin, username: binding.username }).catch(() => false);
-    if (verified) params.onVerifiedCredentialSubmit();
+    if (verified === "match" || verified === "mismatch") identity = verified;
+    if (identity === "match") params.onVerifiedCredentialSubmit?.();
   }
 
   resetSignInBreakers();
@@ -2132,11 +2181,16 @@ export async function executeHeuristicSignIn(params: {
     status: "signed_in",
     challenge_id: null,
     origin: hostOrigin,
-    summary: `Signed in on ${hostOrigin} using ${binding.descriptor.label}.`,
-    next_action: "Continue browsing on this profile.",
+    identity_observation: identity,
+    ...(combined ? { field_detection: discovery?.reason } : {}),
+    summary: identity === "mismatch" ? "The visible signed-in account differs from the selected vault account."
+      : "Sign-in form cleared on " + hostOrigin + ".",
+    next_action: identity === "mismatch" ? "Verify the active account with the operator before continuing."
+      : "Continue browsing on this profile.",
     takeover_url: takeoverUrl,
   };
   } finally {
+    await combined?.dispose();
     circuitBreaker.releaseInFlight(profileId, expectedOrigin, { refundAttempt: !credentialsSubmitted });
   }
 }

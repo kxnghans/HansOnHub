@@ -1925,12 +1925,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
         });
         if (result?.ok) notifyChange("challenge");
-        const failStatus =
-          result?.status === "invalid_action" ||
-          result?.status === "invalid_otp_response" ||
-          result?.status === "invalid_selection"
-            ? 400
-            : 404;
+        const failStatus = !result || result.status === "not_found" ? 404 : 400;
         return jsonResponse(result ?? { ok: false, status: "not_found", challengeId }, result?.ok ? 200 : failStatus);
       }
 

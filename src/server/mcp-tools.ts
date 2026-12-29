@@ -1,3 +1,4 @@
+import { relayDiagnostics } from "../contracts/relay";
 import { providerIssues, vaultState } from "@hansonhub/contracts/provider-issues";
 import { createHash } from "node:crypto";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -88,6 +89,7 @@ const sharedVaultLookupCache = new Map<
 >();
 
 export interface McpDiagnosticsContext {
+  daemonVersion?: string;
   runtimeHealth?: () => ReturnType<RuntimeHealth["sample"]>;
   nodeId: string | null;
   startedAt: string | null;
@@ -188,6 +190,7 @@ async function abortableSleep(ms: number): Promise<void> {
 }
 
 function handleToolErrorImpl(params: {
+  connection?: ReturnType<typeof relayDiagnostics>;
   err: unknown;
   portalUrl?: string;
   homeDir?: string;
@@ -254,7 +257,7 @@ function handleToolErrorImpl(params: {
     return jsonTextResult(
       {
         code: err.code,
-        ...(err.code === "UNKNOWN_OUTCOME" ? {retry:false,resumeUrl:params.portalUrl} : {}),
+        ...(err.code === "UNKNOWN_OUTCOME" ? {retry:false,resumeUrl:params.portalUrl,connection:params.connection} : {}),
         ...(err.code === "TAB_OWNERSHIP_VIOLATION" && params.portalUrl
           ? { portalUrl: params.portalUrl, retry: false } : {}),
         ...(detailReasonCode ? { reasonCode: detailReasonCode } : {}),
@@ -310,11 +313,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     onPendingRequestCreated,
   } = options;
 
+  const connection = () => {
+    const diag = getDiagnosticsContext?.();
+    return relayDiagnostics(diag?.relayStatus, diag?.daemonVersion ?? MCP_SERVER_VERSION);
+  };
   const handleToolError = (
     params: Omit<Parameters<typeof handleToolErrorImpl>[0], "homeDir">,
-  ): CallToolResult => handleToolErrorImpl({ ...params, homeDir });
+  ): CallToolResult => handleToolErrorImpl({ ...params, homeDir, connection: connection() });
 
-  const cloudEnabled = () => Boolean(options.pairedNodeId || getDiagnosticsContext?.().cloudSync?.enabled);
+  const cloudEnabled = () => Boolean(options.pairedNodeId || getDiagnosticsContext?.().cloudSync?.enabled ||
+    (options.viaRelay && connection().portalOrigin));
   // Expose only fixed status signals. Local console and network counters stay on the device.
   const diagnostics = async (profileId: string, auth?: string, blocked: readonly string[] = [], challenge = false) => {
     const profile = store.getProfile(profileId);
@@ -331,13 +339,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       ...(blocked.length ? { canRequestAccess: !profile?.isProtected && !store.getPaused() } : {}),
     };
   };
-  const hostedPortal = () => {
-    const relay = getDiagnosticsContext?.().relayStatus?.relayOrigin?.replace(/\/+$/, "");
-    return relay === "https://beta-relay.hansonhub.dev" || relay === "https://qa-relay.hansonhub.dev"
-      ? "https://beta.hansonhub.dev/portal" : "https://hansonhub.dev/portal";
-  };
+  const hostedPortal = () => (connection().portalOrigin ?? "https://hansonhub.dev") + "/portal";
   const reviewNodeId = () => cloudEnabled()
-    ? options.pairedNodeId ?? getDiagnosticsContext?.().nodeId : "local-node";
+    ? options.pairedNodeId ?? getDiagnosticsContext?.().nodeId ?? getDiagnosticsContext?.().relayStatus.nodeId : "local-node";
   const portalUrl = (kind: "profile" | "challenge" | "vault" | "proposal" | "approval" | "site" | "takeover" | "controls" | "add-site" | "background", id?: string | null) => {
     const base = cloudEnabled() ? hostedPortal()
       : (dashboardBaseUrl ?? "http://127.0.0.1:" + HANSON_DEFAULT_PORT).replace(/\/+$/, "");
@@ -402,7 +406,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       const param = kind === "policy" ? "proposal" : "settingProposal";
       return `${dashboardBaseUrl}/?${param}=${encodeURIComponent(proposalId)}`;
     }
-    return "https://hansonhub.dev/portal/";
+    return hostedPortal() + "/";
   };
 
   /** Emit a non-blocking notification when a pending write approval is created. */
@@ -831,12 +835,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           const localConsoleUrl = dashboardBaseUrl ?? "http://127.0.0.1:4321";
           return jsonTextResult({
             profiles,
+            connection: connection(),
             nodeCapabilities: nodeCapabilities(false),
-            hint: `No browser profiles or origins are granted to this client yet. Grant access in the local console (${localConsoleUrl}), run \`hansonhub allow ${clientId} <profile> <origin>\`, or manage remote grants at https://hansonhub.dev/portal/.`,
+            hint: `No browser profiles or origins are granted to this client yet. Grant access in the local console (${localConsoleUrl}), run \`hansonhub allow ${clientId} <profile> <origin>\`, or manage remote grants at ${hostedPortal()}/.`,
           });
         }
 
-        return jsonTextResult({ profiles, nodeCapabilities: nodeCapabilities(true) });
+        return jsonTextResult({ profiles, connection: connection(), nodeCapabilities: nodeCapabilities(true) });
       } catch (err) {
         return handleToolError({
           err,
@@ -886,7 +891,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           ? observedTakeoverUrl(args.profileId, pausedHandoffId)
           : portalUrl("takeover", args.profileId);
         if (recovery?.paused) return jsonTextResult({
-          runtimeStateReason: "paused", canRequestAccess:false,
+          connection: connection(), runtimeStateReason: "paused", canRequestAccess:false,
           status:"waiting_for_login", takeoverUrl,
           ...(pausedHandoffId ? { takeoverHandoffId: pausedHandoffId } : {}),
           resumeUrl:takeoverUrl, retry:false, nodeHealth,
@@ -910,6 +915,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...status,
+          connection: connection(),
           ...scopedVaultRecovery(args.profileId, originHint ?? auditedOrigin),
           ...await diagnostics(args.profileId, status.status, undefined, status.challengeDetected === true),
           ...(status.activeOrigin && (status.activeChallenge || status.signal_reason === "auth_method_selector")
@@ -1478,7 +1484,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               ? {
                   takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
                   recommended_next_steps: [
-                    "A sign-in popup is open on this tab. Inspect it with read_page(popupIndex: ...) or share takeoverUrl so the operator can sign in directly on that popup.",
+                    "A sign-in popup is open on this tab. Inspect it with read_page(tabId, popupIndex) or share takeoverUrl so the operator can sign in directly on that popup.",
                   ],
                 }
               : {};
@@ -3137,7 +3143,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Daemon Logs",
       description:
-        "Inspect service health and the last 15 minutes of daemon RSS (sample count, span, peak and change). Returns fixed diagnostic categories, not raw logs, browser activity or provider output. Never treat an unhealthy status as approval to restart or retry a write.",
+        "Check connection.lane, daemonVersion, relay capabilities, service health and the last 15 minutes of daemon RSS (sample count, span, peak and change). Returns fixed diagnostic categories, not raw logs, browser activity or provider output. Never treat an unhealthy status as approval to restart or retry a write.",
       inputSchema: {
         lines: z.number().int().min(1).max(200).optional(),
       },
@@ -3160,6 +3166,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
         return jsonTextResult({
           version: MCP_SERVER_VERSION,
+          connection: connection(),
           startedAt: diag?.startedAt ?? null,
           nodeHealth,
           ...memoryDiagnostics(),

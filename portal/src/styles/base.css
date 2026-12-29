@@ -1093,6 +1093,11 @@ summary:focus-visible {
   gap: 6px;
 }
 
+.session-unavailable {
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
 .session-icons .session-icon {
   position: relative;
   flex: none;

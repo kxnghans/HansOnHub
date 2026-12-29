@@ -1,3 +1,4 @@
+import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
 import { assertRequestNotAborted } from "../../core/recovery";
 import type { Page } from "playwright-core";
 import {
@@ -736,6 +737,36 @@ export async function executeHeuristicSubmitOtp(params: {
   };
 }
 
+export function verificationGuidance(
+  wall: DetectedAuthWall,
+  origin: string,
+  binding?: ResolvedVaultBinding,
+  returnOrigin?: string,
+  candidate?: ResolvedVaultBinding,
+): VerificationGuidance {
+  const method = wall.blocker === "push_approval_required" ? "push" : wall.otpMethod ?? "unknown";
+  const selected = binding?.origin === origin ? binding : undefined;
+  const account = selected?.username || selected?.descriptor.username;
+  const vault = selected ?? candidate;
+  const context = {
+    ...(account ? { account } : {}),
+    ...(returnOrigin && returnOrigin !== origin ? { returnHost: new URL(returnOrigin).host } : {}),
+  };
+  if (method === "push") return { ...context, method, source: "Trusted device", action: "Review the sign-in notification on your trusted device." };
+  if (method === "sms") return { ...context, method, source: "SMS", action: "Enter the latest code sent by text message." };
+  if (method === "email") return { ...context, method, source: "Email", action: "Enter the latest code from the sign-in email." };
+  const entry = vault?.totpKey && vault.origin === origin
+    ? vault.descriptor.vault + " · " + vault.descriptor.label : undefined;
+  if (method === "authenticator") {
+    return { ...context, method, source: selected && entry ? "Check " + entry : "Authenticator app",
+      ...(candidate && entry ? { hint: "Possible entry in " + entry } : {}),
+      action: "Enter the current code from the app you set up, such as Apple Passwords." };
+  }
+  return { ...context, method, source: "Code source unknown",
+    ...(entry ? { hint: "Possible entry in " + entry } : {}),
+    action: "Check the site’s instructions in Take Over to confirm where to get the code." };
+}
+
 /**
  * Detect and surface an active in-page OTP, QR, or phone-push challenge into the
  * operator's Portal challenge registry (deduplicated per client/profile/origin/kind).
@@ -750,17 +781,20 @@ export async function detectAndSurfaceActiveChallenge(params: {
   profileId: string;
   challenges: SignInChallengeRegistry;
   requestedOrigin?: string;
+  returnOrigin?: string;
+  lookupLogins?: () => Promise<ResolvedVaultBinding[]>;
 }): Promise<{
   id: string;
   kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
   status: "otp_required" | "push_approval_required" | "qr_required";
   createdAt: string;
 } | null> {
-  const { page, expectedOrigin, clientId, profileId, challenges, requestedOrigin } = params;
+  const { page, expectedOrigin, clientId, profileId, challenges, requestedOrigin, returnOrigin = requestedOrigin } = params;
   if (!expectedOrigin.startsWith("https://")) return null;
   const wall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
   if (!wall || !wall.originMatches || wall.isChallengeSelectionPage ||
       (params.expectedUrl !== undefined && (page.isClosed() || page.url() !== params.expectedUrl))) return null;
+  assertRequestNotAborted();
   const pageId = getPageId(page);
   const pageUrl = safePageUrl(page, expectedOrigin);
 
@@ -794,6 +828,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       ...(requestedOrigin ? { requestedOrigin } : {}),
       pageId,
       pageUrl,
+      guidance: verificationGuidance(wall, expectedOrigin, undefined, returnOrigin),
       kind: "phone_push",
       portalKind: "phone_push",
       promptText: "Approve sign-in on your trusted device",
@@ -803,6 +838,10 @@ export async function detectAndSurfaceActiveChallenge(params: {
   }
 
   if (wall.blocker === "otp_required" || wall.hasOtp) {
+    const candidates = wall.otpMethod === "sms" || wall.otpMethod === "email" ? [] :
+      (await params.lookupLogins?.() ?? []).filter(item => item.origin === expectedOrigin && item.totpKey);
+    assertRequestNotAborted();
+    if (page.isClosed?.() || safePageUrl(page, expectedOrigin) !== pageUrl) return null;
     const rec = challenges.create({
       clientId,
       profileId,
@@ -812,7 +851,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       pageUrl,
       kind: "otp",
       portalKind: "otp",
-      hint: new URL(expectedOrigin).host,
+      guidance: verificationGuidance(wall, expectedOrigin, undefined, returnOrigin, candidates.length === 1 ? candidates[0] : undefined),
     });
     return { id: rec.challengeId, kind: "otp", status: "otp_required", createdAt: new Date(rec.createdAt).toISOString() };
   }

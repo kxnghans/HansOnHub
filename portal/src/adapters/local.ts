@@ -201,15 +201,21 @@ export class LocalDaemonAdapter implements PortalAdapter {
   public async respondChallenge(
     challengeId: string,
     payload: ChallengeResponsePayload,
-  ): Promise<void> {
+  ): Promise<void | "stale"> {
     const endpoint =
       payload.decision === "cancel" || payload.decision === "deny"
         ? `/api/challenges/${encodeURIComponent(challengeId)}/cancel`
         : `/api/challenges/${encodeURIComponent(challengeId)}/respond`;
-    await localFetch(endpoint, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    try {
+      const result = await localFetch<{ canceled?: boolean }>(endpoint, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (result.canceled === false) return "stale";
+    } catch (error) {
+      if (error instanceof LocalFetchError && error.status === 404) return "stale";
+      throw error;
+    }
   }
 
   public async verifyVaultHealth() {
