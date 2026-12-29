@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { chromium, type Page } from "playwright-core";
 import { discoverBrowser } from "../../../src/browser/discovery";
 import { executeHeuristicSignIn, SignInChallengeRegistry, SignInCircuitBreaker } from "../../../src/browser/local-login";
+import { finishScreenshotEvidenceMasks, installScreenshotEvidenceMasks } from "../../../src/browser/page/redaction";
 import { runtimeListAuthChallenges, type RuntimeVaultChallengesHost } from "../../../src/browser/runtime/vault-challenges";
 
 const origin = "https://bank.example.test";
@@ -150,3 +151,52 @@ test("expired system and sign-in challenges are pruned before listing or respond
   expect(authChallenges.approve(launch.challengeId)).toBeNull();
   expect(authChallenges.get(otp.challengeId)).toBeNull();
 });
+
+test("screenshot evidence masks redact SVG links, SVG tokens, and open shadow-DOM fields without masking SVG style", async () => {
+  const browser = await chromium.launch({ executablePath: discoverBrowser()?.executablePath });
+  try {
+    const page = await browser.newPage();
+    await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: "<body></body>" }));
+    await page.goto(origin);
+    await page.setContent(`
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="300" height="120">
+        <style id="svg-style">/* hsn_secret_token_999999 */</style>
+        <a id="svg-href" href="https://bank.example.test/invite/secret123456"><text y="20">Invite</text></a>
+        <a id="svg-xlink" xlink:href="https://bank.example.test/reset-password/secret654321"><text y="40">Reset</text></a>
+        <text id="svg-token" y="60">hsn_abcdef1234567890</text>
+        <text id="svg-safe" y="80">Welcome back</text>
+      </svg>
+      <div id="host"></div>
+    `);
+    await page.evaluate(() => {
+      const sr = document.getElementById("host")!.attachShadow({ mode: "open" });
+      sr.innerHTML = `<input id="shadow-pw" type="password" value="s3cr3t"><span id="shadow-tok">hsn_shadow12345678</span>`;
+    });
+    await installScreenshotEvidenceMasks(page);
+    const masked = await page.evaluate(() => {
+      const sr = document.getElementById("host")!.shadowRoot!;
+      const has = (el: Element | null) => el?.getAttribute("data-hansonhub-evidence-redact") === "1";
+      return {
+        svgStyle: has(document.getElementById("svg-style")),
+        svgHref: has(document.getElementById("svg-href")),
+        svgXlink: has(document.getElementById("svg-xlink")),
+        svgToken: has(document.getElementById("svg-token")),
+        svgSafe: has(document.getElementById("svg-safe")),
+        shadowPw: has(sr.getElementById("shadow-pw")),
+        shadowTok: has(sr.getElementById("shadow-tok")),
+      };
+    });
+    expect(masked).toEqual({
+      svgStyle: false,
+      svgHref: true,
+      svgXlink: true,
+      svgToken: true,
+      svgSafe: false,
+      shadowPw: true,
+      shadowTok: true,
+    });
+    expect(await finishScreenshotEvidenceMasks(page)).toBe(true);
+  } finally {
+    await browser.close();
+  }
+}, 20_000);

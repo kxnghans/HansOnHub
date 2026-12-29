@@ -515,4 +515,45 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
 
     await manager.stopAll();
   });
+
+  test("automatically releases a held trackpad drag on hand-back (setMode watch) and stop", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, { operatorId: "mobile-trackpad" });
+
+    // Start a drag and move to (300, 180), then hand back without an explicit mouse_up.
+    await manager.dispatchInput("work", { type: "mouse_down", x: 100, y: 180, button: "left" }, { settleMs: 0 });
+    await manager.dispatchInput("work", { type: "move", x: 300, y: 180, buttons: 1 }, { settleMs: 0 });
+    manager.setMode("work", "watch", { operatorId: "mobile-trackpad" });
+    await Bun.sleep(10);
+
+    const afterHandBack = mock.cdpCalls
+      .filter((c) => c.method === "Input.dispatchMouseEvent")
+      .map((c) => c.params);
+    expect(afterHandBack.at(-1)).toEqual({
+      type: "mouseReleased",
+      x: 300,
+      y: 180,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+    });
+
+    // Re-enter control, start another drag, and stop the session directly.
+    manager.setMode("work", "control", { operatorId: "mobile-trackpad" });
+    await manager.dispatchInput("work", { type: "mouse_down", x: 50, y: 90, button: "left" }, { settleMs: 0 });
+    await manager.stop("work", { operatorId: "mobile-trackpad" });
+
+    const afterStop = mock.cdpCalls
+      .filter((c) => c.method === "Input.dispatchMouseEvent")
+      .map((c) => c.params);
+    expect(afterStop.at(-1)).toEqual({
+      type: "mouseReleased",
+      x: 50,
+      y: 90,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+    });
+  });
 });

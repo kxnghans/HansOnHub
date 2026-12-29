@@ -1331,6 +1331,8 @@ export function Recovery({
   const handleClose = () => {
     clearTrackpadHoldTimer();
     clearChipHoldTimer();
+    const hadActiveDrag = trackpadRef.current.dragActive;
+    const dragPos = cursorPosRef.current;
     trackpadRef.current.mode = "idle";
     trackpadRef.current.dragActive = false;
     setCursorDragging(false);
@@ -1338,6 +1340,20 @@ export function Recovery({
     setPagesExpanded(false);
     setCursorPos(null);
     cursorPosRef.current = null;
+    if (hadActiveDrag && dragPos && profileRef.current && adapter.takeover) {
+      const target = profileRef.current;
+      const activeLockId = lockIdRef.current;
+      cleanupRef.current = cleanupRef.current
+        .then(() =>
+          adapter.takeover?.(target.id, "input", {
+            nodeId: target.nodeId,
+            ...(activeLockId ? { lockId: activeLockId } : {}),
+            sessionId: viewerSessionId,
+            event: { type: "mouse_up", x: dragPos.x, y: dragPos.y, button: "left" },
+          }),
+        )
+        .then(() => {}, () => {});
+    }
     dispatchStop();
     setRemoteRecovery(null);
     setFullscreen(false);
@@ -1472,18 +1488,21 @@ export function Recovery({
     setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back…");
     if (nextMode === "watch") {
       clearTrackpadHoldTimer();
-      if (trackpadRef.current.dragActive && cursorPosRef.current) {
-        void adapter.takeover(p.id, "input", {
-          nodeId: p.nodeId,
-          ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-          sessionId: viewerSessionId,
-          event: { type: "mouse_up", x: cursorPosRef.current.x, y: cursorPosRef.current.y, button: "left" },
-        }).catch(() => {});
-      }
+      const shouldReleaseDrag = trackpadRef.current.dragActive && cursorPosRef.current;
+      const dragPos = cursorPosRef.current;
       trackpadRef.current.mode = "idle";
       trackpadRef.current.dragActive = false;
       setCursorDragging(false);
       setTrackpadMode(false);
+      if (shouldReleaseDrag && dragPos) {
+        await adapter.takeover(p.id, "input", {
+          nodeId: p.nodeId,
+          ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+          sessionId: viewerSessionId,
+          event: { type: "mouse_up", x: dragPos.x, y: dragPos.y, button: "left" },
+        }).catch(() => {});
+        if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      }
     }
     if (nextMode === "watch" && touchKeyboardOpen) {
       setTouchKeyboardOpen(false);

@@ -396,6 +396,7 @@ interface ActiveTakeoverSession {
   overrideHeight: number | null;
   overrideDpr: number;
   overrideMobile: boolean;
+  pressedMouseButton: { button: "left" | "right" | "middle"; x: number; y: number } | null;
   onClose: () => void;
   onPopup: (popup: Page) => void;
   parentPages: Page[];
@@ -1032,6 +1033,24 @@ export class TakeoverSessionManager {
     return summaries;
   }
 
+  private async releasePressedMouseButton(session: ActiveTakeoverSession): Promise<void> {
+    const held = session.pressedMouseButton;
+    if (!held) return;
+    session.pressedMouseButton = null;
+    try {
+      await session.cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x: held.x,
+        y: held.y,
+        button: held.button,
+        buttons: 0,
+        clickCount: 1,
+      });
+    } catch {
+      // Ignore already-closed page or detached CDP session.
+    }
+  }
+
   private async switchSessionPage(session: ActiveTakeoverSession, nextPage: Page): Promise<boolean> {
     if (
       this.sessions.get(session.profileId) !== session ||
@@ -1047,6 +1066,7 @@ export class TakeoverSessionManager {
     try {
       const prevPage = session.page;
       const prevCdp = session.cdp;
+      await this.releasePressedMouseButton(session);
       this.clearScreencastIdleTimer(session);
       prevPage.off?.("close", session.onClose);
       prevPage.off?.("popup", session.onPopup);
@@ -1168,6 +1188,9 @@ export class TakeoverSessionManager {
       session.mode === "control",
     );
     const now = Date.now();
+    if (mode === "watch") {
+      void this.releasePressedMouseButton(session);
+    }
     session.mode = mode;
     if (options?.operatorId?.trim()) {
       session.operatorId = options.operatorId.trim();
@@ -1489,6 +1512,7 @@ export class TakeoverSessionManager {
       overrideHeight: null,
       overrideDpr: 2,
       overrideMobile: false,
+      pressedMouseButton: null,
       parentPages: [],
       listeners: new Set(),
       onClose: () => {
@@ -2060,6 +2084,13 @@ export class TakeoverSessionManager {
 
     switch (event.type) {
       case "move":
+        if (session.pressedMouseButton && event.buttons) {
+          session.pressedMouseButton = {
+            ...session.pressedMouseButton,
+            x: event.x,
+            y: event.y,
+          };
+        }
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseMoved",
           x: event.x,
@@ -2082,9 +2113,11 @@ export class TakeoverSessionManager {
           buttons: event.button === "right" ? 2 : event.button === "middle" ? 4 : 1,
           clickCount: 1,
         });
+        session.pressedMouseButton = { button: event.button, x: event.x, y: event.y };
         break;
 
       case "mouse_up":
+        session.pressedMouseButton = null;
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseReleased",
           x: event.x,
@@ -2096,6 +2129,7 @@ export class TakeoverSessionManager {
         break;
 
       case "click":
+        session.pressedMouseButton = null;
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseMoved",
           x: event.x,
@@ -2374,6 +2408,7 @@ export class TakeoverSessionManager {
     }
     this.sessions.delete(profileId);
     this.clearScreencastIdleTimer(session);
+    await this.releasePressedMouseButton(session);
     session.page.off?.("close", session.onClose);
     session.page.off?.("popup", session.onPopup);
     session.parentPages.length = 0;

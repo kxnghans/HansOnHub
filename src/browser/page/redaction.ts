@@ -67,8 +67,11 @@ export async function installScreenshotEvidenceMasks(page: Page): Promise<void> 
       element.setAttribute(marker, "1");
       marked.add(element);
     };
-    const isIgnoredTextParent = (el: Element | null) =>
-      !el || el.tagName === "SCRIPT" || el.tagName === "STYLE" || el.tagName === "NOSCRIPT" || el.tagName === "TEMPLATE";
+    const isIgnoredTextParent = (el: Element | null) => {
+      if (!el) return true;
+      const tag = el.tagName.toUpperCase();
+      return tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE";
+    };
     const checkText = (node: Text) => {
       const parent = node.parentElement;
       if (isIgnoredTextParent(parent) || marked.has(parent!)) return;
@@ -81,9 +84,11 @@ export async function installScreenshotEvidenceMasks(page: Page): Promise<void> 
     const checkElementAttrs = (element: Element) => {
       if (marked.has(element)) return;
       if (element.hasAttribute("data-sensitive")) return mark(element);
-      const tag = element.tagName;
-      if ((tag === "A" || tag === "AREA") && element.hasAttribute("href")) {
-        const href = element.getAttribute("href");
+      const tag = element.tagName.toUpperCase();
+      if (tag === "A" || tag === "AREA") {
+        const href =
+          element.getAttribute("href") ??
+          element.getAttributeNS("http://www.w3.org/1999/xlink", "href");
         if (href && sensitiveUrl(href)) return mark(element);
       }
       if (tag === "INPUT" || tag === "TEXTAREA" || element.hasAttribute("contenteditable")) {
@@ -98,7 +103,9 @@ export async function installScreenshotEvidenceMasks(page: Page): Promise<void> 
         checkElementAttrs(root);
         if (root.shadowRoot) observe(root.shadowRoot);
       }
-      const candidates = root.querySelectorAll("a[href],area[href],input,textarea,[contenteditable],[data-sensitive]");
+      const candidates = root.querySelectorAll(
+        "a,area,input,textarea,[contenteditable],[data-sensitive]",
+      );
       for (let i = 0; i < candidates.length; i += 1) {
         checkElementAttrs(candidates[i]!);
       }
@@ -116,7 +123,7 @@ export async function installScreenshotEvidenceMasks(page: Page): Promise<void> 
       if (observedRoots.has(root)) return;
       observedRoots.add(root);
       observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true,
-        attributeFilter: ["href", "type", "name", "id", "autocomplete", "aria-label", "placeholder",
+        attributeFilter: ["href", "xlink:href", "type", "name", "id", "autocomplete", "aria-label", "placeholder",
           "contenteditable", "data-sensitive"] });
       scanSubtree(root);
     };
