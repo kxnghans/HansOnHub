@@ -491,4 +491,28 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
 
     await manager.stopAll();
   });
+
+  test("dispatches trackpad mouse_down, drag move with buttons bitmask, mouse_up, and right-click via CDP", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, { operatorId: "mobile-trackpad" });
+
+    await manager.dispatchInput("work", { type: "mouse_down", x: 120, y: 240, button: "left" }, { settleMs: 0 });
+    await manager.dispatchInput("work", { type: "move", x: 260, y: 240, buttons: 1 }, { settleMs: 0 });
+    await manager.dispatchInput("work", { type: "mouse_up", x: 260, y: 240, button: "left" }, { settleMs: 0 });
+    await manager.dispatchInput("work", { type: "click", x: 260, y: 240, button: "right", clickCount: 1 }, { settleMs: 0 });
+
+    const mouseCalls = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent").map((c) => c.params);
+    expect(mouseCalls).toEqual([
+      { type: "mouseMoved", x: 120, y: 240 },
+      { type: "mousePressed", x: 120, y: 240, button: "left", buttons: 1, clickCount: 1 },
+      { type: "mouseMoved", x: 260, y: 240, buttons: 1 },
+      { type: "mouseReleased", x: 260, y: 240, button: "left", buttons: 0, clickCount: 1 },
+      { type: "mouseMoved", x: 260, y: 240 },
+      { type: "mousePressed", x: 260, y: 240, button: "right", clickCount: 1 },
+      { type: "mouseReleased", x: 260, y: 240, button: "right", clickCount: 1 },
+    ]);
+
+    await manager.stopAll();
+  });
 });

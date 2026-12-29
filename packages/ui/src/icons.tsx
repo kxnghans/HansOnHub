@@ -50,6 +50,9 @@ export type IconName =
   | "bell"
   | "bellOff"
   | "hand"
+  | "mousePointer"
+  | "mousePointerFilled"
+  | "touchPointer"
   | "radio"
   | "signal"
   | "rotateCcw"
@@ -649,6 +652,22 @@ function Glyph({
       return <svg {...common}><path d="M13.73 21a2 2 0 0 1-3.46 0" /><path d="M18.63 13A17.89 17.89 0 0 1 18 8" /><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" /><path d="M18 8a6 6 0 0 0-9.33-5" /><line x1="2" y1="2" x2="22" y2="22" /></svg>;
     case "hand":
       return <svg {...common}><path d="M18 11V6a2 2 0 0 0-4 0v4" /><path d="M14 10V4a2 2 0 0 0-4 0v6" /><path d="M10 10.5V6a2 2 0 0 0-4 0v8" /><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>;
+    case "mousePointer":
+      return <svg {...common}><path d="M5 3.5 11.2 20l2.5-6 6-2.5L5 3.5Z" /></svg>;
+    case "mousePointerFilled":
+      return (
+        <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+          <path
+            d="M5 3.2 11.4 20.2l2.6-6.2 6.2-2.6L5 3.2Z"
+            fill="currentColor"
+            stroke="var(--bg)"
+            strokeWidth="1.9"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case "touchPointer":
+      return <svg {...common}><path d="M11 11V4.5a1.5 1.5 0 0 1 3 0V11" /><path d="M14 10a1.5 1.5 0 0 1 3 0v1.5" /><path d="M17 11a1.5 1.5 0 0 1 3 0v3.5A6.5 6.5 0 0 1 13.5 21h-1.2a6 6 0 0 1-4.5-2l-2.6-3.1a1.6 1.6 0 0 1 2.4-2.1L9.5 15V11" /></svg>;
     case "radio":
       return <svg {...common}><circle cx="12" cy="12" r="2" /><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14" /></svg>;
     case "signal":

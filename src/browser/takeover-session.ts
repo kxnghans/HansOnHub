@@ -28,6 +28,23 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
       type: z.literal("move"),
       x: z.number().finite().min(0).max(16_384),
       y: z.number().finite().min(0).max(16_384),
+      buttons: z.number().int().min(0).max(7).optional().default(0),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("mouse_down"),
+      x: z.number().finite().min(0).max(16_384),
+      y: z.number().finite().min(0).max(16_384),
+      button: z.enum(["left", "right", "middle"]).optional().default("left"),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("mouse_up"),
+      x: z.number().finite().min(0).max(16_384),
+      y: z.number().finite().min(0).max(16_384),
+      button: z.enum(["left", "right", "middle"]).optional().default("left"),
     })
     .strict(),
   z
@@ -2047,6 +2064,34 @@ export class TakeoverSessionManager {
           type: "mouseMoved",
           x: event.x,
           y: event.y,
+          ...(event.buttons ? { buttons: event.buttons } : {}),
+        });
+        break;
+
+      case "mouse_down":
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: event.x,
+          y: event.y,
+        });
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: event.x,
+          y: event.y,
+          button: event.button,
+          buttons: event.button === "right" ? 2 : event.button === "middle" ? 4 : 1,
+          clickCount: 1,
+        });
+        break;
+
+      case "mouse_up":
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: event.x,
+          y: event.y,
+          button: event.button,
+          buttons: 0,
+          clickCount: 1,
         });
         break;
 
@@ -2212,7 +2257,12 @@ export class TakeoverSessionManager {
     if (event.type === "move") {
       return null;
     }
-    const isRapidInput = event.type === "type" || event.type === "key" || event.type === "scroll";
+    const isRapidInput =
+      event.type === "type" ||
+      event.type === "key" ||
+      event.type === "scroll" ||
+      event.type === "mouse_down" ||
+      event.type === "mouse_up";
     const settleMs =
       options?.settleMs ?? (isRapidInput ? DEFAULT_FAST_INPUT_SETTLE_MS : DEFAULT_INPUT_SETTLE_MS);
     if (settleMs > 0) {

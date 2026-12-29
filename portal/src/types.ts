@@ -541,7 +541,9 @@ export interface TakeoverViewportSpec {
 
 export type TakeoverInputEvent =
   | { type: "click"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number }
-  | { type: "move"; x: number; y: number }
+  | { type: "move"; x: number; y: number; buttons?: number }
+  | { type: "mouse_down"; x: number; y: number; button?: "left" | "right" | "middle" }
+  | { type: "mouse_up"; x: number; y: number; button?: "left" | "right" | "middle" }
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "type"; text: string }
   | { type: "paste"; text: string }
