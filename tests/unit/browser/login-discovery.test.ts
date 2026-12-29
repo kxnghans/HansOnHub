@@ -95,6 +95,52 @@ test("OTP guidance carries only fixed channel information and selected account m
   }
 }, 10000);
 
+test("multi-shadow web-component bank login and Step-2 password-only with search input work without false ambiguity", async () => {
+  const browser = await chromium.launch({ executablePath: discoverBrowser()?.executablePath });
+  try {
+    const page = await browser.newPage();
+    await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: "<body></body>" }));
+    await page.goto(origin);
+
+    // Separate shadow hosts for username, password, and submit button (Chase MDS / JPUI pattern).
+    await page.evaluate(() => {
+      document.body.innerHTML = `<form id="f"><div id="u" label="Username"></div><div id="p" label="Password"></div><div id="b"></div></form>`;
+      const u = document.querySelector("#u")!.attachShadow({ mode: "open" });
+      u.innerHTML = `<input type="text">`;
+      const p = document.querySelector("#p")!.attachShadow({ mode: "open" });
+      p.innerHTML = `<input type="password">`;
+      const b = document.querySelector("#b")!.attachShadow({ mode: "open" });
+      b.innerHTML = `<button type="button">Sign in</button>`;
+      b.querySelector("button")!.addEventListener("click", () => {
+        document.body.innerHTML = `<span data-email="member@example.test">Account</span><button>Sign out</button>`;
+      });
+    });
+    const multiShadow = await signIn(page);
+    expect(multiShadow).toMatchObject({ status: "signed_in", field_detection: "shadow", identity_observation: "match" });
+
+    // Step-2 password-only page alongside an unrelated search bar must not abort as ambiguous.
+    await page.setContent(`
+      <header><input type="text" placeholder="Search"></header>
+      <form onsubmit="event.preventDefault(); document.body.innerHTML = '<span data-email=&quot;member@example.test&quot;>Account</span><button>Sign out</button>'">
+        <input type="password" name="password"><button type="submit">Sign in</button>
+      </form>
+    `);
+    const step2 = await signIn(page);
+    expect(step2).toMatchObject({ status: "signed_in", identity_observation: "match" });
+
+    // Phone push Portal card preserves challengeNumber alongside VerificationGuidance, while MCP omits it.
+    await page.setContent(`<p>Check your phone. Tap Yes on the prompt and tap <samp>42</samp> to approve sign-in.</p>`);
+    const authChallenges = new SignInChallengeRegistry();
+    const pushRes = await signIn(page, authChallenges);
+    expect(pushRes.status).toBe("push_approval_required");
+    expect("challenge_number" in pushRes).toBe(false);
+    const pushCards = runtimeListAuthChallenges({ authChallenges } as RuntimeVaultChallengesHost);
+    expect(pushCards[0]).toMatchObject({ kind: "phone_push", method: "push", account, returnHost: "app.example.test", challengeNumber: "42" });
+  } finally {
+    await browser.close();
+  }
+}, 20000);
+
 test("expired system and sign-in challenges are pruned before listing or responding", () => {
   const authChallenges = new SignInChallengeRegistry();
   const common = { clientId: "client", profileId: "work", origin, ttlMs: 0 };

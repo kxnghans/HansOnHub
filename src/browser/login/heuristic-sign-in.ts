@@ -482,7 +482,8 @@ export async function executeHeuristicSignIn(params: {
   else if (discovery) {
     if (!credentialTargetIsLive()) return originChanged();
     wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
-    if (!wall.originMatches || wall.authErrorCode) return fieldFailure();
+    if (!wall.originMatches) return originChanged();
+    if (wall.authErrorCode) return fieldFailure();
     if (wall.isChallengeSelectionPage) return verificationStep();
   }
 
@@ -600,6 +601,7 @@ export async function executeHeuristicSignIn(params: {
         kind: "phone_push",
         portalKind: "phone_push",
         promptText: "Approve sign-in on your trusted device",
+        challengeNumber: activeWall.pushNumber ?? null,
         accountHandle: binding.descriptor.account_handle,
         guidance: verificationGuidance(activeWall, hostOrigin, binding, returnOrigin),
       });
@@ -2092,6 +2094,7 @@ export async function executeHeuristicSignIn(params: {
             kind: "phone_push",
             portalKind: "phone_push",
             promptText: "Approve sign-in on your trusted device",
+            challengeNumber: settledWall.pushNumber ?? null,
             accountHandle: binding.descriptor.account_handle,
             guidance: verificationGuidance(settledWall, settledOrigin, binding, expectedOrigin),
           });

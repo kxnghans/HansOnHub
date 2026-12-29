@@ -781,6 +781,7 @@ export function runtimeListAuthChallenges(
             ...base,
             kind: "phone_push",
             promptText: rec.promptText ?? "Approve sign-in on your trusted device",
+            ...(rec.challengeNumber ? { challengeNumber: rec.challengeNumber } : {}),
             ...rec.guidance,
           };
         case "auto_launch":

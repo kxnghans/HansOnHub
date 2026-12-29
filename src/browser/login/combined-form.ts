@@ -25,24 +25,50 @@ async function inspect(target: AuthEvalTarget, origin: string, focus: boolean) {
         }
       }
     }
-    const label = (input: HTMLInputElement) => [input.id, input.name, input.placeholder,
-      input.getAttribute("aria-label"), input.autocomplete, ...Array.from(input.labels ?? [], l => l.innerText)]
-      .join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");
+    const hostForm = (el: Element): HTMLFormElement | null => {
+      let cur: Element | null = el;
+      while (cur) {
+        if ("form" in cur && (cur as HTMLInputElement).form) return (cur as HTMLInputElement).form;
+        const form = cur.closest("form");
+        if (form) return form;
+        const root = cur.getRootNode();
+        cur = root instanceof ShadowRoot ? root.host : null;
+      }
+      return null;
+    };
+    const labelledBy = (el: Element) => {
+      const ids = (el.getAttribute("aria-labelledby") || "").trim().split(/\s+/).filter(Boolean);
+      if (!ids.length) return "";
+      const root = el.getRootNode();
+      const lookup = root instanceof ShadowRoot || root instanceof Document ? root : document;
+      return ids.map(id => lookup.getElementById(id)?.textContent || "").join(" ");
+    };
+    const label = (input: HTMLInputElement) => {
+      const root = input.getRootNode();
+      const host = root instanceof ShadowRoot ? root.host : null;
+      return [
+        input.id, input.name, input.placeholder, input.getAttribute("aria-label"), input.autocomplete,
+        labelledBy(input), ...Array.from(input.labels ?? [], l => l.innerText),
+        ...(host ? [host.id, host.getAttribute("name"), host.getAttribute("label"),
+          host.getAttribute("aria-label"), host.getAttribute("placeholder"), labelledBy(host)] : []),
+      ].join(" ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");
+    };
     const passwords = fields.filter(el => !/new password|confirm|repeat|one time|otp/i.test(label(el)) &&
       (el.type === "password" || (el.autocomplete === "current-password" && /password|passcode/i.test(label(el)))));
     const users = fields.filter(el => el.type !== "password" && !/password|passcode|search|otp|one time|verification/i.test(label(el)) &&
       (el.type === "email" || /\b(?:user\s*(?:name|id)|customer\s*(?:id|number)|login\s*(?:id|name)|online\s*id|email|identifier)\b/i.test(label(el))));
     const user = users[0], pass = passwords[0], button = buttons[0];
     if (focus && user && users.length === 1 && (!pass || !button)) user.focus({ preventScroll: true });
-    if (!passwords.length || fields.length < 2) {
+    if (users.length > 1 || passwords.length > 1) return { ambiguous: true } as const;
+    if (!users.length || !passwords.length) {
       return fields.some(el => el.getRootNode() !== document) ? { incompleteShadow: true } as const : null;
     }
-    if (!user || !pass || !button || users.length !== 1 || passwords.length !== 1 || buttons.length !== 1 ||
-        user.form !== pass.form || button.form !== pass.form ||
-        (!pass.form && (user.getRootNode() !== pass.getRootNode() || button.getRootNode() !== pass.getRootNode())) ||
-        (pass.form && new URL(pass.form.action).origin !== origin) ||
+    const userForm = hostForm(user!), passForm = hostForm(pass!), buttonForm = button ? hostForm(button) : null;
+    if (!button || buttons.length !== 1 ||
+        userForm !== passForm || buttonForm !== passForm ||
+        (passForm && new URL(passForm.action).origin !== origin) ||
         (button.hasAttribute("formaction") && new URL(button.formAction).origin !== origin)) return { ambiguous: true } as const;
-    return { user, pass, button, shadow: pass.getRootNode() !== document || user.getRootNode() !== document };
+    return { user: user!, pass: pass!, button, shadow: pass!.getRootNode() !== document || user!.getRootNode() !== document || button.getRootNode() !== document };
   }, { origin, focus }).catch(() => null);
   if (!handle) return null;
   const match = await handle.evaluate(form => form && {
@@ -65,12 +91,24 @@ async function inspect(target: AuthEvalTarget, origin: string, focus: boolean) {
     async fill(username: string, password: string, live: () => boolean, submitting: () => void) {
       const valid = async () => live() && await handle.evaluate((form, expected) => {
         if (!form || form.ambiguous || form.incompleteShadow || location.origin !== expected || window.origin !== expected) return false;
+        const hostForm = (el: Element): HTMLFormElement | null => {
+          let cur: Element | null = el;
+          while (cur) {
+            if ("form" in cur && (cur as HTMLInputElement).form) return (cur as HTMLInputElement).form;
+            const f = cur.closest("form");
+            if (f) return f;
+            const root = cur.getRootNode();
+            cur = root instanceof ShadowRoot ? root.host : null;
+          }
+          return null;
+        };
         const { user, pass, button } = form;
+        const userForm = hostForm(user), passForm = hostForm(pass), buttonForm = hostForm(button);
         if (![user, pass, button].every(el => el.isConnected && !el.matches(":disabled,[aria-disabled=true]") &&
               el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) ||
-            pass.readOnly || user.readOnly || user.form !== pass.form || pass.form !== button.form ||
+            pass.readOnly || user.readOnly || userForm !== passForm || passForm !== buttonForm ||
             (pass.type !== "password" && pass.autocomplete !== "current-password") ||
-            (pass.form && new URL(pass.form.action).origin !== expected) ||
+            (passForm && new URL(passForm.action).origin !== expected) ||
             (button.hasAttribute("formaction") && new URL(button.formAction).origin !== expected)) return false;
         pass.setAttribute("data-hansonhub-secret-field", "1");
         return true;

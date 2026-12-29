@@ -1508,13 +1508,24 @@ export class PagePolicyInterceptor {
       this.popupGuards.set(popup, "ready");
       // Never hold the initial route on a renderer evaluation. Only reload our own
       // inert document, under Fetch interception, with the original OAuth URL intact.
-      const initialUrl = popup.url();
-      if (!isBlankUrl(initialUrl)) {
+      const reloadBootstrap = () => {
+        const currentUrl = popup.url();
+        if (isBlankUrl(currentUrl) || !this.popupReady(popup)) return false;
         void popup.evaluate(id => document.documentElement?.id === id, this.bootstrapId).then(bootstrap => {
-          if (bootstrap && this.popupReady(popup) && popup.url() === initialUrl) {
+          if (bootstrap && this.popupReady(popup) && popup.url() === currentUrl) {
             return popup.reload({ waitUntil: "commit", timeout: 5000 });
           }
         }).catch(() => {});
+        return true;
+      };
+      if (!reloadBootstrap()) {
+        const onCommit = () => {
+          if (reloadBootstrap() || !this.popupReady(popup)) {
+            popup.off("domcontentloaded", onCommit);
+          }
+        };
+        popup.on("domcontentloaded", onCommit);
+        popup.once("close", () => popup.off("domcontentloaded", onCommit));
       }
     } catch {
       // Fail closed if any popup guard cannot attach while the popup is still open.

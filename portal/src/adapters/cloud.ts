@@ -929,7 +929,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (!res.ok) {
       throw new Error(`Challenge response failed (${res.status})`);
     }
-    if (action === "cancel" && (await res.json()).canceled === false) return "stale";
+    if (action === "cancel" && (await res.json().catch(() => null))?.canceled === false) return "stale";
   }
 
   public readonly mode = "cloud" as const;
