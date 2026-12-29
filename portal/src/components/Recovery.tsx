@@ -1736,9 +1736,9 @@ export function Recovery({
     tp.mode = "idle";
   };
 
-  const toggleTrackpadMode = () => {
-    if (!takeover || isWatchMode) return;
-    if (trackpadMode) {
+  const setTrackpadEnabled = (nextEnabled: boolean) => {
+    if (!takeover || isWatchMode || nextEnabled === trackpadMode) return;
+    if (!nextEnabled) {
       releaseTrackpadDrag();
       setTrackpadMode(false);
       setStatusNote("Direct touch");
@@ -1759,7 +1759,7 @@ export function Recovery({
       setStageSize({ width: rect.width, height: rect.height });
     }
     setTrackpadMode(true);
-    setStatusNote("Trackpad · tap click · hold drag · 2-finger right-click");
+    setStatusNote("Trackpad|Tap click|Hold drag|2-finger right-click");
     void sendInput({ type: "move", x: initial.x, y: initial.y, buttons: 0 });
   };
 
@@ -2675,7 +2675,14 @@ export function Recovery({
                     className={error ? "takeover-toast is-error" : "takeover-toast"}
                     role={error ? "alert" : "status"}
                   >
-                    <span className="takeover-toast-text">{error || statusNote}</span>
+                    <span className="takeover-toast-text">
+                      {(error || statusNote).split("|").map((part, idx) => (
+                        <span key={idx} className="takeover-toast-seg">
+                          {idx > 0 && <span className="takeover-toast-sep" aria-hidden="true" />}
+                          <span>{part}</span>
+                        </span>
+                      ))}
+                    </span>
                     <button
                       type="button"
                       className="takeover-toast-close"
@@ -2787,17 +2794,35 @@ export function Recovery({
                     >
                       <PortalIcon name="keyboard" size={15} />
                     </button>
-                    <button
-                      type="button"
-                      className={trackpadMode ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
-                      aria-label={trackpadMode ? "Switch to direct touch" : "Switch to trackpad cursor"}
-                      aria-pressed={trackpadMode}
-                      title={trackpadMode ? "Trackpad cursor (tap click, hold drag, 2-finger right-click)" : "Direct touch (switch to trackpad cursor)"}
-                      disabled={busy || !takeover || !canTakeover}
-                      onClick={toggleTrackpadMode}
+                    <div
+                      className={trackpadMode ? "takeover-input-toggle is-trackpad" : "takeover-input-toggle"}
+                      role="group"
+                      aria-label="Pointer input mode"
                     >
-                      <PortalIcon name={trackpadMode ? "mousePointer" : "touchPointer"} size={15} />
-                    </button>
+                      <span className="takeover-input-thumb" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className={!trackpadMode ? "takeover-input-opt is-active" : "takeover-input-opt"}
+                        aria-label="Direct touch mode"
+                        aria-pressed={!trackpadMode}
+                        title="Direct touch"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => setTrackpadEnabled(false)}
+                      >
+                        <PortalIcon name="touchPointer" size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className={trackpadMode ? "takeover-input-opt is-active" : "takeover-input-opt"}
+                        aria-label="Trackpad cursor mode"
+                        aria-pressed={trackpadMode}
+                        title="Trackpad cursor (tap click, hold drag, 2-finger right-click)"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => setTrackpadEnabled(true)}
+                      >
+                        <PortalIcon name="mousePointer" size={14} />
+                      </button>
+                    </div>
                     {origin && frame?.hasVaultEntry !== false && (
                       <button
                         type="button"
