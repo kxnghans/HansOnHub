@@ -111,11 +111,11 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       {compact && !controlled && <span className="session-live-aura" aria-hidden="true" />}
       {compact && <SessionGlint profile={profile} />}
       <span className="session-icon-media" aria-hidden="true">
-        {compact ? <PortalIcon name="globe" size={18} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
+        {compact ? <PortalIcon name="globe" size={21} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
         {controlled && <span className="session-control"><PortalIcon name="hand" size={11} /></span>}
         {compact && host && (
           <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
-            size={13} className="session-site" fallback="none" />
+            size={12} className="session-site" fallback="none" />
         )}
       </span>
       {!compact && "Watch live"}

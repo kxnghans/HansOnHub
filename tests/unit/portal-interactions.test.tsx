@@ -67,6 +67,10 @@ test("session actions respect device identity, viewer access, and revocation", (
   expect(buttons()[0]?.querySelector(".session-site")).toBeNull();
   snapshot.profiles[0] = { ...work, watchHost: "www.google.com" };
   await render(false, "local");
+  expect(buttons()[0]?.querySelector(".session-site .site-favicon-svg")).not.toBeNull();
+  expect(buttons()[0]?.querySelector(".session-site img")).toBeNull();
+  snapshot.profiles[0] = { ...work, watchHost: "news.ycombinator.com" };
+  await render(false, "local");
   expect(win.document.querySelector(".session-site")).toBeNull();
   await render();
   expect(buttons()[0]?.querySelector(".session-site img")).not.toBeNull();

@@ -1397,9 +1397,6 @@ export function AccountView({
                   >
                     {rank}
                   </span>
-                  <span className="device-reorder-grip" aria-hidden="true" title="Drag to reorder">
-                    <PortalIcon name="gripVertical" size={14} />
-                  </span>
                   <span className="icon-bay" aria-hidden="true">
                     <OsIdentityIcon platform={node.platform} size={16} decorative />
                   </span>
@@ -1438,6 +1435,9 @@ export function AccountView({
                       <PortalIcon name="chevronDown" size={14} />
                     </button>
                   </div>
+                  <span className="device-reorder-grip" aria-hidden="true" title="Drag to reorder">
+                    <PortalIcon name="gripVertical" size={15} />
+                  </span>
                 </div>
               );
             })}

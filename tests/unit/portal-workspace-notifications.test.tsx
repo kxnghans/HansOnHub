@@ -75,6 +75,18 @@ describe("Portal policy notifications", () => {
     );
     expect(localHtml).not.toContain("/api/favicon");
     expect(localHtml).toContain("<svg");
+
+    const stripeLocalHtml = renderToStaticMarkup(
+      createElement(SiteFavicon, { originOrHost: "https://dashboard.stripe.com", mode: "local" })
+    );
+    expect(stripeLocalHtml).toContain("site-favicon-svg");
+    expect(stripeLocalHtml).not.toContain("/api/favicon");
+
+    const googleCloudHtml = renderToStaticMarkup(
+      createElement(SiteFavicon, { originOrHost: "https://accounts.google.com", mode: "cloud" })
+    );
+    expect(googleCloudHtml).toContain("site-favicon-svg");
+    expect(googleCloudHtml).not.toContain("/api/favicon");
   });
 
   test("Recovery notification renders Stitch card with SiteFavicon and dismiss button", () => {

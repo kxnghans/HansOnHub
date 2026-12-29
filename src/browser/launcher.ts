@@ -805,6 +805,18 @@ export class ProfileBrowserLauncher {
     return existing;
   }
 
+  public listAttachedProfileIds(): string[] {
+    const active: string[] = [];
+    for (const [profileId, handle] of Array.from(this.handles.entries())) {
+      if (handle.browser.isConnected()) {
+        active.push(profileId);
+      } else {
+        this.handles.delete(profileId);
+      }
+    }
+    return active;
+  }
+
   /**
    * Launch a detached Chromium process dedicated to `profileId`, or seamlessly
    * reattach if a live browser is already serving that profile.

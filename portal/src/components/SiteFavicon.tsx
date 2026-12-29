@@ -1,6 +1,6 @@
 import { memo, useEffect, useState } from "react";
 import type { PortalMode } from "../types";
-import { PortalIcon } from "./Icons";
+import { KnownSiteIcon, PortalIcon, resolveKnownSiteIcon } from "./Icons";
 
 interface SiteFaviconProps {
   originOrHost: string;
@@ -60,10 +60,10 @@ export function extractFaviconHost(originOrHost: string): string | null {
 }
 
 /**
- * Privacy-preserving site favicon:
- * - In Cloud mode, loads eagerly via first-party `/api/favicon?host=` proxy (preserves `img-src 'self'` CSP).
- * - Displays the monochrome globe icon while loading, on error, for local/internal hosts, or in Local mode
- *   so there is never an empty blank square flash.
+ * Global privacy-preserving site favicon:
+ * - Renders bundled local brand marks immediately (0ms, zero network requests) in BOTH Local and Cloud modes.
+ * - For all other public domains in Cloud mode, loads via first-party `/api/favicon?host=` proxy (preserves strict CSP).
+ * - Falls back cleanly to a monochrome globe (or nothing when `fallback="none"`) for internal/local hosts or load failures.
  */
 export const SiteFavicon = memo(function SiteFavicon({
   originOrHost,
@@ -72,7 +72,9 @@ export const SiteFavicon = memo(function SiteFavicon({
   className = "icon-bay",
   fallback = "globe",
 }: SiteFaviconProps) {
-  const lookupHost = mode === "cloud" ? extractFaviconHost(originOrHost) : null;
+  const normalizedHost = extractFaviconHost(originOrHost);
+  const bundledIcon = normalizedHost ? resolveKnownSiteIcon(normalizedHost) : null;
+  const lookupHost = !bundledIcon && mode === "cloud" ? normalizedHost : null;
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -80,6 +82,14 @@ export const SiteFavicon = memo(function SiteFavicon({
     setFailed(false);
     setLoaded(false);
   }, [lookupHost]);
+
+  if (bundledIcon) {
+    return (
+      <span className={className} aria-hidden="true">
+        <KnownSiteIcon icon={bundledIcon} size={size} className="site-favicon-svg" />
+      </span>
+    );
+  }
 
   const showImg = Boolean(lookupHost && !failed);
   if (!showImg && fallback === "none") return null;

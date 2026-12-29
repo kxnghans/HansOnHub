@@ -1,4 +1,4 @@
-import { IdentityGlyph, PortalIcon, type IdentityMarkName } from "./icons";
+import { IdentityGlyph, PortalIcon, type IconName, type IdentityMarkName } from "./icons";
 
 export type IdentityIconSize = 12 | 13 | 14 | 15 | 16 | 18 | 22 | 24;
 
@@ -160,4 +160,98 @@ export function VaultIdentityIcon({
   return identity
     ? <IdentityGlyph name={identity.icon} {...iconProps} />
     : <PortalIcon name="vault" {...iconProps} />;
+}
+
+export type KnownSiteIconName = IconName | IdentityMarkName;
+
+const KNOWN_SITE_ICON_RULES: ReadonlyArray<readonly [string, KnownSiteIconName]> = [
+  ["google.com", "siteGoogle"],
+  ["stripe.com", "vaultStripeLink"],
+  ["github.com", "github"],
+  ["cloudflare.com", "siteCloudflare"],
+  ["supabase.com", "siteSupabase"],
+  ["supabase.co", "siteSupabase"],
+  ["infisical.com", "vaultInfisical"],
+  ["bitwarden.com", "vaultBitwarden"],
+  ["1password.com", "vault1Password"],
+  ["apple.com", "osMacos"],
+  ["icloud.com", "osMacos"],
+  ["executor.sh", "clientExecutor"],
+  ["hansonhub.dev", "siteHansOnHub"],
+  ["hansoncreations.com", "siteHansOnHub"],
+  ["notion.so", "siteNotion"],
+  ["notion.site", "siteNotion"],
+  ["tailscale.com", "siteTailscale"],
+  ["vercel.com", "siteVercel"],
+  ["revenuecat.com", "siteRevenueCat"],
+  ["chase.com", "siteChase"],
+  ["youtube.com", "siteYouTube"],
+  ["discord.com", "siteDiscord"],
+  ["x.com", "siteX"],
+  ["twitter.com", "siteX"],
+  ["instagram.com", "siteInstagram"],
+  ["linear.app", "siteLinear"],
+  ["claude.ai", "clientClaude"],
+  ["anthropic.com", "clientClaude"],
+  ["chatgpt.com", "clientChatGpt"],
+  ["openai.com", "clientChatGpt"],
+];
+
+const IDENTITY_MARK_NAMES: ReadonlySet<string> = new Set<IdentityMarkName>([
+  "vaultBitwarden",
+  "vaultInfisical",
+  "vault1Password",
+  "vaultKeePassXC",
+  "vaultStripeLink",
+  "osMacos",
+  "osWindows",
+  "osLinux",
+  "browserChrome",
+  "browserChromium",
+  "browserEdge",
+  "browserBrave",
+  "browserArc",
+  "browserVivaldi",
+  "browserOpera",
+  "siteGoogle",
+  "siteCloudflare",
+  "siteSupabase",
+  "siteNotion",
+  "siteTailscale",
+  "siteVercel",
+  "siteRevenueCat",
+  "siteChase",
+  "siteYouTube",
+  "siteDiscord",
+  "siteX",
+  "siteInstagram",
+  "siteLinear",
+  "siteHansOnHub",
+]);
+
+/** Resolve a bundled local brand mark for common public domains (0ms, zero network requests). */
+export function resolveKnownSiteIcon(host: string): KnownSiteIconName | null {
+  const normalized = host.trim().toLowerCase();
+  if (!normalized) return null;
+  for (let i = 0; i < KNOWN_SITE_ICON_RULES.length; i += 1) {
+    const [domain, icon] = KNOWN_SITE_ICON_RULES[i]!;
+    if (normalized === domain || normalized.endsWith(`.${domain}`)) {
+      return icon;
+    }
+  }
+  return null;
+}
+
+export function KnownSiteIcon({
+  icon,
+  size = 16,
+  className,
+}: {
+  icon: KnownSiteIconName;
+  size?: number;
+  className?: string;
+}) {
+  return IDENTITY_MARK_NAMES.has(icon)
+    ? <IdentityGlyph name={icon as IdentityMarkName} size={size} className={className} />
+    : <PortalIcon name={icon as IconName} size={size} className={className} />;
 }

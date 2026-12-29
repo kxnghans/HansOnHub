@@ -168,7 +168,7 @@ describe("Local vault binding picker", () => {
     expect(html).toContain("Watch active sessions");
     expect(html).toContain("session-icons is-carousel");
     expect(html).toContain("session-live-aura");
-    expect(html).toContain("site-favicon-img");
+    expect(html).toContain("site-favicon-svg");
     expect(html).not.toContain("session-pill-name");
     expect(html).not.toContain("session-pill-host");
     expect(html).not.toContain("session-pill-cue");

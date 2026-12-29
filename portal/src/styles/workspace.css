@@ -2789,6 +2789,44 @@ body:has(.modal-backdrop) {
   color: var(--ink-muted);
 }
 
+.needs-you-expiry-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.needs-you-chip-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.needs-you-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--inner-row-bg);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.needs-you-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.needs-you-chip.is-muted {
+  color: var(--ink-muted);
+}
+
 .needs-you-vdivider {
   display: inline-block;
   width: 1px;
@@ -4814,8 +4852,16 @@ fieldset.workspace-guard:not(.disclosure-body) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  margin-left: 2px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
   color: var(--ink-muted);
+  cursor: grab;
   flex-shrink: 0;
+}
+
+.device-reorder-row:hover .device-reorder-grip {
+  color: var(--ink);
 }
 
 .device-reorder-arrows {

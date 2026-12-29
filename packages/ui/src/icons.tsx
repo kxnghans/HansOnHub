@@ -100,7 +100,21 @@ export type IdentityMarkName =
   | "browserBrave"
   | "browserArc"
   | "browserVivaldi"
-  | "browserOpera";
+  | "browserOpera"
+  | "siteGoogle"
+  | "siteCloudflare"
+  | "siteSupabase"
+  | "siteNotion"
+  | "siteTailscale"
+  | "siteVercel"
+  | "siteRevenueCat"
+  | "siteChase"
+  | "siteYouTube"
+  | "siteDiscord"
+  | "siteX"
+  | "siteInstagram"
+  | "siteLinear"
+  | "siteHansOnHub";
 
 type IconProps = {
   size?: number;
@@ -262,6 +276,136 @@ function Glyph({
       <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
         <path transform="translate(1.2 1.2) scale(0.9)" d="M8.051 5.238c-1.328 1.566-2.186 3.883-2.246 6.48v.564c.061 2.598.918 4.912 2.246 6.479 1.721 2.236 4.279 3.654 7.139 3.654 1.756 0 3.4-.537 4.807-1.471C17.879 22.846 15.074 24 12 24c-.192 0-.383-.004-.57-.014C5.064 23.689 0 18.436 0 12 0 5.371 5.373 0 12 0h.045c3.055.012 5.84 1.166 7.953 3.055-1.408-.93-3.051-1.471-4.81-1.471-2.858 0-5.417 1.42-7.14 3.654h.003z" fill="#FF1B2D" />
         <path transform="translate(1.2 1.2) scale(0.9)" d="M24 12c0 3.556-1.545 6.748-4.002 8.945-3.078 1.5-5.946.451-6.896-.205 3.023-.664 5.307-4.32 5.307-8.74 0-4.422-2.283-8.075-5.307-8.74.949-.654 3.818-1.703 6.896-.205C22.455 5.25 24 8.445 24 12z" fill="#C8102E" />
+      </svg>
+    );
+  }
+  if (name === "siteGoogle") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <path d="M21.8 12.23c0-.72-.06-1.41-.18-2.08H12v3.94h5.5a4.7 4.7 0 0 1-2.04 3.08v2.56h3.3c1.93-1.78 3.04-4.4 3.04-7.5Z" fill="#4285F4" />
+        <path d="M12 22c2.76 0 5.07-.91 6.76-2.47l-3.3-2.56c-.91.61-2.08.97-3.46.97-2.66 0-4.91-1.8-5.71-4.21H2.88v2.64A10 10 0 0 0 12 22Z" fill="#34A853" />
+        <path d="M6.29 13.73a6.03 6.03 0 0 1 0-3.46V7.63H2.88a10 10 0 0 0 0 8.74l3.41-2.64Z" fill="#FBBC05" />
+        <path d="M12 6.06c1.5 0 2.85.52 3.91 1.53l2.93-2.93C17.06 3.01 14.76 2 12 2A10 10 0 0 0 2.88 7.63l3.41 2.64C7.09 7.86 9.34 6.06 12 6.06Z" fill="#EA4335" />
+      </svg>
+    );
+  }
+  if (name === "siteCloudflare") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <path d="M16.9 16.5H6.1a3.4 3.4 0 0 1-.4-6.77 5.2 5.2 0 0 1 9.96-1.35 3.6 3.6 0 0 1 4.64 3.42c0 2.6-1.48 4.7-3.4 4.7Z" fill="#F38020" />
+        <path d="M17.9 16.5h2.2a2.1 2.1 0 0 0 .3-4.18 2.8 2.8 0 0 0-3.28-1.42l.78 5.6Z" fill="#FAAE40" />
+      </svg>
+    );
+  }
+  if (name === "siteSupabase") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <path d="M13.3 21.1c-.55.7-1.68.31-1.7-.58l-.2-10.1h8.25c1.1 0 1.72 1.26 1.04 2.12L13.3 21.1Z" fill="#3ECF8E" />
+        <path d="M10.7 2.9c.55-.7 1.68-.31 1.7.58l.2 10.1H4.35c-1.1 0-1.72-1.26-1.04-2.12L10.7 2.9Z" fill="#24B47E" />
+      </svg>
+    );
+  }
+  if (name === "siteNotion") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <rect x="3" y="3" width="18" height="18" rx="4" fill="#FFFFFF" />
+        <path d="M7.8 17V7.4h2.1l4.3 6.2V7.4h2V17h-2l-4.4-6.4V17h-2Z" fill="#111111" />
+      </svg>
+    );
+  }
+  if (name === "siteTailscale") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...a11y}>
+        <circle cx="6.5" cy="6.5" r="2.1" opacity="0.38" />
+        <circle cx="12" cy="6.5" r="2.1" opacity="0.38" />
+        <circle cx="17.5" cy="6.5" r="2.1" opacity="0.38" />
+        <circle cx="6.5" cy="12" r="2.1" />
+        <circle cx="12" cy="12" r="2.1" />
+        <circle cx="17.5" cy="12" r="2.1" />
+        <circle cx="6.5" cy="17.5" r="2.1" opacity="0.38" />
+        <circle cx="12" cy="17.5" r="2.1" />
+        <circle cx="17.5" cy="17.5" r="2.1" opacity="0.38" />
+      </svg>
+    );
+  }
+  if (name === "siteVercel") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...a11y}>
+        <path d="M12 4 21 19.5H3L12 4Z" />
+      </svg>
+    );
+  }
+  if (name === "siteRevenueCat") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <rect x="2.5" y="2.5" width="19" height="19" rx="5" fill="#F2545B" />
+        <path d="M7.5 16.5V8l3 2.5h3L16.5 8v8.5c0 .8-.7 1.5-1.5 1.5H9c-.8 0-1.5-.7-1.5-1.5Z" fill="#FFFFFF" />
+        <circle cx="10.2" cy="13.2" r="1" fill="#F2545B" />
+        <circle cx="13.8" cy="13.2" r="1" fill="#F2545B" />
+      </svg>
+    );
+  }
+  if (name === "siteChase") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <path d="M9 3h6l6 6v6l-6 6H9l-6-6V9l6-6Z" fill="#117ACA" />
+        <rect x="9.2" y="9.2" width="5.6" height="5.6" rx="1" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+  if (name === "siteYouTube") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <rect x="2" y="5" width="20" height="14" rx="4" fill="#FF0000" />
+        <path d="M10 9.2 15.6 12 10 14.8V9.2Z" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+  if (name === "siteDiscord") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <rect x="2" y="3.5" width="20" height="17" rx="5" fill="#5865F2" />
+        <circle cx="9.2" cy="12" r="1.7" fill="#FFFFFF" />
+        <circle cx="14.8" cy="12" r="1.7" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+  if (name === "siteX") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...a11y}>
+        <path d="M17.8 4h2.8l-6.1 7 7.2 9h-5.6l-4.4-5.7L6.7 20H3.9l6.5-7.4L3.5 4h5.7l4 5.2L17.8 4Zm-1 14.3h1.5L8.4 5.6H6.8l10 12.7Z" />
+      </svg>
+    );
+  }
+  if (name === "siteInstagram") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <defs>
+          <linearGradient id={`ig-${uid}`} x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FEDA75" />
+            <stop offset="48%" stopColor="#D62976" />
+            <stop offset="100%" stopColor="#4F5BD5" />
+          </linearGradient>
+        </defs>
+        <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" fill={`url(#ig-${uid})`} />
+        <circle cx="12" cy="12" r="4" stroke="#FFFFFF" strokeWidth="1.9" />
+        <circle cx="17.2" cy="6.8" r="1.15" fill="#FFFFFF" />
+      </svg>
+    );
+  }
+  if (name === "siteLinear") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <circle cx="12" cy="12" r="9.5" fill="#5E6AD2" />
+        <path d="M5.6 14.8 9.2 18.4M4.8 11.4 12.6 19.2M6.4 8.2 15.8 17.6" stroke="#FFFFFF" strokeWidth="1.6" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (name === "siteHansOnHub") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" {...a11y}>
+        <rect x="2" y="2" width="20" height="20" rx="5.5" fill="#0B1214" />
+        <path d="M7.2 6.8v10.4M16.8 6.8v10.4M7.2 12h9.6" stroke="#68EBD0" strokeWidth="2.3" strokeLinecap="round" />
       </svg>
     );
   }
