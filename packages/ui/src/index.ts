@@ -2,10 +2,13 @@ export { cn } from "./cn";
 export { PortalIcon, type IconName } from "./icons";
 export {
   BrowserIdentityIcon,
+  KnownSiteIcon,
   OsIdentityIcon,
   VaultIdentityIcon,
   type IdentityIconSize,
+  type KnownSiteIconName,
   resolveBrowserIdentity,
+  resolveKnownSiteIcon,
   resolveOsIdentity,
   type BrowserIdentity,
   type BrowserIdentityId,

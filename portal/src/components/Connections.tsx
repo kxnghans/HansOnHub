@@ -72,13 +72,16 @@ function transportBadgeLabel(transport: string): string | null {
 }
 
 export function Connections(props: Props) {
-  return props.nodes.map((node) => <Connection key={node.id} {...props} node={node} />);
+  return props.nodes.map((node, index) => (
+    <Connection key={node.id} {...props} node={node} rank={index + 1} />
+  ));
 }
 
 function Connection({
   clientSection,
   actions,
   node,
+  rank,
   profiles,
   clients,
   navigate,
@@ -87,7 +90,7 @@ function Connection({
   update,
   onRevokeClient,
   onRemovePeer,
-}: Props & { node: PortalNode }) {
+}: Props & { node: PortalNode; rank: number }) {
   const { states, failed, feedback, reset, setClientOverride, canEditClient } = actions;
   const [review, setReview] = useState<{ client: PortalClient; key: ClientOverrideKey; enabled: boolean; revision: number } | null>(null);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
@@ -156,6 +159,15 @@ function Connection({
     return (
       <details key={prefix} className="connection account-connection">
         <summary className="line-row">
+          {!client && (
+            <span
+              className={rank === 1 ? "device-priority-rank is-primary" : "device-priority-rank"}
+              aria-label={`Priority ${rank}`}
+              title={`Agent priority #${rank}`}
+            >
+              {rank}
+            </span>
+          )}
           {client ? (
             <ClientBadge client={client.name} iconOnly size="md" />
           ) : (

@@ -855,6 +855,7 @@ export interface DaemonStatusResponse {
   detectedVaults?: DetectedVaultSummary[];
   detectedPayments?: DetectedPaymentSummary[];
   peers?: LocalPeerNodeStatus[];
+  nodeOrder?: string[];
   loginService?: "installed" | "missing" | "opted_out";
   update?: DaemonUpdateStatus | null;
 }

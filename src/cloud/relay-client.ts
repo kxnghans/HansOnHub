@@ -12,6 +12,7 @@ import {
   RELAY_REQUEST_HEADER_ALLOWLIST,
   RELAY_RESPONSE_HEADER_ALLOWLIST,
   RELAY_SECRET_HEADER,
+  RELAY_TAKEOVER_WS_CAPABILITY,
   RelayFrameSchema,
   buildRelayWebSocketUrl,
   buildRemoteMcpUrl,
@@ -130,6 +131,12 @@ export interface NodeRelayClientOptions {
   config: RelayConfig;
   dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   dispatchTakeover?: RelayTakeoverDispatcher;
+  subscribeTakeoverStream?: (
+    profileId: string,
+    onPacket: (packet: Uint8Array) => void,
+    onClose?: () => void,
+  ) => () => void;
+  onTakeoverViewerRtt?: (profileId: string, rttMs: number) => void;
   onStatusChange?: (status: RelayStatusSummary) => void;
   connectTimeoutMs?: number;
   pingIntervalMs?: number;
@@ -302,7 +309,10 @@ export class NodeRelayClient {
   private readonly config: RelayConfig;
   private readonly dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   private readonly dispatchTakeover?: RelayTakeoverDispatcher;
+  private readonly subscribeTakeoverStream?: NodeRelayClientOptions["subscribeTakeoverStream"];
+  private readonly onTakeoverViewerRtt?: NodeRelayClientOptions["onTakeoverViewerRtt"];
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
+  private readonly takeoverStreamUnsubs = new Map<string, () => void>();
   private readonly pingIntervalMs: number;
   private readonly connectTimeoutMs: number;
   private readonly reconnectBaseMs: number;
@@ -355,6 +365,8 @@ export class NodeRelayClient {
     this.daemonVersion = options.daemonVersion ?? "unknown";
     this.dispatchLocalMcp = options.dispatchLocalMcp;
     this.dispatchTakeover = options.dispatchTakeover;
+    this.subscribeTakeoverStream = options.subscribeTakeoverStream;
+    this.onTakeoverViewerRtt = options.onTakeoverViewerRtt;
     this.onStatusChange = options.onStatusChange;
     this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
@@ -493,6 +505,10 @@ export class NodeRelayClient {
   }
 
   private clearTimers(): void {
+    for (const unsub of this.takeoverStreamUnsubs.values()) {
+      try { unsub(); } catch { /* ignore */ }
+    }
+    this.takeoverStreamUnsubs.clear();
     for (const listener of this.catalogWaiters.values()) listener.abort();
     this.catalogWaiters.clear();
     // Queued calls belong to this socket only. Never replay them after a reconnect.
@@ -532,7 +548,7 @@ export class NodeRelayClient {
           [RELAY_SECRET_HEADER]: this.relaySecret,
           [RELAY_CATALOG_CAPABILITY_HEADER]: "1",
           [PROTOCOL_VERSION_HEADER]: String(PROTOCOL_VERSION),
-          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY}`,
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY}`,
         },
       });
     } catch (err) {
@@ -749,11 +765,65 @@ export class NodeRelayClient {
         const caps: NonNullable<RelayStatusSummary["negotiatedRelayCapabilities"]> = [];
         if (frame.capabilities?.includes("catalog_listen")) caps.push("catalog_listen");
         if (this.wsBinaryDeflate.has(ws)) caps.push(RELAY_BINARY_DEFLATE_CAPABILITY);
+        if (frame.capabilities?.includes(RELAY_TAKEOVER_WS_CAPABILITY)) caps.push(RELAY_TAKEOVER_WS_CAPABILITY);
         this.confirmed.set(ws, caps);
       }
       if (this.pendingPingTs === frame.ts) {
         this.pendingPingTs = null;
       }
+      return;
+    }
+
+    if (frame.type === "takeover_subscribe") {
+      if (frame.rttMs !== undefined) {
+        try {
+          this.onTakeoverViewerRtt?.(frame.profileId, frame.rttMs);
+        } catch {
+          // Isolate adaptive quality errors.
+        }
+      }
+      if (!frame.active) {
+        const unsub = this.takeoverStreamUnsubs.get(frame.profileId);
+        if (unsub) {
+          this.takeoverStreamUnsubs.delete(frame.profileId);
+          try { unsub(); } catch { /* ignore */ }
+        }
+        return;
+      }
+      if (!this.subscribeTakeoverStream) {
+        return;
+      }
+      const existing = this.takeoverStreamUnsubs.get(frame.profileId);
+      if (existing) {
+        // Re-subscribing after session replacement replaces any stale listener handle cleanly.
+        this.takeoverStreamUnsubs.delete(frame.profileId);
+        try { existing(); } catch { /* ignore */ }
+      }
+      let unsub: () => void = () => {};
+      const handleStreamClosed = () => {
+        if (this.takeoverStreamUnsubs.get(frame.profileId) === unsub) {
+          this.takeoverStreamUnsubs.delete(frame.profileId);
+        }
+        this.safeSend(ws, {
+          type: "takeover_stream_ended",
+          profileId: frame.profileId,
+          reason: "session_ended",
+        });
+      };
+      unsub = this.subscribeTakeoverStream(
+        frame.profileId,
+        (packet) => {
+          if (!this.safeSend(ws, packet)) {
+            const current = this.takeoverStreamUnsubs.get(frame.profileId);
+            if (current === unsub) {
+              this.takeoverStreamUnsubs.delete(frame.profileId);
+              try { unsub(); } catch { /* ignore */ }
+            }
+          }
+        },
+        handleStreamClosed,
+      );
+      this.takeoverStreamUnsubs.set(frame.profileId, unsub);
       return;
     }
 

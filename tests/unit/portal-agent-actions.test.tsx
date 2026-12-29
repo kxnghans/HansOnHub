@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "../../portal/node_modules/react";
 import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
-import { sessionAvailability } from "../../portal/src/components/LiveSessions";
+import { LiveSessions, SessionIcons, sessionAvailability } from "../../portal/src/components/LiveSessions";
 import { LiveChallengeBanner } from "../../portal/src/components/LiveChallengeBanner";
 import { VaultBindingForm } from "../../portal/src/components/VaultBindingForm";
+import { AccountView } from "../../portal/src/views/AccountView";
 import { agentActionsPreset, writeAgentActions } from "../../portal/src/utils/agent-actions";
 import type { PortalAdapter, PortalLiveChallenge, PortalProfile } from "../../portal/src/types";
 import type { Controls } from "../../src/contracts/controls";
@@ -87,15 +88,25 @@ describe("Local vault binding picker", () => {
     expect(JSON.stringify(state)).not.toContain("private.example");
   });
 
-  test("OTP banner gives the account, sequence, expiry and recovery instructions", () => {
+  test("OTP banner stays concise: shows known source/account/expiry without verbose boilerplate", () => {
     const html = renderToStaticMarkup(createElement(LiveChallengeBanner, {
       challenges: [{ id: "otp", kind: "otp", domain: "login.example", method: "authenticator",
         source: "Bitwarden", account: "member@example.test", returnHost: "shop.example",
         action: "Enter the current code.", expiresAt: new Date(Date.now() + 60000).toISOString() }],
       adapter: { mode: "cloud" } as PortalAdapter, formatClientName: String, onRefresh() {},
     }));
-    for (const text of ["Bitwarden", "member@example.test", "return to shop.example", "Request expires",
-      "30-second", "share codes in chat", "Paste"]) expect(html).toContain(text);
+    for (const text of ["Bitwarden", "member@example.test", "shop.example", "Expires", "Paste", "Deny", "Submit"]) {
+      expect(html).toContain(text);
+    }
+    expect(html).not.toContain("30-second");
+    expect(html).not.toContain("share codes in chat");
+
+    const unknownHtml = renderToStaticMarkup(createElement(LiveChallengeBanner, {
+      challenges: [{ id: "otp-2", kind: "otp", domain: "dashboard.stripe.com", method: "authenticator" }],
+      adapter: { mode: "cloud" } as PortalAdapter, formatClientName: String, onRefresh() {},
+    }));
+    expect(unknownHtml).not.toContain("Code source unknown");
+    expect(unknownHtml).not.toContain("Account unconfirmed");
   });
 
   test("renders exact restart and stop titles on system management approval cards", () => {
@@ -134,5 +145,62 @@ describe("Local vault binding picker", () => {
     });
     expect(stopHtml).toContain("Stop browser");
     expect(stopHtml).toContain("Approve stopping this browser profile");
+  });
+
+  test("Watch active sessions carousel renders clean globe+favicon icons with subtle live aura and no verbose clutter", () => {
+    const snapshot = {
+      auth: { requiresSignIn: false, email: null, env: "prod" as const, googleEnabled: false, githubEnabled: false },
+      status: { connected: true, mode: "cloud" as const, version: "0.1.0", endpoint: "https://relay.hansonhub.dev/mcp", paused: false, telemetryEnabled: false },
+      nodes: [{ id: "node-1", name: "Mac Studio", platform: "darwin", daemonVersion: "0.1.0", status: "online", transport: "relay", lastSeenAt: new Date().toISOString(), priority: 1 }],
+      profiles: [
+        { id: "work", nodeId: "node-1", name: "Mac Studio", browserRunning: true, watchHost: "dashboard.stripe.com", streamMode: "watch" as const },
+        { id: "guest", nodeId: "node-1", name: "Default Guest Profile", browserRunning: true, watchHost: "accounts.google.com", streamMode: null },
+      ],
+    } as unknown as Parameters<typeof LiveSessions>[0]["snapshot"];
+
+    const html = renderToStaticMarkup(
+      createElement(
+        LiveSessions,
+        { snapshot, adapter: { mode: "cloud", takeover: async () => ({}) } as unknown as PortalAdapter, onRefresh() {} },
+        createElement(SessionIcons, { label: "Watch active sessions" }),
+      ),
+    );
+    expect(html).toContain("Watch active sessions");
+    expect(html).toContain("session-icons is-carousel");
+    expect(html).toContain("session-live-aura");
+    expect(html).toContain("site-favicon-svg");
+    expect(html).not.toContain("session-pill-name");
+    expect(html).not.toContain("session-pill-host");
+    expect(html).not.toContain("session-pill-cue");
+  });
+
+  test("AccountView shows far-left device priority rank badges and Order button for multi-device accounts", () => {
+    const html = renderToStaticMarkup(
+      createElement(AccountView, {
+        refresh: async () => {},
+        adapter: {
+          mode: "cloud",
+          setNodePriorities: async () => {},
+        } as unknown as PortalAdapter,
+        profiles: [],
+        navigate: () => {},
+        mode: "cloud",
+        account: { id: "acc-1", email: "user@example.test", displayName: "Operator", username: "operator", providers: [], hasPassword: false, createdAt: null },
+        status: { connected: true, mode: "cloud", version: "0.1.0", endpoint: "https://relay.hansonhub.dev/mcp", paused: false, telemetryEnabled: false },
+        nodes: [
+          { id: "node-mac", name: "Mac Studio", platform: "darwin", daemonVersion: "0.1.0", status: "online", transport: "relay", lastSeenAt: new Date().toISOString(), priority: 1 },
+          { id: "node-asus", name: "Asus", platform: "win32", daemonVersion: "0.1.0", status: "online", transport: "relay", lastSeenAt: new Date().toISOString(), priority: 2 },
+        ],
+        clients: [],
+        busy: false,
+        onRevokeClient: async () => {},
+        onOpenConnectClient: () => {},
+        onCopy: () => {},
+      }),
+    );
+    expect(html).toContain('aria-label="Priority 1"');
+    expect(html).toContain('aria-label="Priority 2"');
+    expect(html).toContain("device-priority-rank is-primary");
+    expect(html).toContain("Order");
   });
 });

@@ -94,7 +94,7 @@ function SessionGlint({ profile }: { profile: PortalProfile }) {
   return <span className="session-glint" aria-hidden="true" ref={arc} />;
 }
 
-function WatchButton({ session, compact, showName }: { session: Session; compact?: boolean; showName?: boolean }) {
+function WatchButton({ session, compact }: { session: Session; compact?: boolean }) {
   const watch = useContext(WatchContext)!;
   const { profile, device, key } = session;
   const kind = profile.local?.browserKind ?? profile.browserKind;
@@ -106,46 +106,49 @@ function WatchButton({ session, compact, showName }: { session: Session; compact
   return (
     <button type="button" aria-haspopup={controlled ? undefined : "dialog"} aria-label={label} title={label}
       aria-disabled={controlled || undefined}
-      className={compact ? (showName ? "icon-btn session-icon is-named" : "icon-btn session-icon") : "btn-watch-live"}
+      className={compact ? (controlled ? "icon-btn session-icon is-controlled" : "icon-btn session-icon is-live") : "btn-watch-live"}
       onClick={controlled ? undefined : () => watch.open(key)}>
+      {compact && !controlled && <span className="session-live-aura" aria-hidden="true" />}
       {compact && <SessionGlint profile={profile} />}
       <span className="session-icon-media" aria-hidden="true">
-        {compact ? <PortalIcon name="globe" size={18} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
+        {compact ? <PortalIcon name="globe" size={21} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
         {controlled && <span className="session-control"><PortalIcon name="hand" size={11} /></span>}
         {compact && host && (
           <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
-            size={13} className="session-site" fallback="none" />
+            size={12} className="session-site" fallback="none" />
         )}
       </span>
-      {compact && showName && (
-        <span className="session-icon-copy">
-          <span className="session-icon-name">{profile.name}</span>
-          {host && <span className="session-icon-host mono">{host}</span>}
-          <span className="session-icon-cue">{controlled ? "In control" : "Watch"}</span>
-        </span>
-      )}
       {!compact && "Watch live"}
     </button>
   );
 }
 
-export function SessionIcons({ label = "Live", showNames = false }: { label?: string; showNames?: boolean } = {}) {
+export function SessionIcons({ label = "Watch active sessions" }: { label?: string } = {}) {
   const watch = useContext(WatchContext);
   if (!watch) return null;
   const { sessions, unavailable } = watch;
-  if (!sessions.length && !(showNames && unavailable.length)) return null;
+  if (!sessions.length && !unavailable.length) return null;
   return (
-    <div className={showNames ? "session-icons is-labeled" : "session-icons"} role="group" aria-label="Active browser sessions">
+    <div className="session-icons is-carousel" role="group" aria-label="Watch active browser sessions">
       <span className="session-icons-label">
         {sessions.length > 0 && <span className="session-live-dot" aria-hidden="true" />}
         <span>{label}</span>
       </span>
-      <div className="session-icons-list">
-        {sessions.map(session => <WatchButton key={session.key} session={session} compact showName={showNames} />)}
-        {showNames && unavailable.map(({ key, name, reason }) => (
-          <small key={key} className="session-unavailable">{name} · {reason}</small>
-        ))}
-      </div>
+      {sessions.length > 0 ? (
+        <div className="session-icons-list" role="list">
+          {sessions.map(session => (
+            <span key={session.key} className="session-carousel-item" role="listitem">
+              <WatchButton session={session} compact />
+            </span>
+          ))}
+        </div>
+      ) : (
+        <div className="session-icons-list is-unavailable-list">
+          {unavailable.map(({ key, name, reason }) => (
+            <small key={key} className="session-unavailable">{name} · {reason}</small>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

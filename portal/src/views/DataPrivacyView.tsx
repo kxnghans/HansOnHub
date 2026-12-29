@@ -212,7 +212,6 @@ export function DataPrivacyView({
           <div className="export-row">
             <div>
               <h2 className="card-title">Export your data</h2>
-              <p className="card-sub">Download workspace metadata.</p>
             </div>
             <div className="export-controls">
               <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
