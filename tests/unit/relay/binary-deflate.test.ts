@@ -7,6 +7,7 @@ import {
   isBinaryRelayFrame,
 } from "@hansonhub/contracts/relay";
 import { NodeRelayDO, RELAY_PROTOCOL_CAPABILITIES_HEADER } from "../../../relay/src/node-relay-do";
+import { createRelayWorker } from "../../../relay/src/index";
 import { PROTOCOL_VERSION_HEADER } from "@hansonhub/contracts/protocol-version";
 
 function createMockWebSocketPair() {
@@ -251,5 +252,27 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
 
     const httpRes = await forwardPromise;
     expect(httpRes.status).toBe(502);
+  });
+
+  test("Takeover CORS allows Beta Worker preview origins only on beta-relay, never on production relay", async () => {
+    const worker = createRelayWorker();
+    const previewOrigin = "https://pr-103-hansonhub-cloud-beta.hansoncreation.workers.dev";
+    const betaPreflight = await worker.fetch(
+      new Request("https://beta-relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "OPTIONS",
+        headers: { Origin: previewOrigin },
+      }),
+      {} as never
+    );
+    expect(betaPreflight.headers.get("Access-Control-Allow-Origin")).toBe(previewOrigin);
+
+    const prodPreflight = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "OPTIONS",
+        headers: { Origin: previewOrigin },
+      }),
+      {} as never
+    );
+    expect(prodPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 });
