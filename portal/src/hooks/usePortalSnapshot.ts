@@ -8,18 +8,18 @@ import { snapshotsEqual } from "../utils/snapshot-diff";
 
 function summarizeCloudRefreshReason(rawError: string): string {
   if (/502|503|504|service unavailable|bad gateway|gateway timeout/i.test(rawError)) {
-    return "HansOnHub Cloud is temporarily unavailable — showing your last verified status while we retry.";
+    return "Cloud temporarily unavailable — showing last verified status while retrying.";
   }
   if (/timeout|timed out|abort/i.test(rawError)) {
-    return "The refresh timed out on a slow connection — showing your last verified status while we retry.";
+    return "Refresh timed out — showing last verified status while retrying.";
   }
   if (/429|rate limit/i.test(rawError)) {
-    return "Too many refresh requests right now — showing your last verified status while we retry.";
+    return "Refresh rate-limited — showing last verified status while retrying.";
   }
   if (/network|failed to fetch|load failed|fetch/i.test(rawError)) {
-    return "Couldn’t reach HansOnHub Cloud — showing your last verified status while we retry.";
+    return "Couldn’t reach Cloud — showing last verified status while retrying.";
   }
-  return "Showing your last verified status with actions paused until sync recovers.";
+  return "Showing last verified status; actions paused while retrying.";
 }
 
 export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {

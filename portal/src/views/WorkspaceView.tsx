@@ -5,6 +5,7 @@ import { PageHeading } from "../components/PageHeading";
 import { AgentPromptPreview } from "../components/AgentPromptPreview";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
+import { resolvePortalLaneLabel } from "../utils/runtime-config";
 import { ReadReceipt } from "../components/ReadReceipt";
 import { browserMode, SessionIcons, WatchLive } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
@@ -951,7 +952,7 @@ export function WorkspaceView({
   };
 
   /* Compact disclosure for account-level or unowned/ambiguous pending requests. */
-  const lane = env === "qa" ? "Beta" : "Stable";
+  const lane = resolvePortalLaneLabel(env);
   const notifications = (
     <div className="panel-card workspace-notifications">
       <div className="notif-header">

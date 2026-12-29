@@ -321,7 +321,7 @@ export function DevicePairView({
         <div>
           <h1 className="page-title">Pair a device</h1>
           <p className="page-sub">
-            Confirm the pairing code and workstation details from your terminal.
+            Enter the terminal code to pair a workstation.
           </p>
         </div>
       </div>
@@ -342,9 +342,8 @@ export function DevicePairView({
               </Badge>
             </div>
             <CardDescription>
-              Enter the 8-character code displayed by{" "}
-              <code className="font-mono text-ink">{loginCommand(signInProps?.auth.env ?? "prod")}</code> to inspect the host
-              before authorizing access.
+              Enter the 8-character code from{" "}
+              <code className="font-mono text-ink">{loginCommand(signInProps?.auth.env ?? "prod")}</code> to verify the host.
             </CardDescription>
           </CardHeader>
 

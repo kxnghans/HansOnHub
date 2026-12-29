@@ -24,6 +24,7 @@ import {
   loadRuntimeConfig,
   parseRuntimeConfigPayload,
   resolveInitialEnvKey,
+  resolvePortalLaneLabel,
   RuntimeConfigError,
 } from "../../portal/src/utils/runtime-config";
 import {
@@ -163,6 +164,11 @@ describe("PA-02 runtime /config.json isolation", () => {
         storedEnv: null,
       })
     ).toBe("qa");
+    expect(resolvePortalLaneLabel("prod", "hansonhub.dev")).toBe("Stable");
+    expect(resolvePortalLaneLabel("qa", "beta.hansonhub.dev")).toBe("Beta");
+    expect(resolvePortalLaneLabel("qa", "pr-103-hansonhub-cloud-beta.hansoncreation.workers.dev")).toBe("Dev");
+    expect(resolvePortalLaneLabel("qa", "kxbs-macstu.tailbeb795.ts.net")).toBe("Dev");
+    expect(resolvePortalLaneLabel("qa", "localhost")).toBe("Dev");
     expect(
       resolveInitialEnvKey({
         hostname: "localhost",

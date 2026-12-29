@@ -95,7 +95,7 @@ function WatchButton({ session, compact, showName }: { session: Session; compact
       onClick={controlled ? undefined : () => watch.open(key)}>
       {compact && <SessionGlint profile={profile} />}
       <span className="session-icon-media" aria-hidden="true">
-        <BrowserIdentityIcon browserKind={kind} size={compact ? 18 : 16} decorative />
+        {compact ? <PortalIcon name="globe" size={18} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
         {controlled && <span className="session-control"><PortalIcon name="hand" size={11} /></span>}
         {compact && host && (
           <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
@@ -105,6 +105,7 @@ function WatchButton({ session, compact, showName }: { session: Session; compact
       {compact && showName && (
         <span className="session-icon-copy">
           <span className="session-icon-name">{profile.name}</span>
+          {host && <span className="session-icon-host mono">{host}</span>}
           <span className="session-icon-cue">{controlled ? "In control" : "Watch"}</span>
         </span>
       )}

@@ -41,22 +41,22 @@ export function authReadSteps(
 
   const firstStep = canLookUp
     ? needsHeadedIdp
-      ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). If this IdP rejects headless sign-in (headless_rejected), switch once with restart_profile(mode: 'headed') if sole holder and retry."
+      ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). On headless_rejected, switch once via restart_profile(mode: 'headed') if sole holder and retry."
       : hint.hasBoundLogin
-        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). Advance non-secret steps (known email + Next, SSO buttons like Continue with Google/GitHub/Apple, 'Use another account' on account choosers when your account isn't listed, or 'Try another way' / 'Use password' on passkeys & 2FA) without stalling."
+        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps (email + Next, SSO buttons, 'Use another account', 'Try another way' / 'Use password')."
         : isHeadlessHostileIdp
-          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account' if missing on chooser, known email + Next, 'Try another way' / 'Use password' on passkeys, or pick 'Tap Yes' / Authenticator / Email code on 2FA)."
+          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account', email + Next, 'Try another way' / 'Use password', or 2FA method picker)."
           : hint.providers.includes("bitwarden")
-            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain-bound items) -> sign_in(account_handle, tabId), or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO)."
-            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO), then run list_vault_accounts + sign_in on the IdP origin."
+            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain items) -> sign_in(account_handle, tabId), or click a federated SSO button (Continue with Google, GitHub, Apple, or SSO)."
+            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (Continue with Google, GitHub, Apple, or SSO), then sign_in on the IdP."
     : null;
 
   return [
     ...(firstStep ? [firstStep] : []),
     canSubmitOtp
-      ? "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
-      : "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active in-page challenge appears, let the operator respond through the Portal.",
-    ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to complete sign-in."] : []),
+      ? "On 2FA, advance method pickers ('Try another way', 'Tap Yes on your phone or tablet', Authenticator, Email/SMS); once an OTP/QR/push card is active, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
+      : "On 2FA, advance method pickers ('Try another way', 'Tap Yes on your phone or tablet', Authenticator, Email/SMS); once an active challenge appears, let the operator respond in Portal.",
+    ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to finish sign-in."] : []),
   ];
 }
 

@@ -91,7 +91,7 @@ export function AddSitePolicy({
         <p className="card-sub">
           {review
             ? `Review blocked site for ${targets[0]?.label ?? "this connection"}. Only this connection changes.`
-            : "Set site-specific access rules without overwriting existing policies."}
+            : "Set rules for one site without changing existing policies."}
         </p>
 
         <div className="modal-section-card">

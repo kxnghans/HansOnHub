@@ -664,7 +664,7 @@ export class NodeRelayClient {
       if (binaryBytes && isBinaryRelayFrame(binaryBytes)) {
         if (this.stopped || this.socket !== ws) return;
         this.wsBinaryDeflate.add(ws);
-        let decoded: { header: Record<string, unknown>; body: Uint8Array } | null;
+        let decoded: Awaited<ReturnType<typeof decodeBinaryRelayFrame>>;
         try {
           decoded = await decodeBinaryRelayFrame(binaryBytes, RELAY_MAX_BODY_BYTES);
         } catch {
@@ -684,9 +684,7 @@ export class NodeRelayClient {
           isAllowedMcpMethod(header.method) &&
           isStringRecord(header.headers)
         ) {
-          const buf = new ArrayBuffer(body.byteLength);
-          const rawBody = new Uint8Array(buf);
-          rawBody.set(body);
+          // Both decode paths already return an owned, bounded ArrayBuffer.
           await this.handleMcpRequest(
             ws,
             {
@@ -696,7 +694,7 @@ export class NodeRelayClient {
               headers: header.headers,
               bodyBase64: null,
             },
-            rawBody
+            body
           );
         }
         return;

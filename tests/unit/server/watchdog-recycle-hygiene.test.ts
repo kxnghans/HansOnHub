@@ -1,10 +1,11 @@
 import { afterAll, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Frame, Page } from "playwright-core";
-import { snapshotRefs } from "../../../src/browser/element-refs";
+import { resolveRef, snapshotRefs } from "../../../src/browser/element-refs";
 import { matchesScreenshotGeometry } from "../../../src/browser/screenshot-geometry";
 import { lockDaemonHome } from "../../../src/server/daemon-ownership";
 import { boundedShutdown, IdleRssWatchdog } from "../../../src/server/watchdog";
@@ -199,8 +200,8 @@ test("50 consecutive snapshotRefs cycles dispose every superseded handle with ze
       };
       return {
         evaluate: async () => [
-          { role: "button", name: "Action 1", priority: 1, inLiveRegion: false },
-          { role: "button", name: "Action 2", priority: 1, inLiveRegion: false },
+          ["button", "Action 1", true, true, true, false, false],
+          ["button", "Action 2", true, true, true, false, false],
         ],
         getProperty: async (name: string) => (name === "elements" ? elementsHandle : null),
         dispose: async () => {},
@@ -208,10 +209,11 @@ test("50 consecutive snapshotRefs cycles dispose every superseded handle with ze
     },
   } as unknown as Frame;
 
-  const mockPage = {
+  const events = new EventEmitter();
+  const mockPage = Object.assign(events, {
     frames: () => [mockFrame],
     url: () => "https://example.test/app",
-  } as unknown as Page;
+  }) as unknown as Page;
 
   for (let cycle = 0; cycle < 50; cycle += 1) {
     const refs = await snapshotRefs(mockPage, () => true);
@@ -220,7 +222,59 @@ test("50 consecutive snapshotRefs cycles dispose every superseded handle with ze
 
   await Bun.sleep(20);
   expect(createdCount).toBeGreaterThanOrEqual(50);
-  expect(createdCount - disposedCount).toBeLessThanOrEqual(2);
+  expect(createdCount - disposedCount).toBe(2);
+  expect(events.listenerCount("close")).toBe(1);
+  events.emit("close");
+  expect(disposedCount).toBe(createdCount);
+  expect(events.listenerCount("close")).toBe(0);
+});
+
+test("large frame ranking materializes only winning handles and keeps query, context and identity aligned", async () => {
+  let created = 0;
+  let disposed = 0;
+  const events = new EventEmitter();
+  const elements = Array.from({ length: 320 }, (_, index) => ({ index }));
+  const frame = {
+    url: () => "https://example.test/app",
+    isDetached: () => false,
+    evaluateHandle: async () => ({
+      evaluate: async () => elements.map(({ index }) => [
+        "button", index < 50 ? "Repeated" : "Action " + index, true, true, true, false,
+        index === 319, "Context " + index, "Row " + index,
+      ]),
+      evaluateHandle: async (
+        project: (scan: { elements: typeof elements }, indices: number[]) => typeof elements,
+        indices: number[],
+      ) => {
+        const selected = project({ elements }, indices);
+        return {
+          getProperties: async () => new Map(selected.map(({ index }, position) => {
+            created++;
+            const handle = {
+              index,
+              dispose: async () => { disposed++; },
+              evaluate: async (_fn: unknown, args: { rowIdentity: string }) =>
+                args.rowIdentity === "Row " + index ? "current" : "changed",
+            };
+            return [String(position), { asElement: () => handle }];
+          })),
+          dispose: async () => {},
+        };
+      },
+      dispose: async () => {},
+    }),
+  };
+  const page = Object.assign(events, { frames: () => [frame] }) as unknown as Page;
+  const refs = await snapshotRefs(page, () => true, undefined, { query: "319" });
+  expect(created).toBe(100);
+  expect(refs).toHaveLength(100);
+  expect(refs[0]).toMatchObject({ name: "Action 319", context: "Context 319" });
+  expect(refs.filter(ref => ref.name === "Repeated")).toHaveLength(5);
+  expect(refs[6]?.name).toBe("Action 50");
+  const resolved = await resolveRef(page, refs[0]!.ref);
+  expect(resolved.handle).toMatchObject({ index: 319 });
+  events.emit("close");
+  expect(disposed).toBe(created);
 });
 
 test("matchesScreenshotGeometry accepts DPR-scaled and 1x CSS mobile captures while rejecting real mismatches", () => {

@@ -695,7 +695,7 @@ async function deflateRawBytes(input: Uint8Array): Promise<Uint8Array | null> {
   }
 }
 
-async function inflateRawBounded(input: Uint8Array, maxOutputBytes: number): Promise<Uint8Array> {
+async function inflateRawBounded(input: Uint8Array, maxOutputBytes: number): Promise<Uint8Array<ArrayBuffer>> {
   if (typeof DecompressionStream === "undefined") {
     throw new RelayProtocolError("DecompressionStream unavailable for binary relay frame");
   }
@@ -739,7 +739,7 @@ export async function encodeBinaryRelayFrame(
   header: Record<string, unknown>,
   body: Uint8Array,
   options?: { compress?: boolean },
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const headerBytes = new TextEncoder().encode(JSON.stringify(header));
   if (headerBytes.byteLength > RELAY_BINARY_MAX_HEADER_BYTES) {
     throw new RelayProtocolError("Binary relay frame header exceeds maximum size");
@@ -789,7 +789,7 @@ export function peekBinaryRelayHeader(raw: ArrayBuffer | Uint8Array): Record<str
 export async function decodeBinaryRelayFrame(
   raw: ArrayBuffer | Uint8Array,
   maxBodyBytes = RELAY_MAX_BODY_BYTES,
-): Promise<{ header: Record<string, unknown>; body: Uint8Array } | null> {
+): Promise<{ header: Record<string, unknown>; body: Uint8Array<ArrayBuffer> } | null> {
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
   if (!isBinaryRelayFrame(bytes)) return null;
   const flags = bytes[3] ?? 0;

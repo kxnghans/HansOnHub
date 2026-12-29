@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { CloudEnvKey, PortalMode, PortalNode, PortalPage, PortalStatusSummary } from "../types";
 import { computePortalStatusBadge } from "../utils/portal-status";
+import { resolvePortalLaneLabel } from "../utils/runtime-config";
 import { BrandLogo } from "./BrandLogo";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
@@ -48,6 +49,7 @@ export function PortalHeader({
   onToggleDrawer,
 }: PortalHeaderProps) {
   const badge = computePortalStatusBadge(mode, status, nodes, requiresSignIn);
+  const laneLabel = resolvePortalLaneLabel(env);
 
   return (
     <header className="portal-header">
@@ -81,12 +83,12 @@ export function PortalHeader({
                 type="button"
                 className={`surface-switch-item is-active is-${badge.tone}`}
                 aria-current="page"
-                title={`Control Portal (${badge.label})`}
-                aria-label={`Control Portal, ${badge.label}`}
+                title={`Control Portal · ${laneLabel} (${badge.label})`}
+                aria-label={`Control Portal ${laneLabel}, ${badge.label}`}
                 onClick={onBrandClick}
               >
                 <span className="status-dot" aria-hidden="true" />
-                <span>Portal</span>
+                <span>{laneLabel}</span>
               </button>
             </div>
           ) : (

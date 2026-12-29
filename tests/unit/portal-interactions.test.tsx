@@ -6,6 +6,7 @@ import { LiveSessions, SessionIcons, WatchLive } from "../../portal/src/componen
 import { AddSitePolicy } from "../../portal/src/components/AddSitePolicy";
 import { PageHeading, PageRefreshContext } from "../../portal/src/components/PageHeading";
 import { PullToRefresh, type PullToRefreshProps } from "../../portal/src/components/PullToRefresh";
+import { AccountView } from "../../portal/src/views/AccountView";
 import { createInitialSnapshot } from "../../portal/src/hooks/usePortalSnapshot";
 
 // Drive only the animation clock. DOM events and React effects run normally.
@@ -283,4 +284,37 @@ test("SessionIcons renders visible label and named chips when showNames is enabl
   expect(chips[0]?.textContent).toContain("Watch");
   expect(chips[1]?.textContent).toContain("Takeover Profile");
   expect(chips[1]?.textContent).toContain("In control");
+}));
+
+test("Account opens the selected remote vault and mounts the import guide only while open", () => withPortal(async (win, root) => {
+  const { account, status } = createInitialSnapshot("cloud");
+  const adapter = { mode: "cloud", sendVaultSetupEnvelope: async () => { throw new Error("unexpected setup"); } };
+  const node = { id: "mac", name: "Mac", status: "online", platform: "macos", transport: "relay",
+    daemonVersion: "test", lastSeenAt: null };
+  await act(async () => root.render(h(AccountView, {
+    mode: "cloud", adapter, account, status, profiles: [], nodes: [node], clients: [], busy: false,
+    refresh: async () => {}, navigate() {}, onRevokeClient: async () => {}, onOpenConnectClient() {}, onCopy() {},
+  })));
+  const doc = win.document;
+  const toggle = doc.querySelector<HTMLButtonElement>('button[aria-controls="vault-detail-bitwarden"]')!;
+  expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();
+  await act(async () => {
+    toggle.click();
+    await import("../../portal/src/components/VaultRemoteSetup");
+  });
+  expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden on a paired device");
+  expect(doc.querySelector("#vault-detail-infisical details")).toBeNull();
+  await act(async () => toggle.click());
+  expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();
+  expect(doc.querySelector('[role="dialog"]')).toBeNull();
+  const trigger = doc.querySelector<HTMLButtonElement>(".vault-import-trigger")!;
+  trigger.focus();
+  await act(async () => {
+    trigger.click();
+    await import("../../portal/src/components/ImportPasswordsModal");
+  });
+  expect(doc.querySelector(".vault-import-modal")?.textContent).toContain("Import from");
+  await act(async () => doc.querySelector<HTMLButtonElement>('button[aria-label="Close dialog"]')!.click());
+  expect(doc.querySelector('[role="dialog"]')).toBeNull();
+  expect(doc.activeElement).toBe(trigger);
 }));

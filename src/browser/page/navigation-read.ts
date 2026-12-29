@@ -1304,11 +1304,19 @@ export async function inspectPage(params: {
     options?.popupIndex !== undefined
       ? getOrAttachPageTelemetry(targetPage)
       : (tab.telemetry ?? getOrAttachPageTelemetry(targetPage));
+  // Authorize each distinct network origin once in this synchronous snapshot.
+  // Never reuse a decision across an await, another inspection, or an element read.
+  const allowedOrigins = new Map<string, boolean>();
   const snapshot = telemetry.snapshot({
     ...options,
     expectedOrigin: origin,
-    isOriginAllowed: (candidateOrigin) =>
-      policy.evaluateNavigation(clientId, profileId, candidateOrigin).allowed,
+    isOriginAllowed: (candidateOrigin) => {
+      const existing = allowedOrigins.get(candidateOrigin);
+      if (existing !== undefined) return existing;
+      const allowed = policy.evaluateNavigation(clientId, profileId, candidateOrigin).allowed;
+      allowedOrigins.set(candidateOrigin, allowed);
+      return allowed;
+    },
   });
 
   // Fail closed when redaction scan fails so unredacted console output never leaves the host.

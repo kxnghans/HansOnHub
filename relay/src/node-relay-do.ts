@@ -141,7 +141,7 @@ interface CloudflareUpgradeResponseInit extends ResponseInit {
 }
 
 interface ResolvedMcpResponse extends RelayMcpResponseFrame {
-  rawBodyBytes?: Uint8Array;
+  rawBodyBytes?: Uint8Array<ArrayBuffer>;
 }
 
 interface PendingRelayRequest {
@@ -711,9 +711,13 @@ export class NodeRelayDO {
 
     const matchedMcp = peekType === "mcp_response" ? this.pending.get(peekId) : undefined;
     const matchedTakeover = peekType === "takeover_response" ? this.pendingTakeover.get(peekId) : undefined;
+    // Ignore unsolicited and stale frames before allocating a decompression stream.
+    // The pending request is checked again after the asynchronous decode below.
+    const matched = matchedMcp ?? matchedTakeover;
+    if (!matched || matched.socket !== ws || matched.connectionGeneration !== socketGeneration) return;
     const effectiveMaxBodyBytes = matchedMcp?.maxBodyBytes ?? this.resolveTierLimits(ws).maxBodyBytes;
 
-    let decoded: { header: Record<string, unknown>; body: Uint8Array } | null;
+    let decoded: Awaited<ReturnType<typeof decodeBinaryRelayFrame>>;
     try {
       decoded = await decodeBinaryRelayFrame(message, effectiveMaxBodyBytes);
     } catch (err) {
@@ -1181,11 +1185,14 @@ export class NodeRelayDO {
   ): Promise<Response> {
     const startedAt = this.now();
     let bodyBytes: Uint8Array<ArrayBuffer> | null = null;
+    const binaryCapable = this.supportsBinaryDeflate(daemonSocket);
     let bodyBase64: string | null = null;
     if (method === "POST") {
       try {
         bodyBytes = await readBoundedBodyBytes(request, maxBodyBytes, this.requestTimeoutMs);
-        bodyBase64 = bodyBytes.byteLength > 0 ? encodeBytesToBase64(bodyBytes, maxBodyBytes) : null;
+        if (!binaryCapable && bodyBytes.byteLength > 0) {
+          bodyBase64 = encodeBytesToBase64(bodyBytes, maxBodyBytes);
+        }
       } catch (err) {
         if (err instanceof RelayPayloadTooLargeError) {
           const limitMiB = Math.max(1, Math.round(maxBodyBytes / (1024 * 1024)));
@@ -1223,32 +1230,19 @@ export class NodeRelayDO {
     const remainingTimeoutMs = Math.max(1, this.requestTimeoutMs - (this.now() - startedAt));
     const deadlineMs = this.now() + remainingTimeoutMs;
 
-    const useBinary = this.supportsBinaryDeflate(daemonSocket) && bodyBytes !== null && bodyBytes.byteLength > 0;
-    const wirePayload = useBinary
-      ? await encodeBinaryRelayFrame(
-          {
-            type: "mcp_request",
-            id: requestId,
-            requestId,
-            deadlineMs,
-            connectionGeneration,
-            method,
-            headers: filterRequestHeaders(request.headers),
-          },
-          bodyBytes!,
-        )
-      : null;
-
-    const requestFrame: TaggedRelayMcpRequestFrame = {
-      type: "mcp_request",
+    const header = {
+      type: "mcp_request" as const,
       id: requestId,
       requestId,
       deadlineMs,
       connectionGeneration,
       method,
       headers: filterRequestHeaders(request.headers),
-      bodyBase64: useBinary ? null : bodyBase64,
     };
+    const wirePayload = binaryCapable && bodyBytes?.byteLength
+      ? await encodeBinaryRelayFrame(header, bodyBytes)
+      : null;
+    const requestFrame: TaggedRelayMcpRequestFrame = { ...header, bodyBase64 };
 
     try {
       const responseFrame = await this.sendAndAwaitResponse(
@@ -1258,9 +1252,7 @@ export class NodeRelayDO {
         { requestId, deadlineMs, maxBodyBytes, isMutating, connectionGeneration },
         wirePayload,
       );
-      const decodedBytes = responseFrame.rawBodyBytes
-        ? new Uint8Array(responseFrame.rawBodyBytes)
-        : decodeBase64ToBytes(responseFrame.bodyBase64, maxBodyBytes);
+      const decodedBytes = responseFrame.rawBodyBytes ?? decodeBase64ToBytes(responseFrame.bodyBase64, maxBodyBytes);
       if (method === "GET" && responseFrame.status === 200) {
         const sse = new TextDecoder().decode(decodedBytes.byteLength <= 256 ? decodedBytes : new Uint8Array(0));
         if (sse !== RELAY_CATALOG_NOTIFY_SSE && sse !== RELAY_CATALOG_IDLE_SSE) {
@@ -1363,7 +1355,7 @@ export class NodeRelayDO {
     frame: TaggedRelayMcpRequestFrame,
     timeoutMs: number,
     meta: { requestId: string; deadlineMs: number; maxBodyBytes: number; isMutating: boolean; connectionGeneration: number },
-    binaryWirePayload?: Uint8Array | null,
+    binaryWirePayload?: Uint8Array<ArrayBuffer> | null,
   ): Promise<ResolvedMcpResponse> {
     return new Promise<ResolvedMcpResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1385,12 +1377,10 @@ export class NodeRelayDO {
 
       try {
         if (binaryWirePayload) {
-          socket.send(
-            binaryWirePayload.buffer.slice(
-              binaryWirePayload.byteOffset,
-              binaryWirePayload.byteOffset + binaryWirePayload.byteLength
-            ) as ArrayBuffer
-          );
+          const { buffer, byteOffset, byteLength } = binaryWirePayload;
+          socket.send(byteOffset === 0 && byteLength === buffer.byteLength
+            ? buffer
+            : buffer.slice(byteOffset, byteOffset + byteLength));
         } else {
           socket.send(JSON.stringify(frame));
         }

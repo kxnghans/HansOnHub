@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   RELAY_BINARY_DEFLATE_CAPABILITY,
   RelayPayloadTooLargeError,
@@ -147,16 +147,22 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     });
 
     const mcpBody = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list", params: {} });
-    const forwardPromise = relayDo.fetch(
-      new Request("https://node-relay.internal/mcp", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: mcpBody,
-      })
-    );
-
-    // Wait briefly for async binary encode + send on DO.
-    await new Promise((r) => setTimeout(r, 15));
+    const base64 = spyOn(globalThis, "btoa");
+    let forwardPromise: Promise<Response>;
+    try {
+      forwardPromise = relayDo.fetch(
+        new Request("https://node-relay.internal/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: mcpBody,
+        })
+      );
+      // Wait for async binary encode + send on DO.
+      await new Promise((r) => setTimeout(r, 15));
+      expect(base64).not.toHaveBeenCalled();
+    } finally {
+      base64.mockRestore();
+    }
     expect(pairRef.sentToClient.length).toBe(2);
     const sentReq = pairRef.sentToClient[1]!;
     expect(sentReq).toBeInstanceOf(ArrayBuffer);
