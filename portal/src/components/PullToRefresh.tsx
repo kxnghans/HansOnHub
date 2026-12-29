@@ -6,7 +6,6 @@ import {
   PTR_SHARDS,
   clamp,
   computeEmblemPose,
-  computeGlobeMeridianPaths,
   computeRubberBandDistance,
   computeShardPose,
   createSnapBurstGeometry,
@@ -27,9 +26,10 @@ const LIGHT_SCHEME_QUERY = "(prefers-color-scheme: light)";
 type RgbTuple = [number, number, number];
 
 interface CanvasPalette {
-  accent: RgbTuple;
-  bright: RgbTuple;
-  isLight: boolean;
+  accent: string;
+  clear: string;
+  trail: string;
+  bright: string;
 }
 
 function nowMs(): number {
@@ -93,14 +93,6 @@ function resolveCanvasPalette(): CanvasPalette {
   const fallbackLightAccent: RgbTuple = [15, 118, 110];
   const fallbackLightInk: RgbTuple = [9, 9, 11];
 
-  if (typeof document === "undefined" || typeof window === "undefined") {
-    return {
-      accent: fallbackDark,
-      bright: mixRgb(fallbackDark, fallbackInk, 0.58),
-      isLight: false,
-    };
-  }
-
   const theme = document.documentElement.getAttribute("data-theme");
   const isLight =
     theme === "light" ||
@@ -124,9 +116,10 @@ function resolveCanvasPalette(): CanvasPalette {
   );
 
   return {
-    accent,
-    bright: mixRgb(accent, isLight ? bg : ink, isLight ? 0.28 : 0.62),
-    isLight,
+    accent: formatCssAlpha(accent, 1),
+    clear: formatCssAlpha(accent, 0),
+    trail: formatCssAlpha(accent, 0.64),
+    bright: formatCssAlpha(mixRgb(accent, isLight ? bg : ink, isLight ? 0.28 : 0.62), 1),
   };
 }
 
@@ -165,28 +158,173 @@ function resolveStickyPinTop(): number | null {
   return clamp(stickyBottom, headerBottom, Math.round(window.innerHeight * 0.45));
 }
 
-function syncCanvas(canvas: HTMLCanvasElement | null, w: number): CanvasRenderingContext2D | null {
-  if (!canvas) return null;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return null;
-  const dpr = Math.min(2, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
-  const cw = Math.max(1, Math.round(w * dpr));
-  const ch = Math.ceil(PTR_CONFIG.maxPullPx * dpr);
-  if (canvas.width !== cw || canvas.height !== ch) {
-    canvas.width = cw;
-    canvas.height = ch;
+// Both buffers stay centered and unscaled. Only the rear horizon needs the
+// wider surface, even when the sticky heading spans a desktop viewport.
+const BACK_WIDTH = 360;
+const FRONT_WIDTH = 164;
+const TAU = Math.PI * 2;
+const horizon = Array.from({ length: 31 }, (_, i) => {
+  const u = (i + 1) / 32;
+  const envelope = Math.sin(u * Math.PI);
+  return {
+    x: (u - 0.5) * BACK_WIDTH,
+    sin: Math.sin(u * 9) * envelope,
+    cos: Math.cos(u * 9) * envelope,
+    rippleSin: Math.sin(u * 14) * envelope,
+    rippleCos: Math.cos(u * 14) * envelope,
+  };
+});
+
+const tracks = [
+  { rx: 62, ry: 22, tilt: -0.26, direction: 1, span: 2.45, width: 1.9 },
+  { rx: 49, ry: 27, tilt: 0.4, direction: -1, span: 2.05, width: 1.5 },
+];
+
+function syncCanvas(canvas: HTMLCanvasElement | null, width: number, dpr: number) {
+  const ctx = canvas?.getContext("2d");
+  if (!canvas || !ctx) return null;
+  const w = Math.round(width * dpr);
+  const h = Math.ceil(PTR_CONFIG.maxPullPx * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
   }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, PTR_CONFIG.maxPullPx);
+  ctx.setTransform(dpr, 0, 0, dpr, w / 2, 0);
+  ctx.clearRect(-width / 2, 0, width, PTR_CONFIG.maxPullPx);
   return ctx;
 }
 
-function clearCanvas(canvas: HTMLCanvasElement | null): void {
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+function releaseCanvas(canvas: HTMLCanvasElement | null) {
+  if (canvas?.width) canvas.width = 0;
+}
+
+// Split at the actual horizon crossings. Each ribbon needs at most two
+// continuous ellipse strokes, with one gradient shared across both planes.
+function drawOrbit(
+  back: CanvasRenderingContext2D,
+  front: CanvasRenderingContext2D,
+  head: number,
+  alpha: number,
+  palette: CanvasPalette,
+  glow: CanvasGradient,
+  track: typeof tracks[number],
+  fit: number,
+) {
+  const { rx, ry, tilt, direction, width, span } = track;
+  for (const ctx of [back, front]) {
+    ctx.save();
+    ctx.rotate(tilt);
+    ctx.scale(fit * direction, fit);
+  }
+  const tail = head - span;
+  const x = rx * Math.cos(head);
+  const y = ry * Math.sin(head);
+  const ribbon = back.createLinearGradient(rx * Math.cos(tail), ry * Math.sin(tail), x, y);
+  ribbon.addColorStop(0, palette.clear);
+  ribbon.addColorStop(0.72, palette.trail);
+  ribbon.addColorStop(1, palette.bright);
+
+  const split = Math.floor(head / Math.PI) * Math.PI;
+  for (let start = tail; start < head;) {
+    const end = start < split ? split : head;
+    const ctx = Math.sin((start + end) / 2) > 0 ? front : back;
+    ctx.strokeStyle = ribbon;
+    ctx.globalAlpha = alpha * (ctx === front ? 1 : 0.58);
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, start, end);
+    ctx.stroke();
+    start = end;
+  }
+  const ctx = y > 0 ? front : back;
+  ctx.translate(x, y);
+  ctx.globalAlpha = alpha * (ctx === front ? 1 : 0.72);
+  ctx.fillStyle = glow;
+  ctx.fillRect(-7, -7, 14, 14);
+  ctx.fillStyle = palette.bright;
+  ctx.beginPath();
+  ctx.arc(0, 0, width, 0, TAU);
+  ctx.fill();
+  back.restore();
+  front.restore();
+}
+
+function drawHorizon(
+  ctx: CanvasRenderingContext2D,
+  time: number,
+  height: number,
+  spread: number,
+  gradient: CanvasGradient,
+) {
+  ctx.save();
+  ctx.translate(0, height - 7);
+  ctx.scale(spread, 1);
+  ctx.fillStyle = gradient;
+  for (let row = 0; row < 5; row++) {
+    const phase = time * 3 + row * 0.8;
+    const ripple = row * 1.05 - time * 2.1;
+    const depth = 0.5 + row * 0.125;
+    const a = Math.cos(phase) * 6.5 * depth;
+    const b = Math.sin(phase) * 6.5 * depth;
+    const c = Math.cos(ripple) * 3 * depth;
+    const d = Math.sin(ripple) * 3 * depth;
+    const radius = 0.75 + row * 0.18;
+    ctx.globalAlpha = spread * (0.15 + row * 0.12);
+    ctx.beginPath();
+    for (const point of horizon) {
+      const wave = point.sin * a + point.cos * b + point.rippleCos * c - point.rippleSin * d;
+      const y = wave * spread - row * 4.8;
+      ctx.moveTo(point.x + radius, y);
+      ctx.arc(point.x, y, radius, 0, TAU);
+    }
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// A single ring and two batched paths, all behind the mark. Leave the
+// center clear so the tiles are still legible at the instant of contact.
+function drawSnap(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  palette: CanvasPalette,
+  rays: BurstRay[],
+  sparks: BurstSpark[],
+) {
+  const travel = 1 - (1 - t) ** 3;
+  const fade = Math.sin(Math.PI * t) * (1 - t);
+  ctx.save();
+  ctx.strokeStyle = palette.accent;
+  ctx.lineWidth = 1;
+  ctx.globalAlpha = fade * 0.62;
+  ctx.beginPath();
+  ctx.arc(0, 0, 32 + travel * 29, 0, TAU);
+  ctx.stroke();
+
+  ctx.globalAlpha = fade;
+  ctx.beginPath();
+  for (let i = 0; i < rays.length; i += 2) {
+    const ray = rays[i]!;
+    const x = Math.cos(ray.angle);
+    const y = Math.sin(ray.angle);
+    const r = 32 + ray.inner * 0.45 + travel * ray.speed * 0.13;
+    const length = ray.len * 0.18 * (1 - t);
+    ctx.moveTo(x * r, y * r);
+    ctx.lineTo(x * (r + length), y * (r + length));
+  }
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.fillStyle = palette.bright;
+  for (let i = 0; i < sparks.length; i += 2) {
+    const spark = sparks[i]!;
+    const x = spark.x * 1.6 + spark.vx * travel * 0.28;
+    const y = spark.y * 1.6 + spark.vy * travel * 0.28;
+    const radius = spark.r * 0.56;
+    ctx.moveTo(x + radius, y);
+    ctx.arc(x, y, radius, 0, TAU);
+  }
+  ctx.fill();
+  ctx.restore();
 }
 
 export interface PullToRefreshTriggerRun {
@@ -208,15 +346,7 @@ export interface PullToRefreshProps {
   forceReducedMotion?: boolean;
 }
 
-/**
- * Studio-grade Omni-Fluid pull-to-refresh & sticky-header refresh stage for the
- * HansOnHub Control Portal. Preserves the v3 dual-canvas orbital energy ribbons,
- * 3D dot-matrix horizon wave, and magnetic snap-lock burst while articulating the
- * 10 Winged-H shards from/into a faceted vertical diamond with C2 smooth easing
- * in and out across every Portal page.
- *
- * Runs directly on refs at 60/120fps (zero React re-renders per frame; zero CPU when idle).
- */
+/** One ref-driven frame loop for touch and sticky-header refreshes. */
 export function PullToRefresh({
   refreshing,
   onRefresh,
@@ -236,8 +366,6 @@ export function PullToRefresh({
   const frontCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const emblemWrapRef = useRef<HTMLDivElement | null>(null);
   const globeWrapRef = useRef<SVGGElement | null>(null);
-  const meridianLRef = useRef<SVGPathElement | null>(null);
-  const meridianRRef = useRef<SVGPathElement | null>(null);
   const shardRefs = useRef<Array<SVGGElement | null>>([]);
 
   const mountedRef = useRef(true);
@@ -273,7 +401,6 @@ export function PullToRefresh({
     orbitBlend: number;
     waveTime: number;
     snapBurstT: number;
-    holdElapsed: number;
     foldT: number;
     refreshStartedAt: number;
     awaitingRefresh: boolean;
@@ -301,7 +428,6 @@ export function PullToRefresh({
     orbitBlend: 0,
     waveTime: 0,
     snapBurstT: 0,
-    holdElapsed: 0,
     foldT: 0,
     refreshStartedAt: 0,
     awaitingRefresh: false,
@@ -377,8 +503,8 @@ export function PullToRefresh({
         stageRef.current.style.height = eng.phase === "idle" ? "0px" : "44px";
         stageRef.current.style.opacity = "";
       }
-      clearCanvas(backCanvasRef.current);
-      clearCanvas(frontCanvasRef.current);
+      releaseCanvas(backCanvasRef.current);
+      releaseCanvas(frontCanvasRef.current);
     }
     if (!reducedMotion && !disabled && eng.phase !== "idle") resumeLoopRef.current?.();
     if (disabled || (reducedMotion && !eng.awaitingRefresh && !eng.dragging)) {
@@ -402,8 +528,8 @@ export function PullToRefresh({
         stageRef.current.style.height = "";
         stageRef.current.style.opacity = "";
       }
-      clearCanvas(backCanvasRef.current);
-      clearCanvas(frontCanvasRef.current);
+      releaseCanvas(backCanvasRef.current);
+      releaseCanvas(frontCanvasRef.current);
       setPinnedTopPx(null);
       if (eng.phase !== "idle") {
         eng.phase = "idle";
@@ -461,99 +587,24 @@ export function PullToRefresh({
       }
     };
 
-    const drawSplitOrbit = (
-      ctxB: CanvasRenderingContext2D,
-      ctxF: CanvasRenderingContext2D,
-      cx: number,
-      cy: number,
-      rx: number,
-      ry: number,
-      tilt: number,
-      angleOffset: number,
-      dir: number,
-      span: number,
-      width: number,
-      alpha: number,
-      isFront: boolean,
-      accent: RgbTuple,
-      bright: RgbTuple,
-      isLight: boolean,
-    ) => {
-      const targetCtx = isFront ? ctxF : ctxB;
-      const startA = eng.orbitSpin * dir + angleOffset;
-      const steps = 32;
-
-      targetCtx.save();
-      targetCtx.translate(cx, cy);
-      targetCtx.rotate(tilt);
-      if (isFront && !isLight) targetCtx.globalCompositeOperation = "lighter";
-      targetCtx.lineCap = "round";
-
-      for (let i = 0; i < steps; i += 1) {
-        const t0 = i / steps;
-        const t1 = (i + 1) / steps;
-        const a0 = startA - t0 * span * dir;
-        const a1 = startA - t1 * span * dir;
-        const frontSide = Math.sin((a0 + a1) * 0.5) >= 0;
-        if (frontSide !== isFront) continue;
-
-        const fade = Math.pow(1 - t0, 1.75) * alpha * (isFront ? 1.0 : 0.42);
-        const wScaled = width * (1 - t0 * 0.72) * (isFront ? 1.05 : 0.78);
-
-        targetCtx.strokeStyle = formatCssAlpha(accent, fade * 0.34);
-        targetCtx.lineWidth = wScaled * 2.6;
-        targetCtx.beginPath();
-        targetCtx.moveTo(Math.cos(a0) * rx, Math.sin(a0) * ry);
-        targetCtx.lineTo(Math.cos(a1) * rx, Math.sin(a1) * ry);
-        targetCtx.stroke();
-
-        targetCtx.strokeStyle = formatCssAlpha(bright, fade * 0.94);
-        targetCtx.lineWidth = wScaled;
-        targetCtx.beginPath();
-        targetCtx.moveTo(Math.cos(a0) * rx, Math.sin(a0) * ry);
-        targetCtx.lineTo(Math.cos(a1) * rx, Math.sin(a1) * ry);
-        targetCtx.stroke();
-      }
-
-      if ((Math.sin(startA) >= 0) === isFront) {
-        const hx = Math.cos(startA) * rx;
-        const hy = Math.sin(startA) * ry;
-        const glowR = width * 3.6;
-        const g = targetCtx.createRadialGradient(hx, hy, 0, hx, hy, glowR);
-        g.addColorStop(0, formatCssAlpha(bright, alpha * (isFront ? 0.94 : 0.45)));
-        g.addColorStop(0.45, formatCssAlpha(accent, alpha * (isFront ? 0.46 : 0.2)));
-        g.addColorStop(1, formatCssAlpha(accent, 0));
-        targetCtx.fillStyle = g;
-        targetCtx.beginPath();
-        targetCtx.arc(hx, hy, glowR, 0, Math.PI * 2);
-        targetCtx.fill();
-      }
-
-      targetCtx.restore();
-    };
+    let cachedPalette: CanvasPalette | null = null;
+    let wave: CanvasGradient;
+    let beam: CanvasGradient;
+    let glow: CanvasGradient;
 
     const renderFrame = () => {
       const stageEl = stageRef.current;
       if (!stageEl || reducedMotionRef.current) return;
-
-      const w = stageEl.clientWidth || window.innerWidth || 390;
       const h = Math.max(0, eng.stageHeight);
       stageEl.style.height = `${h.toFixed(1)}px`;
-      if (pinnedRef.current) {
-        stageEl.style.opacity = h <= 0.5 ? "0" : clamp(h / 20, 0, 1).toFixed(3);
-      }
-
+      if (pinnedRef.current) stageEl.style.opacity = clamp(h / 20, 0, 1).toFixed(3);
       if (!h) {
-        // Release both backing stores between gestures, including on wide HiDPI screens.
-        for (const canvas of [backCanvasRef.current, frontCanvasRef.current]) {
-          if (canvas) canvas.width = 0;
-        }
+        releaseCanvas(backCanvasRef.current);
+        releaseCanvas(frontCanvasRef.current);
         return;
       }
-      const ctxB = syncCanvas(backCanvasRef.current, w);
-      const ctxF = syncCanvas(frontCanvasRef.current, w);
 
-      const emblemPose = computeEmblemPose({
+      const pose = computeEmblemPose({
         phase: eng.phase,
         stageHeightPx: h,
         fracture: eng.fracture,
@@ -563,256 +614,96 @@ export function PullToRefresh({
         orbitBlend: eng.orbitBlend,
         enterT: eng.enterT,
       });
-
-      if (emblemWrapRef.current) {
-        emblemWrapRef.current.style.opacity = emblemPose.opacity.toFixed(3);
-        emblemWrapRef.current.style.transform =
-          `translate3d(0, ${emblemPose.translateYPx.toFixed(2)}px, 0) ` +
-          `scale(${emblemPose.scaleX.toFixed(3)}, ${emblemPose.scaleY.toFixed(3)})`;
+      // Fit the silhouette inside the opening stage. The globe stays round
+      // through the stretch and fold until the final filament contraction.
+      const clearance = 100 * pose.scaleY + 2 * Math.abs(pose.translateYPx) + 8;
+      const fit = Math.min(1, h / Math.max(120, clearance));
+      const offset = (pose.translateYPx - 6 * smootherstep(114, PTR_CONFIG.holdHeightPx, h)) * fit;
+      const wrap = emblemWrapRef.current;
+      if (wrap) {
+        wrap.style.opacity = pose.opacity.toFixed(3);
+        wrap.style.transform =
+          `translateY(${offset.toFixed(2)}px) scale(${(fit * pose.scaleX).toFixed(3)}, ${(fit * pose.scaleY).toFixed(3)})`;
       }
       if (globeWrapRef.current) {
-        globeWrapRef.current.style.transform = `scale(${emblemPose.globeScale.toFixed(3)})`;
+        const tilt = Math.sin(eng.orbitSpin) * eng.orbitBlend * 7;
+        const round = lerp(pose.scaleX / pose.scaleY, 1, smootherstep(0, 0.5, pose.collapseT));
+        globeWrapRef.current.style.transform =
+          `scale(${pose.globeScale.toFixed(3)}, ${(pose.globeScale * round).toFixed(3)}) rotate(${tilt.toFixed(2)}deg)`;
       }
 
-      const meridians = computeGlobeMeridianPaths(eng.orbitSpin, eng.orbitBlend);
-      meridianLRef.current?.setAttribute("d", meridians.left);
-      meridianRRef.current?.setAttribute("d", meridians.right);
-
-      for (let i = 0; i < PTR_SHARDS.length; i += 1) {
+      for (let i = 0; i < PTR_SHARDS.length; i++) {
         const el = shardRefs.current[i];
         if (!el) continue;
-        const pose = computeShardPose(
-          PTR_SHARDS[i]!,
-          eng.fracture,
-          eng.orbitBlend,
-          eng.orbitSpin,
-          emblemPose.diamondFold,
+        const shard = computeShardPose(
+          PTR_SHARDS[i]!, eng.fracture, eng.orbitBlend, eng.orbitSpin, pose.diamondFold,
         );
-        el.setAttribute("transform", pose.svgTransform);
-        el.style.opacity = pose.opacity.toFixed(3);
+        el.setAttribute("transform", shard.svgTransform);
+        el.style.opacity = shard.opacity.toFixed(3);
       }
 
-      if (!ctxB || !ctxF || h < 2) return;
+      if (h < 2) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const back = syncCanvas(backCanvasRef.current, BACK_WIDTH, dpr);
+      const front = syncCanvas(frontCanvasRef.current, FRONT_WIDTH, dpr);
+      if (!back || !front) return;
 
-      const { accent, bright, isLight } = paletteRef.current ?? resolveCanvasPalette();
-      const cx = w * 0.5;
-      const cy = h * 0.45;
-      const collapseT = emblemPose.collapseT;
-      const enterFade = eng.phase === "refreshing" ? smootherstep(0.14, 0.94, eng.enterT) : 1;
-
-      // Ambient radial halo
-      const glowStrength =
-        eng.phase === "refreshing"
-          ? 0.62 * enterFade
-          : eng.phase === "armed"
-            ? 0.46
-            : eng.phase === "pulling"
-              ? 0.28 * smootherstep(0, 1, clamp(h / PTR_CONFIG.thresholdPx, 0, 1))
-              : eng.phase === "snap-lock"
-                ? 0.8 * Math.sin(clamp(eng.snapBurstT * 1.35, 0, 1) * Math.PI) + 0.26
-                : eng.phase === "diamond-fold"
-                  ? 0.36 * (1 - collapseT)
-                  : 0;
-
-      if (glowStrength > 0.01) {
-        const grad = ctxB.createRadialGradient(cx, cy, 3, cx, cy, 86);
-        grad.addColorStop(0, formatCssAlpha(bright, glowStrength * (isLight ? 0.34 : 0.64)));
-        grad.addColorStop(0.45, formatCssAlpha(accent, glowStrength * (isLight ? 0.14 : 0.28)));
-        grad.addColorStop(1, formatCssAlpha(accent, 0));
-        ctxB.fillStyle = grad;
-        ctxB.fillRect(0, 0, w, h);
+      const palette = paletteRef.current ?? resolveCanvasPalette();
+      if (cachedPalette !== palette) {
+        cachedPalette = palette;
+        const clear = palette.clear;
+        glow = front.createRadialGradient(0, 0, 0, 0, 0, 7);
+        glow.addColorStop(0, palette.bright);
+        glow.addColorStop(0.32, palette.trail);
+        glow.addColorStop(1, clear);
+        wave = back.createLinearGradient(-BACK_WIDTH / 2, 0, BACK_WIDTH / 2, 0);
+        wave.addColorStop(0, clear);
+        wave.addColorStop(0.5, palette.accent);
+        wave.addColorStop(1, clear);
+        beam = front.createLinearGradient(0, -1, 0, 1);
+        beam.addColorStop(0, clear);
+        beam.addColorStop(0.5, palette.bright);
+        beam.addColorStop(1, clear);
       }
 
-      // Luminous vertical filament (during elastic touch pull OR rising programmatic entrance)
-      const isEnteringBeam = eng.phase === "refreshing" && eng.enterT < 0.6;
-      if (((eng.phase === "pulling" || eng.phase === "armed") && h > 12) || (isEnteringBeam && h > 10)) {
-        const p = clamp(h / PTR_CONFIG.thresholdPx, 0, 1.3);
-        const spineAlpha = isEnteringBeam
-          ? Math.sin(clamp(eng.enterT / 0.6, 0, 1) * Math.PI) * 0.58
-          : clamp(p * 0.52, 0, 0.54) * (1 - eng.orbitBlend);
-        if (spineAlpha > 0.01) {
-          const sg = ctxB.createLinearGradient(cx, 0, cx, h);
-          sg.addColorStop(0, formatCssAlpha(accent, 0));
-          sg.addColorStop(0.5, formatCssAlpha(bright, spineAlpha));
-          sg.addColorStop(1, formatCssAlpha(accent, 0));
-          ctxB.strokeStyle = sg;
-          ctxB.lineWidth = 1.25;
-          ctxB.beginPath();
-          ctxB.moveTo(cx, 4);
-          ctxB.lineTo(cx, h - 6);
-          ctxB.stroke();
+      const spread = smootherstep(24, 110, h) * (1 - pose.collapseT);
+      if (spread > 0.02) drawHorizon(back, eng.waveTime, h, spread, wave);
 
-          if (!isEnteringBeam) {
-            ctxB.strokeStyle = formatCssAlpha(accent, spineAlpha * 0.52);
-            ctxB.lineWidth = 1;
-            for (let y = 16; y < h - 14; y += 11) {
-              const env = Math.sin((y / h) * Math.PI);
-              const half = (3 + p * 4) * env;
-              ctxB.beginPath();
-              ctxB.moveTo(cx - half, y);
-              ctxB.lineTo(cx + half, y);
-              ctxB.stroke();
-            }
-          }
+      const cy = h / 2 + offset;
+      back.translate(0, cy);
+      front.translate(0, cy);
+      if (eng.orbitBlend > 0.01) {
+        back.save();
+        back.scale(fit, fit);
+        back.strokeStyle = palette.accent;
+        back.globalAlpha = eng.orbitBlend * 0.44;
+        back.lineWidth = 1.15;
+        back.lineCap = "round";
+        back.setLineDash([1, 5]);
+        back.beginPath();
+        back.ellipse(0, 0, 55, 24, eng.orbitSpin * 0.32 - 0.22, 0, TAU);
+        back.stroke();
+        back.restore();
+        for (const track of tracks) {
+          drawOrbit(back, front, eng.orbitSpin, eng.orbitBlend, palette, glow, track, fit);
         }
       }
 
-      // Dotted telemetry ring + split back/front 3D orbital energy ribbons
-      const arcAlpha =
-        eng.phase === "refreshing"
-          ? 0.96 * smootherstep(0.32, 1.0, eng.enterT)
-          : eng.phase === "armed"
-            ? 0.56
-            : eng.phase === "snap-lock"
-              ? Math.max(0, 1 - smootherstep(0, 0.34, eng.snapBurstT))
-              : 0;
-
-      if (arcAlpha > 0.01) {
-        ctxB.save();
-        ctxB.translate(cx, cy);
-        ctxB.rotate(eng.orbitSpin * 0.32);
-        ctxB.strokeStyle = formatCssAlpha(accent, arcAlpha * 0.36);
-        ctxB.lineWidth = 1.1;
-        ctxB.setLineDash([2, 5.5]);
-        ctxB.beginPath();
-        ctxB.ellipse(0, 0, 52, 22, -0.22, 0, Math.PI * 2);
-        ctxB.stroke();
-        ctxB.restore();
-
-        drawSplitOrbit(ctxB, ctxF, cx, cy, 58, 20, -0.26, 0, 1, 2.45, 2.3, arcAlpha * 0.95, false, accent, bright, isLight);
-        drawSplitOrbit(ctxB, ctxF, cx, cy, 45, 25, 0.4, Math.PI, -1, 2.05, 1.85, arcAlpha * 0.78, false, accent, bright, isLight);
-        drawSplitOrbit(ctxB, ctxF, cx, cy, 58, 20, -0.26, 0, 1, 2.45, 2.3, arcAlpha * 0.95, true, accent, bright, isLight);
-        drawSplitOrbit(ctxB, ctxF, cx, cy, 45, 25, 0.4, Math.PI, -1, 2.05, 1.85, arcAlpha * 0.78, true, accent, bright, isLight);
+      if (eng.phase === "snap-lock") {
+        const t = clamp((eng.snapBurstT - 0.28) / 0.72, 0, 1);
+        if (t > 0 && t < 1) drawSnap(back, t, palette, eng.burstRays, eng.burstSparks);
       }
 
-      // 3D Dot-Matrix Horizon Wave (glides smoothly in and funnels cleanly into the diamond/Y-axis on exit)
-      const waveAlpha =
-        eng.phase === "pulling"
-          ? smootherstep(0, 1, clamp(h / PTR_CONFIG.thresholdPx, 0, 1)) * 0.55
-          : eng.phase === "armed"
-            ? 0.76
-            : eng.phase === "refreshing"
-              ? 0.7 * enterFade
-              : eng.phase === "snap-lock"
-                ? 0.92
-                : eng.phase === "diamond-fold"
-                  ? 0.92 * Math.pow(1 - collapseT, 1.5)
-                  : 0;
-
-      if (waveAlpha > 0.02 && h > 24) {
-        const cols = 32;
-        const rows = 5;
-        const baseY = h - 7;
-        const xComp =
-          eng.phase === "diamond-fold"
-            ? Math.pow(1 - collapseT, 1.85)
-            : eng.phase === "refreshing" && eng.enterT < 1
-              ? smootherstep(0.1, 0.92, eng.enterT)
-              : 1;
-        for (let row = 0; row < rows; row += 1) {
-          const depth = row / (rows - 1);
-          for (let col = 0; col <= cols; col += 1) {
-            const u = col / cols;
-            const x = cx + (u - 0.5) * w * xComp;
-            const centerEnv = Math.sin(u * Math.PI);
-            const wave =
-              Math.sin(u * 9.0 + eng.waveTime * 3.0 + row * 0.8) * 6.5 +
-              Math.cos(u * 14.0 - eng.waveTime * 2.1 + row * 1.05) * 3.0;
-            const y = baseY - row * 4.8 + wave * centerEnv * (0.5 + depth * 0.5) * xComp;
-            const dotAlpha = waveAlpha * centerEnv * (0.22 + depth * 0.7);
-            ctxB.fillStyle = formatCssAlpha(accent, dotAlpha);
-            ctxB.beginPath();
-            ctxB.arc(x, y, 0.75 + depth * 0.8, 0, Math.PI * 2);
-            ctxB.fill();
-          }
-        }
-      }
-
-      // Foreground additive Snap-Lock Impact Shockwave + Optical Core Flash + Radial Needles
-      if (eng.phase === "snap-lock" && eng.snapBurstT < 0.96) {
-        const bEase = 1 - Math.pow(1 - eng.snapBurstT, 3.2);
-        const bFade = Math.max(0, 1 - Math.pow(eng.snapBurstT, 1.35));
-
-        ctxF.save();
-        if (!isLight) ctxF.globalCompositeOperation = "lighter";
-
-        const ringR = 16 + bEase * 68;
-        ctxF.strokeStyle = formatCssAlpha(bright, bFade * 0.54);
-        ctxF.lineWidth = 1.5 * (1 - eng.snapBurstT * 0.65);
-        ctxF.beginPath();
-        ctxF.arc(cx, cy, ringR, 0, Math.PI * 2);
-        ctxF.stroke();
-
-        const flashEnv = Math.max(0, 1 - eng.snapBurstT * 2.6);
-        if (flashEnv > 0.01) {
-          const flashG = ctxF.createRadialGradient(cx, cy, 0, cx, cy, 38);
-          flashG.addColorStop(0, formatCssAlpha(bright, flashEnv * (isLight ? 0.45 : 0.78)));
-          flashG.addColorStop(0.55, formatCssAlpha(accent, flashEnv * 0.28));
-          flashG.addColorStop(1, formatCssAlpha(accent, 0));
-          ctxF.fillStyle = flashG;
-          ctxF.beginPath();
-          ctxF.arc(cx, cy, 38, 0, Math.PI * 2);
-          ctxF.fill();
-        }
-
-        const flareEnv = Math.sin(clamp(eng.snapBurstT * 2.1, 0, 1) * Math.PI);
-        if (flareEnv > 0.01) {
-          const fg = ctxF.createLinearGradient(cx - 150, cy, cx + 150, cy);
-          fg.addColorStop(0, formatCssAlpha(bright, 0));
-          fg.addColorStop(0.5, formatCssAlpha(bright, flareEnv * 0.8));
-          fg.addColorStop(1, formatCssAlpha(bright, 0));
-          ctxF.fillStyle = fg;
-          ctxF.fillRect(cx - 150, cy - 1.1, 300, 2.2);
-        }
-
-        ctxF.translate(cx, cy);
-        ctxF.lineCap = "round";
-        for (const r of eng.burstRays) {
-          const dist = r.inner + bEase * r.speed;
-          const tail = Math.max(8, dist - r.len * (1 - eng.snapBurstT * 0.58));
-          ctxF.strokeStyle = formatCssAlpha(bright, bFade * 0.86);
-          ctxF.lineWidth = r.width * (1 - eng.snapBurstT * 0.45);
-          ctxF.beginPath();
-          ctxF.moveTo(Math.cos(r.angle) * tail, Math.sin(r.angle) * tail);
-          ctxF.lineTo(Math.cos(r.angle) * dist, Math.sin(r.angle) * dist);
-          ctxF.stroke();
-        }
-        for (const s of eng.burstSparks) {
-          const sx = s.x + s.vx * bEase * 0.78;
-          const sy = s.y + s.vy * bEase * 0.78;
-          ctxF.fillStyle = formatCssAlpha(accent, bFade * 0.9);
-          ctxF.beginPath();
-          ctxF.arc(sx, sy, s.r * (1 - eng.snapBurstT * 0.45), 0, Math.PI * 2);
-          ctxF.fill();
-        }
-        ctxF.restore();
-      }
-
-      // Razor-sharp Y-Axis Collapse Filament as the folded diamond docks smoothly into the header
-      if (eng.phase === "diamond-fold" && collapseT > 0.01) {
-        const beamEnv = Math.sin(collapseT * Math.PI);
-        const beamAlpha = beamEnv * 0.94;
-        if (beamAlpha > 0.01) {
-          ctxF.save();
-          if (!isLight) ctxF.globalCompositeOperation = "lighter";
-          const beamH = h * (0.92 - collapseT * 0.36);
-          const topY = Math.max(0, cy - beamH * 0.58);
-          const botY = Math.min(h, cy + beamH * 0.42);
-          const vg = ctxF.createLinearGradient(cx, topY, cx, botY);
-          vg.addColorStop(0, formatCssAlpha(bright, 0));
-          vg.addColorStop(0.45, formatCssAlpha(bright, beamAlpha));
-          vg.addColorStop(1, formatCssAlpha(accent, 0));
-
-          ctxF.fillStyle = vg;
-          const glowW = 3.0 + (1 - collapseT) * 3.4;
-          ctxF.globalAlpha = 0.36;
-          ctxF.fillRect(cx - glowW, topY, glowW * 2, botY - topY);
-
-          ctxF.globalAlpha = 1;
-          const coreW = 0.8 + (1 - collapseT) * 1.1;
-          ctxF.fillRect(cx - coreW, topY, coreW * 2, botY - topY);
-          ctxF.restore();
-        }
+      if (pose.collapseT > 0) {
+        const intensity = Math.sin(pose.collapseT * Math.PI);
+        front.save();
+        front.scale(1, h * 0.48);
+        front.fillStyle = beam;
+        front.globalAlpha = intensity * 0.16;
+        front.fillRect(-2, -1, 4, 2);
+        front.globalAlpha = intensity;
+        front.fillRect(-0.6, -1, 1.2, 2);
+        front.restore();
       }
     };
 
@@ -873,10 +764,11 @@ export function PullToRefresh({
         const fs = stepDampedSpring({ value: eng.fracture, velocity: eng.fractureVel }, 0, dt, 340, 26, 0.004);
         eng.fracture = fs.state.value;
         eng.fractureVel = fs.state.velocity;
-        eng.orbitBlend = lerp(eng.orbitBlend, 0, Math.min(1, dt * 14));
-        eng.snapBurstT = clamp(eng.snapBurstT + dt / 0.42, 0, 1);
-        eng.holdElapsed += dt * 1000;
-        if (eng.holdElapsed >= PTR_CONFIG.holdLockedMs + 200) {
+        eng.snapBurstT = clamp(eng.snapBurstT + (dt * 1000) / PTR_CONFIG.holdLockedMs, 0, 1);
+        // Let the spring pull the pieces inward before releasing their tracks.
+        eng.orbitBlend = Math.min(eng.orbitBlend, 1 - smootherstep(0.06, 0.54, eng.snapBurstT));
+        eng.orbitSpin += dt * 3.25 * eng.orbitBlend;
+        if (eng.snapBurstT >= 1) {
           eng.foldT = 0;
           eng.fracture = 0;
           eng.orbitBlend = 0;
@@ -915,7 +807,7 @@ export function PullToRefresh({
 
       renderFrame();
 
-      if (eng.phase !== "idle" || eng.dragging) {
+      if (eng.phase !== "idle") {
         eng.rafId = window.requestAnimationFrame(tick);
       } else {
         eng.rafId = null;
@@ -956,9 +848,8 @@ export function PullToRefresh({
 
         portalHaptic("success");
         eng.snapBurstT = 0;
-        eng.holdElapsed = 0;
         eng.foldT = 0;
-        eng.fractureVel = -7.8;
+        eng.fractureVel = -4.4;
         eng.burstSeed += 1;
         const burst = createSnapBurstGeometry(eng.burstSeed);
         eng.burstRays = burst.rays;
@@ -982,7 +873,7 @@ export function PullToRefresh({
       const activeRunId = (eng.runId += 1);
       eng.programmatic = true;
       eng.enterT = 0;
-      eng.minDurationMs = PTR_CONFIG.enterDurationMs + 560;
+      eng.minDurationMs = PTR_CONFIG.enterDurationMs + 360;
       eng.refreshStartedAt = Date.now();
       eng.awaitingRefresh = true;
       eng.stageHeight = 0;
@@ -1083,6 +974,7 @@ export function PullToRefresh({
         eng.stageHeight = 0;
         eng.fracture = 0;
         setPhaseClean("idle");
+        stopLoop();
         renderFrame();
         return;
       }
@@ -1219,15 +1111,25 @@ export function PullToRefresh({
     >
       <span className="ptr-sr-only">{statusText}</span>
 
-      <canvas style={{ height: PTR_CONFIG.maxPullPx }} ref={backCanvasRef} className="ptr-fx-back" aria-hidden="true" />
+      <canvas
+        width={0}
+        style={{ width: BACK_WIDTH, height: PTR_CONFIG.maxPullPx }}
+        ref={backCanvasRef}
+        className="ptr-fx-back"
+        aria-hidden="true"
+      />
 
       <div ref={emblemWrapRef} className="ptr-emblem-wrap" aria-hidden="true">
-        <BrandMark size={116} motion={{
-          shards: shardRefs, globe: globeWrapRef, left: meridianLRef, right: meridianRRef,
-        }} />
+        <BrandMark size={116} motion={{ shards: shardRefs, globe: globeWrapRef }} />
       </div>
 
-      <canvas style={{ height: PTR_CONFIG.maxPullPx }} ref={frontCanvasRef} className="ptr-fx-front" aria-hidden="true" />
+      <canvas
+        width={0}
+        style={{ width: FRONT_WIDTH, height: PTR_CONFIG.maxPullPx }}
+        ref={frontCanvasRef}
+        className="ptr-fx-front"
+        aria-hidden="true"
+      />
     </div>
   );
 }

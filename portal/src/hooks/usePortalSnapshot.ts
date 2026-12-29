@@ -6,6 +6,22 @@ import { formatPortalError } from "../utils/errors";
 import { resolveInitialEnvKey } from "../utils/runtime-config";
 import { snapshotsEqual } from "../utils/snapshot-diff";
 
+function summarizeCloudRefreshReason(rawError: string): string {
+  if (/502|503|504|service unavailable|bad gateway|gateway timeout/i.test(rawError)) {
+    return "HansOnHub Cloud is temporarily unavailable — showing your last verified status while we retry.";
+  }
+  if (/timeout|timed out|abort/i.test(rawError)) {
+    return "The refresh timed out on a slow connection — showing your last verified status while we retry.";
+  }
+  if (/429|rate limit/i.test(rawError)) {
+    return "Too many refresh requests right now — showing your last verified status while we retry.";
+  }
+  if (/network|failed to fetch|load failed|fetch/i.test(rawError)) {
+    return "Couldn’t reach HansOnHub Cloud — showing your last verified status while we retry.";
+  }
+  return "Showing your last verified status with actions paused until sync recovers.";
+}
+
 export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
   return {
     status: {
@@ -194,22 +210,17 @@ export function usePortalSnapshot(
     };
   }, []);
 
+  const rawFetchError = query.error && query.error.name !== "StaleSessionError"
+    ? (query.error instanceof Error ? query.error.message : String(query.error))
+    : null;
   const lastFetchError = query.error && query.error.name !== "StaleSessionError"
     ? formatPortalError(query.error) : null;
   useEffect(() => {
+    // Both cloud and local refresh failures already surface a persistent status banner with Retry.
     if (!lastFetchError || query.data.auth.requiresSignIn) {
       lastToastedErrorRef.current = null;
-      return;
     }
-    // Cloud refresh errors already have a persistent banner with the last verified time.
-    if (adapter.mode === "cloud") {
-      return;
-    }
-    if (lastToastedErrorRef.current !== lastFetchError) {
-      lastToastedErrorRef.current = lastFetchError;
-      onError(lastFetchError);
-    }
-  }, [lastFetchError, query.data.auth.requiresSignIn, onError, adapter.mode]);
+  }, [lastFetchError, query.data.auth.requiresSignIn, onError]);
 
   // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
   useEffect(() => {
@@ -340,17 +351,17 @@ export function usePortalSnapshot(
 
   const isCloudBrowserOffline = adapter.mode === "cloud" && browserOffline;
   const isLocalAuthRequired =
-    adapter.mode === "local" && Boolean(lastFetchError && /session cookie required|admin authentication required/i.test(lastFetchError));
+    adapter.mode === "local" && Boolean(rawFetchError && /session cookie required|admin authentication required/i.test(rawFetchError));
   const connectionError = query.data.auth.requiresSignIn
-    ? lastFetchError && "Could not load your workspace. Retrying…"
+    ? lastFetchError && "Couldn’t load workspace\nRetrying automatically."
     : isCloudBrowserOffline
-      ? "No internet connection. Showing last verified status — actions are paused until you're back online."
+      ? "You’re offline\nShowing your last verified status — actions resume when you reconnect."
       : lastFetchError
         ? isLocalAuthRequired
-          ? lastFetchError
+          ? `Sign-in required\n${lastFetchError}`
           : adapter.mode === "local"
-            ? `Local Hub unreachable (${lastFetchError}). Check that hansonhub is running and retry.`
-            : "Couldn’t refresh the workspace. Showing the last verified status. Actions are paused while we retry."
+            ? "Local Hub unreachable\nCheck that hansonhub is running on this machine, then retry."
+            : `Workspace sync paused\n${summarizeCloudRefreshReason(rawFetchError ?? lastFetchError)}`
         : null;
   const lastVerifiedAt = query.dataUpdatedAt > 0 ? query.dataUpdatedAt : null;
 

@@ -79,7 +79,7 @@ function SessionGlint({ profile }: { profile: PortalProfile }) {
   return <span className="session-glint" aria-hidden="true" ref={arc} />;
 }
 
-function WatchButton({ session, compact }: { session: Session; compact?: boolean }) {
+function WatchButton({ session, compact, showName }: { session: Session; compact?: boolean; showName?: boolean }) {
   const watch = useContext(WatchContext)!;
   const { profile, device, key } = session;
   const kind = profile.local?.browserKind ?? profile.browserKind;
@@ -91,27 +91,41 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   return (
     <button type="button" aria-haspopup={controlled ? undefined : "dialog"} aria-label={label} title={label}
       aria-disabled={controlled || undefined}
-      className={compact ? "icon-btn session-icon" : "btn-watch-live"}
+      className={compact ? (showName ? "icon-btn session-icon is-named" : "icon-btn session-icon") : "btn-watch-live"}
       onClick={controlled ? undefined : () => watch.open(key)}>
       {compact && <SessionGlint profile={profile} />}
-      {compact ? <PortalIcon name="globe" size={20} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
-      {controlled && <span className="session-control" aria-hidden="true"><PortalIcon name="hand" size={11} /></span>}
-      {compact && host && (
-        <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
-          size={13} className="session-site" fallback="none" />
+      <span className="session-icon-media" aria-hidden="true">
+        <BrowserIdentityIcon browserKind={kind} size={compact ? 18 : 16} decorative />
+        {controlled && <span className="session-control"><PortalIcon name="hand" size={11} /></span>}
+        {compact && host && (
+          <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
+            size={13} className="session-site" fallback="none" />
+        )}
+      </span>
+      {compact && showName && (
+        <span className="session-icon-copy">
+          <span className="session-icon-name">{profile.name}</span>
+          <span className="session-icon-cue">{controlled ? "In control" : "Watch"}</span>
+        </span>
       )}
       {!compact && "Watch live"}
     </button>
   );
 }
 
-export function SessionIcons() {
+export function SessionIcons({ label = "Live", showNames = false }: { label?: string; showNames?: boolean } = {}) {
   const watch = useContext(WatchContext);
   const sessions = watch?.sessions;
   if (!sessions?.length) return null;
   return (
-    <div className="session-icons" role="group" aria-label="Active browser sessions">
-      {sessions.map(session => <WatchButton key={session.key} session={session} compact />)}
+    <div className={showNames ? "session-icons is-labeled" : "session-icons"} role="group" aria-label="Active browser sessions">
+      <span className="session-icons-label">
+        <span className="session-live-dot" aria-hidden="true" />
+        <span>{label}</span>
+      </span>
+      <div className="session-icons-list">
+        {sessions.map(session => <WatchButton key={session.key} session={session} compact showName={showNames} />)}
+      </div>
     </div>
   );
 }

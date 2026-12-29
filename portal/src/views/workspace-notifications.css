@@ -7,7 +7,51 @@
 .workspace-notifications > .session-icons {
   margin: 0 16px 14px;
   max-width: calc(100% - 32px);
-  align-self: flex-start;
+  align-self: stretch;
+}
+
+.notif-advisory-body {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  flex: 1 1 200px;
+  gap: 10px;
+  min-width: 0;
+}
+
+.notif-advisory-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.notif-advisory-copy strong,
+.notif-advisory-copy small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.notif-advisory-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--warm) 14%, var(--surface));
+  color: var(--warm);
+  flex-shrink: 0;
+}
+
+.notif-advisory-row.is-sync-notice {
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--warm) 28%, var(--line));
+  background: color-mix(in srgb, var(--warm-wash) 45%, var(--surface-alt));
 }
 
 .notif-header {

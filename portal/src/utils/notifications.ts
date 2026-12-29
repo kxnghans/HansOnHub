@@ -342,12 +342,15 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
   }
 
   if (status?.notificationSyncWarning) {
+    const isRelayAlertsOnly = /^live alerts\b/i.test(status.notificationSyncWarning);
     out.push({
       id: "advisory:sync-warning",
       kind: "sync_warning",
       severity: "action",
-      title: "Notification sync incomplete",
-      message: status.notificationSyncWarning,
+      title: isRelayAlertsOnly ? "Live relay alerts paused" : "Some alerts delayed",
+      message: isRelayAlertsOnly
+        ? "Couldn’t reach the relay for live challenges right now — policies and approvals are up to date. Retrying automatically."
+        : "Part of the notification feed couldn’t sync right now — retrying automatically.",
       dismissible: false,
     });
   }

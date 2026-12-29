@@ -865,21 +865,41 @@ export function WorkspaceView({
   const showTierHeaders =
     [hasUrgentTier, hasRequestsTier, infoAdvisories.length > 0, clearableRecoveries.length > 0].filter(Boolean).length > 1;
 
-  const renderAdvisoryRow = (advisory: PortalSystemAdvisory) => (
+  const renderAdvisoryRow = (advisory: PortalSystemAdvisory) => {
+    const isSyncNotice = advisory.kind === "sync_warning" || advisory.kind === "runtime_warning";
+    return (
     <div
       key={advisory.id}
       data-focus-id={advisory.id}
       className={
-        highlightId === advisory.id
-          ? "line-row notif-advisory-row is-search-highlight"
-          : "line-row notif-advisory-row"
+        [
+          "line-row notif-advisory-row",
+          isSyncNotice ? "is-sync-notice" : "",
+          highlightId === advisory.id ? "is-search-highlight" : "",
+        ].filter(Boolean).join(" ")
       }
     >
-      <div className="person">
-        <strong>{advisory.title}</strong>
-        <small>{advisory.message}</small>
+      <div className="person notif-advisory-body">
+        {isSyncNotice && (
+          <span className="notif-advisory-icon" aria-hidden="true">
+            <PortalIcon name="alert" size={14} />
+          </span>
+        )}
+        <div className="notif-advisory-copy">
+          <strong>{advisory.title}</strong>
+          <small>{advisory.message}</small>
+        </div>
       </div>
       <div className="notif-card-actions">
+        {advisory.kind === "sync_warning" && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={onRefresh}
+          >
+            Retry
+          </button>
+        )}
         {advisory.copyCommand && (
           <button
             type="button"
@@ -927,7 +947,8 @@ export function WorkspaceView({
         )}
       </div>
     </div>
-  );
+    );
+  };
 
   /* Compact disclosure for account-level or unowned/ambiguous pending requests. */
   const lane = env === "qa" ? "Beta" : "Stable";
@@ -1001,7 +1022,7 @@ export function WorkspaceView({
           )}
         </div>
       </div>
-      <SessionIcons />
+      <SessionIcons label="Active sessions" showNames />
       <div id={notificationListId} hidden={!notificationsOpen}>
         <fieldset disabled={readOnly} className="workspace-guard disclosure-body">
           {vaultPluginError && (

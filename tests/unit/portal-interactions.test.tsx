@@ -262,3 +262,25 @@ test("AddSitePolicy renders inline SSRF validation errors for blocked origins", 
   expect(win.document.body.textContent).toContain("Blocked or invalid site");
   expect(win.document.body.textContent).not.toContain("Enter a site domain");
 }));
+
+test("SessionIcons renders visible label and named chips when showNames is enabled", () => withPortal(async (win, root) => {
+  const snapshot = createInitialSnapshot("cloud");
+  snapshot.auth.requiresSignIn = false;
+  snapshot.nodes = [{ id: "mac", name: "Mac Studio", status: "online", platform: "macos", transport: "relay",
+    daemonVersion: "0.1.0-beta.21", lastSeenAt: null }];
+  snapshot.profiles = [
+    { id: "beta", name: "Beta Dev Profile", nodeId: "mac", healthStatus: "healthy", browserRunning: true, browserKind: "chrome" },
+    { id: "ctrl", name: "Takeover Profile", nodeId: "mac", healthStatus: "healthy", browserRunning: true, browserKind: "chrome", streamMode: "control" },
+  ];
+  await act(async () => root.render(
+    h(LiveSessions, { snapshot, adapter: { mode: "cloud", takeover: async () => ({}) }, offline: false, refresh() {} },
+      h(SessionIcons, { label: "Active sessions", showNames: true }))
+  ));
+  expect(win.document.querySelector(".session-icons-label")?.textContent).toContain("Active sessions");
+  const chips = Array.from(win.document.querySelectorAll("button.session-icon.is-named"));
+  expect(chips).toHaveLength(2);
+  expect(chips[0]?.textContent).toContain("Beta Dev Profile");
+  expect(chips[0]?.textContent).toContain("Watch");
+  expect(chips[1]?.textContent).toContain("Takeover Profile");
+  expect(chips[1]?.textContent).toContain("In control");
+}));
