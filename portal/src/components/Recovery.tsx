@@ -678,6 +678,7 @@ export function Recovery({
   });
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
   const [trackpadMode, setTrackpadMode] = useState(false);
+  const [pagesExpanded, setPagesExpanded] = useState(false);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
   const [cursorDragging, setCursorDragging] = useState(false);
   const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
@@ -690,7 +691,8 @@ export function Recovery({
   const [statusNote, setStatusNote] = useState("");
   useEffect(() => {
     if (!statusNote) return;
-    const timer = window.setTimeout(() => setStatusNote(""), 2200);
+    const ms = statusNote.length > 26 ? 4500 : 2200;
+    const timer = window.setTimeout(() => setStatusNote(""), ms);
     return () => window.clearTimeout(timer);
   }, [statusNote]);
   const [pasteFallbackOpen, setPasteFallbackOpen] = useState(false);
@@ -739,6 +741,8 @@ export function Recovery({
   } | null>(null);
   const cursorPosRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickUntilRef = useRef(0);
+  const chipHoldTimerRef = useRef<number | null>(null);
+  const chipLongPressedRef = useRef(false);
   const trackpadRef = useRef<{
     mode: "idle" | "one" | "two";
     startX: number;
@@ -1310,12 +1314,21 @@ export function Recovery({
     }
   };
 
+  const clearChipHoldTimer = () => {
+    if (chipHoldTimerRef.current !== null) {
+      window.clearTimeout(chipHoldTimerRef.current);
+      chipHoldTimerRef.current = null;
+    }
+  };
+
   const handleClose = () => {
     clearTrackpadHoldTimer();
+    clearChipHoldTimer();
     trackpadRef.current.mode = "idle";
     trackpadRef.current.dragActive = false;
     setCursorDragging(false);
     setTrackpadMode(false);
+    setPagesExpanded(false);
     setCursorPos(null);
     cursorPosRef.current = null;
     dispatchStop();
@@ -1766,6 +1779,7 @@ export function Recovery({
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (pagesExpanded) setPagesExpanded(false);
     if (!takeover) return;
     if (isWatchMode) {
       setStatusNote("Watching live · tap Take over to interact");
@@ -1794,6 +1808,7 @@ export function Recovery({
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (pagesExpanded) setPagesExpanded(false);
     if (!takeover || isWatchMode) return;
     if (trackpadMode) {
       const tp = trackpadRef.current;
@@ -2209,6 +2224,43 @@ export function Recovery({
       ? ({ ["--takeover-vvh" as string]: `${visualHeight}px` } as React.CSSProperties)
       : undefined;
 
+  const openPages = frame?.openPages ?? [];
+  const otherPages = openPages.filter((pg) => !pg.active);
+  const visibleOtherPages = otherPages.slice(0, 2);
+  const overflowPageCount = Math.max(0, otherPages.length - visibleOtherPages.length);
+  const hasMultiplePages = takeover && openPages.length > 1;
+
+  const beginTabChipHold = () => {
+    clearChipHoldTimer();
+    chipLongPressedRef.current = false;
+    chipHoldTimerRef.current = window.setTimeout(() => {
+      chipHoldTimerRef.current = null;
+      chipLongPressedRef.current = true;
+      setPagesExpanded(true);
+      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+        navigator.vibrate(10);
+      }
+    }, 350);
+  };
+
+  const endTabChipHold = () => {
+    clearChipHoldTimer();
+  };
+
+  const handleTabChipClick = (pg: TakeoverOpenPageSummary) => {
+    clearChipHoldTimer();
+    if (chipLongPressedRef.current) {
+      chipLongPressedRef.current = false;
+      return;
+    }
+    if (isWatchMode) {
+      setPagesExpanded((prev) => !prev);
+      return;
+    }
+    setPagesExpanded(false);
+    void sendInput({ type: "switch_page", pageIndex: pg.index });
+  };
+
   const virtualCursorPx =
     trackpadMode && takeover && !isWatchMode && cursorPos && stageSize
       ? mapRemoteToStagePx(
@@ -2237,22 +2289,38 @@ export function Recovery({
             }}
           >
             <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
-              {/* Minimal glassmorphic top HUD + stacked open-tab/popup strip */}
-              <div className="takeover-top-stack">
-                <div className="takeover-floating-top">
-                  <button
-                    ref={closeBtnRef}
-                    type="button"
-                    className="takeover-glass-circle"
-                    aria-label="Close remote studio"
-                    onClick={handleClose}
-                  >
-                    <PortalIcon name="close" size={16} />
-                  </button>
+              {/* Single-row floating glassmorphic top HUD with inline favicon tab/popup switcher */}
+              <div className="takeover-floating-top">
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  className="takeover-glass-circle"
+                  aria-label="Close remote studio"
+                  onClick={handleClose}
+                >
+                  <PortalIcon name="close" size={16} />
+                </button>
 
-                  <div className="takeover-hud-center">
-                    <div className="takeover-glass-pill" title={frame?.url || origin || p.name}>
+                <div className="takeover-hud-center">
+                  <div className={hasMultiplePages ? "takeover-glass-pill has-tabs" : "takeover-glass-pill"}>
+                    <button
+                      type="button"
+                      className="takeover-pill-main"
+                      title={frame?.url || origin || p.name}
+                      aria-expanded={hasMultiplePages ? pagesExpanded : undefined}
+                      aria-haspopup={hasMultiplePages ? "menu" : undefined}
+                      disabled={!hasMultiplePages}
+                      onClick={() => {
+                        if (hasMultiplePages) setPagesExpanded((prev) => !prev);
+                      }}
+                    >
                       <span className={statusDotClass} aria-hidden="true" />
+                      <SiteFavicon
+                        originOrHost={frame?.origin || origin || ""}
+                        mode={adapter.mode}
+                        size={14}
+                        className="site-favicon-inline takeover-pill-favicon"
+                      />
                       <span className="takeover-pill-host mono">{displayHost}</span>
                       {takeover && (
                         <span className="takeover-pill-state">
@@ -2262,85 +2330,161 @@ export function Recovery({
                       {device?.name && (
                         <span className="takeover-pill-sub">{device.name}</span>
                       )}
-                    </div>
-                  </div>
+                      {hasMultiplePages && (
+                        <PortalIcon
+                          name={pagesExpanded ? "chevronUp" : "chevronDown"}
+                          size={12}
+                          className="takeover-pill-chevron"
+                        />
+                      )}
+                    </button>
 
-                  <div className="takeover-top-actions">
-                    {takeover && (
+                    {hasMultiplePages && visibleOtherPages.length > 0 && (
                       <>
-                        <button
-                          type="button"
-                          className="takeover-glass-badge takeover-desktop-only"
-                          aria-label={`Stream quality: ${currentBwLabel}. Click to change.`}
-                          title={`Stream quality: ${currentBwLabel}`}
-                          onClick={() => void cycleBandwidthProfile()}
-                        >
-                          <PortalIcon name="signal" size={13} />
-                          <span>{currentBwLabel}</span>
-                        </button>
-                        {isWatchMode ? (
-                          <button
-                            type="button"
-                            className={magnified ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                            aria-label="Magnify live preview"
-                            title={magnified ? "Fit preview to screen" : "Magnify preview and pan locally"}
-                            aria-pressed={magnified}
-                            disabled={!frame}
-                            onClick={() => setMagnified(value => !value)}
-                          >
-                            <PortalIcon name="search" size={16} />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className={desktopMode ? "takeover-glass-circle takeover-desktop-only is-active" : "takeover-glass-circle takeover-desktop-only"}
-                            aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
-                            aria-pressed={desktopMode}
-                            title={desktopMode ? "Fit screen" : "Desktop view"}
-                            onClick={() => setDesktopMode((prev) => !prev)}
-                          >
-                            <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
-                          </button>
-                        )}
+                        <span className="takeover-pill-divider" aria-hidden="true" />
+                        <div className="takeover-tab-chips" role="group" aria-label="Switch tabs and popups">
+                          {visibleOtherPages.map((pg) => {
+                            const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
+                            const label = pg.isPopup ? `Popup · ${hostLabel}` : hostLabel;
+                            const parts = hostLabel.split(".").filter(Boolean);
+                            const siteCore = parts.length >= 2 ? parts[parts.length - 2]! : (parts[0] ?? "?");
+                            const monogram = siteCore.charAt(0).toUpperCase() || "?";
+                            return (
+                              <button
+                                key={pg.index}
+                                type="button"
+                                className={pg.isPopup ? "takeover-tab-chip is-popup" : "takeover-tab-chip"}
+                                aria-label={isWatchMode ? `${label} (tap to view tabs)` : `Switch to ${label} (hold to expand)`}
+                                title={isWatchMode ? label : `${label} — tap to switch, hold to expand`}
+                                disabled={busy}
+                                onPointerDown={beginTabChipHold}
+                                onPointerUp={endTabChipHold}
+                                onPointerLeave={endTabChipHold}
+                                onPointerCancel={endTabChipHold}
+                                onClick={() => handleTabChipClick(pg)}
+                              >
+                                {adapter.mode === "cloud" ? (
+                                  <SiteFavicon
+                                    originOrHost={pg.origin || ""}
+                                    mode="cloud"
+                                    size={14}
+                                    className="site-favicon-inline"
+                                  />
+                                ) : (
+                                  <span className="takeover-tab-monogram mono" aria-hidden="true">{monogram}</span>
+                                )}
+                                {pg.isPopup && <span className="takeover-tab-popup-dot" aria-hidden="true" />}
+                              </button>
+                            );
+                          })}
+                          {overflowPageCount > 0 && (
+                            <button
+                              type="button"
+                              className="takeover-tab-chip is-more mono"
+                              aria-label={`Show ${overflowPageCount} more open tabs`}
+                              onClick={() => setPagesExpanded((prev) => !prev)}
+                            >
+                              +{overflowPageCount}
+                            </button>
+                          )}
+                        </div>
                       </>
                     )}
-                    <button
-                      type="button"
-                      className={fullscreen ? "takeover-glass-circle takeover-expand-btn is-active" : "takeover-glass-circle takeover-expand-btn"}
-                      aria-label={fullscreen ? "Exit full screen" : "Full screen"}
-                      aria-pressed={fullscreen}
-                      title={fullscreen ? "Exit full screen" : "Full screen"}
-                      onClick={() => setFullscreen((prev) => !prev)}
-                    >
-                      <PortalIcon name={fullscreen ? "minimize" : "expand"} size={15} />
-                    </button>
                   </div>
                 </div>
 
-                {takeover && frame?.openPages && frame.openPages.length > 1 && (
-                  <div className="takeover-page-strip" role="tablist" aria-label="Open tabs and popups">
-                    {frame.openPages.map((pg) => {
+                {hasMultiplePages && pagesExpanded && (
+                  <div className="takeover-pages-popover" role="menu" aria-label="Open tabs and popups">
+                    {openPages.map((pg) => {
                       const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
                       return (
                         <button
                           key={pg.index}
                           type="button"
-                          role="tab"
-                          aria-selected={pg.active}
-                          className={pg.active ? "takeover-page-pill is-active" : "takeover-page-pill"}
-                          disabled={busy || isWatchMode}
+                          role="menuitemradio"
+                          aria-checked={pg.active}
+                          className={pg.active ? "takeover-pages-row is-active" : "takeover-pages-row"}
+                          disabled={busy || (isWatchMode && !pg.active)}
                           onClick={() => {
-                            if (!isWatchMode) {
+                            setPagesExpanded(false);
+                            if (!pg.active && !isWatchMode) {
                               void sendInput({ type: "switch_page", pageIndex: pg.index });
                             }
                           }}
                         >
-                          {pg.isPopup ? `Popup · ${hostLabel}` : hostLabel}
+                          <SiteFavicon
+                            originOrHost={pg.origin || ""}
+                            mode={adapter.mode}
+                            size={15}
+                            className="site-favicon-inline"
+                          />
+                          <span className="takeover-pages-row-meta">
+                            <span className="takeover-pages-row-host mono">{hostLabel}</span>
+                            <small className="takeover-pages-row-sub">
+                              {pg.isPopup ? "Popup" : "Main tab"}
+                              {pg.title && pg.title !== hostLabel ? ` · ${pg.title}` : ""}
+                            </small>
+                          </span>
+                          {pg.active && <PortalIcon name="check" size={14} className="takeover-pages-check" />}
                         </button>
                       );
                     })}
+                    {isWatchMode && (
+                      <small className="takeover-pages-hint">Tap Take over to switch tabs</small>
+                    )}
                   </div>
                 )}
+
+                <div className="takeover-top-actions">
+                  {takeover && (
+                    <>
+                      <button
+                        type="button"
+                        className="takeover-glass-badge takeover-desktop-only"
+                        aria-label={`Stream quality: ${currentBwLabel}. Click to change.`}
+                        title={`Stream quality: ${currentBwLabel}`}
+                        onClick={() => void cycleBandwidthProfile()}
+                      >
+                        <PortalIcon name="signal" size={13} />
+                        <span>{currentBwLabel}</span>
+                      </button>
+                      {isWatchMode ? (
+                        <button
+                          type="button"
+                          className={magnified ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                          aria-label="Magnify live preview"
+                          title={magnified ? "Fit preview to screen" : "Magnify preview and pan locally"}
+                          aria-pressed={magnified}
+                          disabled={!frame}
+                          onClick={() => setMagnified(value => !value)}
+                        >
+                          <PortalIcon name="search" size={16} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={desktopMode ? "takeover-glass-circle takeover-desktop-only is-active" : "takeover-glass-circle takeover-desktop-only"}
+                          aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
+                          aria-pressed={desktopMode}
+                          title={desktopMode ? "Fit screen" : "Desktop view"}
+                          onClick={() => setDesktopMode((prev) => !prev)}
+                        >
+                          <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={fullscreen ? "takeover-glass-circle takeover-expand-btn is-active" : "takeover-glass-circle takeover-expand-btn"}
+                    aria-label={fullscreen ? "Exit full screen" : "Full screen"}
+                    aria-pressed={fullscreen}
+                    title={fullscreen ? "Exit full screen" : "Full screen"}
+                    onClick={() => setFullscreen((prev) => !prev)}
+                  >
+                    <PortalIcon name={fullscreen ? "minimize" : "expand"} size={15} />
+                  </button>
+                </div>
               </div>
 
               {/* Site picker overlay when starting manually in control mode without an origin */}
@@ -2531,7 +2675,18 @@ export function Recovery({
                     className={error ? "takeover-toast is-error" : "takeover-toast"}
                     role={error ? "alert" : "status"}
                   >
-                    {error || statusNote}
+                    <span className="takeover-toast-text">{error || statusNote}</span>
+                    <button
+                      type="button"
+                      className="takeover-toast-close"
+                      aria-label="Dismiss notice"
+                      onClick={() => {
+                        setError("");
+                        setStatusNote("");
+                      }}
+                    >
+                      <PortalIcon name="close" size={11} />
+                    </button>
                   </div>
                 )}
                 {pasteFallbackOpen && takeover && !isWatchMode && (
