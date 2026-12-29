@@ -1,15 +1,16 @@
 import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
-import type { Controls } from "../../src/contracts/controls";
+import type { Controls, TriStateControlMode } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
+import type { PermissionTier as SharedPermissionTier, VaultHealthState } from "../../src/contracts/types";
 
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
 export type Navigate=(page:PortalPage,section?:string,device?:string,client?:string)=>void;
 export type PortalPage = "workspace" | "billing" | "privacy" | "account" | "oauth" | "pair";
 export type ThemeMode = "system" | "light" | "dark";
-export type PermissionTier = "auto" | "ask" | "block";
+export type PermissionTier = SharedPermissionTier;
 export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
-export type TriStatePermission = "block" | "ask" | "allow";
+export type TriStatePermission = TriStateControlMode;
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
@@ -30,7 +31,7 @@ export interface PortalHubControls {
   keepAwake: boolean;
 }
 
-export type PortalVaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
+export type PortalVaultHealthState = VaultHealthState;
 
 export interface PortalDetectedVault {
   diagnostic?: "runtime_error" | "unauthenticated";
@@ -262,7 +263,7 @@ export interface PortalLiveChallengeBase {
   origin?: string;
   createdAt?: string | null;
   expiresAt?: string;
-  status?: "pending" | "resolved" | "cancelled" | "expired";
+  status?: "pending" | "resolved" | "canceled" | "cancelled" | "expired";
   /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
   e2eePublicKey?: JsonWebKey;
 }
@@ -645,7 +646,6 @@ export interface DevicePairingDecisionResult {
 }
 
 export interface PortalAdapter {
-  getAccessToken?(): string | null;
   createOAuthAuthorizationCode?(
     input: OAuthAuthorizeInput
   ): Promise<{ code: string; mcpClientId?: string; expiresAt?: string }>;

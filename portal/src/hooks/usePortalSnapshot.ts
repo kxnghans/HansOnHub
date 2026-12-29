@@ -8,18 +8,18 @@ import { snapshotsEqual } from "../utils/snapshot-diff";
 
 function summarizeCloudRefreshReason(rawError: string): string {
   if (/502|503|504|service unavailable|bad gateway|gateway timeout/i.test(rawError)) {
-    return "Cloud temporarily unavailable — showing last verified status while retrying.";
+    return "HansOnHub Cloud is temporarily unavailable. Showing your last verified status while retrying.";
   }
   if (/timeout|timed out|abort/i.test(rawError)) {
-    return "Refresh timed out — showing last verified status while retrying.";
+    return "The refresh timed out. Showing your last verified status while retrying.";
   }
   if (/429|rate limit/i.test(rawError)) {
-    return "Refresh rate-limited — showing last verified status while retrying.";
+    return "Too many refresh requests right now. Showing your last verified status while retrying.";
   }
   if (/network|failed to fetch|load failed|fetch/i.test(rawError)) {
-    return "Couldn’t reach Cloud — showing last verified status while retrying.";
+    return "Couldn't reach HansOnHub Cloud. Showing your last verified status while retrying.";
   }
-  return "Showing last verified status; actions paused while retrying.";
+  return "Showing your last verified status. Actions stay paused while retrying.";
 }
 
 export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
@@ -214,7 +214,7 @@ export function usePortalSnapshot(
     ? (query.error instanceof Error ? query.error.message : String(query.error))
     : null;
   const lastFetchError = query.error && query.error.name !== "StaleSessionError"
-    ? formatPortalError(query.error) : null;
+    ? formatPortalError(query.error, "load") : null;
   useEffect(() => {
     // Both cloud and local refresh failures already surface a persistent status banner with Retry.
     if (!lastFetchError || query.data.auth.requiresSignIn) {
@@ -353,9 +353,9 @@ export function usePortalSnapshot(
   const isLocalAuthRequired =
     adapter.mode === "local" && Boolean(rawFetchError && /session cookie required|admin authentication required/i.test(rawFetchError));
   const connectionError = query.data.auth.requiresSignIn
-    ? lastFetchError && "Couldn’t load workspace\nRetrying automatically."
+    ? lastFetchError && "Couldn't load workspace\nRetrying automatically."
     : isCloudBrowserOffline
-      ? "You’re offline\nShowing your last verified status — actions resume when you reconnect."
+      ? "You're offline\nShowing your last verified status. Actions resume once you reconnect."
       : lastFetchError
         ? isLocalAuthRequired
           ? `Sign-in required\n${lastFetchError}`

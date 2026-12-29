@@ -146,7 +146,7 @@ export function authOutcomeGuidance(
       return {
         ...(options.length ? { available_auth_options: options } : {}),
         recommended_next_steps: [
-          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop — hand off via takeover_url so the operator can finish sign-in directly.",
+          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop. Hand off via takeover_url so the operator can finish sign-in directly.",
         ],
       };
     }
@@ -223,7 +223,7 @@ export function fileTransferSteps(params: {
       ];
     case "capture_started":
       return [
-        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file') — do not read large binaries as base64 chunks.",
+        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file'). Do not read large binaries as base64 chunks.",
       ];
     case "capture_completed":
       if (params.delivery?.verified === "remote") {
@@ -267,7 +267,7 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   if (reasonCode === "LARGE_FILE_APPROVAL_REQUIRED") {
     return [
       "Transfer exceeds the auto-allow threshold (5 GiB default); a one-time approval was sent to Portal Notifications.",
-      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads) — or ask them to raise/unlimit maxStagingFileBytes.",
+      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads), or ask them to raise or unlimit maxStagingFileBytes.",
     ];
   }
   if (reasonCode === "UNOWNED_TAB_CONFIRMATION_REQUIRED") {

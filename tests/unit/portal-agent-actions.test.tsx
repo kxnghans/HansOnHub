@@ -25,6 +25,14 @@ describe("Portal Agent Actions", () => {
     expect(agentActionsPreset(effective)).toBe("allow");
   });
 
+  test("partial updates preserve omitted controls and the existing preset in place", () => {
+    const layer: Controls["hub"] = { agentActionsPreset: "block", systemManagement: "block", securityConfig: "block" };
+    const partial = { allowAgentsToAddSites: true, agentSecretsSignIn: "ask" as const };
+    expect(agentActionsPreset(partial)).toBe("ask");
+    writeAgentActions(layer, partial);
+    expect(layer).toEqual({ ...partial, agentActionsPreset: "block", systemManagement: "block", securityConfig: "block" });
+  });
+
   test("reads device inheritance and mixed settings without adding grants or mutating the parent", () => {
     const controls: Controls = {
       hub: { agentSecretsSignIn: "ask", allowAgentsToAddSites: true },

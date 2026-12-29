@@ -349,8 +349,8 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
       severity: "action",
       title: isRelayAlertsOnly ? "Live relay alerts paused" : "Some alerts delayed",
       message: isRelayAlertsOnly
-        ? "Relay unreachable for live challenges — policies and approvals are current. Retrying."
-        : "Some alerts couldn’t sync — retrying.",
+        ? "Relay is unreachable for live challenges. Policies and approvals are current, and sync will retry."
+        : "Part of the alert feed couldn't sync. Retrying automatically.",
       dismissible: false,
     });
   }

@@ -247,6 +247,8 @@ export const ProfileBrowseModeSchema = z.enum(["locked", "open_browsing"]);
 
 export const ClientScopeModeSchema = z.enum(["none", "some", "all_non_protected"]);
 
+/** Wire and proposal fields only accept canonical tiers. Action rules also accept legacy aliases. */
+export const CanonicalPermissionTierSchema = z.enum(["auto", "ask", "block"]);
 export const PermissionTierSchema = z.preprocess((value) => {
   if (typeof value === "string") {
     const v = value.trim().toLowerCase();
@@ -255,7 +257,20 @@ export const PermissionTierSchema = z.preprocess((value) => {
     if (v === "deny") return "block";
   }
   return value;
-}, z.enum(["auto", "ask", "block"]));
+}, CanonicalPermissionTierSchema);
+export type PermissionTier = z.infer<typeof PermissionTierSchema>;
+
+export const ApprovalDecisionSchema = z.enum(["approved", "denied"]);
+export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+
+export const ProposalStatusSchema = z.enum(["pending", ...ApprovalDecisionSchema.options, "expired"]);
+export type ProposalStatus = z.infer<typeof ProposalStatusSchema>;
+
+export const ApprovalStatusSchema = z.enum(["pending", ...ApprovalDecisionSchema.options, "consumed", "expired"]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+export const VaultHealthStateSchema = z.enum(["not_installed", "needs_setup", "locked", "ready"]);
+export type VaultHealthState = z.infer<typeof VaultHealthStateSchema>;
 
 export const ActionCategorySchema = z.enum([
   "read",

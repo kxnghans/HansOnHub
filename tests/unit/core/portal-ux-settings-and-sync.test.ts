@@ -382,6 +382,17 @@ describe("Setting proposals (stagingEnabled & keepAwake), grantedTier overrides,
     expect(approveSettingRes.status).toBe(200);
     expect(store.getKeepAwake()).toBe(false);
     expect(keepAwakeCallbacks).toBe(2);
+
+    for (const [queue, id] of [["policy", proposal.id], ["setting", settingProp.id]] as const) {
+      for (const status of ["approved", "pending", "invalid"]) {
+        const url = new URL(`http://127.0.0.1:4321/api/${queue}-proposals?status=${status}`);
+        const res = await handler.handleRequest(new Request(url, { headers: authHeaders }), url);
+        expect(res.status).toBe(200);
+        const { proposals } = await res.json() as { proposals: { id: string }[] };
+        // Unrecognized filters retain the legacy unfiltered response.
+        expect(proposals.some((item) => item.id === id)).toBe(status !== "pending");
+      }
+    }
   });
 });
 

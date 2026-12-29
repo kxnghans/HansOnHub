@@ -998,10 +998,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.consumeAccountSwitchParams();
   }
 
-  public getAccessToken(): string | null {
-    return this.session?.access_token ?? null;
-  }
-
   public getPrefillEmail(): string | null {
     return this.prefillEmail;
   }

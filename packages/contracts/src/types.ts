@@ -1,3 +1,4 @@
+import type { ApprovalStatus, PermissionTier, VaultHealthState } from "./schemas";
 import type { ProviderIssue } from "./provider-issues";
 import type { InteractMode } from "./presets";
 import type { ObservedViewport } from "./agent-secrets";
@@ -9,13 +10,12 @@ import type { RelayStatusSummary } from "./relay";
  * (cookies, raw tokens, form secrets) unless explicitly scoped to a one-time return DTO.
  */
 
+export type { ApprovalDecision, ApprovalStatus, PermissionTier, ProposalStatus, VaultHealthState } from "./schemas";
 export type { InteractMode } from "./presets";
 
 export type ProfileBrowseMode = "locked" | "open_browsing";
 
 export type ClientScopeMode = "none" | "some" | "all_non_protected";
-
-export type PermissionTier = "auto" | "ask" | "block";
 
 export type ActionCategory =
   | "read"
@@ -35,8 +35,6 @@ export type ActionCategory =
   | "account_delete";
 
 export type ActionRuleMap = Partial<Record<ActionCategory, PermissionTier>>;
-
-export type ApprovalStatus = "pending" | "approved" | "denied" | "consumed" | "expired";
 
 export type AuditDecision = "allow" | "deny" | "pending_approval" | "error";
 
@@ -720,8 +718,6 @@ export interface PrivacyExport {
   auditLogs: AuditLogRecord[];
   dataBoundaryNote: string;
 }
-
-export type VaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
 
 export interface DetectedVaultSummary {
   diagnostic?: "runtime_error" | "unauthenticated";

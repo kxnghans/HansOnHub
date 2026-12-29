@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { matchesPolicyOrigin } from "./origin-scope";
-import { ActionCategorySchema, ProposableActionCategorySchema, PolicyOriginInputSchema } from "./schemas";
+import {
+  ActionCategorySchema,
+  CanonicalPermissionTierSchema,
+  ProposableActionCategorySchema,
+  PolicyOriginInputSchema,
+  type ProposalStatus,
+} from "./schemas";
 import type { ActionCategory, PermissionTier } from "./types";
 
 /**
@@ -50,7 +56,7 @@ export interface PolicyCascadeRule {
   revokedAt: string | null;
 }
 
-export type PolicyChangeRequestStatus = "pending" | "approved" | "denied" | "expired";
+export type PolicyChangeRequestStatus = ProposalStatus;
 
 export interface PolicyChangeRequestRecord {
   id: string;
@@ -89,7 +95,7 @@ export const UpsertPolicyCascadeRuleInputSchema = z.object({
   profileId: z.string().trim().min(1).max(120).nullable().optional(),
   origin: PolicyOriginInputSchema.nullable().optional(),
   actionCategory: ActionCategorySchema.nullable().optional(),
-  tier: z.enum(["auto", "ask", "block"]),
+  tier: CanonicalPermissionTierSchema,
   locked: z.boolean().optional().default(false),
   note: z.string().trim().max(200).nullable().optional(),
 });
@@ -98,7 +104,7 @@ export const RequestPolicyChangeInputSchema = z.object({
   profileId: z.string().trim().min(1).max(120),
   origin: PolicyOriginInputSchema,
   actionCategory: ProposableActionCategorySchema.nullable().optional(),
-  requestedTier: z.enum(["auto", "ask", "block"]),
+  requestedTier: CanonicalPermissionTierSchema,
   reason: z.string().trim().min(3).max(240),
   ttlSeconds: z.number().int().min(60).max(86_400).optional(),
 });

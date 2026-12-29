@@ -132,6 +132,7 @@ export class AuditAndRecoveryRepository {
       this.db.exec("DELETE FROM setting_change_requests;");
       this.db.exec("DELETE FROM policy_change_requests;");
       this.db.exec("DELETE FROM policy_cascade_rules;");
+      this.db.exec("DELETE FROM agent_tabs;");
       this.db.exec("DELETE FROM workflows;");
       this.db.exec("DELETE FROM write_approvals;");
       this.db.exec("DELETE FROM origin_policies;");

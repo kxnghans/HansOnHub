@@ -487,7 +487,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       tabCount: p.tabCount,
       browserRunning: Boolean(p.running || p.browserRunning),
       streamMode: p.streamMode ?? null,
-      healthStatus: p.recovery?.paused ? "waiting_for_login" : p.running || p.browserRunning ? "authenticated" : "browser_stopped",
+      healthStatus: p.recovery?.paused ? "needs_reauth" : p.running || p.browserRunning ? "unknown" : "browser_stopped",
       isProtected: p.isProtected,
       browseMode: p.browseMode,
       autoLaunch: p.autoLaunch === true,
