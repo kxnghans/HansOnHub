@@ -221,6 +221,10 @@ describe("PA-06 hardware key & OS-native barrier classification", () => {
     expect(classifyTakeoverBarrier({ text: "Sign in with a passkey" })?.barrierKind).toBe("passkey");
     expect(classifyTakeoverBarrier({ text: "Select a certificate to authenticate" })?.barrierKind).toBe("os_native_dialog");
     expect(classifyTakeoverBarrier({ text: "Enter your email and password" })).toBeNull();
+    // Conditional WebAuthn mediation on an editable email/username input (e.g. Google Sign-In) is not a blocking barrier.
+    expect(
+      classifyTakeoverBarrier({ text: "Sign in", hasWebAuthnInput: true, hasEditableCredentialInput: true }),
+    ).toBeNull();
 
     const mock = createMockTakeoverPage({ hasWebAuthnInput: true, bodyText: "Continue" });
     const detected = await detectTakeoverBarrier(mock.page as never);

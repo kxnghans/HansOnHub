@@ -117,6 +117,7 @@ export function TakeoverVault({ adapter, profileId, nodeId, sessionId, lockId, o
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [catalog, setCatalog] = useState<TakeoverVaultAccount[] | null>(null);
+  const [catalogFailed, setCatalogFailed] = useState(false);
   const [catalogTruncated, setCatalogTruncated] = useState(false);
   const [remoteSearchResults, setRemoteSearchResults] = useState<TakeoverVaultAccount[] | null>(null);
   const [searchStatus, setSearchStatus] = useState("");
@@ -172,7 +173,7 @@ export function TakeoverVault({ adapter, profileId, nodeId, sessionId, lockId, o
 
   // Fetch the vault metadata catalog ONCE per search session (1 wire request total for <=500 items).
   useEffect(() => {
-    if (!sheetOpen || !searchOpen || catalog !== null) return;
+    if (!sheetOpen || !searchOpen || catalog !== null || catalogFailed) return;
     if (!lockId || !origin.startsWith("https://") || !adapter.takeover) {
       setSearchStatus("Vault unavailable.");
       return;
@@ -185,16 +186,17 @@ export function TakeoverVault({ adapter, profileId, nodeId, sessionId, lockId, o
       if (!current) return;
       if (!result || !("accounts" in result) || !Array.isArray(result.accounts)) throw new Error();
       setCatalog(result.accounts);
+      setCatalogFailed(false);
       setCatalogTruncated(Boolean("truncated" in result && result.truncated));
       setSearchStatus(result.accounts.length ? "" : "No vault items found.");
     }).catch(() => {
       if (current) {
-        setCatalog([]);
+        setCatalogFailed(true);
         setSearchStatus("Vault search unavailable.");
       }
     });
     return () => { current = false; };
-  }, [adapter, profileId, nodeId, sessionId, lockId, origin, sheetOpen, searchOpen, catalog]);
+  }, [adapter, profileId, nodeId, sessionId, lockId, origin, sheetOpen, searchOpen, catalog, catalogFailed]);
 
   // Only query the daemon again on keystrokes if the catalog exceeded 500 items (truncated).
   useEffect(() => {
@@ -202,14 +204,15 @@ export function TakeoverVault({ adapter, profileId, nodeId, sessionId, lockId, o
       setRemoteSearchResults(null);
       return;
     }
-    if (!query.trim()) {
+    const trimmed = query.trim().slice(0, 120);
+    if (!trimmed) {
       setRemoteSearchResults(null);
       return;
     }
     let current = true;
     const timer = window.setTimeout(() => {
       void adapter.takeover!(profileId, "list_vault_accounts", {
-        nodeId, sessionId, lockId, origin, query,
+        nodeId, sessionId, lockId, origin, query: trimmed,
       }).then(result => {
         if (!current) return;
         if (!result || !("accounts" in result) || !Array.isArray(result.accounts)) return;
@@ -232,6 +235,7 @@ export function TakeoverVault({ adapter, profileId, nodeId, sessionId, lockId, o
 
   const openSearch = () => {
     setExpanded(null);
+    if (catalogFailed) setCatalogFailed(false);
     setSearchOpen(true);
     window.requestAnimationFrame(() => searchInputRef.current?.focus());
   };
@@ -277,6 +281,7 @@ export function TakeoverVault({ adapter, profileId, nodeId, sessionId, lockId, o
               className="takeover-vault-search-input"
               aria-label="Search vaults"
               placeholder="Search vaults…"
+              maxLength={120}
               autoFocus
               autoComplete="off"
               autoCorrect="off"

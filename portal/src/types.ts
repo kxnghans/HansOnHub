@@ -545,6 +545,8 @@ export interface TakeoverFrameSnapshot {
     editable: boolean;
     inputType?: string;
     rect?: { x: number; y: number; width: number; height: number };
+    hasSelection?: boolean;
+    hasLoginForm?: boolean;
   } | null;
   openPages?: TakeoverOpenPageSummary[];
   copiedText?: string;

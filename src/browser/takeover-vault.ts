@@ -38,13 +38,14 @@ export function clearTakeoverVaultSearchCache(): void {
 function searchCacheKey(
   home: string,
   profileId: string,
+  origin: string,
   vaults?: ReadonlyArray<{ id: string; enabled: boolean }>,
 ): string {
   const vaultSig = (vaults ?? [])
     .map((v) => `${v.id.toLowerCase()}:${v.enabled ? 1 : 0}`)
     .sort()
     .join(",");
-  return `${home}\0${profileId}\0${vaultSig}`;
+  return `${home}\0${profileId}\0${origin}\0${vaultSig}`;
 }
 
 async function getCachedSearchBindings(
@@ -53,7 +54,7 @@ async function getCachedSearchBindings(
   origin: string,
   vaults?: ReadonlyArray<{ id: string; enabled: boolean }>,
 ): Promise<ResolvedVaultBinding[]> {
-  const key = searchCacheKey(home, profileId, vaults);
+  const key = searchCacheKey(home, profileId, origin, vaults);
   const now = Date.now();
   const cached = searchCatalogCache.get(key);
   if (cached && cached.expiresAt > now) {
@@ -65,12 +66,14 @@ async function getCachedSearchBindings(
   }
   const promise = listTakeoverSearchBindings(home, profileId, origin, vaults)
     .then((bindings) => {
-      while (searchCatalogCache.size >= MAX_SEARCH_CACHE_ENTRIES) {
-        const oldest = searchCatalogCache.keys().next().value;
-        if (oldest === undefined) break;
-        searchCatalogCache.delete(oldest);
+      if (bindings.length > 0) {
+        while (searchCatalogCache.size >= MAX_SEARCH_CACHE_ENTRIES) {
+          const oldest = searchCatalogCache.keys().next().value;
+          if (oldest === undefined) break;
+          searchCatalogCache.delete(oldest);
+        }
+        searchCatalogCache.set(key, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, bindings });
       }
-      searchCatalogCache.set(key, { expiresAt: Date.now() + SEARCH_CACHE_TTL_MS, bindings });
       return bindings;
     })
     .finally(() => {
@@ -176,10 +179,11 @@ async function fillFields(
     const fields = (selector: string) => Array.from(document.querySelectorAll(selector))
       .filter((el): el is HTMLInputElement => el instanceof HTMLInputElement && !el.disabled && !el.readOnly &&
         el.type !== "hidden" && isVisible(el));
-    const safeDestination = (el: HTMLInputElement | HTMLTextAreaElement) => {
-      const form = el.form;
+    const safeDestination = (el: HTMLElement) => {
+      const form = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.form : el.closest("form");
       if (!form) return true;
-      if (form.action && new URL(form.action, document.baseURI).origin !== origin) return false;
+      const rawAction = form.getAttribute("action");
+      if (rawAction && new URL(rawAction, document.baseURI).origin !== origin) return false;
       return Array.from(form.elements).every(control => !control.hasAttribute("formaction") ||
         new URL(control.getAttribute("formaction")!, document.baseURI).origin === origin);
     };
@@ -206,8 +210,9 @@ async function fillFields(
         return writeInput(active, values.secret, true);
       }
       if (active instanceof HTMLElement && active.isContentEditable && isVisible(active)) {
-        if (!active.isConnected || location.origin !== origin) return false;
+        if (!active.isConnected || location.origin !== origin || !safeDestination(active)) return false;
         active.setAttribute("data-hansonhub-secret-field", "1");
+        active.style.setProperty("-webkit-text-security", "disc", "important");
         active.textContent = values.secret;
         active.dispatchEvent(new Event("input", { bubbles: true }));
         return true;
@@ -367,10 +372,7 @@ export async function runTakeoverVault(
     return { ok: true };
   }
 
-  const isSecretFill =
-    binding.kind === "secret" || (request.action === "autofill" && request.fillMode === "secret");
-
-  if (isSecretFill) {
+  if (binding.kind === "secret") {
     const raw = await readTakeoverSecret(binding.sources, binding.secretKey);
     recheck();
     if (!raw) throw new HansonError("FORBIDDEN", "Vault locked or secret unavailable.");
@@ -407,6 +409,10 @@ export async function runTakeoverVault(
     } finally {
       bytes.fill(0);
     }
+  }
+  if (request.action === "autofill" && request.fillMode === "secret") {
+    await fillFields(page, origin, binding, { secret: login.password });
+    return { ok: true };
   }
   await fillFields(page, origin, binding, login);
   return { ok: true };

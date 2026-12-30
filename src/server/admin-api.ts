@@ -1,4 +1,4 @@
-import { parseVaultRequest } from "../browser/takeover-vault";
+import { clearTakeoverVaultSearchCache, parseVaultRequest } from "../browser/takeover-vault";
 import { providerIssues } from "@hansonhub/contracts/provider-issues";
 import { setupPurpose } from "../contracts/vault-setup";
 import type { VaultSetupEnrollment } from "./vault-setup";
@@ -1849,6 +1849,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           }
           store.appendAudit({ action: "admin.vault.bitwarden", decision: "allow", reasonCode: "OK" });
         }
+        clearTakeoverVaultSearchCache();
         await options.refreshVaultHealth();
         return jsonResponse({ checked: true }, 200);
       }
@@ -1889,6 +1890,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         };
         assertEligible();
         const result = await bindScopedInfisicalKey(homeDir, input, undefined, assertEligible);
+        clearTakeoverVaultSearchCache();
         if (result.created) store.appendAudit({
           profileId: input.profileId,
           action: "admin.vault.binding.add",
@@ -1909,6 +1911,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           folder: z.string().startsWith("/").max(128).optional(),
         }).strict(), await readJsonBody(request));
         const result = configureInfisicalCliScope(homeDir, input);
+        clearTakeoverVaultSearchCache();
         store.appendAudit({
           action: "admin.vault.infisical_cli.configure",
           decision: "allow",
@@ -1933,6 +1936,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           clientSecret: z.string().max(4096).optional(),
         }).strict(), await readJsonBody(request));
         const result = configureInfisicalApiProvider(homeDir, input);
+        clearTakeoverVaultSearchCache();
         store.appendAudit({
           action: "admin.vault.infisical_api.configure",
           decision: "allow",

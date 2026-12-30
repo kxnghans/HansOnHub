@@ -220,6 +220,8 @@ export interface TakeoverActiveInputInfo {
   editable: boolean;
   rect?: { x: number; y: number; width: number; height: number };
   inputType?: string;
+  hasSelection?: boolean;
+  hasLoginForm?: boolean;
 }
 
 export interface TakeoverOwnershipOptions {
@@ -328,25 +330,62 @@ export interface TakeoverFrameQueryOptions {
   lastFrameHash?: string;
 }
 
-// Only probe editability and keyboard layout. Never read the field value.
+// Only probe editability, selection presence, login-form presence, and keyboard layout. Never read field values.
 async function inspectActiveInput(page: Page): Promise<TakeoverActiveInputInfo | null> {
   if (typeof page.evaluate !== "function") return null;
   return page.evaluate(() => {
+    const isVisible = (node: Element | null): boolean => {
+      if (!(node instanceof HTMLElement)) return false;
+      if (node.getClientRects && node.getClientRects().length === 0) return false;
+      const st = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+      return !st || (st.display !== "none" && st.visibility !== "hidden");
+    };
+    const isSecretNode = (node: Element | null): boolean => {
+      if (!node) return false;
+      if (node.getAttribute?.("data-hansonhub-secret-field") === "1") return true;
+      if (node instanceof HTMLInputElement && (node.type || "").toLowerCase() === "password") return true;
+      return false;
+    };
+    const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+    const pageHasSelection = Boolean(sel && sel.rangeCount > 0 && sel.toString().trim().length > 0);
+    const loginCandidates = document.querySelectorAll?.(
+      'input[type="password" i], input[type="email" i], input[autocomplete~="username" i], input[autocomplete~="email" i], input[autocomplete~="current-password" i], input[autocomplete~="one-time-code" i], input[autocomplete~="webauthn" i]',
+    );
+    let hasLoginForm = false;
+    if (loginCandidates) {
+      for (const candidate of Array.from(loginCandidates)) {
+        if (candidate instanceof HTMLInputElement && !candidate.disabled && !candidate.readOnly && isVisible(candidate)) {
+          hasLoginForm = true;
+          break;
+        }
+      }
+    }
     const el = document.activeElement;
-    if (!el || !(el instanceof HTMLElement)) return { editable: false };
-    const editable = (inputType: string) => {
+    if (!el || !(el instanceof HTMLElement)) {
+      return { editable: false, hasSelection: pageHasSelection, hasLoginForm };
+    }
+    const editable = (inputType: string, hasValue: boolean) => {
+      const hasSelection = pageHasSelection || (hasValue && !isSecretNode(el));
       const box = el.getBoundingClientRect?.();
-      if (!box || !innerWidth || !innerHeight) return { editable: true, inputType };
+      if (!box || !innerWidth || !innerHeight) {
+        return { editable: true, inputType, hasSelection, hasLoginForm };
+      }
       const clamp = (fraction: number) => Math.max(0, Math.min(1, fraction));
       const x = clamp(box.left / innerWidth);
       const y = clamp(box.top / innerHeight);
-      return { editable: true, inputType, rect: {
-        x, y, width: clamp(box.right / innerWidth) - x, height: clamp(box.bottom / innerHeight) - y,
-      } };
+      return {
+        editable: true,
+        inputType,
+        hasSelection,
+        hasLoginForm,
+        rect: {
+          x, y, width: clamp(box.right / innerWidth) - x, height: clamp(box.bottom / innerHeight) - y,
+        },
+      };
     };
-    if (el.isContentEditable) return editable("text");
+    if (el.isContentEditable) return editable("text", (el.textContent ?? "").trim().length > 0);
     if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) {
-      return editable("text");
+      return editable("text", el.value.length > 0);
     }
     if (el instanceof HTMLInputElement && !el.disabled && !el.readOnly) {
       const t = (el.type || "text").toLowerCase();
@@ -354,10 +393,10 @@ async function inspectActiveInput(page: Page): Promise<TakeoverActiveInputInfo |
         "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden",
       ]);
       if (!nonText.has(t)) {
-        return editable(t);
+        return editable(t, el.value.length > 0);
       }
     }
-    return { editable: false };
+    return { editable: false, hasSelection: pageHasSelection, hasLoginForm };
   }).catch(() => null);
 }
 
@@ -694,6 +733,7 @@ export function classifyTakeoverBarrier(signals: {
   text?: string;
   url?: string;
   hasWebAuthnInput?: boolean;
+  hasEditableCredentialInput?: boolean;
 }): TakeoverBarrierClassification | null {
   const text = `${signals.text ?? ""} ${signals.url ?? ""}`;
 
@@ -726,7 +766,7 @@ export function classifyTakeoverBarrier(signals: {
     };
   }
 
-  if (PASSKEY_PATTERN.test(text) || signals.hasWebAuthnInput) {
+  if (PASSKEY_PATTERN.test(text) || (signals.hasWebAuthnInput && !signals.hasEditableCredentialInput)) {
     return {
       barrierKind: "passkey",
       title: "Passkey / WebAuthn prompt detected",
@@ -783,7 +823,18 @@ export async function detectTakeoverBarrier(page: Page): Promise<TakeoverBarrier
     const signals = await page.evaluate(() => {
       const text = (document.body?.innerText ?? "").slice(0, 2500);
       const hasWebAuthnInput = Boolean(document.querySelector('input[autocomplete~="webauthn" i]'));
-      return { text, url: document.location.href, hasWebAuthnInput };
+      // Conditional WebAuthn mediation (`autocomplete="username webauthn"`) sits on ordinary
+      // email/username fields (e.g., Google Sign-In) where typing and vault autofill still work.
+      const credInputs = Array.from(
+        document.querySelectorAll('input[type="email" i], input[type="password" i], input[type="text" i], input[type="tel" i], input:not([type])'),
+      );
+      const hasEditableCredentialInput = credInputs.some((node) => {
+        if (!(node instanceof HTMLInputElement) || node.disabled || node.readOnly) return false;
+        if (node.getClientRects && node.getClientRects().length === 0) return false;
+        const st = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+        return !st || (st.display !== "none" && st.visibility !== "hidden");
+      });
+      return { text, url: document.location.href, hasWebAuthnInput, hasEditableCredentialInput };
     });
     return classifyTakeoverBarrier(signals);
   } catch {
@@ -2558,11 +2609,13 @@ export class TakeoverSessionManager {
     }
     // A live viewer already receives the compositor repaint. Avoid serializing
     // every key/scroll behind another screenshot and a duplicate HTTP JPEG.
-    if (streaming && isRapidInput && !urlChanged && session.streamSubscribers && session.latestFrame) return null;
-    // A live click still needs a fresh focus probe, even when a pre-click
-    // watchdog screenshot is in flight. Reuse the already pushed repaint.
-    if (streaming && event.type === "click" && session.latestFrame &&
-        (session.latestFrame !== preInputFrame || session.captureInFlight) && !urlChanged) {
+    if (streaming && isRapidInput && event.type !== "mouse_up" && !urlChanged && session.streamSubscribers && session.latestFrame) {
+      return null;
+    }
+    // A live click or drag-end (`mouse_up`) still needs a fresh focus/selection probe
+    // so contextual dock actions update immediately without sending a duplicate HTTP JPEG.
+    if (streaming && (event.type === "click" || event.type === "mouse_up") && session.latestFrame &&
+        (event.type === "mouse_up" || session.latestFrame !== preInputFrame || session.captureInFlight) && !urlChanged) {
       const activeInput = await inspectActiveInput(session.page);
       if (session.cdp !== cdp || this.sessions.get(profileId) !== session || !session.latestFrame) return null;
       session.latestFrame = { ...session.latestFrame, activeInput };
@@ -2907,6 +2960,12 @@ export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Ar
             : {}),
           ...(typeof snapshot.activeInput.inputType === "string"
             ? { inputType: snapshot.activeInput.inputType.slice(0, 40) }
+            : {}),
+          ...(typeof snapshot.activeInput.hasSelection === "boolean"
+            ? { hasSelection: snapshot.activeInput.hasSelection }
+            : {}),
+          ...(typeof snapshot.activeInput.hasLoginForm === "boolean"
+            ? { hasLoginForm: snapshot.activeInput.hasLoginForm }
             : {}),
         }
       : snapshot.activeInput === null

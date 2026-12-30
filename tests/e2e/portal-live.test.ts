@@ -65,10 +65,14 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       }
       await evidence("sessions-mobile-dark");
       await icon.tap();
-      const image = viewer.locator(".takeover-overlay img[alt^='Remote browser view']");
+      const image = viewer.locator(".takeover-overlay canvas[aria-label^='Remote browser view']");
       await image.waitFor();
-      const first = await image.getAttribute("src");
-      expect(first?.startsWith("data:image/") || first?.startsWith("blob:")).toBe(true);
+      await viewer.waitForFunction(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>(".takeover-overlay canvas[aria-label^='Remote browser view']");
+        return Boolean(canvas && canvas.width > 0 && canvas.height > 0);
+      });
+      const first = await image.evaluate(el => (el as HTMLCanvasElement).toDataURL("image/png"));
+      expect(first.startsWith("data:image/png")).toBe(true);
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");
       expect(hub.runtime.store.recovery?.state(profile.id).paused).toBe(false);
       await target.locator("main").evaluate(el => {
@@ -76,8 +80,8 @@ test("Portal watches a repaint without input and refreshes without shifting the 
         el.nextElementSibling!.setAttribute("value", "4");
       });
       await viewer.waitForFunction(old => {
-        const img = document.querySelector<HTMLImageElement>(".takeover-overlay img[alt^='Remote browser view']");
-        return img && img.complete && img.naturalWidth > 0 && img.src !== old;
+        const canvas = document.querySelector<HTMLCanvasElement>(".takeover-overlay canvas[aria-label^='Remote browser view']");
+        return Boolean(canvas && canvas.width > 0 && canvas.height > 0 && canvas.toDataURL("image/png") !== old);
       }, first);
       const remoteWidth = await target.evaluate(() => window.innerWidth);
       await evidence("watch-mobile-dark");
@@ -95,7 +99,7 @@ test("Portal watches a repaint without input and refreshes without shifting the 
         await viewer.setViewportSize({ width, height });
         await viewer.waitForFunction(() => {
           const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
-          const img = rect(".takeover-canvas-stage img");
+          const img = rect(".takeover-canvas-stage canvas");
           const top = rect(".takeover-floating-top");
           const bottom = rect(".takeover-floating-bottom");
           const inside = (r: DOMRect) =>

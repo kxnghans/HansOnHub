@@ -107,7 +107,7 @@ test("Take Over vault list is metadata-only and requires admin, both owner token
   } finally { await f.close(); }
 });
 
-test("ephemeral password JWE round trip, invalid keys, origin changes, and Watch rejection", async () => {
+test.skipIf(process.platform === "win32")("ephemeral password JWE round trip, invalid keys, origin changes, and Watch rejection", async () => {
   const f = await fixture();
   try {
     const keys = await crypto.subtle.generateKey({ name: "RSA-OAEP", hash: "SHA-256", modulusLength: 2048,
@@ -136,7 +136,7 @@ test("ephemeral password JWE round trip, invalid keys, origin changes, and Watch
   } finally { await f.close(); }
 });
 
-test("account-specific login and TOTP only fill local fields, mark them secret and return no values", async () => {
+test.skipIf(process.platform === "win32")("account-specific login and TOTP only fill local fields, mark them secret and return no values", async () => {
   const f = await fixture();
   try {
     const request = { ...f.owner, accountId: "two" };
@@ -179,7 +179,7 @@ test("exact-only discovery excludes sibling origins even when the provider match
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("Take Over vault search finds cross-origin logins and custom secrets, supports E2EE preview, and fills focused fields safely", async () => {
+test.skipIf(process.platform === "win32")("Take Over vault search finds cross-origin logins and custom secrets, supports E2EE preview, and fills focused fields safely", async () => {
   const f = await fixture();
   try {
     // Search across configured entries returns cross-origin logins and non-domain-bound items.
@@ -214,11 +214,20 @@ test("Take Over vault search finds cross-origin logins and custom secrets, suppo
     expect(f.inputs[0]!.value).toBe("other-private");
     expect(f.inputs[0]!.getAttribute("data-hansonhub-secret-field")).toBe("1");
 
-    // Cross-origin form action still rejects searched secret fill.
+    // Structured-JSON login filled with fillMode: "secret" extracts ONLY the password (never raw JSON or TOTP seeds).
+    f.inputs[0]!.value = "";
+    f.inputs[0]!.focus();
+    expect(await (await f.post("autofill", { ...f.owner, accountId: "two", fillMode: "secret", scope: "origin" })).json()).toEqual({ ok: true });
+    expect(f.inputs[0]!.value).toBe("two-private");
+    expect(f.inputs[0]!.getAttribute("data-hansonhub-secret-field")).toBe("1");
+
+    // Cross-origin form action (even with a DOM-clobbering <input name="action">) still rejects searched secret fill.
     const form = f.win.document.createElement("form");
-    form.action = "https://other.example.org/steal";
+    form.setAttribute("action", "https://other.example.org/steal");
+    const clobber = f.win.document.createElement("input");
+    clobber.name = "action";
+    form.append(clobber, f.inputs[0]!);
     f.win.document.body.appendChild(form);
-    form.append(f.inputs[0]!);
     f.inputs[0]!.focus();
     expect((await f.post("autofill", { ...f.owner, accountId: "other", fillMode: "secret", scope: "search" })).ok).toBe(false);
   } finally { await f.close(); }

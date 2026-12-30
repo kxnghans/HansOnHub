@@ -121,8 +121,28 @@ function agentActionsEqual(
 // Pixels, timestamps and revision numbers change independently of the HUD.
 function sameActiveInput(a: TakeoverFrameSnapshot["activeInput"], b: TakeoverFrameSnapshot["activeInput"]) {
   return a === b || (!!a && !!b && a.editable === b.editable && a.inputType === b.inputType &&
+    a.hasSelection === b.hasSelection && a.hasLoginForm === b.hasLoginForm &&
     a.rect?.x === b.rect?.x && a.rect?.y === b.rect?.y &&
     a.rect?.width === b.rect?.width && a.rect?.height === b.rect?.height);
+}
+
+function isHttpsOrigin(value?: string | null): value is string {
+  if (!value || !value.startsWith("https://")) return false;
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function compactBarrierLabel(barrier: NonNullable<TakeoverFrameSnapshot["barrier"]>): string {
+  switch (barrier.barrierKind) {
+    case "hardware_key": return "Security key · Use another option or host";
+    case "os_biometric": return "Biometric prompt · Use password or host";
+    case "passkey": return "Passkey prompt · Use password or host";
+    case "os_native_dialog": return "Host prompt · Approve on device";
+    default: return barrier.title;
+  }
 }
 
 function samePreviewMetadata(a: TakeoverFrameSnapshot | null, b: TakeoverFrameSnapshot): boolean {
@@ -740,6 +760,7 @@ export function Recovery({
   });
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
   const [vaultScope, setVaultScope] = useState<string | null>(null);
+  const [dismissedBarrierKey, setDismissedBarrierKey] = useState<string | null>(null);
   const [trackpadMode, setTrackpadMode] = useState(false);
   const [pagesExpanded, setPagesExpanded] = useState(false);
   const cursorRef = useRef<HTMLDivElement>(null);
@@ -1905,13 +1926,15 @@ export function Recovery({
     revealTimer.current = null;
     setHudTucked(false);
   }, []);
-  const vaultOrigin = frame?.origin?.startsWith("https://") && URL.canParse(frame.origin) ? frame.origin : "";
+  const vaultOrigin = isHttpsOrigin(frame?.origin) ? frame.origin : "";
   const vaultKey = open && takeover && streamMode === "control" && connState === "connected" && vaultOrigin
     ? JSON.stringify([activeProfileKey, viewerSessionId, lockIdRef.current, vaultOrigin]) : "";
   const vaultOpen = !!vaultKey && vaultScope === vaultKey;
   useEffect(() => { setVaultScope(null); }, [vaultKey]);
+  const barrierKey = frame?.barrier ? `${frame.url}|${frame.barrier.barrierKind}` : null;
+  const visibleBarrier = frame?.barrier && barrierKey !== dismissedBarrierKey ? frame.barrier : null;
   const hudPinned = vaultOpen || !open || !takeover || busy || switchingMode || pagesExpanded ||
-    pasteFallbackOpen || !!error || !!frame?.barrier;
+    pasteFallbackOpen || !!error || !!visibleBarrier;
   useEffect(() => {
     showHud();
     return () => {
@@ -2519,7 +2542,14 @@ export function Recovery({
 
   const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
   const activeAgentAction = frame?.agentAction ?? null;
-  const activeBarrier = frame?.barrier ?? null;
+  const knownInputState = frame?.activeInput !== undefined && frame?.activeInput !== null;
+  const inEditableField = Boolean(frame?.activeInput?.editable || touchKeyboardOpen || pasteFallbackOpen);
+  const showCopyBtn = !knownInputState || Boolean(frame?.activeInput?.hasSelection);
+  const showPasteBtn = !knownInputState || inEditableField;
+  const showKeyboardBtn = !knownInputState || inEditableField;
+  const showVaultBtn = Boolean(
+    vaultKey && (!knownInputState || inEditableField || frame?.activeInput?.hasLoginForm || vaultOpen),
+  );
   const currentBwLabel = BANDWIDTH_CYCLE.find((item) => item.id === bandwidthProfile)?.label ?? "Auto";
   const statusDotClass =
     connState === "expired"
@@ -2975,16 +3005,21 @@ export function Recovery({
                       Press Esc to exit viewport
                     </span>
                   )}
-                  {takeover && activeBarrier && (
-                    <div className="takeover-barrier-card" role="status">
-                      <div className="takeover-barrier-head">
-                        <PortalIcon name="alert" size={14} />
-                        <strong>{activeBarrier.title}</strong>
-                      </div>
-                      <p>{activeBarrier.message}</p>
-                      {activeBarrier.guidance[0] && (
-                        <small>{activeBarrier.guidance[0]}</small>
-                      )}
+                  {takeover && visibleBarrier && (
+                    <div className="takeover-barrier-pill" role="status">
+                      <PortalIcon name="alert" size={13} />
+                      <span>{compactBarrierLabel(visibleBarrier)}</span>
+                      <button
+                        type="button"
+                        className="takeover-barrier-close"
+                        aria-label="Dismiss notice"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (barrierKey) setDismissedBarrierKey(barrierKey);
+                        }}
+                      >
+                        <PortalIcon name="close" size={12} />
+                      </button>
                     </div>
                   )}
                   <input
@@ -3177,38 +3212,44 @@ export function Recovery({
                   </div>
                 ) : (
                   <div className="takeover-dock-pill is-control-dock">
-                    <button
-                      type="button"
-                      className="takeover-dock-icon-btn"
-                      aria-label="Copy from remote browser"
-                      title="Copy (Ctrl/Cmd+C)"
-                      disabled={busy || !takeover || !canTakeover}
-                      onClick={() => void handleQuickCopy()}
-                    >
-                      <PortalIcon name="copy" size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
-                      aria-label="Paste to remote browser"
-                      title="Paste (Ctrl/Cmd+V)"
-                      disabled={busy || !takeover || !canTakeover}
-                      onClick={() => void handleQuickPaste()}
-                    >
-                      <PortalIcon name="clipboard" size={15} />
-                    </button>
-                    <button
-                      type="button"
-                      className={touchKeyboardOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
-                      aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
-                      aria-pressed={touchKeyboardOpen}
-                      title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
-                      disabled={busy || !takeover || !canTakeover}
-                      onMouseDown={e => e.preventDefault()}
-                      onClick={toggleTouchKeyboard}
-                    >
-                      <PortalIcon name="keyboard" size={15} />
-                    </button>
+                    {showCopyBtn && (
+                      <button
+                        type="button"
+                        className="takeover-dock-icon-btn"
+                        aria-label="Copy from remote browser"
+                        title="Copy (Ctrl/Cmd+C)"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => void handleQuickCopy()}
+                      >
+                        <PortalIcon name="copy" size={15} />
+                      </button>
+                    )}
+                    {showPasteBtn && (
+                      <button
+                        type="button"
+                        className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+                        aria-label="Paste to remote browser"
+                        title="Paste (Ctrl/Cmd+V)"
+                        disabled={busy || !takeover || !canTakeover}
+                        onClick={() => void handleQuickPaste()}
+                      >
+                        <PortalIcon name="clipboard" size={15} />
+                      </button>
+                    )}
+                    {showKeyboardBtn && (
+                      <button
+                        type="button"
+                        className={touchKeyboardOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+                        aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
+                        aria-pressed={touchKeyboardOpen}
+                        title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
+                        disabled={busy || !takeover || !canTakeover}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={toggleTouchKeyboard}
+                      >
+                        <PortalIcon name="keyboard" size={15} />
+                      </button>
+                    )}
                     <div
                       className={trackpadMode ? "takeover-input-toggle is-trackpad" : "takeover-input-toggle"}
                       role="group"
@@ -3238,7 +3279,7 @@ export function Recovery({
                         <PortalIcon name="mousePointer" size={14} />
                       </button>
                     </div>
-                    {vaultKey && (
+                    {showVaultBtn && (
                       <button
                         type="button"
                         className="takeover-dock-icon-btn"

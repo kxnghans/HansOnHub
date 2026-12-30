@@ -757,3 +757,85 @@ test("Take Over Vault Sheet search header transforms, filters secrets, and exits
     expect(doc.querySelector(".takeover-vault-search-input")).toBeNull();
     expect(doc.querySelector(".takeover-vault-sheet header strong")?.textContent).toBe("accounts.pixieset.com");
   }));
+
+test("Control dock adapts to input/selection/login context, barrier pill dismisses, and search retries after transient error", () =>
+  withPortal(async (win, root) => {
+    win.happyDOM.setInnerWidth(390);
+    const doc = win.document;
+    const btn = (label: string) => doc.querySelector(`button[aria-label="${label}"]`);
+    let searchAttempts = 0;
+    let currentFrame: Record<string, unknown> = {
+      profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
+      url: "https://dashboard.example.com/overview", origin: "https://dashboard.example.com",
+      title: "Dashboard", mode: "control", lockId: "active-lock", hasVaultEntry: false,
+      activeInput: { editable: false, hasSelection: false, hasLoginForm: false },
+      barrier: {
+        barrierKind: "passkey", title: "Passkey / WebAuthn prompt detected",
+        message: "Verbose message", remoteCompletable: false, guidance: ["Try password"],
+      },
+    };
+    const adapter = {
+      mode: "cloud",
+      takeover: async (_p: string, action: string, options: Record<string, unknown>) => {
+        if (action === "list_vault_accounts" && options.query !== undefined) {
+          searchAttempts += 1;
+          if (searchAttempts === 1) throw new Error("transient network error");
+          return { accounts: [{ id: "k1", provider: "infisical", username: null, label: "API_KEY", kind: "secret", scope: "search", hasTotp: false }] };
+        }
+        if (action === "list_vault_accounts") return { accounts: [] };
+        return { frame: currentFrame };
+      },
+    };
+    const render = () => act(async () => root.render(h(Recovery, {
+      studioOnly: true, initialMode: "control", focus: "work", clients: [], nodes: [], policies: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }], adapter, refresh() {},
+    })));
+    await render();
+
+    // Regular browsing page: no focused input, no selection, no login form -> hide Copy, Paste, Keyboard, Vaults.
+    expect(btn("Copy from remote browser")).toBeNull();
+    expect(btn("Paste to remote browser")).toBeNull();
+    expect(btn("Show keyboard")).toBeNull();
+    expect(btn("Open vaults")).toBeNull();
+    expect(btn("Direct touch mode")).toBeTruthy();
+
+    // Barrier renders as a concise dismissible pill (no verbose paragraph) and dismisses cleanly.
+    const pill = doc.querySelector(".takeover-barrier-pill")!;
+    expect(pill).toBeTruthy();
+    expect(pill.textContent).toContain("Passkey prompt");
+    expect(pill.textContent).not.toContain("Verbose message");
+    await act(async () => (pill.querySelector("button") as HTMLButtonElement).click());
+    expect(doc.querySelector(".takeover-barrier-pill")).toBeNull();
+
+    // Selecting text reveals Copy only.
+    currentFrame = {
+      ...currentFrame,
+      activeInput: { editable: false, hasSelection: true, hasLoginForm: false },
+    };
+    await act(async () => (doc.querySelector(".takeover-canvas-stage") as HTMLElement).click());
+    expect(btn("Copy from remote browser")).toBeTruthy();
+    expect(btn("Paste to remote browser")).toBeNull();
+    expect(btn("Open vaults")).toBeNull();
+
+    // Focusing an editable input reveals Paste, Keyboard, and Vaults; transient search failure retries on re-open.
+    currentFrame = {
+      ...currentFrame,
+      activeInput: { editable: true, inputType: "text", hasSelection: false, hasLoginForm: true },
+    };
+    await act(async () => (doc.querySelector(".takeover-canvas-stage") as HTMLElement).click());
+    expect(btn("Copy from remote browser")).toBeNull();
+    expect(btn("Paste to remote browser")).toBeTruthy();
+    expect(btn("Show keyboard") ?? btn("Hide keyboard")).toBeTruthy();
+    expect(btn("Open vaults")).toBeTruthy();
+
+    await act(async () => (btn("Open vaults") as HTMLButtonElement).click());
+    await act(async () => (btn("Search vaults") as HTMLButtonElement).click());
+    await act(async () => { await Bun.sleep(20); });
+    expect(searchAttempts).toBe(1);
+    expect(doc.querySelector(".takeover-vault-sheet p")?.textContent).toContain("unavailable");
+    await act(async () => (btn("Exit vault search") as HTMLButtonElement).click());
+    await act(async () => (btn("Search vaults") as HTMLButtonElement).click());
+    await act(async () => { await Bun.sleep(20); });
+    expect(searchAttempts).toBe(2);
+    expect(doc.querySelectorAll(".takeover-vault-row")).toHaveLength(1);
+  }));
