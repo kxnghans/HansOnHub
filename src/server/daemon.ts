@@ -6,7 +6,7 @@ import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
 import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
 import { logDaemonEvent, rotateDaemonLogIfNeeded } from "./daemon-log";
-import { performUpdate } from "../cli/update.ts";
+import { checkForUpdates } from "../cli/update.ts";
 import { VaultSetupEnrollment } from "./vault-setup";
 import { resolveControls } from "../contracts/controls";
 import { sweepAllExpiredStagingProfiles } from "../browser/staging";
@@ -69,7 +69,7 @@ import {
   serveDashboardStatic,
 } from "./http.ts";
 import { createMcpHttpHandler, isRelayCatalogListenRequest, type McpHttpHandler } from "./mcp-http.ts";
-import { IdleAutoUpdater } from "./idle-updater.ts";
+import { IdleAutoUpdater, daemonUpdateGuidance } from "./idle-updater.ts";
 import {
   ProfileLifecycleGate,
   checkTakeoverDispatchFreshness,
@@ -1737,41 +1737,13 @@ export class DaemonServer implements IDaemonServer {
     message: string;
     restarting: boolean;
   }> {
-    const result = await performUpdate({
-      currentVersion: this.version,
-      homeDir: this.homeDir,
-      isDaemonRunning: () => true,
-      activeBrowsersCount: () => 0,
-    });
-    const ok =
-      result.status === "updated" ||
-      result.status === "up_to_date" ||
-      result.status === "managed_externally";
-    const restarting = result.status === "updated" && result.replaced;
+    const check = await (this.checkForUpdatesImpl?.() ?? checkForUpdates({ currentVersion: this.version }));
+    const result = daemonUpdateGuidance(check);
     this.store.appendAudit({
       action: source === "relay" ? "relay.daemon.update" : "admin.daemon.update",
-      decision: ok ? "allow" : "deny",
+      decision: result.ok ? "allow" : "deny",
       reasonCode: result.status.toUpperCase(),
     });
-    if (restarting) {
-      const restartTimer = setTimeout(() => {
-        if (this.onRequestStopHook) {
-          void this.onRequestStopHook({ stopBrowsers: false, reason: "operator" });
-        } else {
-          void this.stop({ stopBrowsers: false });
-        }
-      }, 500);
-      restartTimer.unref?.();
-    }
-    return {
-      ok,
-      status: result.status,
-      currentVersion: result.currentVersion,
-      latestVersion: result.latestVersion,
-      installSource: result.installSource,
-      updateCommand: result.updateCommand,
-      message: result.message,
-      restarting,
-    };
+    return result;
   }
 }

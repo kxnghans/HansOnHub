@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { unlockBitwarden } from "../../src/browser/vault/bitwarden-unlock";
-import { buildVaultPresetProvider } from "../../src/browser/vault/schemas-and-presets";
+import { discoverInfisicalProjects } from "../../src/browser/vault/readers";
+import { startInfisicalCliBrowserLogin } from "../../src/browser/vault/setup";
+import { buildVaultPresetProvider, httpsApiUrl } from "../../src/browser/vault/schemas-and-presets";
 import { expect, test } from "bun:test";
 import { CompactEncrypt, importJWK } from "jose";
 import { VaultSetupEnrollment } from "../../src/server/vault-setup";
@@ -160,4 +162,18 @@ test("local Bitwarden sign-in verifies a session before saving and reuses it wit
     await unlockBitwarden(home, keychain, { password: input.password }, () => true, execute);
     expect(logins).toBe(2);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("Infisical setup rejects local and credential-bearing endpoints before fetching or launching", async () => {
+  let calls = 0;
+  for (const host of ["localhost.", "service.localhost", "127.1", "[::1]", "[::ffff:127.0.0.1]",
+    "10.0.0.1", "172.16.5.1", "192.168.0.2", "169.254.169.254", "[fd00::1]", "[fe80::1]", "a:b@example.org"]) {
+    const apiUrl = "https://" + host;
+    expect(httpsApiUrl.safeParse(apiUrl).success).toBe(false);
+    await expect(startInfisicalCliBrowserLogin({ apiUrl }, () => { calls++; return []; })).rejects.toThrow(/HTTPS/);
+    expect(await discoverInfisicalProjects({ apiUrl, authMode: "token", token: "fixture" },
+      (async () => { calls++; return new Response(); }) as unknown as typeof fetch)).toEqual({ projects: [] });
+  }
+  expect(calls).toBe(0);
+  expect(httpsApiUrl.safeParse("https://vault.example.org:8443/api").success).toBe(true);
 });

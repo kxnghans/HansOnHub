@@ -856,6 +856,7 @@ export async function detectTakeoverBarrier(page: Page): Promise<TakeoverBarrier
  * verification, and remote input forwarding (`click`, `move`, `scroll`, `type`, `key`).
  */
 export interface TakeoverSessionExpiredEvent {
+  mode: TakeoverMode;
   profileId: string;
   lockId: string;
   idleTimeoutMs: number;
@@ -868,13 +869,13 @@ export class TakeoverSessionManager {
   private readonly expiredProfiles = new Set<string>();
   private readonly defaultScreencastIdlePauseMs: number;
   private readonly onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
-  private readonly onSessionClosed?: (profileId: string) => void;
+  private readonly onSessionClosed?: (profileId: string, mode: TakeoverMode) => void;
   private readonly onPageSwitched?: (profileId: string, page: Page) => void;
 
   constructor(options?: {
     screencastIdlePauseMs?: number;
     onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
-    onSessionClosed?: (profileId: string) => void;
+    onSessionClosed?: (profileId: string, mode: TakeoverMode) => void;
     onPageSwitched?: (profileId: string, page: Page) => void;
   }) {
     this.defaultScreencastIdlePauseMs = Math.max(
@@ -1195,9 +1196,12 @@ export class TakeoverSessionManager {
     }
     if (Date.now() - session.lastActivityAt > session.idleTimeoutMs) {
       this.expiredProfiles.add(profileId);
+      // Remove the expired session before notifying observers that may query the active stream.
+      void this.stop(profileId, { preserveExpired: true });
       try {
         this.onSessionExpired?.({
           profileId,
+          mode: session.mode,
           lockId: session.lockId,
           idleTimeoutMs: session.idleTimeoutMs,
           reason: "idle_timeout",
@@ -1205,7 +1209,6 @@ export class TakeoverSessionManager {
       } catch {
         // Isolate observer callback failures from session cleanup.
       }
-      void this.stop(profileId, { preserveExpired: true });
       return true;
     }
     return false;
@@ -2025,12 +2028,11 @@ export class TakeoverSessionManager {
         if (this.sessions.get(profileId) !== session || !session.page.isClosed()) return;
         // If an active OAuth popup closes, return seamlessly to its parent (or another live page) when still open.
         const closeSession = () => {
-          void this.stop(profileId);
-          try {
-            this.onSessionClosed?.(profileId);
-          } catch {
-            // Isolate observer callback errors from page close cleanup.
-          }
+          const mode = session.mode;
+          void this.stop(profileId).then(() => {
+            // A replacement viewer may already own the profile by the time CDP detaches.
+            if (!this.sessions.has(profileId)) this.onSessionClosed?.(profileId, mode);
+          }).catch(() => { /* Isolate close observers from page teardown. */ });
         };
         while (session.parentPages.length > 0) {
           const parent = session.parentPages.pop()!;

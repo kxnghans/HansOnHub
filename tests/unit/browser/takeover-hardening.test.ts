@@ -790,6 +790,48 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     }
   });
 
+  test("expiring or closing Watch preserves an independent pause, Control releases its pause", async () => {
+    const { SqliteStateStore } = await import("../../../src/core/store");
+    const { PolicyEvaluator } = await import("../../../src/core/policy");
+    const { PlaywrightBrowserRuntime } = await import("../../../src/browser/runtime");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const fs = await import("node:fs");
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hoh-viewer-test-"));
+    const store = new SqliteStateStore(":memory:");
+    const runtime = new PlaywrightBrowserRuntime({ homeDir, policy: new PolicyEvaluator(store), store });
+    const manager = (runtime as unknown as { takeoverSessions: TakeoverSessionManager }).takeoverSessions;
+    const sessions = (manager as unknown as {
+      sessions: Map<string, { lastActivityAt: number; onClose(): void }>;
+    }).sessions;
+    try {
+      store.createProfile({ id: "mac", name: "Mac", userDataDir: path.join(homeDir, "profiles/mac") });
+      for (const mode of ["watch", "control"] as const) {
+        for (const reason of ["timeout", "close"]) {
+          store.recovery.pause("mac");
+          const { page } = createMockTakeoverPage();
+          await manager.start("mac", page as never, { mode, idleTimeoutMs: 1000 });
+          const session = sessions.get("mac")!;
+          if (reason === "timeout") {
+            session.lastActivityAt = Date.now() - 2000;
+            expect(manager.sweepExpiredSessions()).toEqual(["mac"]);
+          } else {
+            page.isClosed = () => true;
+            session.onClose();
+            await Bun.sleep(0);
+          }
+          expect(manager.isActive("mac")).toBe(false);
+          expect(store.recovery.state("mac").paused).toBe(mode === "watch");
+          if (mode === "watch") store.recovery.resume("mac", null);
+        }
+      }
+    } finally {
+      await runtime.detachAll();
+      store.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
   test("restartProfileForClient(mode: 'recover') self-heals orphaned pauses while refusing active Take Over, pending writes, Protected, and global pause", async () => {
     const { SqliteStateStore } = await import("../../../src/core/store");
     const { PolicyEvaluator } = await import("../../../src/core/policy");

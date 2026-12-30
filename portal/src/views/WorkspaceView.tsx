@@ -1421,7 +1421,7 @@ export function WorkspaceView({
                           disabled={isUpdating || readOnly}
                           onClick={() => void triggerSingleNodeUpdate(item.nodeId)}
                         >
-                          {isUpdating ? "Updating…" : res?.restarting ? "Restarting…" : "Update"}
+                          {isUpdating ? "Checking…" : res?.restarting ? "Restarting…" : "How to update"}
                         </button>
                       )}
                       <button
@@ -1490,7 +1490,7 @@ export function WorkspaceView({
                         disabled={anyUpdating || onlineTargets.length === 0 || readOnly}
                         onClick={() => void triggerAllNodeUpdates()}
                       >
-                        {anyUpdating ? "Updating…" : "Update all"}
+                        {anyUpdating ? "Checking…" : "Check all"}
                       </button>
                       <button
                         type="button"
@@ -1532,7 +1532,7 @@ export function WorkspaceView({
                                   disabled={isUpdating || readOnly}
                                   onClick={() => void triggerSingleNodeUpdate(item.nodeId)}
                                 >
-                                  {isUpdating ? "Updating…" : res?.restarting ? "Restarting…" : "Update"}
+                                  {isUpdating ? "Checking…" : res?.restarting ? "Restarting…" : "How to update"}
                                 </button>
                               )}
                             </div>

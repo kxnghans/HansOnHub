@@ -147,17 +147,16 @@ export class SignInCircuitBreaker {
     });
   }
 
-  public reset(profileId: string, origin?: string): void {
-    if (origin) {
-      this.entries.delete(this.key(profileId, origin));
-      return;
-    }
+  public reset(profileId: string, origin?: string): boolean {
+    if (origin) return this.entries.delete(this.key(profileId, origin));
+    const before = this.entries.size;
     const prefix = `${profileId}::`;
     for (const k of this.entries.keys()) {
       if (k.startsWith(prefix)) {
         this.entries.delete(k);
       }
     }
+    return this.entries.size < before;
   }
 }
 

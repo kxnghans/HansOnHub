@@ -236,7 +236,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (previous && this.borrowedTakeoverPages.has(previous)) this.borrowedTakeoverPages.add(page);
         this.takeoverPages.set(profileId, page);
       },
-      onSessionExpired: ({ profileId, idleTimeoutMs }) => {
+      onSessionExpired: ({ profileId, mode }) => {
         this.store?.appendAudit({
           profileId,
           action: "takeover.session.expired",
@@ -244,11 +244,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           reasonCode: "IDLE_TIMEOUT",
           origin: this.store?.recovery?.state(profileId).origin ?? null,
         });
-        void idleTimeoutMs;
-        this.releaseStaleRemoteTakeoverPause(profileId, true);
+        this.releaseStaleRemoteTakeoverPause(profileId, mode, true);
       },
-      onSessionClosed: (profileId) => {
-        this.releaseStaleRemoteTakeoverPause(profileId, false);
+      onSessionClosed: (profileId, mode) => {
+        this.releaseStaleRemoteTakeoverPause(profileId, mode, false);
       },
     });
     this.store?.controls?.subscribe(()=>cancelDownloads(owner=>owner.homeDir===this.homeDir &&
@@ -918,7 +917,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (work.length > 0) {
         await Promise.allSettled(work.map(([, task]) => task));
       }
-    } else if (mode === "watch") {
+    } else if (mode === "watch" && this.takeoverSessions.getMode(id) === "control") {
       if (recovery && recovery.state(id).paused && recovery.state(id).pending === null) {
         recovery.resume(id, null);
       }
@@ -1045,8 +1044,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
    * Release a pure sign-in/takeover pause (`pending === null`) after a remote takeover session
    * expires or its tab closes, cleaning up any dedicated login tab without touching interrupted writes.
    */
-  private releaseStaleRemoteTakeoverPause(profileId: string, closeDedicatedPage: boolean): void {
-    const page = this.getDedicatedTakeoverPage(profileId);
+  private releaseStaleRemoteTakeoverPause(profileId: string, mode: TakeoverMode, closeDedicatedPage: boolean): void {
+    // During expiration, asking the session manager for the active page re-enters expireIfIdle.
+    const page = this.takeoverPages.get(profileId);
+    if (mode === "watch") {
+      if (page && this.borrowedTakeoverPages.has(page)) this.takeoverPages.delete(profileId);
+      this.onPendingRequestCreated?.();
+      return;
+    }
     this.dismissTakeoverTargets(page);
     this.takeoverPages.delete(profileId);
     if (closeDedicatedPage && page && !this.borrowedTakeoverPages.has(page) && !page.isClosed()) {
@@ -1080,11 +1085,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       releasePause?: boolean;
     },
   ): Promise<void> {
-    const hadRemoteSession = this.takeoverSessions.isActive(id);
+    const endedMode = this.takeoverSessions.getMode(id);
+    if (!endedMode && options?.releasePause) return;
     await this.takeoverSessions.stop(id, {
       ...options,
       enforceOwnership: true,
     });
+    if (this.takeoverSessions.isActive(id)) return;
     const page = this.getDedicatedTakeoverPage(id);
     this.dismissTakeoverTargets(page);
     this.takeoverPages.delete(id);
@@ -1096,7 +1103,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         await page.goto("about:blank").catch(() => {});
       }
     }
-    if (options?.releasePause === true && hadRemoteSession) {
+    if (options?.releasePause === true && endedMode === "control" && !this.takeoverSessions.isActive(id)) {
       const recovery = this.store?.recovery;
       if (recovery) {
         const state = recovery.state(id);
@@ -3882,8 +3889,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     } catch {
       // Best-effort lock hygiene.
     }
-    this.signInBreaker.reset(safeId);
-    healed.push("sign_in_breaker");
+    if (this.signInBreaker.reset(safeId)) healed.push("sign_in_breaker");
 
     const status = await this.getProfileRuntimeStatus(safeId);
     return {

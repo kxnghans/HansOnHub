@@ -980,7 +980,7 @@ export function Recovery({
     setSwitchingMode(false);
   }, []);
 
-  const dispatchStop = useCallback(() => {
+  const dispatchStop = useCallback((leaving = false) => {
     closeStreamSocket();
     clearInputRefreshTimer();
     if (resizeTimerRef.current !== null) {
@@ -1008,14 +1008,13 @@ export function Recovery({
     setFrame(null);
     setConnState("idle");
     if (!target || !adapter.takeover) return;
-    cleanupRef.current = cleanupRef.current
-      .then(() =>
-        adapter.takeover?.(target.id, "stop", {
-          nodeId: target.nodeId,
-          ...(activeLockId ? { lockId: activeLockId } : {}),
-          sessionId: viewerSessionId,
-        }),
-      )
+    const stop = () => adapter.takeover?.(target.id, "stop", {
+      nodeId: target.nodeId,
+      ...(activeLockId ? { lockId: activeLockId } : {}),
+      sessionId: viewerSessionId,
+    });
+    // During pagehide the browser can discard queued tasks, so start the keepalive fetch now.
+    cleanupRef.current = (leaving ? Promise.resolve(stop()) : cleanupRef.current.then(stop))
       .then(
         () => {
           refreshRef.current();
@@ -1532,8 +1531,7 @@ export function Recovery({
     return () => ro.disconnect();
   }, [open, fullscreen]);
 
-  // Only resize the remote viewport when the operator explicitly opts into Fit-to-screen mode.
-  // By default, preserve the remote browser's native desktop layout in both Watch and Control modes.
+  // Fit is on by default in Control. Watch always preserves the remote viewport.
   useEffect(() => {
     if (!open || !takeover || touchKeyboardOpen || streamMode !== "control" || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
@@ -1702,7 +1700,7 @@ export function Recovery({
     // A tab close or reload need not unmount React. Release only this viewer's
     // acquired lock. A backgrounded or back-forward cached page can still return.
     const leave = (event: PageTransitionEvent) => {
-      if (!event.persisted && lockIdRef.current) dispatchStop();
+      if (!event.persisted && streamModeRef.current === "control" && lockIdRef.current) dispatchStop(true);
     };
     window.addEventListener("pagehide", leave);
     return () => {

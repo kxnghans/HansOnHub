@@ -489,7 +489,7 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("Manage billing");
     expect(html).toContain("System &amp; devices");
     expect(html).toContain("v0.1.0-beta.21 → beta.22");
-    expect(html).toContain(">Update<");
+    expect(html).toContain(">How to update<");
     expect(html).toContain("Startup at login off · Asus ZenBook (Beta)");
   });
 });

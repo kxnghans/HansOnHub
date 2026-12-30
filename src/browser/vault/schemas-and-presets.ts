@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { BlockList, isIP } from "node:net";
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { resolveKeychainBackend } from "../../core/config-store";
@@ -12,15 +13,29 @@ export const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 export const profileScope = z.union([z.literal("*"), name]);
 export const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
 export const executable = z.string().refine(value => path.isAbsolute(value) && !/\.(cmd|bat)$/i.test(value));
+// URL canonicalization handles alternate IPv4 spellings. BlockList also recognizes
+// IPv4-mapped IPv6 addresses. Apply this to configuration, discovery and CLI login.
+const localAddresses = new BlockList();
+for (const [network, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.168.0.0", 16], ["224.0.0.0", 3],
+] as const) localAddresses.addSubnet(network, prefix);
+for (const [network, prefix] of [
+  ["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
+] as const) localAddresses.addSubnet(network, prefix, "ipv6");
+
 export const httpsApiUrl = z.string().url().refine((value) => {
   try {
     const parsed = new URL(value);
-    return parsed.protocol === "https:" && !parsed.username && !parsed.password &&
-      !["localhost", "127.0.0.1", "::1"].includes(parsed.hostname.toLowerCase());
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$|\.$/g, "");
+    if (host === "localhost" || host.endsWith(".localhost")) return false;
+    const family = isIP(host);
+    return !family || !localAddresses.check(host, family === 6 ? "ipv6" : "ipv4");
   } catch {
     return false;
   }
-}, "Infisical API URL must be a valid non-loopback HTTPS URL");
+}, "Use a public HTTPS Infisical API URL without embedded credentials.");
 export const transport = z.object({
   executable, args: z.array(z.string()).default([]),
   listArgs: z.array(z.string()).max(32).optional(),

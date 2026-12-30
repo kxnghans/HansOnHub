@@ -9,6 +9,7 @@ import { resolveKeychainBackend } from "../../core/config-store";
 import type { VaultReadErrorCode } from "../../contracts";
 import {
   buildVaultSubprocessEnv,
+  httpsApiUrl,
   buildVaultTotpProvider,
   decodeCredential,
   detectPresetForSource,
@@ -261,15 +262,8 @@ export async function discoverInfisicalProjects(
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<{ projects: InfisicalDiscoveredProject[] }> {
   const apiUrl = input.apiUrl?.trim() || "https://app.infisical.com";
-  let parsedBase: URL;
-  try {
-    parsedBase = new URL(apiUrl);
-  } catch {
-    return { projects: [] };
-  }
-  if (parsedBase.protocol !== "https:") {
-    return { projects: [] };
-  }
+  if (!httpsApiUrl.safeParse(apiUrl).success) return { projects: [] };
+  const parsedBase = new URL(apiUrl);
 
   let accessToken = "";
   if (input.authMode === "token") {

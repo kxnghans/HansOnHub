@@ -128,20 +128,36 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       await evidence("control-mobile-dark");
       await viewer.setViewportSize({ width: 320, height: 740 });
       const dock = viewer.locator(".is-control-dock");
+      await viewer.evaluate(() => new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       expect(await dock.evaluate(el => {
-        const buttons = Array.from(el.querySelectorAll("button")).map(btn => btn.getBoundingClientRect());
-        return el.scrollWidth <= el.clientWidth && buttons.every(b =>
-          b.left >= 0 && b.right <= window.innerWidth && b.top < buttons[0]!.bottom);
+        const buttons = Array.from(el.querySelectorAll("button"));
+        return buttons.length >= 4 && el.scrollWidth <= el.clientWidth && buttons.every(btn => {
+          const b = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+          return b.left >= 0 && b.right <= window.innerWidth && b.top < buttons[0]!.getBoundingClientRect().bottom &&
+            b.width > 0 && b.height > 0 && Number(getComputedStyle(btn).opacity) > 0 &&
+            (btn.disabled || btn.contains(hit));
+        });
       })).toBe(true);
       await evidence("control-320");
       await viewer.setViewportSize({ width: 390, height: 844 });
       await viewer.getByRole("button", { name: "Hand back control to agent" }).tap();
       await viewer.locator(".takeover-canvas-stage.is-watching").waitFor();
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");
+      // An independent pause must survive closing a passive viewer.
+      hub.runtime.store.recovery!.pause(profile.id);
       await viewer.getByRole("button", { name: "Close remote studio" }).tap();
       await viewer.locator(".takeover-overlay").waitFor({ state: "hidden" });
       expect(target.isClosed()).toBe(false);
       expect(await target.locator("main").textContent()).toBe("Report reviewed");
+      const watchDeadline = Date.now() + 3000;
+      while (hub.runtime.browser.getTakeoverStreamMode(profile.id) && Date.now() < watchDeadline) {
+        await viewer.waitForTimeout(50);
+      }
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
+      expect(hub.runtime.store.recovery!.state(profile.id).paused).toBe(true);
+      hub.runtime.store.recovery!.resume(profile.id, null);
 
       const stage = viewer.locator(".ptr-stage");
       await viewer.locator(".page-refresh-btn").tap();
