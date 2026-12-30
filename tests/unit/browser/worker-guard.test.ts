@@ -54,6 +54,7 @@ describe("Worker guard security & compatibility", () => {
     deniedWsOrigin = `ws://127.0.0.1:${deniedSrv.port}`;
 
     const discovered = discoverBrowser();
+    if (!discovered) throw new Error("No Chromium browser found for worker-guard test");
     browser = await chromium.launch({ executablePath: discovered.executablePath, headless: true });
   });
 
