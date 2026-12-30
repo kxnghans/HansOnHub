@@ -218,7 +218,8 @@ test("remembered export stays scoped to the exact target and is invalidated by r
   const store = new SqliteStateStore(":memory:");
   try {
     const { client } = store.createClient("Agent");
-    store.createProfile({ id: "work", name: "Work", userDataDir: "test" });
+    store.createProfile({ id: "work", name: "Work", userDataDir: "test", stagingEnabled: true });
+    store.controls.override("work", { strictMode: true, files: true });
     const base = { clientId: client.id, profileId: "work", origin: "https://example.org" };
     const rule = store.upsertPolicy({ ...base, readAllowed: true, interactMode: "approve" });
     const action = {

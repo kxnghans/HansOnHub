@@ -528,15 +528,33 @@ function applyMergedSiteAndClient(
     acc.stagingEnabled = files;
   }
 
-  const maxStagingFileBytes =
-    client.maxStagingFileBytes !== undefined ? client.maxStagingFileBytes : site.maxStagingFileBytes;
-  if (maxStagingFileBytes !== undefined) acc.maxStagingFileBytes = maxStagingFileBytes;
+  // Security/resource caps: deny-wins across sibling Site / Client scopes
+  // (smaller finite file threshold is stricter than larger or null/unlimited; larger disk reserve is stricter).
+  if (site.maxStagingFileBytes !== undefined || client.maxStagingFileBytes !== undefined) {
+    if (site.maxStagingFileBytes !== undefined && client.maxStagingFileBytes !== undefined) {
+      if (site.maxStagingFileBytes === null) {
+        acc.maxStagingFileBytes = client.maxStagingFileBytes;
+      } else if (client.maxStagingFileBytes === null) {
+        acc.maxStagingFileBytes = site.maxStagingFileBytes;
+      } else {
+        acc.maxStagingFileBytes = Math.min(site.maxStagingFileBytes, client.maxStagingFileBytes);
+      }
+    } else {
+      acc.maxStagingFileBytes =
+        site.maxStagingFileBytes !== undefined ? site.maxStagingFileBytes : client.maxStagingFileBytes!;
+    }
+  }
 
-  const stagingDiskReserveBytes =
-    client.stagingDiskReserveBytes !== undefined
-      ? client.stagingDiskReserveBytes
-      : site.stagingDiskReserveBytes;
-  if (stagingDiskReserveBytes !== undefined) acc.stagingDiskReserveBytes = stagingDiskReserveBytes;
+  if (site.stagingDiskReserveBytes !== undefined || client.stagingDiskReserveBytes !== undefined) {
+    if (site.stagingDiskReserveBytes !== undefined && client.stagingDiskReserveBytes !== undefined) {
+      acc.stagingDiskReserveBytes = Math.max(site.stagingDiskReserveBytes, client.stagingDiskReserveBytes);
+    } else {
+      acc.stagingDiskReserveBytes =
+        site.stagingDiskReserveBytes !== undefined
+          ? site.stagingDiskReserveBytes
+          : client.stagingDiskReserveBytes!;
+    }
+  }
 
   const stagingRetentionMs =
     client.stagingRetentionMs !== undefined ? client.stagingRetentionMs : site.stagingRetentionMs;

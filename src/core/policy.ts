@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
 import { resolveControls } from "../contracts/controls";
 import type { AgentSecretsPolicyDecision } from "../contracts/agent-secrets";
+import { resolveEffectiveFilePolicy } from "../browser/file-policy";
 import { isSilentTrackerOrigin } from "../browser/interceptor";
 import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
@@ -584,13 +585,13 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         const explicitAsk = globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
         const askPolicyId = actionCascade?.tier === "ask" ? actionCascade.matchedRuleId : null;
 
-        // Write=Off (e.g. a read-only client) always blocks mutating actions (including staged cleanup) before category checks.
+        // Write=Off (e.g. a read-only client) always blocks mutating page actions; downloads & staged cleanup are governed by Files.
         if (
           !resolved.write &&
           category !== "read" &&
           category !== "wait" &&
           category !== "scroll" &&
-          (category !== "download" || params.actionType === "cleanup_staged_file")
+          category !== "download"
         ) {
           return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
         }
@@ -644,13 +645,33 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       category !== "read" &&
       category !== "wait" &&
       category !== "scroll" &&
-      (category !== "download" || params.actionType === "cleanup_staged_file")
+      category !== "download"
     ) {
       if (!scopedControls.write) {
         return {
           allowed: false,
           requiresApproval: false,
           reasonCode: "WRITE_DISABLED",
+          policyId: policy.id,
+          origin,
+        };
+      }
+    }
+
+    // Enforce authoritative `Files` policy consistently with `resolveEffectiveFilePolicy`
+    // (preserves Protected profile isolation and narrower profile/site/client denials).
+    if (category === "upload" || category === "download") {
+      const effectiveFiles = resolveEffectiveFilePolicy({
+        store: this.store,
+        profileId: params.profileId,
+        clientId: params.clientId,
+        origin,
+      }).enabled;
+      if (!effectiveFiles) {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "FILES_DISABLED",
           policyId: policy.id,
           origin,
         };

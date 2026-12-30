@@ -206,6 +206,7 @@ export async function resolveInteractionTarget(
   canReadDiagnostics: (url: string) => boolean = () => false,
 ): Promise<{ handle: TargetHandle; targetUrl: string }> {
   const upload = actionType === "upload_file";
+  const isCheckAction = actionType === "check" || actionType === "uncheck";
   const hidden = (matchCount: number) => new HansonError(
     "ELEMENT_NOT_INTERACTABLE",
     "Target element is hidden",
@@ -216,6 +217,16 @@ export async function resolveInteractionTarget(
     if (upload && await handle.evaluate(
       (el) => el instanceof HTMLInputElement && el.type === "file",
     ).catch(() => false) === true) return;
+    if (isCheckAction && await handle.evaluate((el) => {
+      if (!(el instanceof HTMLInputElement) || (el.type !== "checkbox" && el.type !== "radio")) return false;
+      const isElVisible = (node: Element | null) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const st = getComputedStyle(node);
+        return st.display !== "none" && st.visibility !== "hidden" && node.getClientRects().length > 0;
+      };
+      if (el.labels && Array.from(el.labels).some(isElVisible)) return true;
+      return isElVisible(el.closest("label"));
+    }).catch(() => false) === true) return;
     throw hidden(matchCount);
   };
 
@@ -227,8 +238,9 @@ export async function resolveInteractionTarget(
 
   const locator = page.locator(selector);
   const visible = locator.filter({ visible: true });
-  // Uploads retain strict selector matching, including hidden native file inputs.
-  const eligible = upload ? locator : visible;
+  // Uploads retain strict selector matching including hidden native file inputs.
+  // Check/uncheck prefers visible matches, falling back to attached matches only when all
+  // matches are visually hidden (e.g. sr-only label-wrapped checkboxes/radios) before verifyVisibility.
   const deadline = performance.now() + timeoutMs;
   const counts = async () => {
     const [matchCount, visibleCount] = await Promise.all([
@@ -252,21 +264,24 @@ export async function resolveInteractionTarget(
   };
 
   let matches = await counts();
+  const allowAttachedFallback = upload || isCheckAction;
   if (matches.matchCount === 0) {
     try {
-      await eligible.first().waitFor({
-        state: upload ? "attached" : "visible",
+      await (allowAttachedFallback ? locator : visible).first().waitFor({
+        state: allowAttachedFallback ? "attached" : "visible",
         timeout: Math.max(1, Math.ceil(deadline - performance.now())),
       });
     } catch {
       matches = await counts();
-      if (!upload && matches.matchCount > 0 && matches.visibleCount === 0) throw hidden(matches.matchCount);
+      if (!allowAttachedFallback && matches.matchCount > 0 && matches.visibleCount === 0) throw hidden(matches.matchCount);
       throw timedOut(matches);
     }
     matches = await counts();
   }
 
-  const eligibleCount = upload ? matches.matchCount : matches.visibleCount;
+  const useAttachedLocator = upload || (isCheckAction && matches.visibleCount === 0 && matches.matchCount > 0);
+  const eligible = useAttachedLocator ? locator : visible;
+  const eligibleCount = useAttachedLocator ? matches.matchCount : matches.visibleCount;
   if (eligibleCount > 1) throw await ambiguous(matches);
   if (eligibleCount === 0) {
     if (matches.matchCount > 0) throw hidden(matches.matchCount);
