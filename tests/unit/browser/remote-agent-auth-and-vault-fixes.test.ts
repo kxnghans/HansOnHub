@@ -616,6 +616,9 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
     const { isSignInRoute, observePageAuth } = await import("../../../src/browser/page/auth-observation");
     expect(isSignInRoute("https://dashboard.stripe.com/login_success?redirect=%2Facct_123")).toBe(false);
     expect(isSignInRoute("https://dashboard.stripe.com/login")).toBe(true);
+    expect(isSignInRoute("https://accounts.pixieset.com/dashboard/")).toBe(false);
+    expect(isSignInRoute("https://accounts.pixieset.com/login")).toBe(true);
+    expect(isSignInRoute("https://accounts.google.com/")).toBe(true);
 
     const mockDashboardPage = {
       isClosed: () => false,

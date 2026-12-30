@@ -442,7 +442,17 @@ beforeAll(() => {
 
       if (url.pathname === "/worker-check") {
         return new Response(
-          `<!doctype html><html><head><title>Worker Check</title></head><body><p id="w">running</p><script>try{new Worker(URL.createObjectURL(new Blob(['postMessage("leaked")'],{type:"application/javascript"})));document.getElementById("w").textContent="leaked";}catch{document.getElementById("w").textContent="blocked";}</script></body></html>`,
+          `<!doctype html><html><head><title>Worker Check</title></head><body><p id="w">running</p><script>
+            try {
+              const src = 'self.onmessage = async () => { try { await fetch(${JSON.stringify(`${originB}/worker-leak`)}); self.postMessage("leaked"); } catch { self.postMessage("worker-ok:blocked"); } };';
+              const worker = new Worker(URL.createObjectURL(new Blob([src], { type: "application/javascript" })));
+              worker.onmessage = (e) => { document.getElementById("w").textContent = String(e.data); };
+              worker.onerror = () => { document.getElementById("w").textContent = "worker-error"; };
+              worker.postMessage("go");
+            } catch {
+              document.getElementById("w").textContent = "worker-unavailable";
+            }
+          </script></body></html>`,
           { headers: { "content-type": "text/html; charset=utf-8" } }
         );
       }
@@ -923,11 +933,18 @@ describe("Per-client tab isolation and page operations", () => {
       await Bun.sleep(80);
       expect(downloads).toHaveLength(0);
 
-      // Redirected documents on an allowed origin still block Worker creation.
+      // Redirected documents on an allowed origin preserve native Web Workers while still
+      // hard-blocking worker fetch() calls to unapproved origins at the CDP Fetch layer.
+      siteBHits.length = 0;
       await runtime.navigate(clientId, profileId, `${originA}/redir-to-worker`);
-      const redirPage = await runtime.readPage(clientId, profileId);
-      expect(redirPage.text).toContain("blocked");
+      let redirPage = await runtime.readPage(clientId, profileId);
+      for (let attempt = 0; attempt < 30 && !redirPage.text.includes("worker-ok:blocked"); attempt += 1) {
+        await Bun.sleep(100);
+        redirPage = await runtime.readPage(clientId, profileId);
+      }
+      expect(redirPage.text).toContain("worker-ok:blocked");
       expect(redirPage.text).not.toContain("leaked");
+      expect(siteBHits.filter((h) => h.path.includes("/worker-leak"))).toHaveLength(0);
     },
     30_000
   );
