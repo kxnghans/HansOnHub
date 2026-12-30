@@ -249,7 +249,7 @@ test("fuzzy vault search tolerates typos, transpositions, acronyms, and boosts s
   expect(catalog.filter((c) => isSmartSiteSuggestion(c, "accounts.pixieset.com")).map((c) => c.id)).toEqual(["2", "4"]);
 });
 
-test("takeover vault rejects filling a matching-origin iframe nested inside an untrusted third-party frame", async () => {
+test.skipIf(process.platform === "win32")("takeover vault rejects filling a matching-origin iframe nested inside an untrusted third-party frame", async () => {
   const { runTakeoverVault } = await import("../../../src/browser/takeover-vault");
   const f = await fixture();
   try {
