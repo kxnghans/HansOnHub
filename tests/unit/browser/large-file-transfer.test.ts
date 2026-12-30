@@ -29,7 +29,7 @@ import {
   type CapturedDownload,
 } from "../../../src/browser/staging";
 import { executeInteraction } from "../../../src/browser/page/interaction";
-import { PagePolicyInterceptor } from "../../../src/browser/interceptor";
+import { ContextPolicyCoordinator, PagePolicyInterceptor } from "../../../src/browser/interceptor";
 import type { OwnedClientTab } from "../../../src/browser/tab-manager";
 import { sanitizeControlsForDaemon } from "../../../portal/src/utils/controls-compat";
 import { buildCloudApprovalSummary, buildSanitizedApprovals } from "../../../src/cloud/sanitizer";
@@ -1120,6 +1120,17 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
       details: { reasonCode: "DOWNLOAD_TELEMETRY_UNAVAILABLE" },
     });
     expect(noTelCancelled).toBe(true);
+    await expect(saveCapturedDownload({
+      homeDir, profileId: "work", clientId: "cli_owner", origin: "https://photos.example.com",
+      maxBytes: 1024, diskReserveBytes: 0,
+      download: {
+        ...noTelemetryNative, createReadStream: async () => Readable.from([]),
+        subscribeProgress: listener => {
+          listener({ receivedBytes: 12, totalBytes: 12 });
+          return () => {};
+        },
+      },
+    })).rejects.toMatchObject({ details: { reasonCode: "DOWNLOAD_INCOMPLETE", bytes: 0 } });
 
     let nativeCancelled = false;
     let progressListener: ((p: { receivedBytes: number; totalBytes: number | null }) => void) | null = null;
@@ -1470,7 +1481,7 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
       page: fakePage as never,
       context: {} as never,
       policy: {} as never,
-      coordinator: {} as never,
+      coordinator: new ContextPolicyCoordinator({ pages: () => [] } as never, {} as never),
     });
     const priv = interceptor as unknown as {
       recordCdpDownloadWillBegin: (

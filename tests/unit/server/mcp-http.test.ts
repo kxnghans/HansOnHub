@@ -250,6 +250,16 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(await call({ action: "open", url: "https://portal.example.test/path" }))
         .toEqual({ tabId: "owned-tab" });
       expect(openCount).toBe(1);
+      Object.assign(browser, {
+        getTakeoverStreamMode: () => "control",
+        openTab: async () => { throw new HansonError("PROFILE_PAUSED", "Operator active", { reasonCode: "TAKEOVER_ACTIVE" }); },
+      });
+      const discovery = extractFirstTextJson(await client.callTool({ name: "list_profiles", arguments: {} }));
+      expect(discovery.profiles).toMatchObject([{ runtimeStateReason: "paused", paused: true, retry: false }]);
+      const paused = await call({ action: "open", url: "https://portal.example.test/path" });
+      expect(paused).toMatchObject({ code: "PROFILE_PAUSED", retry: false, reasonCode: "TAKEOVER_ACTIVE" });
+      expect(paused.takeoverUrl).toContain("takeover");
+      expect(paused.resumeUrl).toBe(paused.takeoverUrl);
     } finally {
       await client.close();
     }

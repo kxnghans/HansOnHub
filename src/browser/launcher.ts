@@ -24,6 +24,7 @@ import {
   readDevToolsActivePort,
   resolveUrlPort,
 } from "./default-browser-attach";
+import { connectManagedBrowser } from "./managed-downloads";
 import { selectBrowser } from "./discovery";
 import {
   assessBrowserAvailability,
@@ -1513,20 +1514,15 @@ export class ProfileBrowserLauncher {
     const verifiedWsEndpoint = parseLoopbackCdpUrl(state.wsEndpoint);
     let browser: Browser;
     try {
-      browser = await chromium.connectOverCDP(verifiedWsEndpoint, {
-        timeout: 5_000,
-        isLocal: true,
-        ...(isExternal ? { noDefaults: true } : {}),
-      });
+      browser = isExternal
+        ? await chromium.connectOverCDP(verifiedWsEndpoint, { timeout: 5_000, isLocal: true, noDefaults: true })
+        : await connectManagedBrowser(verifiedWsEndpoint);
     } catch (connectErr) {
       if (!isExternal && isCdpConnectTimeoutError(connectErr)) {
         const healed = await evictUnresponsiveCdpPageTargets(verifiedWsEndpoint).catch(() => null);
         if (healed && healed.evictedTargetIds.length > 0) {
           try {
-            browser = await chromium.connectOverCDP(verifiedWsEndpoint, {
-              timeout: 5_000,
-              isLocal: true,
-            });
+            browser = await connectManagedBrowser(verifiedWsEndpoint);
           } catch {
             throw new HansonError(
               "BROWSER_UNAVAILABLE",

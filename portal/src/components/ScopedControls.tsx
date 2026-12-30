@@ -10,10 +10,11 @@ import type {
 } from "../types";
 import { useEffect, useRef, useState } from "react";
 import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
-import { PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
+import { canonicalLayer, controlOverrides, PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
-import { sanitizeControlsForDaemon, supportsExtendedControls, supportsStagingAllowanceControls } from "../utils/controls-compat";
+import { mergeHubEdit, saveControlEdits } from "../utils/control-save";
+import { supportsExtendedControls, supportsStagingAllowanceControls } from "../utils/controls-compat";
 import { jsonEqual } from "../utils/snapshot-diff";
 
 const SLIDE_BEFORE_MODAL_MS = 220;
@@ -94,6 +95,7 @@ export function ScopedControls({
   const nodes = rawNodes.filter((n) => !n.isPeer);
   const { node: nodeId, profile: profileId, level: scope } = selection;
   const [states, setStates] = useState<Record<string, ControlState>>({});
+  const [baseline, setBaseline] = useState({ states, hub: status.accountHubControls, revision: status.accountHubControlsRevision });
   const [draft, setDraft] = useState<typeof states>();
   const [impactOpen, setImpactOpen] = useState(false);
   const [impactConflict, setImpactConflict] = useState<string | null>(null);
@@ -119,7 +121,7 @@ export function ScopedControls({
   const id = node?.id ?? "";
   const available = profiles.filter((p) => p.nodeId === id);
   const profile = available.find((p) => p.id === profileId);
-  const key = nodes.map((n) => n.id).join(",");
+  const key = JSON.stringify(nodes.map((n) => n.id));
   const pendingNodes = nodes.filter((n) => {
     const st = states[n.id];
     return st && st.applied !== undefined && st.applied !== st.revision;
@@ -131,23 +133,21 @@ export function ScopedControls({
 
   useEffect(() => {
     let current = true;
-    if (!key) return;
-    void Promise.all(
-      key.split(",").map(async (nodeKey) => {
-        const state = await adapter.readControls?.(nodeKey);
+    const ids = JSON.parse(key) as string[];
+    if (!ids.length) return;
+    const read = async () => {
+      const batch = await adapter.readControlsBatch?.(ids);
+      return Promise.all(ids.map(async nodeKey => {
+        const state = batch ? batch.get(nodeKey) : await adapter.readControls?.(nodeKey);
+        if (batch && !state) throw new Error("Device controls unavailable.");
         const initial: ControlState = {
           revision: 0,
-          controls: {
-            hub: {},
-            node: {},
-            advanced: [],
-            grants: [],
-            profiles: {},
-          },
+          controls: { hub: {}, node: {}, advanced: [], grants: [], profiles: {} },
         };
         return [nodeKey, state ?? initial] as const;
-      })
-    )
+      }));
+    };
+    void read()
       .then((rows) => {
         if (!current) return;
         const nextStates = Object.fromEntries(rows);
@@ -167,7 +167,7 @@ export function ScopedControls({
   const controls = draft?.[id]?.controls ?? committedControls;
   const atScope = (c: ControlState["controls"]) =>
     scope === "profile" && profile
-      ? resolveControls(c, { profileId: profile.id })
+      ? resolveControls(c, { profileId: profile.id, profileProtected: profile.isProtected })
       : resolveControls(scope === "node" ? { ...c, profiles: {} } : { ...c, node: {}, profiles: {} });
   const effective = controls ? atScope(controls) : undefined;
   const committedEffective = committedControls ? atScope(committedControls) : undefined;
@@ -320,6 +320,7 @@ export function ScopedControls({
       }
     }
     // Apply preview immediately so segmented controls slide smoothly BEFORE the confirmation modal opens.
+    setBaseline({ states, hub: status.accountHubControls, revision: status.accountHubControlsRevision });
     setDraft(next);
     setImpactOpen(false);
     if (impactTimerRef.current !== null) {
@@ -337,7 +338,6 @@ export function ScopedControls({
     try {
       await task();
       refresh();
-      reload((n) => n + 1);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "Please refresh and try again.");
     } finally {
@@ -529,7 +529,6 @@ export function ScopedControls({
   };
 
   const setAutoLaunchMode = (nextMode: TriStatePermission) => {
-    const nextBool = nextMode === "allow";
     change((c) => {
       const target = getLayer(c);
       if (scope !== "hub" && nextMode === parentEffective.autoLaunchBrowser) {
@@ -537,7 +536,7 @@ export function ScopedControls({
         delete target.autoLaunch;
       } else {
         target.autoLaunchBrowser = nextMode;
-        target.autoLaunch = nextBool;
+        delete target.autoLaunch;
       }
     }, scope === "hub");
   };
@@ -681,13 +680,36 @@ export function ScopedControls({
               ))}
 
             </div>
+            {scope === "profile" && profile && !profile.isProtected &&
+              controlOverrides(controls.profiles[profile.id]).files === false && (
+              <div className="hub-advanced-rule">
+                <span>Files is off for this profile. Device setting is {parentEffective.files ? "on" : "off"}.</span>
+                <button type="button" className="btn-ghost btn-sm" disabled={busy || readOnly}
+                  onClick={() => change(c => {
+                    const layer = canonicalLayer(c.profiles[profile.id] ?? {});
+                    delete layer.files;
+                    c.profiles[profile.id] = layer;
+                    cleanupEmptyProfileLayer(c);
+                  })}>
+                  Inherit Files
+                </button>
+              </div>
+            )}
             <section className="hub-advanced-rules" aria-labelledby="hub-advanced-rules-heading">
               <div className="hub-advanced-rules-head">
-                <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Locked guardrails</h3>
-                <span className="card-sub">Always enforced across every scope</span>
+                <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Guardrails</h3>
+                <span className="card-sub">Effective access and safety rules</span>
               </div>
               <div className="hub-guardrails-list">
-                {["Internal browser pages", "Password changes", "Account deletion"].map((label) => (
+                <div className="hub-advanced-rule">
+                  <span>Page JavaScript</span>
+                  <span className="badge is-muted">Advanced clients only</span>
+                </div>
+                <div className="hub-advanced-rule">
+                  <span>Internal browser pages</span>
+                  <span className="badge is-muted">{effective.internalPages}</span>
+                </div>
+                {["Password changes", "Account deletion"].map((label) => (
                   <div className="hub-advanced-rule" key={label}>
                     <span>{label}</span>
                     <span className="badge is-danger">
@@ -979,7 +1001,8 @@ export function ScopedControls({
       )}
       {draft && impactOpen && (
         <ControlImpact
-          {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy, readOnly }}
+          {...{ nodes, profiles, clients, policies, status, draft, scope, busy, readOnly }}
+          states={baseline.states}
           scopeLabel={
             scope === "hub"
               ? "Global"
@@ -1003,6 +1026,7 @@ export function ScopedControls({
               setImpactConflict(null);
               try {
                 const entries = Object.entries(next);
+                let fleetSaved = false;
                 // In cloud Global scope, persist canonically to operator_accounts + fan out atomically
                 // across ALL online & offline devices in one RPC so offline devices catch up automatically.
                 // Pick the capability-current node's edited hub (matching `primaryHubPerm`, never blindly
@@ -1016,169 +1040,30 @@ export function ScopedControls({
                     hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
                     hubEntries.find((e) => e.online && next[e.nodeKey]);
                   const chosenState = preferredEntry ? next[preferredEntry.nodeKey]! : entries[0]![1];
-                  const canonicalHub = {
-                    ...(status.accountHubControls ?? {}),
-                    ...chosenState.controls.hub,
-                  } as Record<string, unknown>;
-                  for (const legacyKey of [
-                    "stagingEnabled", "filesAndStaging", "autoLaunch", "headlessMode", "awake",
-                    "submitDelete", "destructive", "submitAndDestructive",
-                    "permissionsPreset", "agentActionsPreset",
-                  ]) {
-                    delete canonicalHub[legacyKey];
+                  const chosenBase = baseline.states[preferredEntry?.nodeKey ?? entries[0]![0]]!;
+                  let hub = mergeHubEdit(chosenBase.controls.hub, chosenState.controls.hub, baseline.hub);
+                  // A drifted device can change even when the preferred device already matches the draft.
+                  for (const [key, state] of entries) {
+                    hub = mergeHubEdit(baseline.states[key]!.controls.hub, state.controls.hub, hub);
                   }
-                  const fleetSaved = await adapter.saveHubControls(
-                    canonicalHub as ControlState["controls"]["hub"],
-                    status.accountHubControlsRevision,
-                  );
-                  if (fleetSaved !== null) {
-                    const updated: Record<string, ControlState> = { ...states };
-                    for (const [machine, state] of entries) {
-                      updated[machine] = {
-                        ...state,
-                        controls: { ...state.controls, hub: canonicalHub as ControlState["controls"]["hub"] },
-                        revision: state.revision + 1,
-                      };
-                    }
-                    // Persist any ControlImpact node/profile override adoptions or exclusions alongside hub save,
-                    // reading each device's post-fanout revision so optimistic concurrency never sends a stale rev.
-                    const layerChanges = adapter.saveControls
-                      ? entries.filter(([machine, state]) => {
-                          const prev = states[machine]?.controls;
-                          return (
-                            JSON.stringify(prev?.node ?? {}) !== JSON.stringify(state.controls.node ?? {}) ||
-                            JSON.stringify(prev?.profiles ?? {}) !== JSON.stringify(state.controls.profiles ?? {})
-                          );
-                        })
-                      : [];
-                    if (layerChanges.length > 0 && adapter.saveControls) {
-                      const layerResults = await Promise.allSettled(
-                        layerChanges.map(async ([machine, state]) => {
-                          const targetNode = nodes.find((n) => n.id === machine);
-                          const latest = adapter.readControls
-                            ? await adapter.readControls(machine).catch(() => null)
-                            : null;
-                          const freshRevision =
-                            latest && typeof latest.revision === "number" && Number.isFinite(latest.revision)
-                              ? latest.revision
-                              : state.revision + 1;
-                          const mergedState: ControlState = {
-                            ...state,
-                            revision: freshRevision,
-                            controls: {
-                              ...state.controls,
-                              hub: canonicalHub as ControlState["controls"]["hub"],
-                            },
-                          };
-                          const compatibleState = supportsStagingAllowanceControls(targetNode?.daemonVersion)
-                            ? mergedState
-                            : {
-                                ...mergedState,
-                                controls: sanitizeControlsForDaemon(mergedState.controls, targetNode?.daemonVersion),
-                              };
-                          const res = await adapter.saveControls!(machine, compatibleState);
-                          const nextRevision =
-                            typeof res === "number" && Number.isFinite(res)
-                              ? res
-                              : res && typeof res === "object" && "revision" in res && typeof (res as { revision?: unknown }).revision === "number"
-                                ? (res as { revision: number }).revision
-                                : freshRevision + 1;
-                          return [machine, { ...compatibleState, revision: nextRevision }] as const;
-                        }),
-                      );
-                      let failedCount = 0;
-                      let firstError: unknown;
-                      for (const result of layerResults) {
-                        if (result.status === "fulfilled") {
-                          const [machine, savedState] = result.value;
-                          updated[machine] = savedState;
-                        } else {
-                          failedCount += 1;
-                          firstError ??= result.reason;
-                        }
-                      }
-                      setStates(updated);
-                      setCustomActiveScope(null);
-                      setAgentCustomScope(null);
-                      if (failedCount > 0) {
-                        const errMsg =
-                          firstError instanceof Error
-                            ? firstError.message
-                            : "Some devices could not save node or profile overrides. Please refresh and try again.";
-                        const isRevisionConflict = /revision|conflict|stale|VALIDATION_ERROR|409/i.test(errMsg);
-                        if (isRevisionConflict) {
-                          keepModalOpen = true;
-                          setImpactConflict(
-                            "These controls changed on another session before your save finished. Reload the latest controls to review and retry.",
-                          );
-                        }
-                        throw firstError instanceof Error ? firstError : new Error(errMsg);
-                      }
-                      setMessage("");
-                      return;
-                    }
-                    setStates(updated);
-                    setCustomActiveScope(null);
-                    setAgentCustomScope(null);
-                    setMessage("");
-                    return;
-                  }
+                  fleetSaved = (await adapter.saveHubControls(hub, baseline.revision)) !== null;
                 }
-                if (!adapter.saveControls) return;
-                const results = await Promise.allSettled(
-                  entries.map(async ([machine, state]) => {
-                    const targetNode = nodes.find((n) => n.id === machine);
-                    const compatibleState = local || supportsStagingAllowanceControls(targetNode?.daemonVersion)
-                      ? state
-                      : {
-                          ...state,
-                          controls: sanitizeControlsForDaemon(state.controls, targetNode?.daemonVersion),
-                        };
-                    const res = await adapter.saveControls!(machine, compatibleState);
-                    const nextRevision =
-                      typeof res === "number" && Number.isFinite(res)
-                        ? res
-                        : res && typeof res === "object" && "revision" in res && typeof (res as { revision?: unknown }).revision === "number"
-                          ? (res as { revision: number }).revision
-                          : state.revision + 1;
-                    return [machine, { ...compatibleState, revision: nextRevision }] as const;
-                  })
-                );
-                const updated: Record<string, ControlState> = { ...states };
-                let failedCount = 0;
-                let firstError: unknown;
-                for (const result of results) {
-                  if (result.status === "fulfilled") {
-                    const [machine, savedState] = result.value;
-                    updated[machine] = savedState;
-                  } else {
-                    failedCount += 1;
-                    firstError ??= result.reason;
-                  }
-                }
-                setStates(updated);
+                await saveControlEdits(adapter, baseline.states, next, fleetSaved);
                 setCustomActiveScope(null);
                 setAgentCustomScope(null);
-                if (failedCount > 0) {
-                  const errMsg =
-                    firstError instanceof Error
-                      ? firstError.message
-                      : "Some devices could not save controls. Please refresh and try again.";
-                  const isRevisionConflict = /revision|conflict|stale|VALIDATION_ERROR|409/i.test(errMsg);
-                  if (isRevisionConflict) {
-                    keepModalOpen = true;
-                    setImpactConflict(
-                      "These controls changed on another session before your save finished. Reload the latest controls to review and retry.",
-                    );
-                  }
-                  throw firstError instanceof Error ? firstError : new Error(errMsg);
-                }
                 setMessage(local ? "Applied" : "");
+              } catch (error) {
+                if (error instanceof Error && /revision|conflict|stale|refresh control preview|VALIDATION_ERROR|409/i.test(error.message)) {
+                  keepModalOpen = true;
+                  setImpactConflict(error.message);
+                }
+                refresh();
+                throw error;
               } finally {
                 if (!keepModalOpen) {
                   clearDraftModal();
-                  reload((n) => n + 1);
                 }
+                reload((n) => n + 1);
               }
             })
           }

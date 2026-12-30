@@ -550,7 +550,10 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
 
   const describeNewItems = (prev: ReadonlySet<string>): NewNotificationAlert | null => {
     const newCh = challenges.filter((c) => !prev.has(`challenge:${c.id}`));
-    const newRec = liveRecoveries.filter((p) => !prev.has(`recovery:${makeProfileKey(p.nodeId, p.id)}`));
+    // The operator already has control. Keep recovery visible without sending a false sign-in alert.
+    const newRec = liveRecoveries.filter((p) =>
+      (p.streamMode !== "control" || p.recovery?.pending) &&
+      !prev.has(`recovery:${makeProfileKey(p.nodeId, p.id)}`));
     const newPair = ownedDevicePairings.filter((p) => !prev.has(`device-pair:${p.id}`));
     const newApp = approvals.filter((a) => !prev.has(`approval:${a.id}`));
     const newProp = proposals.filter((p) => !prev.has(`proposal:${p.id}`));

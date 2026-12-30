@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
+import { explainPermissionDenial } from "../../src/core/permission-diagnostics";
+import { canonicalLayer, defaults } from "../../packages/contracts/src/resolve-controls";
+import { mergeAfterFanout, saveControlEdits } from "../../portal/src/utils/control-save";
 import { Database } from "bun:sqlite";
 import {
   resolveControls,
@@ -203,6 +206,15 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
       // Wildcard site override must make hasAnyEffectiveFileAccess return true.
       expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(true);
 
+      const current = store.controls.read();
+      store.controls.save(current.revision, { ...current.controls, hub: { files: false, strictMode: true } });
+      expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(false);
+      store.upsertPolicy({ clientId: client.id, profileId: "work", origin: "https://docs.example.com",
+        readAllowed: true, interactMode: "allow" });
+      expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(true);
+      store.controls.overrideSite("https://docs.example.com", { files: false });
+      expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(false);
+
       // Protected profile honors explicit profile-level `files: true` and still honors wildcard site `files: false`.
       expect(resolveEffectiveFilePolicy({ store, profileId: "vault", origin: "https://app.example.org" }).enabled).toBe(true);
       expect(resolveEffectiveFilePolicy({ store, profileId: "vault", origin: "https://sub.blocked.example" }).enabled).toBe(false);
@@ -301,45 +313,177 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
     expect(isTrustedAuthFrameOrigin("https://portal.azure.com", "https://evil.example.com")).toBe(false);
   });
 
-  test("zero dead-control guard: every canonical control in defaults is referenced in runtime/server enforcement", () => {
-    const repoRoot = join(import.meta.dir, "../..");
-    const enforcedSources = [
-      "src/core/policy.ts",
-      "src/core/controls.ts",
-      "src/browser/file-policy.ts",
-      "src/browser/runtime.ts",
-      "src/browser/runtime/headless-fallback.ts",
-      "src/server/daemon.ts",
-      "src/server/idle-updater.ts",
-      "src/server/mcp-tools.ts",
-      "packages/policy/src/evaluate.ts",
-    ]
-      .map((rel) => readFileSync(join(repoRoot, rel), "utf8"))
-      .join("\n");
+  test("each canonical control changes effective behavior, inherits and resets", () => {
+    const mirrors = new Set(["autoLaunch", "stagingEnabled", "submitDelete", "headlessMode", "awake",
+      "groupSubdomains", "permissionsPreset", "agentActionsPreset"]);
+    const overrides = {
+      strictMode: true, read: false, write: false, files: true, submitAndDelete: true,
+      allowAgentsToAddSites: false, agentSecretsSignIn: "block", systemManagement: "block",
+      securityConfig: "block", agentPayments: "block", internalPages: "ask",
+      autoLaunchBrowser: "block", runInBackground: "off", keepAwake: "always", autoUpdate: false,
+      maxStagingFileBytes: null, stagingDiskReserveBytes: 512 * 1024 * 1024, stagingRetentionMs: 60_000,
+    } satisfies Partial<ResolvedControls>;
+    // Require an enforcement consumer as well as checking resolution and inheritance.
+    const consumers = [
+      "src/core/policy.ts", "src/core/controls.ts", "src/browser/file-policy.ts", "src/browser/runtime.ts",
+      "src/browser/runtime/headless-fallback.ts", "src/server/daemon.ts", "src/server/idle-updater.ts",
+      "src/server/mcp-tools.ts", "packages/policy/src/evaluate.ts",
+    ].map(file => readFileSync(join(import.meta.dir, "../..", file), "utf8")).join("\n");
+    for (const key of Object.keys(overrides)) expect(consumers).toContain(key);
+    expect(Object.keys(overrides).sort()).toEqual(Object.keys(defaults).filter(k => !mirrors.has(k)).sort());
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hh-work" });
+      const target = { profileId: "work", clientId: "agent", origin: "https://example.org" };
+      for (const key of Object.keys(overrides) as (keyof typeof overrides)[]) {
+        const value = overrides[key];
+        expect(value).not.toBe(defaults[key]);
+        let snap = store.controls.read();
+        snap = store.controls.save(snap.revision, emptyControls({ hub: { [key]: value } }));
+        expect(store.controls.resolve(target)[key]).toBe(value);
+        snap = store.controls.save(snap.revision, { ...snap.controls, node: { [key]: defaults[key] } });
+        expect(store.controls.resolve(target)[key]).toBe(defaults[key]);
+        store.controls.override("work", { [key]: value });
+        expect(store.controls.resolve(target)[key]).toBe(key === "autoUpdate" ? defaults[key] : value);
+        store.controls.override("work", null);
+        expect(store.controls.resolve(target)[key]).toBe(defaults[key]);
+      }
+    } finally { store.close(); }
+  });
 
-    const canonicalControls: Array<keyof ResolvedControls> = [
-      "strictMode",
-      "read",
-      "write",
-      "files",
-      "maxStagingFileBytes",
-      "stagingDiskReserveBytes",
-      "stagingRetentionMs",
-      "submitAndDelete",
-      "allowAgentsToAddSites",
-      "agentSecretsSignIn",
-      "systemManagement",
-      "securityConfig",
-      "agentPayments",
-      "internalPages",
-      "autoLaunchBrowser",
-      "runInBackground",
-      "keepAwake",
-      "autoUpdate",
-    ];
-    for (const key of canonicalControls) {
-      expect(enforcedSources.includes(key)).toBe(true);
+  test("Protected transitions never persist inherited opt-ins and preserve deliberate profile choices", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hh-work" });
+      store.controls.save(0, emptyControls({ hub: { files: true, autoLaunchBrowser: "allow" } }));
+      store.updateProfile("work", { name: "Renamed" });
+      const protectedProfile = store.updateProfile("work", { isProtected: true });
+      expect(protectedProfile).toMatchObject({ autoLaunch: false, stagingEnabled: false });
+      expect(store.controls.read().controls.profiles.work).toBeUndefined();
+      expect(store.updateProfile("work", { isProtected: false })).toMatchObject({ autoLaunch: true, stagingEnabled: true });
+      store.updateProfile("work", { autoLaunch: true, stagingEnabled: true });
+      expect(store.updateProfile("work", { isProtected: true })).toMatchObject({ autoLaunch: true, stagingEnabled: true });
+      store.controls.override("work", null);
+      expect(store.getProfile("work")).toMatchObject({ autoLaunch: false, stagingEnabled: false });
+    } finally { store.close(); }
+  });
+
+  test("shared and daemon decisions agree for protected and ordinary transfers, submit, write and site blocks", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      const profileId = "work";
+      store.createProfile({ id: profileId, name: "Work", userDataDir: "/tmp/hh-work" });
+      const { client: { id: clientId } } = store.createClient("Agent");
+      const origin = "https://a.example.org";
+      const target = { profileId, clientId, origin };
+      const policy = new PolicyEvaluator(store);
+      for (const profileProtected of [true, false]) {
+        store.updateProfile(profileId, { isProtected: profileProtected });
+        for (const interactMode of ["allow", "approve", "deny"] as const) {
+          const sitePolicy = store.upsertPolicy({ ...target, readAllowed: true, interactMode });
+          for (const settings of [
+            { hub: { files: true } },
+            { hub: { files: true, write: false } },
+            { profiles: { work: { files: true } }, sites: { "https://*.example.org": { files: false } } },
+            { profiles: { work: { files: true } }, clients: { [clientId]: { files: false } } },
+            { profiles: { work: { files: true } }, hub: { submitAndDelete: true } },
+          ]) {
+            const controls = emptyControls(settings);
+            store.controls.save(store.controls.read().revision, controls);
+            for (const [actionType, action] of [
+              ["capture_download", "download"], ["cleanup_staged_file", "download"],
+              ["upload_file", "upload"], ["submit", "submit"], ["click", "click"],
+            ] as const) {
+              const core = policy.evaluateInteraction({ profileId, clientId, currentUrl: origin, actionType, targetHash: "test" });
+              const pkg = evaluatePolicy({ controls, target, profileProtected, sitePolicy, action });
+              expect([core.allowed, core.requiresApproval, core.reasonCode]).toEqual([pkg.allowed, pkg.requiresApproval, pkg.reasonCode]);
+              if (core.reasonCode === "FILES_DISABLED") {
+                expect(explainPermissionDenial(store, clientId, profileId, origin, core.reasonCode))
+                  .toMatchObject({ winningScope: pkg.winningScope, effectiveValue: false, control: "files" });
+              }
+            }
+          }
+        }
+      }
+    } finally { store.close(); }
+  });
+
+  test("expired grants are rejected without an injected clock and live grants cannot turn Files on", () => {
+    const target = { profileId: "work", clientId: "agent", origin: "https://example.org" };
+    const grant = { ...target, id: "temp", expiresAt: "2001-01-01T00:00:00Z" };
+    const input = { target, action: "download" as const, controls: emptyControls({ hub: { files: true } }),
+      sitePolicy: { readAllowed: true, interactMode: "approve" as const } };
+    expect(evaluatePolicy({ ...input, temporaryGrants: [grant] }).requiresApproval).toBe(true);
+    const live = { ...grant, expiresAt: "2099-01-01T00:00:00Z" };
+    expect(evaluatePolicy({ ...input, temporaryGrants: [live] }).allowed).toBe(true);
+    for (const sitePolicy of [input.sitePolicy, undefined]) {
+      expect(evaluatePolicy({ ...input, sitePolicy, controls: emptyControls(), temporaryGrants: [live] }).reasonCode)
+        .toBe("FILES_DISABLED");
     }
+    expect(evaluatePolicy({ ...input, profileProtected: true,
+      sitePolicy: { ...input.sitePolicy, expiresAt: grant.expiresAt } }).reasonCode).toBe("PROFILE_PROTECTED");
+  });
+
+  test("Files discovery reads a bounded snapshot even with 100 site overrides", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hh-work" });
+      const sites = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`https://site${i}.example.org`, { files: false }]));
+      store.controls.save(0, emptyControls({ sites }));
+      const read = store.controls.read.bind(store.controls);
+      let reads = 0;
+      store.controls.read = () => { reads++; return read(); };
+      expect(hasAnyEffectiveFileAccess({ store, profileId: "work" })).toBe(false);
+      expect(reads).toBeLessThanOrEqual(2);
+    } finally { store.close(); }
+  });
+
+  test("fleet adoption rebases reviewed changes, preserves unrelated edits and rejects overlap", async () => {
+    const base = { revision: 1, controls: emptyControls({ profiles: { work: { stagingEnabled: false } } }) };
+    const draft = { revision: 1, controls: emptyControls({ hub: { files: true } }) };
+    const latest = { revision: 3, controls: emptyControls({ hub: { files: true }, node: { read: false },
+      profiles: { work: { files: false, write: false } }, clients: { other: { disabled: true } } }) };
+    const merged = mergeAfterFanout(base, draft, latest);
+    expect(merged.controls.profiles.work).toEqual({ write: false });
+    expect(merged.controls.clients).toEqual(latest.controls.clients);
+    expect(merged.controls.node.read).toBe(false);
+    expect(merged.revision).toBe(3);
+    const edited = structuredClone(latest);
+    edited.controls.profiles.work!.files = true;
+    expect(() => mergeAfterFanout(base, draft, edited)).toThrow("Revision conflict");
+    const saved: string[] = [];
+    await expect(saveControlEdits({
+      readControls: async id => id === "a" ? latest : id === "b" ? edited : null,
+      saveControls: async (id, state) => { expect(state).toEqual(merged); saved.push(id); },
+    }, { a: base, b: base, c: base }, { a: draft, b: draft, c: draft }, true)).rejects.toThrow("2 device");
+    expect(saved).toEqual(["a"]);
+    const reads: string[][] = [];
+    await saveControlEdits({
+      readControlsBatch: async ids => {
+        reads.push(ids);
+        return new Map(ids.map(id => [id, latest]));
+      },
+      saveControls: async (id, state) => { expect(state).toEqual(merged); saved.push(id); },
+    }, { a: base, b: base, c: base }, { a: draft, b: draft, c: base }, true);
+    expect(reads).toEqual([["a", "b"]]);
+    expect(saved).toEqual(["a", "a", "b"]);
+  });
+
+  test("upgrading an ambiguous old override preserves denial until explicit Files inheritance", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec("CREATE TABLE controls(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL)");
+      const old = emptyControls({ hub: { files: true }, profiles: { work: { autoLaunch: false, files: false, write: false } } });
+      db.run("INSERT INTO controls VALUES(1, 2, ?)", [JSON.stringify(old)]);
+      const store = new ControlStore(db);
+      expect(store.resolve("work").files).toBe(false);
+      const snap = store.read();
+      const layer = canonicalLayer(snap.controls.profiles.work!);
+      delete layer.files;
+      snap.controls.profiles.work = layer;
+      store.save(snap.revision, snap.controls);
+      expect(store.resolve("work")).toMatchObject({ files: true, write: false, autoLaunchBrowser: "block" });
+    } finally { db.close(); }
   });
 
   test("initial ControlStore migration on legacy SQLite schema never stamps shadow false overrides", () => {

@@ -1,3 +1,4 @@
+import { managedDownloadPath } from "./managed-downloads";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
@@ -662,11 +663,16 @@ export class PagePolicyInterceptor {
   private readonly trackedNativeDownloads = new Map<string, TrackedNativeDownload>();
   private readonly nativeBeginWaiters = new Set<() => void>();
 
+  private forgetDownload(guid: string): void {
+    this.trackedNativeDownloads.delete(guid);
+    this.coordinator.releaseDownload(guid, this);
+  }
+
   private purgeUnclaimedNativeDownloads(targetEpoch?: number): void {
     for (const [k, existing] of this.trackedNativeDownloads.entries()) {
       if (existing.claimed) continue;
       if (targetEpoch !== undefined && existing.captureEpoch !== targetEpoch) continue;
-      this.trackedNativeDownloads.delete(k);
+      this.forgetDownload(k);
     }
   }
 
@@ -677,7 +683,7 @@ export class PagePolicyInterceptor {
         existing.captureEpoch < epoch &&
         !this.correlatingCaptureEpochs.has(existing.captureEpoch)
       ) {
-        this.trackedNativeDownloads.delete(k);
+        this.forgetDownload(k);
       }
     }
   }
@@ -709,9 +715,9 @@ export class PagePolicyInterceptor {
         existing.captureEpoch !== activeEpoch &&
         !this.correlatingCaptureEpochs.has(existing.captureEpoch)
       ) {
-        this.trackedNativeDownloads.delete(k);
+        this.forgetDownload(k);
       } else if (existing.state !== "inProgress" && now - existing.createdAt > 300_000) {
-        this.trackedNativeDownloads.delete(k);
+        this.forgetDownload(k);
       }
     }
 
@@ -742,6 +748,7 @@ export class PagePolicyInterceptor {
       createdAt: now,
       listeners: new Set(),
     };
+    if (!this.coordinator.registerDownload(guid, this)) return;
     this.trackedNativeDownloads.set(guid, tracked);
     for (const wake of this.nativeBeginWaiters) {
       wake();
@@ -773,7 +780,7 @@ export class PagePolicyInterceptor {
       tracked.state = event.state;
     }
     if (tracked.state === "canceled" && !tracked.claimed) {
-      this.trackedNativeDownloads.delete(guid);
+      this.forgetDownload(guid);
       return;
     }
 
@@ -924,7 +931,7 @@ export class PagePolicyInterceptor {
       const cleanupTracked = (entry: TrackedNativeDownload | null) => {
         if (entry) {
           entry.listeners.clear();
-          this.trackedNativeDownloads.delete(entry.guid);
+          this.forgetDownload(entry.guid);
         }
       };
 
@@ -974,7 +981,7 @@ export class PagePolicyInterceptor {
             }
             effectiveSourcePage = tracked.sourcePage;
 
-            // Bound frame-tree lookup strictly to remaining capture budget (max 1000ms) & abort signal.
+            // Bound frame-tree lookup strictly to remaining capture budget & abort signal.
             const remainingMs = Math.max(25, Math.min(NATIVE_FRAME_LOOKUP_TIMEOUT_MS, pending.deadlineAt - Date.now()));
             sourceFrameUrl = await new Promise<string | undefined>((resolve) => {
               let doneFlag = false;
@@ -1617,6 +1624,8 @@ export class PagePolicyInterceptor {
   public async detach(): Promise<void> {
     this.attached = false;
     this.disarmDownloadCapture();
+    for (const guid of this.trackedNativeDownloads.keys()) this.forgetDownload(guid);
+    this.frameSessions.clear();
     this.page.off("download", this.handleDownload);
 
     if (this.popupListener) {
@@ -1841,6 +1850,18 @@ export class ContextPolicyCoordinator {
   private readonly pageTargetIds = new WeakMap<Page, string>();
   private readonly assignedTargetIds = new Set<string>();
   private readonly ownedTargetIds = new Map<string, PagePolicyInterceptor>();
+  private readonly downloadOwners = new Map<string, PagePolicyInterceptor>();
+
+  public registerDownload(guid: string, owner: PagePolicyInterceptor): boolean {
+    if (this.downloadOwners.has(guid)) return false;
+    this.downloadOwners.set(guid, owner);
+    return true;
+  }
+
+  public releaseDownload(guid: string, owner: PagePolicyInterceptor): void {
+    if (this.downloadOwners.get(guid) === owner) this.downloadOwners.delete(guid);
+  }
+
   private readonly ownedFrameOwners = new Map<string, PagePolicyInterceptor>();
   private readonly popupTargetOwners = new Map<string, PagePolicyInterceptor>();
   private readonly operatorTargetIds = new Set<string>();
@@ -2125,15 +2146,21 @@ export class ContextPolicyCoordinator {
       }
     };
     this.browserDownloadProgressListener = (event) => {
-      for (const interceptor of this.ownedPages.values()) {
-        interceptor.recordBrowserDownloadProgress(event);
-      }
+      const guid = event.guid?.trim().toLowerCase();
+      if (guid) this.downloadOwners.get(guid)?.recordBrowserDownloadProgress(event);
     };
 
     session.on("Target.targetCreated", this.targetCreatedListener);
     session.on("Target.targetInfoChanged", this.targetInfoChangedListener);
     session.on("Browser.downloadWillBegin", this.browserDownloadBeginListener as never);
     session.on("Browser.downloadProgress", this.browserDownloadProgressListener as never);
+    const downloadPath = !this.externalBrowser && managedDownloadPath(browser);
+    if (downloadPath) {
+      // Chromium enables events per CDP session. Keep Page telemetry as a fallback.
+      await session.send("Browser.setDownloadBehavior", {
+        behavior: "allowAndName", eventsEnabled: true, downloadPath,
+      }).catch(() => {});
+    }
 
     try {
       await session.send("Target.setDiscoverTargets", { discover: true });
@@ -2171,6 +2198,7 @@ export class ContextPolicyCoordinator {
     const session = this.browserCdpSession;
     const wasDiscovering = this.discoverTargetsEnabled;
     this.browserCdpSession = null;
+    this.downloadOwners.clear();
     this.cdpDiscoveryAvailable = false;
     this.discoverTargetsEnabled = false;
 

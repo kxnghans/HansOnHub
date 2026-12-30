@@ -1,5 +1,5 @@
-import { defaults, resolveControls, type Controls, type ControlScopeTarget } from "@hansonhub/contracts";
-import { controlOverrides, matchingSiteKey } from "@hansonhub/contracts/resolve-controls";
+import { defaults, type Controls, type ControlScopeTarget } from "@hansonhub/contracts";
+import { controlOverrides, resolveControlsWithSite } from "@hansonhub/contracts/resolve-controls";
 import type { ControlProvenanceEntry, PolicyControlKey, PolicySiblingConflict, ResolvedPolicyControls } from "./types";
 
 const POLICY_CONTROL_KEYS: readonly PolicyControlKey[] = [
@@ -20,8 +20,7 @@ export const POLICY_DEFAULT_CONTROLS = defaults;
 
 /** Explain the authoritative resolver's decision without reimplementing its precedence rules. */
 export function resolvePolicyControls(controls: Controls, target: ControlScopeTarget = {}): ResolvedPolicyControls {
-  const resolved = resolveControls(controls, target);
-  const matchedSiteKey = matchingSiteKey(controls.sites, target.origin) ?? null;
+  const { resolved, matchedSiteKey } = resolveControlsWithSite(controls, target);
   const site = controlOverrides(matchedSiteKey ? controls.sites?.[matchedSiteKey] : undefined);
   const client = controlOverrides(target.clientId ? controls.clients?.[target.clientId] : undefined);
   const profile = controlOverrides(target.profileId ? controls.profiles[target.profileId] : undefined);
@@ -31,6 +30,10 @@ export function resolvePolicyControls(controls: Controls, target: ControlScopeTa
   const conflicts: PolicySiblingConflict[] = [];
   for (const key of POLICY_CONTROL_KEYS) {
     const value = resolved[key];
+    if (key === "files" && target.profileProtected && (profile.files !== true || value === true)) {
+      provenance.files = { value, sourceScope: "profile", conflict: null };
+      continue;
+    }
     const siteValue = site[key];
     const clientValue = client[key];
     if (siteValue !== undefined && clientValue !== undefined && siteValue !== clientValue) {

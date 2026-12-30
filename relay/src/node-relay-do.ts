@@ -657,7 +657,7 @@ export class NodeRelayDO {
   }
 
   private getLiveViewerSockets(profileId?: string): RelayDurableSocket[] {
-    return this.ctx.getWebSockets().filter((ws) => {
+    return this.ctx.getWebSockets(profileId ?? "viewer").filter((ws) => {
       if (this.closingSockets.has(ws)) return false;
       if (ws.readyState !== undefined && ws.readyState !== WEBSOCKET_OPEN_READY_STATE) return false;
       const state = this.getViewerState(ws);
@@ -784,8 +784,8 @@ export class NodeRelayDO {
   private handleViewerMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
     const state = this.getViewerState(ws);
     if (!state) return;
+    if ((typeof message === "string" ? message.length : message.byteLength) > 512) return;
     const raw = typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
-    if (raw.length > 512) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -825,9 +825,9 @@ export class NodeRelayDO {
       this.handleViewerMessage(ws, message);
       return;
     }
-    const activeGeneration = this.getActiveGeneration();
-    const socketGeneration = this.getSocketGeneration(ws);
     const liveSockets = this.getLiveDaemonSockets();
+    const activeGeneration = this.getActiveGeneration(liveSockets);
+    const socketGeneration = this.getSocketGeneration(ws);
     const isStale =
       this.closingSockets.has(ws) ||
       (activeGeneration > 0 && socketGeneration < activeGeneration) ||
@@ -1189,9 +1189,9 @@ export class NodeRelayDO {
     return 0;
   }
 
-  private getActiveGeneration(): number {
+  private getActiveGeneration(liveSockets = this.getLiveDaemonSockets()): number {
     let highest = this.currentGeneration;
-    for (const ws of this.getLiveDaemonSockets()) {
+    for (const ws of liveSockets) {
       const gen = this.getSocketGeneration(ws);
       if (gen > highest) {
         highest = gen;

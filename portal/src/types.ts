@@ -691,6 +691,7 @@ export interface PortalAdapter {
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny", nodeId?: string): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
+  readControlsBatch?(nodes: string[]): Promise<Map<string, ControlState>>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
   saveHubControls?(
     hub: ControlState["controls"]["hub"],

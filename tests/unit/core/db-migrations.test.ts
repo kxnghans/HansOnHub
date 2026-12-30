@@ -49,8 +49,10 @@ describe("embedded numbered SQLite migrations", () => {
     const dbPath = createTempDbPath();
     const db = openDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBe(7);
-      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(SCHEMA_VERSION).toBe(8);
+      const plan = db.query("EXPLAIN QUERY PLAN SELECT id FROM profiles WHERE lower(id) = lower(?) ORDER BY id LIMIT 1").all("Work");
+      expect(JSON.stringify(plan)).toContain("idx_profiles_folded_id");
+      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(getSchemaVersion(db)).toBe(SCHEMA_VERSION);
 
       const journalMode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
