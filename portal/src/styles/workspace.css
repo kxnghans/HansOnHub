@@ -3494,6 +3494,12 @@ body:has(.modal-backdrop) {
   margin-top: 2px;
 }
 
+.vault-method-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .vault-method-summary {
   margin: 0;
   font-size: 12.5px;
@@ -5052,6 +5058,7 @@ body:has(.modal-backdrop) {
 
 .portal-scroll-reveal:not(.is-revealed) {
   opacity: 0;
+  filter: blur(2.5px);
   transform: translate3d(0, 14px, 0) scale(0.988);
 }
 
@@ -5092,33 +5099,47 @@ body:has(.modal-backdrop) {
 
 .portal-scroll-reveal {
   transition:
-    opacity var(--dur-slow) var(--ease-silk) var(--portal-reveal-delay, 0ms),
-    transform var(--dur-slow) var(--ease-silk) var(--portal-reveal-delay, 0ms);
+    opacity 300ms var(--ease-morph) var(--portal-reveal-delay, 0ms),
+    filter 300ms var(--ease-morph) var(--portal-reveal-delay, 0ms),
+    transform 480ms var(--ease-morph) var(--portal-reveal-delay, 0ms);
 }
 
 .portal-scroll-reveal.is-revealed {
   opacity: 1;
+  filter: blur(0px);
   transform: translate3d(0, 0, 0) scale(1);
 }
 
 @keyframes portalRevealDown {
   from {
     opacity: 0;
-    transform: translate3d(0, -4px, 0);
+    filter: blur(2px);
+    transform: translate3d(0, -5px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    filter: blur(0px);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes modalPopIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 8px, 0) scale(0.97);
+    filter: blur(2.5px);
+    transform: translate3d(0, 8px, 0) scale(0.974);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
+    filter: blur(0px);
     transform: translate3d(0, 0, 0) scale(1);
   }
 }
@@ -5144,11 +5165,11 @@ body:has(.modal-backdrop) {
 .connection[open] > :not(summary),
 .disclosure-card[open] > .disclosure-body,
 .disclosure-card[open] > .pending-list {
-  animation: portalRevealDown var(--dur-med) var(--ease-silk) both;
+  animation: portalRevealDown var(--dur-glide) var(--ease-morph) both;
 }
 
 .modal-card {
-  animation: modalPopIn var(--dur-slow) var(--ease-silk) both;
+  animation: modalPopIn var(--dur-slow) var(--ease-morph) both;
 }
 
 .modal-card.is-fullscreen {
@@ -5180,6 +5201,7 @@ body:has(.modal-backdrop) {
 @media (prefers-reduced-motion: reduce) {
   .portal-scroll-reveal, .portal-scroll-reveal:not(.is-revealed) {
     opacity: 1;
+    filter: none;
     transform: none;
     transition: none;
   }

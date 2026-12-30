@@ -1905,7 +1905,7 @@ export function WorkspaceView({
 
             {mode === "cloud" ? (
               cmdVariant === "prompt" ? (
-                <div className="code-well mcp-prompt-well portal-swap-in">
+                <div key="prompt" className="code-well mcp-prompt-well portal-swap-in">
                   <AgentPromptPreview
                     lead="Help me pair the intended device with HansOnHub:"
                     steps={[
@@ -1939,7 +1939,7 @@ export function WorkspaceView({
                   </div>
                 </div>
               ) : (
-                <div className="launch-cmd-box">
+                <div key={cmdVariant} className="launch-cmd-box portal-swap-in">
                   <div className="launch-cmd-line">
                     <span className="launch-prompt-glyph mono" aria-hidden="true">
                       $

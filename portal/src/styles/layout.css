@@ -47,10 +47,16 @@
 @keyframes portalPageSettle {
   from {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
+    filter: blur(2.5px);
+    transform: translate3d(0, 8px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
+    filter: blur(0px);
     transform: none;
   }
 }
@@ -58,20 +64,26 @@
 @keyframes portalSwapIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    filter: blur(2.5px);
+    transform: translate3d(0, 6px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
+    filter: blur(0px);
     transform: none;
   }
 }
 
 .portal-swap-in {
-  animation: portalSwapIn var(--dur-glide) var(--ease-silk) backwards;
+  animation: portalSwapIn var(--dur-glide) var(--ease-morph) backwards;
 }
 
 .page-stack > * {
-  animation: portalSwapIn var(--dur-slow) var(--ease-silk) backwards;
+  animation: portalSwapIn var(--dur-slow) var(--ease-morph) backwards;
 }
 
 .page-stack > *:nth-child(1) {

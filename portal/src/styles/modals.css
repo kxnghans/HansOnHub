@@ -320,7 +320,7 @@
   box-shadow: var(--specular-inset), var(--shadow-md);
   transform-origin: top right;
   will-change: transform, opacity;
-  animation: portalRevealDown var(--dur-med) var(--ease-silk) both;
+  animation: portalRevealDown var(--dur-glide) var(--ease-morph) both;
 }
 
 .hh-search-dropdown[hidden] {
@@ -1436,17 +1436,23 @@
   flex-direction: column;
   align-items: center;
   gap: var(--s-3);
-  animation: vaultStepIn var(--dur-med) var(--ease-out) both;
+  animation: vaultStepIn var(--dur-glide) var(--ease-morph) both;
 }
 
 @keyframes vaultStepIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    filter: blur(2.5px);
+    transform: translate3d(0, 6px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    filter: blur(0px);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 

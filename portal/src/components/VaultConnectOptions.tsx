@@ -155,64 +155,66 @@ export function VaultConnectOptions({
       )}
 
       {active && (
-        <p className="vault-method-summary">{active.summary}</p>
-      )}
+        <div key={active.id} className="vault-method-panel portal-swap-in">
+          <p className="vault-method-summary">{active.summary}</p>
 
-      {active?.command && (
-        <div className="readonly-well vault-method-cmd">
-          <code className="mono-truncate">{active.command}</code>
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            onClick={() => onCopy(active.command!, `${active.label} command`)}
-          >
-            <PortalIcon name="copy" size={13} />
-            <span>Copy</span>
-          </button>
-        </div>
-      )}
+          {active.command && (
+            <div className="readonly-well vault-method-cmd">
+              <code className="mono-truncate">{active.command}</code>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => onCopy(active.command!, `${active.label} command`)}
+              >
+                <PortalIcon name="copy" size={13} />
+                <span>Copy</span>
+              </button>
+            </div>
+          )}
 
-      {active?.hint && <small className="vault-method-hint">{active.hint}</small>}
+          {active.hint && <small className="vault-method-hint">{active.hint}</small>}
 
-      {providerId === "infisical" && (
-        <div className="row-actions">
-          <button
-            type="button"
-            className="btn-secondary btn-sm"
-            onClick={() => onCopy(INFISICAL_AGENT_PROMPT, "Infisical agent setup prompt")}
-          >
-            <PortalIcon name="copy" size={13} />
-            <span>Copy agent setup prompt</span>
-          </button>
-        </div>
-      )}
+          {providerId === "infisical" && (
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => onCopy(INFISICAL_AGENT_PROMPT, "Infisical agent setup prompt")}
+              >
+                <PortalIcon name="copy" size={13} />
+                <span>Copy agent setup prompt</span>
+              </button>
+            </div>
+          )}
 
-      {providerId === "custom" && active?.id === "custom-agent" && (
-        <div className="vault-custom-agent-guide">
-          <AgentPromptPreview
-            lead="Paste this prompt into Claude, Codex, Cursor, or Executor:"
-            steps={[
-              { title: "Pick vault & capabilities", body: "Name your local CLI/MCP vault and choose passwords, secrets, or cards." },
-              { title: "Wire zero-leak broker", body: "Agent configures credential-providers.json locally without exposing values." },
-              {
-                title: "Verify & approve",
-                body:
-                  mode === "cloud"
-                    ? "Approve any MCP adapter prompt in Notifications and confirm status."
-                    : "Verify readiness with `hansonhub vault status --json`.",
-              },
-            ]}
-          />
-          <div className="row-actions">
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              onClick={() => onCopy(CUSTOM_VAULT_AGENT_PROMPT, "Custom vault setup prompt")}
-            >
-              <PortalIcon name="copy" size={14} />
-              <span>Copy agent setup prompt</span>
-            </button>
-          </div>
+          {providerId === "custom" && active.id === "custom-agent" && (
+            <div className="vault-custom-agent-guide">
+              <AgentPromptPreview
+                lead="Paste this prompt into Claude, Codex, Cursor, or Executor:"
+                steps={[
+                  { title: "Pick vault & capabilities", body: "Name your local CLI/MCP vault and choose passwords, secrets, or cards." },
+                  { title: "Wire zero-leak broker", body: "Agent configures credential-providers.json locally without exposing values." },
+                  {
+                    title: "Verify & approve",
+                    body:
+                      mode === "cloud"
+                        ? "Approve any MCP adapter prompt in Notifications and confirm status."
+                        : "Verify readiness with `hansonhub vault status --json`.",
+                  },
+                ]}
+              />
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => onCopy(CUSTOM_VAULT_AGENT_PROMPT, "Custom vault setup prompt")}
+                >
+                  <PortalIcon name="copy" size={14} />
+                  <span>Copy agent setup prompt</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

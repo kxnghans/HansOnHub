@@ -322,50 +322,52 @@ export function InfisicalApiForm({
         options={methodOptions}
       />
 
-      <p className="vault-method-summary">
-        {sealedRemote
-          ? `${activeMethod.summary} E2EE sealed to this device.`
-          : activeMethod.summary}
-      </p>
+      <div key={method} className="vault-method-panel portal-swap-in">
+        <p className="vault-method-summary">
+          {sealedRemote
+            ? `${activeMethod.summary} E2EE sealed to this device.`
+            : activeMethod.summary}
+        </p>
 
-      {method === "cli" && startCliLogin && (
-        <div className="row-actions">
-          <button
-            type="button"
-            className="btn-primary btn-sm"
-            disabled={startingCliLogin || saving}
-            onClick={() => void handleStartCliBrowserLogin()}
-          >
-            <PortalIcon name="globe" size={14} />
-            <span>{startingCliLogin ? "Opening browser…" : "Sign in with browser (Google / SSO)"}</span>
-          </button>
-          {cliAuthUrl && (
-            <a className="btn-secondary btn-sm" href={cliAuthUrl} target="_blank" rel="noreferrer">
-              Open login tab
-            </a>
-          )}
-        </div>
-      )}
+        {method === "cli" && startCliLogin && (
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={startingCliLogin || saving}
+              onClick={() => void handleStartCliBrowserLogin()}
+            >
+              <PortalIcon name="globe" size={14} />
+              <span>{startingCliLogin ? "Opening browser…" : "Sign in with browser (Google / SSO)"}</span>
+            </button>
+            {cliAuthUrl && (
+              <a className="btn-secondary btn-sm" href={cliAuthUrl} target="_blank" rel="noreferrer">
+                Open login tab
+              </a>
+            )}
+          </div>
+        )}
 
-      {method === "token" && (
-        <label className="vault-copy">
-          Read-only token
-          <input className="text-input" type="password" value={token} onChange={(e) => setToken(e.target.value)} required disabled={saving} autoComplete="off" />
-        </label>
-      )}
-
-      {method === "universal_auth" && (
-        <div className="field-row-2">
+        {method === "token" && (
           <label className="vault-copy">
-            Client ID
-            <input className="text-input" value={clientId} onChange={(e) => setClientId(e.target.value)} required disabled={saving} autoComplete="off" />
+            Read-only token
+            <input className="text-input" type="password" value={token} onChange={(e) => setToken(e.target.value)} required disabled={saving} autoComplete="off" />
           </label>
-          <label className="vault-copy">
-            Client Secret
-            <input className="text-input" type="password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} required disabled={saving} autoComplete="off" />
-          </label>
-        </div>
-      )}
+        )}
+
+        {method === "universal_auth" && (
+          <div className="field-row-2">
+            <label className="vault-copy">
+              Client ID
+              <input className="text-input" value={clientId} onChange={(e) => setClientId(e.target.value)} required disabled={saving} autoComplete="off" />
+            </label>
+            <label className="vault-copy">
+              Client Secret
+              <input className="text-input" type="password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} required disabled={saving} autoComplete="off" />
+            </label>
+          </div>
+        )}
+      </div>
 
       {discoveredProjects.length > 1 && method !== "cli" && (
         <div className="field-row-2">
