@@ -89,6 +89,7 @@ import {
 } from "./page/agent-visual-overlay";
 import { InteractionPacer, resolvePaceMinIntervalMs } from "./pacing";
 import { resolveControls } from "../contracts/controls";
+import { matchingSiteKey } from "@hansonhub/contracts/resolve-controls";
 import { SessionKeepAlive } from "./session-keepalive";
 import {
   TakeoverSessionManager,
@@ -2989,17 +2990,34 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const controlsSnapshot = this.store?.controls?.read().controls;
       let autoLaunchMode: "block" | "ask" | "allow";
       if (storedProfile?.isProtected === true) {
-        // Protected profiles never inherit default `"allow"` auto-launch from Global/Device (Principle #2).
-        const profileLayer = controlsSnapshot?.profiles?.[profileId];
-        const explicitMode =
-          profileLayer?.autoLaunchBrowser ??
-          (typeof profileLayer?.autoLaunch === "boolean"
-            ? profileLayer.autoLaunch
+        // Protected profiles never inherit default `"allow"` auto-launch from Global/Device (Principle #2),
+        // while narrower explicit Site/Client `"block"` or `"ask"` overrides still tighten access (deny-wins).
+        const extractAutoLaunch = (
+          layer?: { autoLaunchBrowser?: "block" | "ask" | "allow"; autoLaunch?: boolean },
+        ): "block" | "ask" | "allow" | undefined =>
+          layer?.autoLaunchBrowser ??
+          (typeof layer?.autoLaunch === "boolean"
+            ? layer.autoLaunch
               ? "allow"
               : "block"
             : undefined);
-        autoLaunchMode =
-          explicitMode ?? (storedProfile.autoLaunch === true ? "allow" : "block");
+        const rank: Record<"block" | "ask" | "allow", number> = { block: 0, ask: 1, allow: 2 };
+        const profileLayer = controlsSnapshot?.profiles?.[profileId];
+        let mode: "block" | "ask" | "allow" =
+          extractAutoLaunch(profileLayer) ?? (storedProfile.autoLaunch === true ? "allow" : "block");
+        const matchedSite = options.origin
+          ? matchingSiteKey(controlsSnapshot?.sites, options.origin)
+          : undefined;
+        const narrowerModes = [
+          options.clientId ? extractAutoLaunch(controlsSnapshot?.clients?.[options.clientId]) : undefined,
+          matchedSite ? extractAutoLaunch(controlsSnapshot?.sites?.[matchedSite]) : undefined,
+        ];
+        for (const narrower of narrowerModes) {
+          if (narrower && rank[narrower] < rank[mode]) {
+            mode = narrower;
+          }
+        }
+        autoLaunchMode = mode;
       } else {
         autoLaunchMode = controlsSnapshot
           ? resolveControls(controlsSnapshot, {

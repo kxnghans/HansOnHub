@@ -248,3 +248,65 @@ test("fuzzy vault search tolerates typos, transpositions, acronyms, and boosts s
   expect(rankVaultSearchItems(catalog, "gogle", "example.com")[0]?.id).toBe("3");
   expect(catalog.filter((c) => isSmartSiteSuggestion(c, "accounts.pixieset.com")).map((c) => c.id)).toEqual(["2", "4"]);
 });
+
+test("takeover vault rejects filling a matching-origin iframe nested inside an untrusted third-party frame", async () => {
+  const { runTakeoverVault } = await import("../../../src/browser/takeover-vault");
+  const f = await fixture();
+  try {
+    // Clear top-level inputs so fillFields must inspect child frames.
+    f.win.document.body.innerHTML = "<div>No inputs on top page</div>";
+    const childWin = new Window({ url: origin + "/nested-login" });
+    childWin.document.body.innerHTML = '<input type="email"><input type="password">';
+    const childInputs = Array.from(childWin.document.querySelectorAll("input"));
+    for (const el of childInputs) {
+      el.style.visibility = "visible";
+      Object.defineProperty(el, "getClientRects", { value: () => [{}] });
+    }
+
+    const mainFrame = {
+      url: () => origin + "/sign-in",
+      isDetached: () => false,
+      parentFrame: () => null,
+    };
+    const evilParentFrame = {
+      url: () => "https://evil.attacker.example/wrapper",
+      isDetached: () => false,
+      parentFrame: () => mainFrame,
+    };
+    const nestedMatchingChild = {
+      url: () => origin + "/nested-login",
+      isDetached: () => false,
+      parentFrame: () => evilParentFrame,
+      evaluate: async (fn: () => unknown, args: unknown) =>
+        childWin.eval(`(${fn.toString()})(${JSON.stringify(args)})`),
+    };
+    const pageWithNestedEvilFrame = {
+      url: () => f.win.location.href,
+      mainFrame: () => mainFrame,
+      frames: () => [mainFrame, evilParentFrame, nestedMatchingChild],
+      evaluate: async (fn: () => unknown, args: unknown) =>
+        f.win.eval(`(${fn.toString()})(${JSON.stringify(args)})`),
+    };
+
+    const homeDir = f.store.getProfile("work")!.userDataDir;
+    await expect(
+      runTakeoverVault(
+        homeDir,
+        "work",
+        {
+          action: "autofill",
+          accountId: "one",
+          fillMode: "login",
+          scope: "origin",
+          lockId: f.owner.lockId,
+          sessionId: f.owner.sessionId,
+        },
+        () => pageWithNestedEvilFrame as never,
+      ),
+    ).rejects.toThrow("No matching field to fill.");
+    expect(childInputs[1]!.value).toBe("");
+    await childWin.happyDOM.close();
+  } finally {
+    await f.close();
+  }
+});

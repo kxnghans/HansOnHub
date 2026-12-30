@@ -360,4 +360,125 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
       db.close();
     }
   });
+
+  test("Protected profile isolation & deny-wins hold in PolicyEvaluator and remembered approvals cannot bypass FILES_DISABLED", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "vault", name: "Vault", userDataDir: "/tmp/hh-vault", isProtected: true });
+      const { client } = store.createClient("Agent");
+      const origin = "https://bank.example.com";
+      const policy = new PolicyEvaluator(store);
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "vault",
+        origin,
+        readAllowed: true,
+        interactMode: "allow",
+      });
+
+      // Even when Global hub.files = true, Protected profile with no explicit opt-in MUST block downloads!
+      let { controls, revision } = store.controls.read();
+      store.controls.save(revision, { ...controls, hub: { ...controls.hub, files: true } });
+
+      const blockedProtected = policy.evaluateInteraction({
+        clientId: client.id,
+        profileId: "vault",
+        currentUrl: `${origin}/statements`,
+        actionType: "capture_download",
+        targetHash: "h-prot-1",
+      });
+      expect(blockedProtected.allowed).toBe(false);
+      expect(blockedProtected.reasonCode).toBe("FILES_DISABLED");
+
+      // Even when Protected profile opts into files: true, a narrower site/client files: false STILL blocks!
+      ({ controls, revision } = store.controls.read());
+      store.controls.save(revision, {
+        ...controls,
+        profiles: { ...controls.profiles, vault: { files: true } },
+        sites: { [origin]: { files: false } },
+      });
+      const narrowedProtected = policy.evaluateInteraction({
+        clientId: client.id,
+        profileId: "vault",
+        currentUrl: `${origin}/statements`,
+        actionType: "capture_download",
+        targetHash: "h-prot-2",
+      });
+      expect(narrowedProtected.allowed).toBe(false);
+      expect(narrowedProtected.reasonCode).toBe("FILES_DISABLED");
+
+      // Remembered approval on an unprotected profile must NEVER bypass FILES_DISABLED when files=false.
+      store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hh-work" });
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin,
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      store.rememberWorkflow(
+        store.createApproval({
+          clientId: client.id,
+          profileId: "work",
+          origin,
+          actionType: "capture_download",
+          targetHash: "h-rem",
+          targetSummary: "Download export",
+        }).id,
+      );
+      ({ controls, revision } = store.controls.read());
+      store.controls.save(revision, { ...controls, hub: { ...controls.hub, files: false } });
+      const rememberedBlocked = policy.evaluateInteraction({
+        clientId: client.id,
+        profileId: "work",
+        currentUrl: `${origin}/export`,
+        actionType: "capture_download",
+        targetHash: "h-rem",
+      });
+      expect(rememberedBlocked.allowed).toBe(false);
+      expect(rememberedBlocked.reasonCode).toBe("FILES_DISABLED");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("evaluatePolicy explicit site block outranks activeTempGrant even when resolved.files is false", () => {
+    const controls = emptyControls({ hub: { files: false } });
+    const blocked = evaluatePolicy({
+      controls,
+      target: { clientId: "cli_1", profileId: "work", origin: "https://blocked.example.com" },
+      action: "download",
+      sitePolicy: {
+        id: "pol_1",
+        readAllowed: true,
+        interactMode: "deny",
+      },
+      temporaryGrants: [
+        {
+          id: "tg_1",
+          clientId: "cli_1",
+          profileId: "work",
+          origin: "https://blocked.example.com",
+          categories: ["download"],
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+      ],
+    });
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.reasonCode).toBe("INTERACTION_DENIED");
+  });
+
+  test("ControlStore.override normalizes legacy filesAndStaging alias cleanly", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hh-work" });
+      store.controls.override("work", { filesAndStaging: true });
+      const layer = store.controls.read().controls.profiles.work;
+      expect(layer?.files).toBe(true);
+      expect(layer?.filesAndStaging).toBeUndefined();
+      expect(layer?.stagingEnabled).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
 });

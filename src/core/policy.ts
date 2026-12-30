@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
 import { resolveControls } from "../contracts/controls";
 import type { AgentSecretsPolicyDecision } from "../contracts/agent-secrets";
+import { resolveEffectiveFilePolicy } from "../browser/file-policy";
 import { isSilentTrackerOrigin } from "../browser/interceptor";
 import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
@@ -657,26 +658,24 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       }
     }
 
-    const storedProfile = this.store.getProfile(params.profileId);
-    const effectiveFiles = scopedControls
-      ? storedProfile?.isProtected
-        ? scopedControls.files || storedProfile.stagingEnabled === true
-        : scopedControls.files
-      : undefined;
-
-    // Files=Off outranks explicit site policies for uploads/downloads unless the operator explicitly remembered this exact target.
-    const hasRememberedApproval =
-      policy.grantedBy !== "agent" &&
-      !storedProfile?.isProtected &&
-      this.store.remembers?.(policy, origin, params.targetHash) === true;
-    if ((category === "upload" || category === "download") && effectiveFiles === false && !hasRememberedApproval) {
-      return {
-        allowed: false,
-        requiresApproval: false,
-        reasonCode: "FILES_DISABLED",
-        policyId: policy.id,
+    // Enforce authoritative `Files` policy consistently with `resolveEffectiveFilePolicy`
+    // (preserves Protected profile isolation and narrower profile/site/client denials).
+    if (category === "upload" || category === "download") {
+      const effectiveFiles = resolveEffectiveFilePolicy({
+        store: this.store,
+        profileId: params.profileId,
+        clientId: params.clientId,
         origin,
-      };
+      }).enabled;
+      if (!effectiveFiles) {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "FILES_DISABLED",
+          policyId: policy.id,
+          origin,
+        };
+      }
     }
 
     const tier = resolveEffectiveSiteTier({

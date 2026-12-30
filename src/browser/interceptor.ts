@@ -653,6 +653,7 @@ export class PagePolicyInterceptor {
   private readonly bootstrapId = crypto.randomUUID();
   private activeDownloadCapture: PendingDownloadCapture | null = null;
   private readonly popupSessions = new Map<CDPSession, () => void>();
+  private readonly frameSessions = new Map<string, { session: CDPSession; page: Page }>();
   private readonly popupPages = new Set<Page>();
   private readonly popupGuards = new WeakMap<Page, "pending" | "ready" | "failed">();
   private readonly inFlightPopups = new Map<Page, Promise<void>>();
@@ -689,6 +690,8 @@ export class PagePolicyInterceptor {
     const guid = typeof event.guid === "string" ? event.guid.trim().toLowerCase() : "";
     const frameId = typeof event.frameId === "string" ? event.frameId : "";
     if (!guid || !DOWNLOAD_GUID_RE.test(guid)) return;
+    // Never overwrite an already-tracked/claimed download entry (e.g. when both Page.* and Browser.* fire).
+    if (this.trackedNativeDownloads.has(guid)) return;
 
     // Only track downloads initiated within an active or correlating capture window.
     // Unarmed/stale downloads are never retained so they can never contaminate a future capture.
@@ -812,14 +815,43 @@ export class PagePolicyInterceptor {
     return entry;
   }
 
+  public get isCorrelatingDownload(): boolean {
+    return this.correlatingCaptureEpochs.size > 0;
+  }
+
   public recordBrowserDownloadWillBegin(event: {
     frameId?: string;
     guid?: string;
     url?: string;
     suggestedFilename?: string;
   }): void {
-    if (!this.cdpSession) return;
-    this.recordCdpDownloadWillBegin(this.cdpSession, this.page, event);
+    const frameId = typeof event.frameId === "string" ? event.frameId : "";
+    if (!frameId) return;
+    // Direct main-frame / popup-frame attribution (never spoof a popup download as opener `this.page`).
+    const direct = this.frameSessions.get(frameId);
+    if (direct) {
+      this.recordCdpDownloadWillBegin(direct.session, direct.page, event);
+      return;
+    }
+    // For subframes not in `frameSessions`, verify which owned session actually contains `frameId`
+    // before recording (prevents attributing foreign operator downloads or wrong popups).
+    if (!this.awaitingDownload && !this.isCorrelatingDownload) return;
+    const candidates = Array.from(this.frameSessions.values());
+    for (const candidate of candidates) {
+      if (candidate.page.isClosed()) continue;
+      void candidate.session
+        .send("Page.getFrameTree")
+        .then((res) => {
+          const matchedUrl = findCanonicalFrameUrlInTree(
+            (res as { frameTree?: CdpFrameTreeNode })?.frameTree,
+            frameId,
+          );
+          if (matchedUrl !== undefined) {
+            this.recordCdpDownloadWillBegin(candidate.session, candidate.page, event);
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   public recordBrowserDownloadProgress(event: {
@@ -1265,6 +1297,9 @@ export class PagePolicyInterceptor {
       session.send("Target.getTargetInfo").catch(() => null),
     ]);
     this.mainFrameId = frameTreeRes?.frameTree.frame.id ?? null;
+    if (this.mainFrameId) {
+      this.frameSessions.set(this.mainFrameId, { session, page: this.page });
+    }
     const targetId = targetInfoRes?.targetInfo?.targetId;
     if (targetId) {
       this.coordinator.registerOwnedPageTarget(this.page, this, targetId, this.mainFrameId);
@@ -1454,6 +1489,9 @@ export class PagePolicyInterceptor {
         release();
         const guard = this.popupWorkerGuards.get(popupSession);
         this.popupWorkerGuards.delete(popupSession);
+        for (const [fId, entry] of this.frameSessions.entries()) {
+          if (entry.session === popupSession) this.frameSessions.delete(fId);
+        }
         void Promise.resolve(guard?.cleanup()).catch(() => {}).finally(() => {
           void popupSession.detach().catch(() => {});
         });
@@ -1471,6 +1509,9 @@ export class PagePolicyInterceptor {
       if (popup.isClosed()) return;
       if (!this.attached || this.page.isClosed() || this.popupGuards.get(popup) !== "pending") throw new Error("Opener detached");
       const popupMainFrameId = popupTreeRes?.frameTree.frame.id ?? null;
+      if (popupMainFrameId) {
+        this.frameSessions.set(popupMainFrameId, { session: popupSession, page: popup });
+      }
       const popupTargetId = popupTargetRes?.targetInfo?.targetId;
       if (popupTargetId) {
         this.coordinator.registerPopupTarget(popup, this, popupTargetId, popupMainFrameId);
@@ -1607,6 +1648,9 @@ export class PagePolicyInterceptor {
         release();
         const guard = this.popupWorkerGuards.get(popupSession);
         this.popupWorkerGuards.delete(popupSession);
+        for (const [fId, entry] of this.frameSessions.entries()) {
+          if (entry.session === popupSession) this.frameSessions.delete(fId);
+        }
         if (guard) {
           await guard.cleanup().catch(() => {});
         }
@@ -2075,7 +2119,7 @@ export class ContextPolicyCoordinator {
         return;
       }
       for (const interceptor of this.ownedPages.values()) {
-        if (interceptor.awaitingDownload) {
+        if (interceptor.awaitingDownload || interceptor.isCorrelatingDownload) {
           interceptor.recordBrowserDownloadWillBegin(event);
         }
       }

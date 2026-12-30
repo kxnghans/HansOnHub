@@ -1016,24 +1016,32 @@ export function ScopedControls({
                     hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
                     hubEntries.find((e) => e.online && next[e.nodeKey]);
                   const chosenState = preferredEntry ? next[preferredEntry.nodeKey]! : entries[0]![1];
-                  const baseHub = { ...(status.accountHubControls ?? {}) } as Record<string, unknown>;
+                  const canonicalHub = {
+                    ...(status.accountHubControls ?? {}),
+                    ...chosenState.controls.hub,
+                  } as Record<string, unknown>;
                   for (const legacyKey of [
                     "stagingEnabled", "filesAndStaging", "autoLaunch", "headlessMode", "awake",
                     "submitDelete", "destructive", "submitAndDestructive",
                     "permissionsPreset", "agentActionsPreset",
                   ]) {
-                    delete baseHub[legacyKey];
+                    delete canonicalHub[legacyKey];
                   }
-                  const canonicalHub = {
-                    ...baseHub,
-                    ...chosenState.controls.hub,
-                  };
                   const fleetSaved = await adapter.saveHubControls(
-                    canonicalHub,
+                    canonicalHub as ControlState["controls"]["hub"],
                     status.accountHubControlsRevision,
                   );
                   if (fleetSaved !== null) {
-                    // Persist any ControlImpact node/profile override adoptions or exclusions alongside hub save.
+                    const updated: Record<string, ControlState> = { ...states };
+                    for (const [machine, state] of entries) {
+                      updated[machine] = {
+                        ...state,
+                        controls: { ...state.controls, hub: canonicalHub as ControlState["controls"]["hub"] },
+                        revision: state.revision + 1,
+                      };
+                    }
+                    // Persist any ControlImpact node/profile override adoptions or exclusions alongside hub save,
+                    // reading each device's post-fanout revision so optimistic concurrency never sends a stale rev.
                     const layerChanges = adapter.saveControls
                       ? entries.filter(([machine, state]) => {
                           const prev = states[machine]?.controls;
@@ -1044,12 +1052,23 @@ export function ScopedControls({
                         })
                       : [];
                     if (layerChanges.length > 0 && adapter.saveControls) {
-                      await Promise.allSettled(
-                        layerChanges.map(([machine, state]) => {
+                      const layerResults = await Promise.allSettled(
+                        layerChanges.map(async ([machine, state]) => {
                           const targetNode = nodes.find((n) => n.id === machine);
+                          const latest = adapter.readControls
+                            ? await adapter.readControls(machine).catch(() => null)
+                            : null;
+                          const freshRevision =
+                            latest && typeof latest.revision === "number" && Number.isFinite(latest.revision)
+                              ? latest.revision
+                              : state.revision + 1;
                           const mergedState: ControlState = {
                             ...state,
-                            controls: { ...state.controls, hub: canonicalHub },
+                            revision: freshRevision,
+                            controls: {
+                              ...state.controls,
+                              hub: canonicalHub as ControlState["controls"]["hub"],
+                            },
                           };
                           const compatibleState = supportsStagingAllowanceControls(targetNode?.daemonVersion)
                             ? mergedState
@@ -1057,17 +1076,46 @@ export function ScopedControls({
                                 ...mergedState,
                                 controls: sanitizeControlsForDaemon(mergedState.controls, targetNode?.daemonVersion),
                               };
-                          return adapter.saveControls!(machine, compatibleState);
+                          const res = await adapter.saveControls!(machine, compatibleState);
+                          const nextRevision =
+                            typeof res === "number" && Number.isFinite(res)
+                              ? res
+                              : res && typeof res === "object" && "revision" in res && typeof (res as { revision?: unknown }).revision === "number"
+                                ? (res as { revision: number }).revision
+                                : freshRevision + 1;
+                          return [machine, { ...compatibleState, revision: nextRevision }] as const;
                         }),
                       );
-                    }
-                    const updated: Record<string, ControlState> = { ...states };
-                    for (const [machine, state] of entries) {
-                      updated[machine] = {
-                        ...state,
-                        controls: { ...state.controls, hub: canonicalHub },
-                        revision: state.revision + 1,
-                      };
+                      let failedCount = 0;
+                      let firstError: unknown;
+                      for (const result of layerResults) {
+                        if (result.status === "fulfilled") {
+                          const [machine, savedState] = result.value;
+                          updated[machine] = savedState;
+                        } else {
+                          failedCount += 1;
+                          firstError ??= result.reason;
+                        }
+                      }
+                      setStates(updated);
+                      setCustomActiveScope(null);
+                      setAgentCustomScope(null);
+                      if (failedCount > 0) {
+                        const errMsg =
+                          firstError instanceof Error
+                            ? firstError.message
+                            : "Some devices could not save node or profile overrides. Please refresh and try again.";
+                        const isRevisionConflict = /revision|conflict|stale|VALIDATION_ERROR|409/i.test(errMsg);
+                        if (isRevisionConflict) {
+                          keepModalOpen = true;
+                          setImpactConflict(
+                            "These controls changed on another session before your save finished. Reload the latest controls to review and retry.",
+                          );
+                        }
+                        throw firstError instanceof Error ? firstError : new Error(errMsg);
+                      }
+                      setMessage("");
+                      return;
                     }
                     setStates(updated);
                     setCustomActiveScope(null);

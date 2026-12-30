@@ -81,8 +81,12 @@ export class ControlStore {
     if (patch) {
       const next: Partial<Flags> = { ...controls.profiles[id], ...patch };
       // Normalize canonical overrides and strip shadowed legacy aliases so one control = one key.
-      if (patch.files !== undefined || patch.stagingEnabled !== undefined) {
-        next.files = patch.files ?? patch.stagingEnabled;
+      if (
+        patch.files !== undefined ||
+        patch.stagingEnabled !== undefined ||
+        patch.filesAndStaging !== undefined
+      ) {
+        next.files = patch.files ?? patch.stagingEnabled ?? patch.filesAndStaging;
         delete next.stagingEnabled;
         delete next.filesAndStaging;
       }

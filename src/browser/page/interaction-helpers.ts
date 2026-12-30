@@ -238,8 +238,9 @@ export async function resolveInteractionTarget(
 
   const locator = page.locator(selector);
   const visible = locator.filter({ visible: true });
-  // Uploads and label-wrapped sr-only checkboxes/radios retain strict selector matching before verifyVisibility.
-  const eligible = upload || isCheckAction ? locator : visible;
+  // Uploads retain strict selector matching including hidden native file inputs.
+  // Check/uncheck prefers visible matches, falling back to attached matches only when all
+  // matches are visually hidden (e.g. sr-only label-wrapped checkboxes/radios) before verifyVisibility.
   const deadline = performance.now() + timeoutMs;
   const counts = async () => {
     const [matchCount, visibleCount] = await Promise.all([
@@ -263,21 +264,24 @@ export async function resolveInteractionTarget(
   };
 
   let matches = await counts();
+  const allowAttachedFallback = upload || isCheckAction;
   if (matches.matchCount === 0) {
     try {
-      await eligible.first().waitFor({
-        state: upload ? "attached" : "visible",
+      await (allowAttachedFallback ? locator : visible).first().waitFor({
+        state: allowAttachedFallback ? "attached" : "visible",
         timeout: Math.max(1, Math.ceil(deadline - performance.now())),
       });
     } catch {
       matches = await counts();
-      if (!upload && matches.matchCount > 0 && matches.visibleCount === 0) throw hidden(matches.matchCount);
+      if (!allowAttachedFallback && matches.matchCount > 0 && matches.visibleCount === 0) throw hidden(matches.matchCount);
       throw timedOut(matches);
     }
     matches = await counts();
   }
 
-  const eligibleCount = upload ? matches.matchCount : matches.visibleCount;
+  const useAttachedLocator = upload || (isCheckAction && matches.visibleCount === 0 && matches.matchCount > 0);
+  const eligible = useAttachedLocator ? locator : visible;
+  const eligibleCount = useAttachedLocator ? matches.matchCount : matches.visibleCount;
   if (eligibleCount > 1) throw await ambiguous(matches);
   if (eligibleCount === 0) {
     if (matches.matchCount > 0) throw hidden(matches.matchCount);

@@ -269,6 +269,14 @@ async function fillFields(
     const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
     for (const frame of page.frames()) {
       if (!frame || frame === mainFrame || frame.isDetached?.()) continue;
+      // Re-verify top-level page origin before touching any child frame.
+      let topOrigin: string | null = null;
+      try {
+        topOrigin = parseCanonicalOrigin(page.url());
+      } catch {
+        topOrigin = null;
+      }
+      if (topOrigin !== origin) break;
       let frameOrigin: string | null = null;
       try {
         frameOrigin = parseCanonicalOrigin(frame.url());
@@ -281,6 +289,34 @@ async function fillFields(
         frameOrigin === binding.origin ||
         isTrustedAuthFrameOrigin(origin, frameOrigin);
       if (!frameAllowed) continue;
+      // Verify the entire ancestor frame chain up to mainFrame stays attached and trusted,
+      // preventing an untrusted third-party iframe from nesting a matching-origin child frame.
+      let ancestorTrusted = true;
+      let parent = typeof frame.parentFrame === "function" ? frame.parentFrame() : mainFrame;
+      let depth = 0;
+      while (parent && parent !== mainFrame) {
+        depth += 1;
+        if (depth > 16 || parent.isDetached?.()) {
+          ancestorTrusted = false;
+          break;
+        }
+        let parentOrigin: string | null = null;
+        try {
+          parentOrigin = parseCanonicalOrigin(parent.url());
+        } catch {
+          parentOrigin = null;
+        }
+        if (
+          !parentOrigin ||
+          !parentOrigin.startsWith("https://") ||
+          (parentOrigin !== origin && !isTrustedAuthFrameOrigin(origin, parentOrigin))
+        ) {
+          ancestorTrusted = false;
+          break;
+        }
+        parent = typeof parent.parentFrame === "function" ? parent.parentFrame() : mainFrame;
+      }
+      if (!ancestorTrusted) continue;
       filled = await fillFieldsInTarget(frame as unknown as { evaluate: Page["evaluate"] }, frameOrigin, binding, values);
       if (filled) break;
     }
