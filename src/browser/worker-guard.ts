@@ -310,7 +310,17 @@ function buildWorkerProxyInstallerSnippet(): string {
   const _NativeBlob = globalThis.Blob;
   const _NativeURL2 = globalThis.URL;
   const _NativeXHR = globalThis.XMLHttpRequest;
+  const _NativeMap = globalThis.Map;
+  const _NativeWeakMap = globalThis.WeakMap;
+  const _NativeTextDecoder = typeof globalThis.TextDecoder === "function" ? globalThis.TextDecoder : null;
+  const _NativeArrayBuffer = globalThis.ArrayBuffer;
+  const _ArrayBufferIsView = _NativeArrayBuffer && typeof _NativeArrayBuffer.isView === "function"
+    ? _NativeArrayBuffer.isView.bind(_NativeArrayBuffer)
+    : null;
+  const _NativeUint8Array = globalThis.Uint8Array;
+  const _ArrayIsArray = Array.isArray;
   const _ReflectConstruct2 = Reflect.construct;
+  const _ReflectApply2 = Reflect.apply;
   const _jsonStringify2 = JSON.stringify;
   const _String2 = String;
   const _SymbolIterator = Symbol.iterator;
@@ -324,11 +334,117 @@ function buildWorkerProxyInstallerSnippet(): string {
   const _encodeURI = encodeURIComponent;
   const _atob = typeof globalThis.atob === "function" ? globalThis.atob.bind(globalThis) : null;
   if (typeof _NativeWorker === "function" && typeof _NativeBlob === "function" && _NativeURL2 && typeof _NativeURL2.createObjectURL === "function") {
-    const _createObjectURL = _NativeURL2.createObjectURL.bind(_NativeURL2);
+    const _NativeCreateObjectURL = _NativeURL2.createObjectURL;
+    const _NativeRevokeObjectURL = typeof _NativeURL2.revokeObjectURL === "function" ? _NativeURL2.revokeObjectURL : null;
+    const _createObjectURL = _NativeCreateObjectURL.bind(_NativeURL2);
+    const _MapGet = _NativeMap.prototype.get;
+    const _MapSet = _NativeMap.prototype.set;
+    const _MapDelete = _NativeMap.prototype.delete;
+    const _MapKeys = _NativeMap.prototype.keys;
+    const _MapSizeGet = (_getOwnPropDesc(_NativeMap.prototype, "size") || {}).get;
+    const _WeakMapGet = _NativeWeakMap.prototype.get;
+    const _WeakMapSet = _NativeWeakMap.prototype.set;
+    const _decoder = _NativeTextDecoder ? new _NativeTextDecoder("utf-8", { fatal: false }) : null;
+    const _decodeBytes = _decoder && _NativeTextDecoder ? _NativeTextDecoder.prototype.decode.bind(_decoder) : null;
+    const _strictBlobs = new _NativeWeakMap();
+    const _blobRegistry = new _NativeMap();
+    const _MAX_CAPTURED_BLOBS = 256;
     const _xhrOpen = _NativeXHR && _NativeXHR.prototype ? _NativeXHR.prototype.open : null;
     const _xhrSend = _NativeXHR && _NativeXHR.prototype ? _NativeXHR.prototype.send : null;
     const _xhrStatusGet = _NativeXHR && _NativeXHR.prototype ? (_getOwnPropDesc(_NativeXHR.prototype, "status") || {}).get : null;
     const _xhrTextGet = _NativeXHR && _NativeXHR.prototype ? (_getOwnPropDesc(_NativeXHR.prototype, "responseText") || {}).get : null;
+    const _detectStrictParts = (parts) => {
+      if (!_ArrayIsArray(parts)) return false;
+      let prefix = "";
+      for (let i = 0; i < parts.length && prefix.length < 256; i += 1) {
+        const part = parts[i];
+        if (typeof part === "string") {
+          prefix += part.slice(0, 256 - prefix.length);
+        } else if (part instanceof _NativeBlob) {
+          if (_WeakMapGet.call(_strictBlobs, part)) return true;
+          break;
+        } else if (_decodeBytes && _ArrayBufferIsView && _ArrayBufferIsView(part)) {
+          const len = part.byteLength < 256 - prefix.length ? part.byteLength : 256 - prefix.length;
+          if (len > 0) {
+            prefix += _decodeBytes(new _NativeUint8Array(part.buffer, part.byteOffset, len));
+          }
+        } else if (_decodeBytes && _NativeArrayBuffer && part instanceof _NativeArrayBuffer) {
+          const len = part.byteLength < 256 - prefix.length ? part.byteLength : 256 - prefix.length;
+          if (len > 0) {
+            prefix += _decodeBytes(new _NativeUint8Array(part, 0, len));
+          }
+        } else {
+          break;
+        }
+      }
+      return prefix.length > 0 && _RegExpTest.call(_UseStrictRe, prefix);
+    };
+    // Track Blob strict-mode directives and URL.createObjectURL handles synchronously so
+    // blob: workers can be wrapped via zero-copy Blob composition without synchronous XHR
+    // (which fails on sites enforcing Permissions-Policy: sync-xhr=() such as Cloudflare Turnstile).
+    const _GuardedBlob = new Proxy(_NativeBlob, {
+      construct(target, argArray, newTarget) {
+        const targetCtor = newTarget === _GuardedBlob ? _NativeBlob : newTarget;
+        const blob = _ReflectConstruct2(target, argArray, targetCtor);
+        try {
+          if (argArray && argArray.length > 0 && _detectStrictParts(argArray[0])) {
+            _WeakMapSet.call(_strictBlobs, blob, true);
+          }
+        } catch {}
+        return blob;
+      },
+    });
+    try {
+      _defineProperty2(globalThis, "Blob", {
+        value: _GuardedBlob,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+    const _GuardedCreateObjectURL = new Proxy(_NativeCreateObjectURL, {
+      apply(target, thisArg, argArray) {
+        const url = _ReflectApply2(target, thisArg, argArray);
+        try {
+          const obj = argArray && argArray[0];
+          if (typeof url === "string" && obj instanceof _NativeBlob) {
+            if (_MapSizeGet && _MapSizeGet.call(_blobRegistry) >= _MAX_CAPTURED_BLOBS) {
+              const oldest = _MapKeys.call(_blobRegistry).next().value;
+              if (oldest !== undefined) _MapDelete.call(_blobRegistry, oldest);
+            }
+            _MapSet.call(_blobRegistry, url, {
+              blob: obj,
+              strict: Boolean(_WeakMapGet.call(_strictBlobs, obj)),
+            });
+          }
+        } catch {}
+        return url;
+      },
+    });
+    try {
+      _defineProperty2(_NativeURL2, "createObjectURL", {
+        value: _GuardedCreateObjectURL,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+    if (_NativeRevokeObjectURL) {
+      const _GuardedRevokeObjectURL = new Proxy(_NativeRevokeObjectURL, {
+        apply(target, thisArg, argArray) {
+          try {
+            const url = argArray && argArray[0];
+            if (typeof url === "string") _MapDelete.call(_blobRegistry, url);
+          } catch {}
+          return _ReflectApply2(target, thisArg, argArray);
+        },
+      });
+      try {
+        _defineProperty2(_NativeURL2, "revokeObjectURL", {
+          value: _GuardedRevokeObjectURL,
+          configurable: true,
+          writable: true,
+        });
+      } catch {}
+    }
     const _makeBlob = (parts) => {
       const iterable = {};
       iterable[_SymbolIterator] = function () {
@@ -375,8 +491,35 @@ function buildWorkerProxyInstallerSnippet(): string {
       if (!_RegExpTest.call(_BlobSchemeRe, resolved)) {
         return args;
       }
+      const captured = _MapGet.call(_blobRegistry, resolved);
+      let wrappedUrl;
+      if (captured && captured.blob instanceof _NativeBlob) {
+        if (isModule) {
+          const targetModuleUrl = _createObjectURL(_makeBlob([captured.blob]));
+          wrappedUrl = _createObjectURL(_makeBlob([
+            _blobWorkerPrelude,
+            "\\ntry {\\nawait import(",
+            _jsonStringify2(targetModuleUrl),
+            ");\\n} finally {\\ntry { globalThis.URL && globalThis.URL.revokeObjectURL && globalThis.URL.revokeObjectURL(",
+            _jsonStringify2(targetModuleUrl),
+            "); } catch {}\\n}\\n",
+          ]));
+        } else {
+          const strictPrefix = captured.strict ? '"use strict";\\n' : "";
+          wrappedUrl = _createObjectURL(_makeBlob([strictPrefix, _blobWorkerPrelude, "\\n;\\n", captured.blob]));
+        }
+        return args.length > 1 ? [wrappedUrl, args[1]] : [wrappedUrl];
+      }
       let inlinedText = null;
-      if (_xhrOpen && _xhrSend && _xhrStatusGet && _xhrTextGet) {
+      let syncXhrAllowed = true;
+      try {
+        const doc = globalThis.document;
+        const fp = doc && (doc.featurePolicy || doc.permissionsPolicy);
+        if (fp && typeof fp.allowsFeature === "function" && fp.allowsFeature("sync-xhr") === false) {
+          syncXhrAllowed = false;
+        }
+      } catch {}
+      if (syncXhrAllowed && _xhrOpen && _xhrSend && _xhrStatusGet && _xhrTextGet) {
         try {
           const xhr = new _NativeXHR();
           _xhrOpen.call(xhr, "GET", resolved, false);
@@ -389,7 +532,6 @@ function buildWorkerProxyInstallerSnippet(): string {
           inlinedText = null;
         }
       }
-      let wrappedUrl;
       if (isModule) {
         const targetModuleUrl = inlinedText !== null
           ? _createObjectURL(_makeBlob([inlinedText]))

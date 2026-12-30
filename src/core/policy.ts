@@ -489,6 +489,30 @@ export class PolicyEvaluator implements IPolicyEvaluator {
   }
 
   /**
+   * Determine whether a `(clientId, profileId)` session requires full Strict-Mode browser-layer
+   * isolation (per-subresource interception, worker/ServiceWorker lockdown, WebSocket routing).
+   * Normal Opt-Out browsing (`strictMode === false` on a non-protected profile) runs on unmodified
+   * Chrome with Document-level navigation/SSRF checks and tool-layer Hub Controls.
+   */
+  public requiresStrictIsolation(clientId: string, profileId: string): boolean {
+    const profile = this.store.getProfile(profileId);
+    if (!profile || profile.isProtected === true) {
+      return true;
+    }
+    const controls = this.store.controls?.read().controls;
+    if (controls) {
+      const resolved = resolveControls(controls, {
+        profileId: profile.id,
+        profileProtected: profile.isProtected,
+        clientId,
+      });
+      return resolved.strictMode === true;
+    }
+    // Legacy fallback when controls store is absent (unit tests without controls persistence).
+    return profile.browseMode !== "open_browsing";
+  }
+
+  /**
    * Evaluate a page interaction against tiered `auto` / `ask` / `block` rules and,
    * when the effective tier is `ask`, atomically consume a matching single-use approval.
    */

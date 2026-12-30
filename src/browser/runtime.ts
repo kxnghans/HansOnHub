@@ -421,17 +421,34 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
+  private takeoverRouteKey(rawUrl: string | undefined): string | null {
+    if (!rawUrl || !rawUrl.startsWith("https://")) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "https:") return null;
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private sameTakeoverRoute(a: string | undefined, b: string | undefined): boolean {
+    const keyA = this.takeoverRouteKey(a);
+    return keyA !== null && keyA === this.takeoverRouteKey(b);
+  }
+
   private isTakeoverTargetAvailable(tab: OwnedClientTab, page: Page, url: string): boolean {
     const { profileId, clientId, tabId } = tab;
     const profile = this.store?.getProfile(profileId);
+    const liveUrl = page.isClosed() ? "" : page.url();
     if (!profile || profile.unmanaged || profile.isProtected || this.store?.getPaused() ||
-        page.isClosed() || page.url() !== url || !url.startsWith("https://") ||
+        page.isClosed() || !this.sameTakeoverRoute(liveUrl, url) ||
         (page !== tab.page && !tab.interceptor.getAllowedPopups().includes(page)) ||
         page.context() !== this.launcher.getAttachedHandle(profileId)?.context) return false;
     try {
       return this.tabs.requireOwnedTab(profileId, clientId, tabId) === tab &&
-        this.policy.evaluateNavigation(clientId, profileId, url).allowed &&
-        (!this.policy.evaluateScreenshot || this.policy.evaluateScreenshot(clientId, profileId, url).allowed);
+        this.policy.evaluateNavigation(clientId, profileId, liveUrl).allowed &&
+        (!this.policy.evaluateScreenshot || this.policy.evaluateScreenshot(clientId, profileId, liveUrl).allowed);
     } catch {
       return false;
     }
@@ -439,11 +456,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   private rememberTakeoverTarget(tab: OwnedClientTab, page: Page = tab.page, url = page.url()): string | undefined {
     if (!this.isTakeoverTargetAvailable(tab, page, url)) return undefined;
+    const liveUrl = page.url();
     const matches = (target: { tab: OwnedClientTab; page: Page; url: string }) =>
-      target.tab === tab && target.page === page && target.url === url;
+      target.tab === tab && target.page === page && this.sameTakeoverRoute(target.url, liveUrl);
     const existing = this.takeoverTargets.entries().find(([, ref]) => matches(ref.target));
     if (existing?.[1].target.dismissed) return undefined;
-    const id = this.takeoverTargets.remember(existing?.[1].target ?? { tab, page, url }, Date.now(), matches);
+    if (existing) existing[1].target.url = liveUrl;
+    const id = this.takeoverTargets.remember(existing?.[1].target ?? { tab, page, url: liveUrl }, Date.now(), matches);
     if (!existing) {
       this.watchPageChallenges(page);
       this.onPendingRequestCreated?.();
@@ -452,7 +471,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private removeTakeoverTargets(page: Page, keepUrl?: string): void {
-    if (this.takeoverTargets.deleteMatching(target => target.page === page && target.url !== keepUrl)) {
+    const keepKey = this.takeoverRouteKey(keepUrl);
+    if (this.takeoverTargets.deleteMatching(target =>
+      target.page === page && (!keepKey || this.takeoverRouteKey(target.url) !== keepKey))) {
       this.onPendingRequestCreated?.();
     }
   }
@@ -1859,7 +1880,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     // Pure sign-in pause (state.pending === null): explicit operator force-resume clears the pause cleanly.
     if (options?.force === true) {
       const page = this.getDedicatedTakeoverPage(id);
-      await this.stopTakeoverStream(id);
+      await this.stopTakeoverStream(id, { force: true });
       this.dismissTakeoverTargets(page);
       recovery.resume(id, null);
       return;
@@ -2693,7 +2714,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   public listAuthChallenges(): ReadonlyArray<Record<string, unknown>> {
-    this.takeoverTargets.deleteMatching(({ page, url }) => page.isClosed() || page.url() !== url);
+    this.takeoverTargets.deleteMatching(({ page, url }) => page.isClosed() || !this.sameTakeoverRoute(page.url(), url));
     const handoffs = this.takeoverTargets.entries().flatMap(([id, { target, createdAt, expiresAt }]) => {
       const { tab, page, url, dismissed } = target;
       if (dismissed || !this.isTakeoverTargetAvailable(tab, page, url)) return [];

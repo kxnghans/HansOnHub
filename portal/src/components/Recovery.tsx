@@ -613,17 +613,6 @@ function isNarrowViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth <= 768;
 }
 
-function isDeviceFullscreenViewport(): boolean {
-  if (typeof window === "undefined") return false;
-  if (window.innerWidth <= 768) return true;
-  // Open full screen by default on touch tablets (iPad portrait & landscape) as well as phones.
-  return (
-    window.innerWidth <= 1366 &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(pointer: coarse)").matches
-  );
-}
-
 function computeDesiredViewport(
   stageEl: HTMLElement | null,
 ): TakeoverViewportSpec {
@@ -635,7 +624,7 @@ function computeDesiredViewport(
   const rawH =
     rect && rect.height >= 240
       ? rect.height
-      : (window.visualViewport?.height ?? window.innerHeight);
+      : window.innerHeight;
   const mobile = window.innerWidth <= 768;
   const width = Math.min(1920, Math.max(360, Math.round(rawW)));
   const height = Math.min(1600, Math.max(480, Math.round(rawH)));
@@ -751,7 +740,8 @@ export function Recovery({
   onStudioClose,
 }: Props) {
   const [open, setOpen] = useState(studioOnly);
-  const [fullscreen, setFullscreen] = useState(() => (studioOnly ? isDeviceFullscreenViewport() : false));
+  // Always default streaming / takeover to full screen; operators can minimize into a floating window anytime.
+  const [fullscreen, setFullscreen] = useState(true);
   // Fit the remote browser viewport to the active device screen in Control mode (iPhone, iPad, Desktop);
   // Watch mode stays untouched, and operators can toggle back to the original desktop viewport anytime.
   const [fitViewport, setFitViewport] = useState(true);
@@ -775,12 +765,20 @@ export function Recovery({
     return "balanced";
   });
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
+  const touchKeyboardOpenRef = useRef(false);
+  touchKeyboardOpenRef.current = touchKeyboardOpen;
   const [vaultScope, setVaultScope] = useState<string | null>(null);
   const [dismissedBarrierKey, setDismissedBarrierKey] = useState<string | null>(null);
   const [trackpadMode, setTrackpadMode] = useState(false);
   const [pagesExpanded, setPagesExpanded] = useState(false);
   const cursorRef = useRef<HTMLDivElement>(null);
   const [cursorDragging, setCursorDragging] = useState(false);
+  const [tapRipple, setTapRipple] = useState<{ id: number; left: number; top: number } | null>(null);
+  const tapRippleTimerRef = useRef<number | null>(null);
+  const directTapRef = useRef<{ lastTs: number; lastPos: { x: number; y: number } | null }>({
+    lastTs: 0,
+    lastPos: null,
+  });
   const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
   const [remoteInputType, setRemoteInputType] = useState<string | undefined>(undefined);
   const [visualHeight, setVisualHeight] = useState<number | null>(null);
@@ -1071,7 +1069,7 @@ export function Recovery({
     setDestination("");
     setRemoteRecovery(null);
     setOpen(studioOnly);
-    setFullscreen(studioOnly ? isDeviceFullscreenViewport() : false);
+    setFullscreen(true);
     setFitViewport(true);
     setMagnified(false);
     setTakeoverConflict(false);
@@ -1100,13 +1098,18 @@ export function Recovery({
     document.body.style.overflow = "hidden";
     const updateVisualHeight = () => {
       const vv = window.visualViewport;
-      overlayRef.current?.style.setProperty("--takeover-top", `${Math.round(vv?.offsetTop ?? 0)}px`);
       const height = vv ? Math.round(vv.height) : window.innerHeight;
-      setVisualHeight(height);
       // Android Back can dismiss the keyboard without firing blur on the proxy.
       const keyboard = keyboardViewport.current;
       if (keyboard && height < keyboard.height - 100) keyboard.reduced = true;
       if (keyboard?.reduced && height >= keyboard.height - 24) kbdProxyRef.current?.blur();
+      // Ignore transient visualViewport shrink while speculatively probing the touch keyboard
+      // before an editable remote input is confirmed, preventing stage clipping on non-input taps.
+      if (keyboard && document.activeElement === kbdProxyRef.current && !touchKeyboardOpenRef.current) {
+        return;
+      }
+      overlayRef.current?.style.setProperty("--takeover-top", `${Math.round(vv?.offsetTop ?? 0)}px`);
+      setVisualHeight(height);
     };
     updateVisualHeight();
     const vv = window.visualViewport;
@@ -1587,11 +1590,22 @@ export function Recovery({
     }
     const scheduleResize = () => {
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
+      // Never send a remote viewport resize while the touch keyboard proxy is focused or probing.
+      if (
+        touchKeyboardOpenRef.current ||
+        keyboardViewport.current !== null ||
+        document.activeElement === kbdProxyRef.current
+      ) {
+        return;
+      }
       const delayMs = lastViewportRef.current === "" ? 0 : 140;
       resizeTimerRef.current = window.setTimeout(() => {
         if (
           takeoverSessionSeqRef.current !== sessionSeq ||
           switchingRef.current || streamModeRef.current !== "control" ||
+          touchKeyboardOpenRef.current ||
+          keyboardViewport.current !== null ||
+          document.activeElement === kbdProxyRef.current ||
           !adapter.takeover
         ) {
           return;
@@ -2086,7 +2100,7 @@ export function Recovery({
       autoStartKeyRef.current = key;
       streamModeRef.current = targetMode;
       setStreamMode(targetMode);
-      setFullscreen(isDeviceFullscreenViewport());
+      setFullscreen(true);
       setOpen(true);
       if (studioOnly || targetMode === "watch" || handoffId) {
         void runActionRef.current("start", undefined, { mode: targetMode });
@@ -2338,12 +2352,21 @@ export function Recovery({
   };
 
   // iOS only grants keyboard activation during the gesture. Focus before
-  // sending the click, then use its result solely to refine or dismiss focus.
+  // sending the click only when the remote page may contain an editable field,
+  // avoiding pointless OS keyboard flashes and viewport clipping on buttons/passkeys/CAPTCHAs.
   const tapRemote = (x: number, y: number, clickCount: number, touch: boolean) => {
-    const proxy = touch ? kbdProxyRef.current : null;
-    probingKeyboard.current = true;
-    proxy?.focus({ preventScroll: true });
-    probingKeyboard.current = false;
+    const barrierKind = frame?.barrier?.barrierKind;
+    const suppressProbe =
+      barrierKind === "passkey" ||
+      barrierKind === "captcha" ||
+      barrierKind === "os_prompt" ||
+      (frame?.activeInput != null && !frame.activeInput.editable && frame.activeInput.hasLoginForm === false);
+    const proxy = touch && !suppressProbe ? kbdProxyRef.current : null;
+    if (proxy) {
+      probingKeyboard.current = true;
+      proxy.focus({ preventScroll: true });
+      probingKeyboard.current = false;
+    }
     const click = sendInput({ type: "click", x, y, button: "left", clickCount });
     if (!proxy) return;
     const target = click.then(snap => {
@@ -2353,6 +2376,7 @@ export function Recovery({
         return false;
       }
       showHud();
+      touchKeyboardOpenRef.current = true;
       setTouchKeyboardOpen(true);
       setRemoteInputType(snap.activeInput.inputType);
       return true;
@@ -2535,7 +2559,7 @@ export function Recovery({
     drag.lastX = t.clientX;
     drag.lastY = t.clientY;
     const totalDist = Math.hypot(t.clientX - drag.startX, t.clientY - drag.startY);
-    if (totalDist > 10) {
+    if (totalDist > 14) {
       drag.moved = true;
       drag.accX += dx;
       drag.accY += dy;
@@ -2594,10 +2618,41 @@ export function Recovery({
     }
     const drag = touchDragRef.current;
     touchDragRef.current = null;
-    if (!drag || !drag.moved) return;
+    if (!drag) return;
     suppressClickUntilRef.current = Date.now() + 450;
     e.preventDefault();
-    const rect = previewRect(e.currentTarget);
+    const stageEl = e.currentTarget;
+    const rect = previewRect(stageEl);
+    if (!drag.moved) {
+      // Dispatch direct-touch taps immediately on touchend so iOS Safari never drops or delays
+      // synthetic clicks on a `touch-action: none` canvas stage.
+      const { x, y } = mapPointerToRemoteCoords(
+        rect,
+        frame?.width ?? 1280,
+        frame?.height ?? 800,
+        drag.startX,
+        drag.startY,
+      );
+      const stageRect = stageEl.getBoundingClientRect();
+      const rippleLeft = Math.round(drag.startX - stageRect.left);
+      const rippleTop = Math.round(drag.startY - stageRect.top);
+      setTapRipple({ id: Date.now(), left: rippleLeft, top: rippleTop });
+      if (tapRippleTimerRef.current !== null) window.clearTimeout(tapRippleTimerRef.current);
+      tapRippleTimerRef.current = window.setTimeout(() => {
+        tapRippleTimerRef.current = null;
+        setTapRipple(null);
+      }, 360);
+      const now = Date.now();
+      const prevTap = directTapRef.current;
+      const isDouble =
+        now - prevTap.lastTs <= 280 &&
+        prevTap.lastPos !== null &&
+        Math.hypot(x - prevTap.lastPos.x, y - prevTap.lastPos.y) <= 24;
+      prevTap.lastTs = isDouble ? 0 : now;
+      prevTap.lastPos = isDouble ? null : { x, y };
+      tapRemote(x, y, isDouble ? 2 : 1, true);
+      return;
+    }
     const { x, y } = mapPointerToRemoteCoords(
       rect,
       frame?.width ?? 1280,
@@ -3181,6 +3236,14 @@ export function Recovery({
                       <PortalIcon name="mousePointerFilled" size={19} className="takeover-cursor-arrow" />
                     </div>
                   )}
+                  {tapRipple && (
+                    <span
+                      key={tapRipple.id}
+                      className="takeover-tap-ripple"
+                      style={{ left: `${tapRipple.left}px`, top: `${tapRipple.top}px` }}
+                      aria-hidden="true"
+                    />
+                  )}
                   {takeover && !isWatchMode && (
                     <span className="takeover-stage-hint" aria-hidden="true">
                       Press Esc to exit viewport
@@ -3221,13 +3284,18 @@ export function Recovery({
                       keyboardViewport.current = { height: visualHeight ?? window.innerHeight, reduced: false };
                       const stage = stageRef.current?.getBoundingClientRect();
                       if (stage?.height) overlayRef.current?.style.setProperty("--takeover-stage-height", `${stage.height}px`);
-                      if (!probingKeyboard.current) setTouchKeyboardOpen(true);
+                      if (!probingKeyboard.current) {
+                        touchKeyboardOpenRef.current = true;
+                        setTouchKeyboardOpen(true);
+                      }
                     }}
                     onBlur={e => {
                       keyboardViewport.current = null;
                       keyboardTarget.current = null;
                       composingRef.current = false;
                       e.currentTarget.value = "";
+                      overlayRef.current?.style.removeProperty("--takeover-stage-height");
+                      touchKeyboardOpenRef.current = false;
                       setTouchKeyboardOpen(false);
                       setRemoteInputType(undefined);
                     }}
@@ -3632,7 +3700,7 @@ export function Recovery({
               disabled={isOffline}
               title={isOffline ? "Device is offline" : undefined}
               onClick={() => {
-                setFullscreen(isDeviceFullscreenViewport());
+                setFullscreen(true);
                 setOpen(true);
                 if (!takeover && canTakeover && canImmediateStart) {
                   void runAction("start", origin);

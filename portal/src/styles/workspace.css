@@ -4328,6 +4328,32 @@ body:has(.modal-backdrop) {
 
 .takeover-canvas-stage.is-interactive {
   touch-action: none;
+  cursor: pointer;
+}
+
+.takeover-tap-ripple {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 85%, transparent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  pointer-events: none;
+  z-index: 4;
+  animation: takeoverTapRipple 340ms var(--ease-out) forwards;
+}
+
+@keyframes takeoverTapRipple {
+  from {
+    opacity: 0.9;
+    transform: scale(0.45);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.45);
+  }
 }
 
 .takeover-canvas-stage.is-trackpad {
@@ -4580,8 +4606,8 @@ body:has(.modal-backdrop) {
 .takeover-dock-pill {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 4px;
+  gap: 6px;
+  padding: 5px 6px;
   border-radius: 999px;
   transition:
     transform var(--dur-med) var(--ease-silk),
@@ -5026,28 +5052,31 @@ body:has(.modal-backdrop) {
   }
 
   .takeover-dock-pill.is-control-dock {
-    /* Keep Done beside the input toggle, even when all clipboard actions appear. */
-    max-width: 100%;
+    /* Keep balanced breathing room between icons, input toggle, and Hand back / Done pill. */
+    max-width: calc(100vw - 12px);
     flex-wrap: nowrap;
-    gap: 0;
-    padding: 3px;
-    border-radius: 26px;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 999px;
   }
 
   .takeover-dock-divider,
-  .is-control-dock .takeover-dock-primary span,
   .takeover-tab-chips,
   .takeover-pill-divider {
     display: none;
   }
 
   .is-control-dock .takeover-dock-primary {
-    padding: 0;
+    padding: 0 12px;
+    gap: 5px;
+    font-size: 12px;
   }
 
   .is-control-dock .takeover-dock-icon-btn {
-    flex: 0 1 38px;
-    min-width: 32px;
+    flex: 0 1 36px;
+    min-width: 34px;
+    width: 36px;
+    height: 36px;
   }
 }
 

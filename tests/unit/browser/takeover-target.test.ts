@@ -99,6 +99,11 @@ test("exact auth handoff streams the observed owned tab without navigation or cl
     expect(noVault.status).toBe("blocked");
     expect(noVault.takeoverHandoffId).toBeDefined();
     const beforeTakeover = authRequests;
+    // Rotating query params on the exact same origin + pathname (e.g. Cloudflare __cf_chl_rt_tk)
+    // must keep the Take Over handoff valid instead of falsely reporting the tab unavailable.
+    await exact.goto(origin + "/login?__cf_chl_rt_tk=rotated-token-2");
+    expect(notifications().actionableIds).toEqual(["challenge:" + handoffId]);
+    expect((await runtime.readPage(client.id, "work", { includeSnapshot: false })).takeoverHandoffId).toBe(handoffId);
     await runtime.takeOver("work", true, undefined, { remote: true, handoffId });
     expect(await runtime.getTakeoverTargetId("work")).toBe(await getPageTargetId(exact));
     expect(await runtime.getTakeoverFrame("work")).not.toBeNull();

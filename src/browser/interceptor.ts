@@ -1,7 +1,7 @@
 import { managedDownloadPath } from "./managed-downloads";
 import path from "node:path";
 import { Readable } from "node:stream";
-import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
+import type { BrowserContext, CDPSession, Download, Page, Route, WebSocketRoute } from "playwright-core";
 import {
   HansonError,
   parseWebSocketCanonicalOrigin,
@@ -469,11 +469,23 @@ async function closePagesPreservingBrowser(context: BrowserContext, pages: Page[
 }
 
 /**
- * CDP Fetch patterns for agent pages and popups: pause every request for default-deny origin
- * checks, and pause document responses solely to fail attachment/binary downloads per-page
- * (without setting context-wide download denial that would block operator downloads).
+ * CDP Fetch patterns for agent pages and popups:
+ * - Standard (Opt-Out / Allow) mode: pause Document Request navigations only so SSRF targets
+ *   (`127.0.0.1`, private LAN, `file://`, `chrome://`) and explicitly Blocked sites are stopped
+ *   without touching scripts, XHR/fetch, CSS, images, iframes, workers, or Cloudflare Turnstile.
+ * - Download-capture armed (Standard mode): temporarily add Document Response interception while
+ *   `capture_download` is actively capturing an attachment over CDP, then immediately disarm.
+ * - Strict / Protected mode: full default-deny interception across all subresources plus
+ *   Document Response interception.
  */
-const AGENT_FETCH_PATTERNS = [
+const STANDARD_AGENT_FETCH_PATTERNS = [
+  { urlPattern: "*", resourceType: "Document" as const, requestStage: "Request" as const },
+];
+const DOWNLOAD_ARMED_FETCH_PATTERNS = [
+  { urlPattern: "*", resourceType: "Document" as const, requestStage: "Request" as const },
+  { urlPattern: "*", resourceType: "Document" as const, requestStage: "Response" as const },
+];
+const STRICT_AGENT_FETCH_PATTERNS = [
   { urlPattern: "*", requestStage: "Request" as const },
   { urlPattern: "*", resourceType: "Document" as const, requestStage: "Response" as const },
 ];
@@ -1060,6 +1072,86 @@ export class PagePolicyInterceptor {
 
   private workerGuardHandle: WorkerTargetGuardHandle | null = null;
   private readonly popupWorkerGuards = new Map<CDPSession, WorkerTargetGuardHandle>();
+  private strictIsolation = false;
+
+  private resolveStrictIsolation(): boolean {
+    if (typeof this.policy.requiresStrictIsolation === "function") {
+      return this.policy.requiresStrictIsolation(this.clientId, this.profileId);
+    }
+    // Preserve strict allowlist isolation for mock policy evaluators that do not implement opt-out controls.
+    return true;
+  }
+
+  public isStrictIsolationActive(): boolean {
+    return this.strictIsolation;
+  }
+
+  private activeFetchPatterns() {
+    if (this.strictIsolation) return STRICT_AGENT_FETCH_PATTERNS;
+    return this.downloadCaptureArmed ? DOWNLOAD_ARMED_FETCH_PATTERNS : STANDARD_AGENT_FETCH_PATTERNS;
+  }
+
+  private async attachStrictPageGuards(page: Page, session: CDPSession, isPopup: boolean): Promise<void> {
+    const workerToken = createWorkerBridgeToken();
+    await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+    await installAgentWorkerInitScript(page, workerToken);
+    const workerGuard = await attachWorkerTargetGuards({
+      session,
+      ownerPage: page,
+      token: workerToken,
+      evaluateRequest: (url, type, parentUrl) => this.evaluateRequest(url, type, parentUrl),
+    });
+    if (isPopup) {
+      this.popupWorkerGuards.set(session, workerGuard);
+    } else {
+      this.workerGuardHandle = workerGuard;
+    }
+
+    const wsHandler = (ws: WebSocketRoute) => {
+      const check = this.evaluateRequest(ws.url(), "websocket");
+      if (!check.allowed) {
+        void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
+        return;
+      }
+      ws.connectToServer();
+    };
+    await page.routeWebSocket("**/*", wsHandler);
+  }
+
+  private async syncStrictIsolation(): Promise<void> {
+    const desired = this.resolveStrictIsolation();
+    if (desired === this.strictIsolation || !this.cdpSession || !this.attached) {
+      return;
+    }
+    this.strictIsolation = desired;
+    const patterns = this.activeFetchPatterns();
+    await this.cdpSession.send("Fetch.enable", { patterns }).catch(() => {});
+    for (const popupSession of this.popupSessions.keys()) {
+      await popupSession.send("Fetch.enable", { patterns }).catch(() => {});
+    }
+
+    if (desired) {
+      if (!this.workerGuardHandle) {
+        await this.attachStrictPageGuards(this.page, this.cdpSession, false).catch(() => {});
+      }
+      for (const entry of this.frameSessions.values()) {
+        if (entry.page !== this.page && !entry.page.isClosed() && !this.popupWorkerGuards.has(entry.session)) {
+          await this.attachStrictPageGuards(entry.page, entry.session, true).catch(() => {});
+        }
+      }
+    } else {
+      const rootGuard = this.workerGuardHandle;
+      this.workerGuardHandle = null;
+      if (rootGuard) await rootGuard.cleanup().catch(() => {});
+      await this.cdpSession.send("Network.setBypassServiceWorker", { bypass: false }).catch(() => {});
+      for (const [popupSession, guard] of this.popupWorkerGuards.entries()) {
+        this.popupWorkerGuards.delete(popupSession);
+        await guard.cleanup().catch(() => {});
+        await popupSession.send("Network.setBypassServiceWorker", { bypass: false }).catch(() => {});
+      }
+    }
+    await this.coordinator.syncContextRoute();
+  }
 
   constructor(params: {
     profileId: string;
@@ -1078,6 +1170,7 @@ export class PagePolicyInterceptor {
     this.context = params.context;
     this.policy = params.policy;
     this.coordinator = params.coordinator;
+    this.strictIsolation = this.resolveStrictIsolation();
     this.blockedOrigins = params.blockedOrigins;
     this.onPopupRegistered = params.onPopupRegistered;
     this.onPopupClosed = params.onPopupClosed;
@@ -1208,11 +1301,18 @@ export class PagePolicyInterceptor {
       return;
     }
     this.downloadCaptureArmed = armed;
-    await this.cdpSession
-      ?.send("Network.setCacheDisabled", { cacheDisabled: armed })
-      .catch(() => {
-        // Session already closed; nothing to restore.
-      });
+    const sessions = [this.cdpSession, ...this.popupSessions.keys()].filter(
+      (s): s is CDPSession => s !== null,
+    );
+    const patterns = this.activeFetchPatterns();
+    await Promise.all(
+      sessions.map(async (session) => {
+        await session.send("Network.setCacheDisabled", { cacheDisabled: armed }).catch(() => {});
+        if (!this.strictIsolation) {
+          await session.send("Fetch.enable", { patterns }).catch(() => {});
+        }
+      }),
+    );
   }
 
   public get popupBootstrap(): string {
@@ -1289,11 +1389,14 @@ export class PagePolicyInterceptor {
    */
   public async ensureAttached(): Promise<void> {
     if (this.attached && this.cdpSession) {
+      await this.syncStrictIsolation();
       return;
     }
 
+    this.strictIsolation = this.resolveStrictIsolation();
     await this.coordinator.ensureInstalled();
     this.coordinator.registerOwnedPage(this.page, this);
+    await this.coordinator.syncContextRoute();
 
     const session = await this.context.newCDPSession(this.page);
     this.cdpSession = session;
@@ -1329,32 +1432,16 @@ export class PagePolicyInterceptor {
     });
 
     await session.send("Page.enable").catch(() => {});
-    await session.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
-
-    // Keep dedicated `Worker` functional (with CDP target policy + intrinsic-hardened WS guard)
-    // while keeping context-wide `SharedWorker` and `ServiceWorker` isolated from agent tabs.
-    const pageWorkerToken = createWorkerBridgeToken();
-    await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
-    await installAgentWorkerInitScript(this.page, pageWorkerToken);
-    this.workerGuardHandle = await attachWorkerTargetGuards({
-      session,
-      ownerPage: this.page,
-      token: pageWorkerToken,
-      evaluateRequest: (url, type, parentUrl) => this.evaluateRequest(url, type, parentUrl),
-    });
+    await session.send("Fetch.enable", { patterns: this.activeFetchPatterns() });
 
     // Cancel browser downloads fail-closed unless an authorized `capture_download` window is armed.
     this.page.on("download", this.handleDownload);
 
-    // Enforce default-deny origin policy on WebSocket upgrades before connecting upstream.
-    await this.page.routeWebSocket("**/*", (ws) => {
-      const check = this.evaluateRequest(ws.url(), "websocket");
-      if (!check.allowed) {
-        void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
-        return;
-      }
-      ws.connectToServer();
-    });
+    // Only inject worker/ServiceWorker/WebSocket lockdown when Strict Mode or Protected profile is active.
+    // In normal Opt-Out mode, leave Chrome's native JS runtime, workers, ServiceWorkers, and WebSockets untouched.
+    if (this.strictIsolation) {
+      await this.attachStrictPageGuards(this.page, session, false);
+    }
 
     // Guard popups spawned by this page immediately upon creation.
     this.popupListener = (popup: Page) => {
@@ -1546,26 +1633,17 @@ export class PagePolicyInterceptor {
       });
 
       await popupSession.send("Page.enable").catch(() => {});
-      await popupSession.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
-      const popupWorkerToken = createWorkerBridgeToken();
-      await popupSession.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
-      await installAgentWorkerInitScript(popup, popupWorkerToken);
-      const popupWorkerGuard = await attachWorkerTargetGuards({
-        session: popupSession,
-        ownerPage: popup,
-        token: popupWorkerToken,
-        evaluateRequest: (url, type, parentUrl) => this.evaluateRequest(url, type, parentUrl),
-      });
-      this.popupWorkerGuards.set(popupSession, popupWorkerGuard);
-
-      await popup.routeWebSocket("**/*", (ws) => {
-        const check = this.evaluateRequest(ws.url(), "websocket");
-        if (!check.allowed) {
-          void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
-          return;
+      await popupSession.send("Fetch.enable", { patterns: this.activeFetchPatterns() });
+      if (this.strictIsolation) {
+        await this.attachStrictPageGuards(popup, popupSession, true);
+      } else {
+        // Without context.route in standard mode, verify the popup's initial URL against Document policy
+        // (blocking SSRF loopback/LAN or explicitly Blocked sites immediately).
+        const initialPopupUrl = popup.url();
+        if (!isBlankUrl(initialPopupUrl) && !this.evaluateRequest(initialPopupUrl, "document").allowed) {
+          throw new Error("Popup initial origin blocked by policy");
         }
-        ws.connectToServer();
-      });
+      }
 
       if (!this.attached || this.page.isClosed() || popup.isClosed() || this.popupGuards.get(popup) !== "pending") {
         throw new Error("Popup guard expired");
@@ -1691,6 +1769,9 @@ export class PagePolicyInterceptor {
       // An asynchronous transfer may finish after the next capture has armed.
       if (!this.downloadCaptureArmed) {
         await this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+        if (!this.strictIsolation) {
+          await session.send("Fetch.enable", { patterns: STANDARD_AGENT_FETCH_PATTERNS }).catch(() => {});
+        }
       }
     };
     const effectiveHeaderCap = pending.resolveMaxBytesForUrl
@@ -1877,6 +1958,7 @@ export class ContextPolicyCoordinator {
   private installed = false;
   private installPromise: Promise<void> | null = null;
   private routeHandler: ((route: Route) => Promise<void>) | null = null;
+  private routeSyncChain: Promise<void> = Promise.resolve();
   private pageListener: ((page: Page) => void) | null = null;
   private pendingAgentCreations = 0;
   private readonly deferredNewPages: Page[] = [];
@@ -1930,6 +2012,7 @@ export class ContextPolicyCoordinator {
       this.ownedTargetIds.set(knownTargetId, interceptor);
     }
     this.ownedPages.set(page, interceptor);
+    void this.syncContextRoute();
   }
 
   private bindPageTargetId(page: Page, targetId: string): void {
@@ -1985,6 +2068,36 @@ export class ContextPolicyCoordinator {
         }
       }
     }
+    void this.syncContextRoute();
+  }
+
+  /**
+   * Install Playwright's context-wide catch-all route ONLY while at least one owned
+   * agent tab requires Strict-Mode / Protected isolation. In normal Opt-Out mode, leave the
+   * BrowserContext completely free of context-wide Fetch interception so Chrome loads subresources
+   * and anti-bot challenges natively with zero CDP pausing.
+   */
+  public syncContextRoute(): Promise<void> {
+    this.routeSyncChain = this.routeSyncChain
+      .catch(() => {})
+      .then(async () => {
+        if (!this.installed) return;
+        const needsStrictRoute = Array.from(this.ownedPages.values()).some((owner) =>
+          owner.isStrictIsolationActive(),
+        );
+        if (needsStrictRoute && !this.routeHandler) {
+          const handler = async (route: Route) => {
+            await this.handleContextRoute(route);
+          };
+          this.routeHandler = handler;
+          await this.context.route("**/*", handler);
+        } else if (!needsStrictRoute && this.routeHandler) {
+          const handler = this.routeHandler;
+          this.routeHandler = null;
+          await this.context.unroute("**/*", handler).catch(() => {});
+        }
+      });
+    return this.routeSyncChain;
   }
 
   public registerPopupOwner(popup: Page, owner: PagePolicyInterceptor): void {
@@ -2086,11 +2199,6 @@ export class ContextPolicyCoordinator {
       );
     }
 
-    this.routeHandler = async (route: Route) => {
-      await this.handleContextRoute(route);
-    };
-    await this.context.route("**/*", this.routeHandler);
-
     this.pageListener = (newPage: Page) => {
       if (this.pendingAgentCreations > 0 && isBlankUrl(newPage.url())) {
         this.deferredNewPages.push(newPage);
@@ -2100,6 +2208,7 @@ export class ContextPolicyCoordinator {
     };
     this.context.on("page", this.pageListener);
     this.installed = true;
+    await this.syncContextRoute();
   }
 
   /**

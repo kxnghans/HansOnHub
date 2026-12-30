@@ -359,6 +359,14 @@ export interface IPolicyEvaluator {
     resourceType: NetworkResourceType,
     parentUrl?: string
   ): PolicyDecision;
+  /**
+   * Return true when the client/profile requires Strict-Mode allowlist isolation (full subresource
+   * `Fetch.enable`, worker/OOPIF target guards, ServiceWorker isolation, and WebSocket routing).
+   * When false (normal Opt-Out browsing on non-protected profiles), agent tabs keep Chrome's
+   * native JS runtime, workers, ServiceWorkers, WebSockets, and subresources untouched while still
+   * enforcing Document-level SSRF / explicit-Block navigation guards and tool-layer Hub Controls.
+   */
+  requiresStrictIsolation?(clientId: string, profileId: string): boolean;
   evaluateInteraction(params: {
     clientId: string;
     profileId: string;
