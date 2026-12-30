@@ -140,7 +140,7 @@ describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
       expect(cdpCalls.some((c) => c.method === "Emulation.setDeviceMetricsOverride")).toBe(true);
       await manager.setBandwidthProfile("work", "low", { sessionId: "tab-a", lockId: switched.lockId });
       const lastStart = [...cdpCalls].reverse().find((c) => c.method === "Page.startScreencast");
-      expect(lastStart?.params).toMatchObject({ quality: 45, maxWidth: 900, maxHeight: 600 });
+      expect(lastStart?.params).toMatchObject({ quality: 65, maxWidth: 1280, maxHeight: 800 });
 
       const afterClick = await manager.dispatchInput(
         "work",

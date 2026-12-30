@@ -70,7 +70,11 @@ import type {
   PortalAdapter,
   ApprovalReviewScreenshot,
   ChallengeResponsePayload,
+  PortalAuditCounts,
   PortalAuditEvent,
+  PortalAuditFilter,
+  PortalAuditPageOptions,
+  PortalAuditPageResult,
   PortalHubControls,
   PortalLiveChallenge,
   PortalVaultPluginProposal,
@@ -360,6 +364,80 @@ export function classifyAuditEventOutcome(
 }
 
 /* Build fallback metadata-only analytics directly from audit rows if migration 0014 RPC is not yet live. */
+export function mapCloudAuditRow(e: Record<string, unknown>): PortalAuditEvent {
+  return {
+    id: String(e.id),
+    ts: String(e.ts),
+    nodeId: typeof e.node_id === "string" ? e.node_id : undefined,
+    profileId: typeof e.profile_id === "string" ? e.profile_id : null,
+    action: String(e.action),
+    origin: typeof e.origin === "string" ? e.origin : null,
+    // Pre-0022 daemons encoded pending requests as denials with a distinct reason.
+    decision:
+      e.decision === "deny" &&
+      ["APPROVAL_REQUIRED", "POLICY_PROPOSAL_CREATED"].includes(String(e.reason_code))
+        ? "pending_approval"
+        : String(e.decision),
+    reasonCode: String(e.reason_code),
+    clientId: typeof e.client_id === "string" ? e.client_id : null,
+  };
+}
+
+/**
+ * Build a PostgREST keyset-paginated query against `public.audit_events`.
+ * Uses `ts=lte.<cursorTs>` as a top-level conjunctive range anchor so Postgres
+ * seeks directly on `(owner_id, ts DESC[, id DESC])` with zero OFFSET scanning
+ * and zero `count=exact` overhead (`limit = pageSize + 1`).
+ */
+export function buildCloudAuditPagePath(options: PortalAuditPageOptions = {}): {
+  path: string;
+  limit: number;
+} {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
+  const parts: string[] = [
+    "select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id",
+    "order=ts.desc,id.desc",
+    `limit=${safeLimit + 1}`,
+  ];
+
+  let keysetOrInner: string | null = null;
+  if (options.cursor?.ts) {
+    const encTs = encodeURIComponent(options.cursor.ts);
+    const idRaw = options.cursor.id?.trim() ?? "";
+    if (/^\d+$/.test(idRaw)) {
+      // Conjunctive range anchor guarantees an O(log N) B-tree seek even on (owner_id, ts DESC).
+      parts.push(`ts=lte.${encTs}`);
+      keysetOrInner = `ts.lt.${encTs},and(ts.eq.${encTs},id.lt.${idRaw})`;
+    } else {
+      parts.push(`ts=lt.${encTs}`);
+    }
+  }
+
+  let filterOrInner: string | null = null;
+  if (options.filter === "allowed") {
+    parts.push("decision=eq.allow");
+  } else if (options.filter === "pending") {
+    filterOrInner =
+      "decision.eq.pending_approval,and(decision.eq.deny,reason_code.in.(APPROVAL_REQUIRED,POLICY_PROPOSAL_CREATED))";
+  } else if (options.filter === "blocked") {
+    filterOrInner =
+      "decision.eq.error,and(decision.eq.deny,reason_code.not.in.(APPROVAL_REQUIRED,POLICY_PROPOSAL_CREATED))";
+  }
+
+  if (keysetOrInner && filterOrInner) {
+    parts.push(`and=(or(${filterOrInner}),or(${keysetOrInner}))`);
+  } else if (keysetOrInner) {
+    parts.push(`or=(${keysetOrInner})`);
+  } else if (filterOrInner) {
+    parts.push(`or=(${filterOrInner})`);
+  }
+
+  return {
+    path: `/rest/v1/audit_events?${parts.join("&")}`,
+    limit: safeLimit,
+  };
+}
+
 export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): PortalUsageAnalytics {
   const now = new Date();
   const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
@@ -611,22 +689,31 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     throw lastErr;
   }
 
-  async readControls(node:string) {
-    const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
-      controls_applied:number;controls_revision:number;daemon_version?:string|null}>>("/rest/v1/nodes?select=desired_controls,controls_revision,controls_applied,daemon_version&id=eq."+encodeURIComponent(node));
-    if (row && typeof row.daemon_version === "string") {
-      this.nodeVersions.set(node, row.daemon_version);
-    }
-    if (!row) return null;
-    const controls = row.desired_controls ?? {
-      hub: {},
-      node: {},
-      profiles: {},
-      advanced: [],
-      grants: [],
-    };
-    return {controls,revision:row.controls_revision,applied:row.controls_applied};
+  async readControls(node: string) {
+    return (await this.readControlsBatch([node])).get(node) ?? null;
   }
+
+  async readControlsBatch(nodes: string[]) {
+    type State = import("../types").ControlState;
+    type Row = { id: string; desired_controls: State["controls"] | null;
+      controls_applied: number; controls_revision: number; daemon_version?: string | null };
+    const result = new Map<string, State>();
+    const ids = [...new Set(nodes)];
+    // Bound PostgREST URLs, quote each ID, and keep owner RLS in effect.
+    for (let offset = 0; offset < ids.length; offset += 32) {
+      const values = ids.slice(offset, offset + 32).map(id => encodeURIComponent(JSON.stringify(id)));
+      const rows = await this.supa<Row[]>("/rest/v1/nodes?select=id,desired_controls,controls_revision,controls_applied,daemon_version&id=in.(" + values.join(",") + ")");
+      for (const row of rows) {
+        if (typeof row.daemon_version === "string") this.nodeVersions.set(row.id, row.daemon_version);
+        result.set(row.id, {
+          controls: row.desired_controls ?? { hub: {}, node: {}, profiles: {}, advanced: [], grants: [] },
+          revision: row.controls_revision, applied: row.controls_applied,
+        });
+      }
+    }
+    return result;
+  }
+
   async saveControls(node:string,state:import("../types").ControlState) {
     let daemonVersion = this.nodeVersions.get(node);
     if (daemonVersion === undefined) {
@@ -675,12 +762,44 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // Graceful fallback when remote Postgres predates migration 0030.
-      if (/404|PGRST202|save_hub_controls|not found/i.test(msg)) {
+      if (/\b404\b|PGRST202|could not find the function .*save_hub_controls/i.test(msg)) {
         return null;
       }
       throw err;
     }
   }
+  async triggerNodeUpdate(nodeId?: string): Promise<import("../types").PortalNodeUpdateResult> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in before updating a device.");
+    if (!nodeId) throw new Error("Choose a paired device to update.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      body: JSON.stringify({ profileId: "daemon-update", action: "daemon_update" }),
+    });
+    const parsed = (await res.json().catch(() => null)) as
+      | { ok?: boolean; data?: import("../types").PortalNodeUpdateResult; error?: { code?: string; message?: string } }
+      | null;
+    if (res.ok && parsed?.data && typeof parsed.data.status === "string") {
+      return parsed.data;
+    }
+    if (res.status === 400 || res.status === 404 || res.status === 501) {
+      return {
+        ok: false,
+        status: "unsupported",
+        updateCommand: "hansonhub update",
+        message: "This daemon version updates from terminal. Run hansonhub update on the device.",
+      };
+    }
+    return {
+      ok: false,
+      status: "error",
+      updateCommand: "hansonhub update",
+      message: parsed?.error?.message || "Could not reach the device to update.",
+    };
+  }
+
   async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
     const token = this.session?.access_token;
     if (!token) throw new Error("Sign in before setting up a device vault.");
@@ -752,6 +871,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ...(input.force ? { force: true } : {}),
         ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.viewport ? { viewport: input.viewport } : {}),
       };
     } else if (action === "set_bandwidth") {
       payload = {
@@ -824,6 +944,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       `${this.cfg().relayUrl}/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
       {
         method: "POST",
+        keepalive: action === "stop",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
@@ -1013,7 +1134,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
     blockedOriginsRaw: Array<Record<string, unknown>>;
     auditRaw: Array<Record<string, unknown>>;
+    auditTotal?: number | null;
   } | null = null;
+  private auditFilterCountCache = new Map<string, { gen: number; fetchedAt: number; count: number | null }>();
 
   public constructor() {
     this.consumeAccountSwitchParams();
@@ -1401,7 +1524,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       // TypeError ("Load failed" / "Failed to fetch") or AbortError. Retry safe idempotent GETs once
       // before surfacing an outage banner; never retry mutations or when offline.
       const online = typeof navigator === "undefined" || navigator.onLine !== false;
-      if (reqMethod !== "GET" || !online || this.sessionGeneration !== gen) {
+      if (init?.signal?.aborted || reqMethod !== "GET" || !online || this.sessionGeneration !== gen) {
         throw firstErr;
       }
       await new Promise((resolve) => setTimeout(resolve, 350));
@@ -1987,7 +2110,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         reuseHistory
           ? Promise.resolve(this.historyCache!.auditRaw)
           : this.supa<Array<Record<string, unknown>>>(
-              "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+              "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc,id.desc&limit=100"
             ).catch(() => []),
         this.ownedPairingsRpcUnsupported
           ? Promise.resolve([])
@@ -2052,6 +2175,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       };
     }
 
+    let auditTotal: number | null | undefined = reuseHistory
+      ? this.historyCache?.auditTotal
+      : undefined;
+    if (!reuseHistory && audit.length >= 100 && this.sessionGeneration === gen) {
+      auditTotal = await this.countAuditFilter("all").catch(() => null);
+    }
+
     if (!reuseHistory && this.sessionGeneration === gen) {
       this.historyCache = {
         gen,
@@ -2062,6 +2192,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         reviewedSettingProposalsRaw,
         blockedOriginsRaw: blocked,
         auditRaw: audit,
+        auditTotal,
       };
     }
 
@@ -2140,19 +2271,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       rememberAccountDirectory(email, username, paidTierLabel);
     }
 
-    const mappedAudit: PortalAuditEvent[] = audit.map((e) => ({
-      id: String(e.id),
-      ts: String(e.ts),
-      nodeId: typeof e.node_id === "string" ? e.node_id : undefined,
-      profileId: typeof e.profile_id === "string" ? e.profile_id : null,
-      action: String(e.action),
-      origin: typeof e.origin === "string" ? e.origin : null,
-      // Pre-0022 daemons encoded pending requests as denials with a distinct reason.
-      decision: e.decision === "deny" && ["APPROVAL_REQUIRED", "POLICY_PROPOSAL_CREATED"].includes(String(e.reason_code))
-        ? "pending_approval" : String(e.decision),
-      reasonCode: String(e.reason_code),
-      clientId: typeof e.client_id === "string" ? e.client_id : null,
-    }));
+    const mappedAudit: PortalAuditEvent[] = audit.map(mapCloudAuditRow);
 
     const usageAnalytics: PortalUsageAnalytics = analyticsRaw?.daily?.length
       ? {
@@ -2689,6 +2808,23 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         lastSeenAt: String(b.last_seen_at),
       })),
       audit: mappedAudit,
+      auditCounts: (() => {
+        if (mappedAudit.length < 100) {
+          let allowed = 0;
+          let pending = 0;
+          let blocked = 0;
+          for (const ev of mappedAudit) {
+            const d = ev.decision.toLowerCase();
+            if (d === "allow" || d === "allowed" || d === "approved") allowed += 1;
+            else if (d === "pending" || d === "pending_approval" || d === "ask") pending += 1;
+            else if (d === "deny" || d === "denied" || d === "block" || d === "blocked" || d === "error") blocked += 1;
+          }
+          return { all: mappedAudit.length, allowed, pending, blocked } satisfies PortalAuditCounts;
+        }
+        return typeof auditTotal === "number" && auditTotal >= mappedAudit.length
+          ? ({ all: auditTotal } satisfies PortalAuditCounts)
+          : undefined;
+      })(),
     };
     if (bundledRpc?.version_hash && this.sessionGeneration === gen) {
       if (!bundledRpcUnchanged) {
@@ -3081,6 +3217,73 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.snapshotRpcCache = null;
+  }
+
+  /**
+   * Zero-body HEAD request (`Prefer: count=exact`) against `audit_events` to retrieve
+   * exact counts without transferring row payloads; cached for 30s per filter.
+   */
+  public async countAuditFilter(filter: PortalAuditFilter = "all"): Promise<number | null> {
+    const gen = this.sessionGeneration;
+    const cached = this.auditFilterCountCache.get(filter);
+    if (cached && cached.gen === gen && Date.now() - cached.fetchedAt < 30_000) {
+      return cached.count;
+    }
+    const session = this.session;
+    if (!session?.access_token) return null;
+    const cfg = this.cfg(this.env);
+    const parts: string[] = ["select=id"];
+    if (filter === "allowed") {
+      parts.push("decision=eq.allow");
+    } else if (filter === "pending") {
+      parts.push(
+        "or=(decision.eq.pending_approval,and(decision.eq.deny,reason_code.in.(APPROVAL_REQUIRED,POLICY_PROPOSAL_CREATED)))"
+      );
+    } else if (filter === "blocked") {
+      parts.push(
+        "or=(decision.eq.error,and(decision.eq.deny,reason_code.not.in.(APPROVAL_REQUIRED,POLICY_PROPOSAL_CREATED)))"
+      );
+    }
+    try {
+      const res = await fetch(`${cfg.url}/rest/v1/audit_events?${parts.join("&")}`, {
+        method: "HEAD",
+        signal: AbortSignal.timeout(6_000),
+        headers: {
+          apikey: cfg.publishableKey,
+          Authorization: `Bearer ${session.access_token}`,
+          Prefer: "count=exact",
+        },
+      });
+      if (!res.ok) return null;
+      const range = res.headers.get("content-range") ?? "";
+      const match = /\/(\d+)$/.exec(range.trim());
+      const count = match ? Number(match[1]) : null;
+      const valid = typeof count === "number" && Number.isFinite(count) ? count : null;
+      if (this.sessionGeneration === gen) {
+        this.auditFilterCountCache.set(filter, { gen, fetchedAt: Date.now(), count: valid });
+      }
+      return valid;
+    } catch {
+      return null;
+    }
+  }
+
+  public async loadAuditPage(options: PortalAuditPageOptions = {}): Promise<PortalAuditPageResult> {
+    const { path, limit } = buildCloudAuditPagePath(options);
+    const rows = await this.supa<Array<Record<string, unknown>>>(path, {
+      method: "GET",
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const list = Array.isArray(rows) ? rows : [];
+    const hasMore = list.length > limit;
+    const pageRows = hasMore ? list.slice(0, limit) : list;
+    const entries = pageRows.map(mapCloudAuditRow);
+    const tail = entries.length > 0 ? entries[entries.length - 1] : undefined;
+    return {
+      entries,
+      nextCursor: hasMore && tail ? { ts: tail.ts, id: tail.id } : null,
+      hasMore,
+    };
   }
 
   public async exportPrivacyData(): Promise<unknown> {

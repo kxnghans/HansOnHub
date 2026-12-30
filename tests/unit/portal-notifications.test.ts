@@ -430,4 +430,80 @@ describe("unified system advisories and owned device re-pair notifications", () 
       focusId: "device-pair:pair-live-1",
     });
   });
+
+  test("groups outdated nodes with current->target version deltas, deduplicates generic update advisory, and honors dismissal", () => {
+    const derived = derivePortalNotifications({
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      profiles: [],
+      nowMs: NOW_MS,
+      referenceVersion: "0.1.0-beta.22",
+      nodes: [
+        {
+          id: "mac-studio",
+          name: "Mac Studio",
+          platform: "darwin",
+          status: "online",
+          daemonVersion: "0.1.0-beta.21",
+        },
+        {
+          id: "kobby-pc",
+          name: "kxbs-asus-zen",
+          platform: "win32",
+          status: "offline",
+          daemonVersion: "0.1.0-beta.20",
+        },
+        {
+          id: "fresh-node",
+          name: "Linux VPS",
+          platform: "linux",
+          status: "online",
+          daemonVersion: "0.1.0-beta.22",
+        },
+      ],
+      status: {
+        update: { latestVersion: "0.1.0-beta.22", updateAvailable: true, releaseUrl: "https://github.com/kxnghans/HansOnHub/releases" },
+      },
+    });
+
+    expect(derived.updateTargetVersion).toBe("0.1.0-beta.22");
+    expect(derived.updateGroupId).toBe("advisory:daemon-update:0.1.0-beta.22");
+    expect(derived.outdatedNodes).toEqual([
+      {
+        nodeId: "mac-studio",
+        nodeName: "Mac Studio",
+        platform: "darwin",
+        status: "online",
+        currentVersion: "0.1.0-beta.21",
+        targetVersion: "0.1.0-beta.22",
+      },
+      {
+        nodeId: "kobby-pc",
+        nodeName: "kxbs-asus-zen",
+        platform: "win32",
+        status: "offline",
+        currentVersion: "0.1.0-beta.20",
+        targetVersion: "0.1.0-beta.22",
+      },
+    ]);
+    // Generic fallback update advisory is suppressed when rich per-node update card is shown.
+    expect(derived.infoAdvisories.some((a) => a.kind === "update_available")).toBe(false);
+    expect(derived.counts.total).toBe(1);
+
+    const dismissed = derivePortalNotifications({
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      profiles: [],
+      nowMs: NOW_MS,
+      referenceVersion: "0.1.0-beta.22",
+      nodes: [
+        { id: "mac-studio", name: "Mac Studio", platform: "darwin", status: "online", daemonVersion: "0.1.0-beta.21" },
+      ],
+      dismissedAdvisoryIds: new Set(["advisory:daemon-update:0.1.0-beta.22"]),
+    });
+    expect(dismissed.outdatedNodes).toEqual([]);
+    expect(dismissed.counts.total).toBe(0);
+  });
 });

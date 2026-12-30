@@ -2,6 +2,9 @@ import type { Database } from "bun:sqlite";
 import type {
   AgentTabRecord,
   AppendAuditParams,
+  AuditCounts,
+  AuditPageOptions,
+  AuditPageResult,
   CreateApprovalParams,
   CreateProfileParams,
   GrantPolicyParams,
@@ -304,6 +307,14 @@ export class SqliteStateStore implements IStateStore {
 
   public listAudit(limit = 100): AuditLogRecord[] {
     return this.auditRepo.listAudit(limit);
+  }
+
+  public listAuditPage(options?: AuditPageOptions): AuditPageResult {
+    return this.auditRepo.listAuditPage(options);
+  }
+
+  public countAuditByDecision(): AuditCounts {
+    return this.auditRepo.countAuditByDecision();
   }
 
   public getSettings(): NodeSettings {

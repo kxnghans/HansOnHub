@@ -12,6 +12,7 @@ import { ClientBadge } from "./ClientBadge";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 import { SiteFavicon } from "./SiteFavicon";
+import { formatCompactCount } from "../utils/workspace";
 
 interface UsageAnalyticsBoardProps {
   analytics: PortalUsageAnalytics;
@@ -229,16 +230,17 @@ export function UsageAnalyticsBoard({
   const approvedLen = decisionsTotal > 0 ? (approvedWrites / decisionsTotal) * DONUT_C : 0;
   const blockedLen = decisionsTotal > 0 ? (blocked / decisionsTotal) * DONUT_C : 0;
 
+  const donutCenterRaw =
+    outcome === "reads"
+      ? autoReads
+      : outcome === "actions"
+        ? approvedWrites
+        : outcome === "blocked"
+          ? blocked
+          : decisionsTotal;
+
   const donutCenterValue =
-    decisionsTotal === 0
-      ? "Armed"
-      : outcome === "reads"
-        ? autoReads.toLocaleString()
-        : outcome === "actions"
-          ? approvedWrites.toLocaleString()
-          : outcome === "blocked"
-            ? blocked.toLocaleString()
-            : decisionsTotal.toLocaleString();
+    decisionsTotal === 0 ? "Armed" : formatCompactCount(donutCenterRaw);
 
   const donutCenterSub =
     decisionsTotal === 0
@@ -410,13 +412,13 @@ export function UsageAnalyticsBoard({
             </div>
             <div className="chart-legend-wrap">
               <div className="chart-legend" aria-label="Chart series legend">
-                <span className="legend-item">
+                <span className="legend-item" title={`${prevTotal.toLocaleString()} calls`}>
                   <span className="legend-swatch is-prev" aria-hidden="true" />
-                  <span>Prev ({prevTotal.toLocaleString()})</span>
+                  <span>Prev ({formatCompactCount(prevTotal)})</span>
                 </span>
-                <span className="legend-item">
+                <span className="legend-item" title={`${currTotal.toLocaleString()} calls`}>
                   <span className="legend-swatch is-curr" aria-hidden="true" />
-                  <span>This cycle ({currTotal.toLocaleString()})</span>
+                  <span>This cycle ({formatCompactCount(currTotal)})</span>
                 </span>
               </div>
               <span className={`delta-pill is-${deltaTone}`}>{deltaLabel}</span>
@@ -607,8 +609,8 @@ export function UsageAnalyticsBoard({
                     ? "Sliced from latest 100 loaded events."
                     : "Select a day to compare calls."}
                 </span>
-                <span className="tabular-nums">
-                  Projected pace: ~{projectedMonthly.toLocaleString()} calls / 30d
+                <span className="tabular-nums" title={`~${projectedMonthly.toLocaleString()} calls / 30d`}>
+                  Projected pace: ~{formatCompactCount(projectedMonthly)} calls / 30d
                 </span>
               </div>
             )}
@@ -674,7 +676,7 @@ export function UsageAnalyticsBoard({
                   </g>
                 )}
               </svg>
-              <div className="donut-center">
+              <div className="donut-center" title={decisionsTotal > 0 ? donutCenterRaw.toLocaleString() : undefined}>
                 <strong className="tabular-nums">{donutCenterValue}</strong>
                 <span>{donutCenterSub}</span>
               </div>
@@ -691,8 +693,8 @@ export function UsageAnalyticsBoard({
                     <span className="dot is-good" aria-hidden="true" />
                     <span>Allowed reads</span>
                   </span>
-                  <strong className="tabular-nums">
-                    {autoReads.toLocaleString()} ({Math.round((autoReads / decisionsTotal) * 100)}%)
+                  <strong className="tabular-nums" title={autoReads.toLocaleString()}>
+                    {formatCompactCount(autoReads)} ({Math.round((autoReads / decisionsTotal) * 100)}%)
                   </strong>
                 </button>
                 <button
@@ -704,8 +706,8 @@ export function UsageAnalyticsBoard({
                     <span className="dot dot-approved" aria-hidden="true" />
                     <span>Allowed actions</span>
                   </span>
-                  <strong className="tabular-nums">
-                    {approvedWrites.toLocaleString()} ({Math.round((approvedWrites / decisionsTotal) * 100)}%)
+                  <strong className="tabular-nums" title={approvedWrites.toLocaleString()}>
+                    {formatCompactCount(approvedWrites)} ({Math.round((approvedWrites / decisionsTotal) * 100)}%)
                   </strong>
                 </button>
                 <button
@@ -717,8 +719,8 @@ export function UsageAnalyticsBoard({
                     <span className="dot dot-blocked" aria-hidden="true" />
                     <span>Blocked</span>
                   </span>
-                  <strong className="tabular-nums">
-                    {blocked.toLocaleString()} ({Math.round((blocked / decisionsTotal) * 100)}%)
+                  <strong className="tabular-nums" title={blocked.toLocaleString()}>
+                    {formatCompactCount(blocked)} ({Math.round((blocked / decisionsTotal) * 100)}%)
                   </strong>
                 </button>
               </div>
@@ -758,7 +760,9 @@ export function UsageAnalyticsBoard({
                     >
                       <span className="analytics-mini-meta">
                         <ClientBadge client={label} size="xs" />
-                        <strong className="tabular-nums">{entry.calls.toLocaleString()}</strong>
+                        <strong className="tabular-nums" title={entry.calls.toLocaleString()}>
+                          {formatCompactCount(entry.calls)}
+                        </strong>
                       </span>
                       <span className="analytics-mini-track" aria-hidden="true">
                         <span className="analytics-mini-fill" style={{ width: `${pct}%` }} />
@@ -787,7 +791,9 @@ export function UsageAnalyticsBoard({
                           <SiteFavicon originOrHost={entry.origin} mode={mode} size={13} />
                           <span className="mono">{host}</span>
                         </span>
-                        <strong className="tabular-nums">{entry.calls.toLocaleString()}</strong>
+                        <strong className="tabular-nums" title={entry.calls.toLocaleString()}>
+                          {formatCompactCount(entry.calls)}
+                        </strong>
                       </span>
                       <span className="analytics-mini-track" aria-hidden="true">
                         <span className="analytics-mini-fill" style={{ width: `${pct}%` }} />

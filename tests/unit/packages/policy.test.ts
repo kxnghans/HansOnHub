@@ -271,7 +271,7 @@ describe("@hansonhub/policy", () => {
 
   it("handles temporary grants and expiry deterministically without escalating disabled controls", () => {
     const target = { profileId: "work", origin: "https://files.example.com", clientId: "agent-1" };
-    const controls = emptyControls();
+    const controls = emptyControls({ hub: { files: true } });
     const grant = {
       id: "grant-1",
       clientId: "agent-1",
@@ -284,6 +284,7 @@ describe("@hansonhub/policy", () => {
 
     const beforeExpiry = evaluatePolicy({
       controls,
+      defaultActionRules: { upload: "ask" },
       target,
       action: "upload",
       temporaryGrants: [grant],
@@ -295,16 +296,18 @@ describe("@hansonhub/policy", () => {
 
     const atExpiry = evaluatePolicy({
       controls,
+      defaultActionRules: { upload: "ask" },
       target,
       action: "upload",
       temporaryGrants: [grant],
       now: "2026-06-01T12:00:00.000Z",
     });
     expect(atExpiry.allowed).toBe(false);
-    expect(atExpiry.reasonCode).toBe("FILES_DISABLED");
+    expect(atExpiry.reasonCode).toBe("APPROVAL_REQUIRED");
 
     const exhausted = evaluatePolicy({
       controls,
+      defaultActionRules: { upload: "ask" },
       target,
       action: "upload",
       temporaryGrants: [{ ...grant, remaining: 0 }],

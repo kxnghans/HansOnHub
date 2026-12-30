@@ -1,5 +1,6 @@
 import { providerActions, providerLabels } from "@hansonhub/contracts/provider-issues";
 import "./workspace-notifications.css";
+import { BrandMark } from "../components/BrandMark";
 import { NotificationAge } from "../components/NotificationAge";
 import { PageHeading } from "../components/PageHeading";
 import { AgentPromptPreview } from "../components/AgentPromptPreview";
@@ -7,11 +8,11 @@ import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
 import { resolvePortalLaneLabel } from "../utils/runtime-config";
 import { ReadReceipt } from "../components/ReadReceipt";
-import { browserMode, SessionIcons, WatchLive } from "../components/LiveSessions";
+import { browserMode, SessionIcons } from "../components/LiveSessions";
 import { Recovery } from "../components/Recovery";
 import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
 import type { Navigate } from "../types";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   buildCommandAgentPrompt,
   loginCommand,
@@ -24,11 +25,15 @@ import type {
   PortalApproval,
   PortalLiveChallenge,
   PortalVaultPluginProposal,
+  PortalAuditCounts,
+  PortalAuditCursor,
   PortalAuditEvent,
+  PortalAuditFilter,
   PortalBlockedOrigin,
   PortalClient,
   PortalMode,
   PortalNode,
+  PortalNodeUpdateResult,
   PortalOriginPolicy,
   PortalOwnedDevicePairing,
   PortalPolicyProposal,
@@ -40,6 +45,7 @@ import type {
 import {
   buildProfileLookupIndex,
   buildProfileSiteRows,
+  formatCompactCount,
   formatExpiry,
   formatHost,
   formatSettingLabel,
@@ -66,7 +72,7 @@ import {
   type PortalSystemAdvisory,
 } from "../utils/notifications";
 import { jsonEqual } from "../utils/snapshot-diff";
-import { OsIdentityIcon, PortalIcon } from "../components/Icons";
+import { OsIdentityIcon, PortalIcon, VaultIdentityIcon } from "../components/Icons";
 import { SiteFavicon } from "../components/SiteFavicon";
 import { ScopedControls } from "../components/ScopedControls";
 import { OtherPortalLink } from "../components/OtherPortalLink";
@@ -97,6 +103,7 @@ interface WorkspaceViewProps {
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
   audit: PortalAuditEvent[];
+  auditCounts?: PortalAuditCounts;
   busy: boolean;
   readOnly?: boolean;
   selectedProfileKey: string;
@@ -196,6 +203,17 @@ const PENDING_SETTING_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "pendi
 ];
 
 const AUDIT_PREVIEW_COUNT = 4;
+const AUDIT_SNAPSHOT_WINDOW = 100;
+const formatVersionDelta = (from: string, to: string): string => {
+  const fromDash = from.indexOf("-");
+  const toDash = to.indexOf("-");
+  if (fromDash > 0 && toDash > 0 && from.slice(0, fromDash) === to.slice(0, toDash)) {
+    return `v${from} → ${to.slice(toDash + 1)}`;
+  }
+  return `v${from} → v${to}`;
+};
+
+const AUDIT_PAGE_SIZE = 50;
 
 function formatAuditAge(iso: string, now: number): string {
   const timestamp = Date.parse(iso);
@@ -211,8 +229,8 @@ function formatAuditAge(iso: string, now: number): string {
 function auditDecision(decision: string): "allowed" | "pending" | "blocked" | undefined {
   switch (decision.toLowerCase()) {
     case "allow": case "allowed": case "approved": return "allowed";
-    case "pending": case "ask": return "pending";
-    case "deny": case "denied": case "block": case "blocked": return "blocked";
+    case "pending": case "pending_approval": case "ask": return "pending";
+    case "deny": case "denied": case "block": case "blocked": case "error": return "blocked";
     default: return undefined;
   }
 }
@@ -252,6 +270,7 @@ export function WorkspaceView({
   settingProposals,
   blockedOrigins,
   audit,
+  auditCounts,
   busy,
   readOnly = false,
   selectedProfileKey,
@@ -300,7 +319,27 @@ export function WorkspaceView({
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [signInHandoff, setSignInHandoff] = useState<{ profileKey: string; id: string } | null>(null);
   const [showAllAudit, setShowAllAudit] = useState(false);
-  const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
+  const [auditFilter, setAuditFilter] = useState<PortalAuditFilter>("all");
+  const [auditHistory, setAuditHistory] = useState<{
+    filter: PortalAuditFilter;
+    entries: PortalAuditEvent[];
+    nextCursor: PortalAuditCursor | null;
+    hasMore: boolean;
+    initialized: boolean;
+  }>({
+    filter: "all",
+    entries: [],
+    nextCursor: null,
+    hasMore: false,
+    initialized: false,
+  });
+  const [auditLoadingMore, setAuditLoadingMore] = useState(false);
+  const [auditLoadError, setAuditLoadError] = useState<string | null>(null);
+  const [remoteFilterCounts, setRemoteFilterCounts] = useState<Partial<Record<PortalAuditFilter, number>>>({});
+  const auditAbortRef = useRef<AbortController | null>(null);
+  const auditInFlightRef = useRef(false);
+  const auditListRef = useRef<HTMLDivElement | null>(null);
+  const auditSentinelRef = useRef<HTMLDivElement | null>(null);
   const [localDismissedSignatures, setLocalDismissedSignatures] = useState<Set<string>>(() =>
     loadDismissedNotificationSignatures()
   );
@@ -329,6 +368,9 @@ export function WorkspaceView({
   };
   const [localDismissedPairings, setLocalDismissedPairings] = useState<Record<string, true>>({});
   const [denyingPairingId, setDenyingPairingId] = useState<string | null>(null);
+  const [updatesExpanded, setUpdatesExpanded] = useState(false);
+  const [updatingNodes, setUpdatingNodes] = useState<Record<string, boolean>>({});
+  const [updateResults, setUpdateResults] = useState<Record<string, PortalNodeUpdateResult>>({});
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
     Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
   );
@@ -594,6 +636,7 @@ export function WorkspaceView({
       profiles,
       nodes,
       status,
+      referenceVersion: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : status.version,
       env,
       ownedDevicePairings,
       vaultPluginProposals,
@@ -630,6 +673,10 @@ export function WorkspaceView({
 
   const {
     challenges: pendingChallenges,
+    outdatedNodes,
+    updateTargetVersion,
+    updateGroupId,
+    updateReleaseUrl,
     visibleRecoveries,
     liveRecoveries,
     clearableRecoveries,
@@ -756,10 +803,166 @@ export function WorkspaceView({
     if (highlightId?.startsWith("blocked:")) setBlockedOpen(true);
   }, [highlightId]);
 
-  const filteredAudit = useMemo(
+  const canPaginateAudit = typeof adapter.loadAuditPage === "function";
+  const snapshotTailCursor = useMemo<PortalAuditCursor | null>(() => {
+    const oldest = audit.length > 0 ? audit[audit.length - 1] : undefined;
+    return oldest ? { ts: oldest.ts, id: oldest.id } : null;
+  }, [audit]);
+  const snapshotLikelyTruncated = canPaginateAudit && audit.length >= AUDIT_SNAPSHOT_WINDOW;
+
+  const filteredSnapshotAudit = useMemo(
     () => audit.filter((row) => auditFilter === "all" || auditDecision(row.decision) === auditFilter),
     [audit, auditFilter],
   );
+
+  const historyMatchesFilter = auditHistory.initialized && auditHistory.filter === auditFilter;
+  const hasMoreAudit = canPaginateAudit
+    ? (historyMatchesFilter ? auditHistory.hasMore : snapshotLikelyTruncated)
+    : false;
+  const nextAuditCursor = historyMatchesFilter ? auditHistory.nextCursor : snapshotTailCursor;
+
+  const filteredAudit = useMemo(() => {
+    if (!showAllAudit || !historyMatchesFilter || auditHistory.entries.length === 0) {
+      return filteredSnapshotAudit;
+    }
+    const seen = new Set<string>();
+    const merged: PortalAuditEvent[] = [];
+    for (const row of filteredSnapshotAudit) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      merged.push(row);
+    }
+    for (const row of auditHistory.entries) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      merged.push(row);
+    }
+    return merged;
+  }, [showAllAudit, historyMatchesFilter, auditHistory.entries, filteredSnapshotAudit]);
+
+  const resetAuditHistory = useCallback((nextFilter: PortalAuditFilter) => {
+    auditAbortRef.current?.abort();
+    auditAbortRef.current = null;
+    auditInFlightRef.current = false;
+    setAuditLoadingMore(false);
+    setAuditLoadError(null);
+    setAuditHistory({
+      filter: nextFilter,
+      entries: [],
+      nextCursor: null,
+      hasMore: false,
+      initialized: false,
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      auditAbortRef.current?.abort();
+      auditAbortRef.current = null;
+    };
+  }, []);
+
+  const loadMoreAudit = useCallback(async () => {
+    if (!adapter.loadAuditPage || auditInFlightRef.current || !hasMoreAudit) return;
+    const cursor = nextAuditCursor;
+    if (!cursor) {
+      setAuditHistory((prev) => ({
+        filter: auditFilter,
+        entries: prev.filter === auditFilter ? prev.entries : [],
+        nextCursor: null,
+        hasMore: false,
+        initialized: true,
+      }));
+      return;
+    }
+    auditAbortRef.current?.abort();
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
+    auditInFlightRef.current = true;
+    setAuditLoadingMore(true);
+    setAuditLoadError(null);
+    const activeFilter = auditFilter;
+    try {
+      const page = await adapter.loadAuditPage({
+        limit: AUDIT_PAGE_SIZE,
+        cursor,
+        filter: activeFilter,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      setAuditHistory((prev) => {
+        const existing = prev.filter === activeFilter ? prev.entries : [];
+        const seen = new Set(existing.map((item) => item.id));
+        const appended = page.entries.filter((item) => !seen.has(item.id));
+        return {
+          filter: activeFilter,
+          entries: appended.length > 0 ? [...existing, ...appended] : existing,
+          nextCursor: page.nextCursor,
+          hasMore: page.hasMore,
+          initialized: true,
+        };
+      });
+    } catch {
+      if (controller.signal.aborted) return;
+      setAuditLoadError("Could not load older activity.");
+    } finally {
+      if (auditAbortRef.current === controller) {
+        auditAbortRef.current = null;
+      }
+      auditInFlightRef.current = false;
+      setAuditLoadingMore(false);
+    }
+  }, [adapter, auditFilter, hasMoreAudit, nextAuditCursor]);
+
+  const loadMoreAuditRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  loadMoreAuditRef.current = loadMoreAudit;
+
+  useEffect(() => {
+    if (!showAllAudit || !hasMoreAudit || auditLoadError || !canPaginateAudit) {
+      return;
+    }
+    const sentinel = auditSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMoreAuditRef.current();
+        }
+      },
+      {
+        root: auditListRef.current,
+        rootMargin: "160px 0px",
+      },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [showAllAudit, hasMoreAudit, auditLoadError, canPaginateAudit, auditFilter]);
+
+  useEffect(() => {
+    if (auditFilter === "all") return;
+    if (typeof auditCounts?.[auditFilter] === "number") return;
+    if (!snapshotLikelyTruncated || typeof adapter.countAuditFilter !== "function") return;
+    let cancelled = false;
+    void adapter.countAuditFilter(auditFilter).then((count) => {
+      if (!cancelled && typeof count === "number") {
+        setRemoteFilterCounts((prev) => (prev[auditFilter] === count ? prev : { ...prev, [auditFilter]: count }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [adapter, auditFilter, auditCounts, snapshotLikelyTruncated]);
+
+  const knownAuditTotal = auditCounts?.[auditFilter] ?? remoteFilterCounts[auditFilter];
+  const badgeRawCount =
+    typeof knownAuditTotal === "number"
+      ? Math.max(knownAuditTotal, filteredAudit.length)
+      : filteredAudit.length;
+  const badgeUnknownMore = typeof knownAuditTotal === "number" ? false : hasMoreAudit;
+  const auditCountBadge = formatCompactCount(badgeRawCount, badgeUnknownMore);
+  const auditCountTitle = `${badgeRawCount.toLocaleString()}${badgeUnknownMore ? "+" : ""} ${
+    badgeRawCount === 1 ? "event" : "events"
+  }`;
 
   /* Goal-gradient setup progress for unpaired empty state. */
   const step1Done = true;
@@ -853,11 +1056,53 @@ export function WorkspaceView({
       (!profile.isProtected && (ownershipBuckets.proposalsByProfile.get(pKey)?.length ?? 0) > 0)
     );
   });
+  const triggerSingleNodeUpdate = async (nodeId: string) => {
+    if (!adapter.triggerNodeUpdate) {
+      onCopyCommand("hansonhub update", "update command");
+      return;
+    }
+    setUpdatingNodes((prev) => ({ ...prev, [nodeId]: true }));
+    try {
+      const result = await adapter.triggerNodeUpdate(nodeId);
+      setUpdateResults((prev) => ({ ...prev, [nodeId]: result }));
+      if (result.restarting) {
+        onNotify?.("Update installed — restarting device daemon…", "good");
+        window.setTimeout(() => void onRefresh(), 3500);
+      } else if (result.status === "up_to_date") {
+        onNotify?.(result.message || "Device is already up to date.", "good");
+        void onRefresh();
+      } else if (result.status === "managed_externally") {
+        onNotify?.(result.message, "info");
+      } else if (!result.ok) {
+        onNotify?.(result.message || "Update could not complete.", "danger");
+      }
+    } catch {
+      const fallback: PortalNodeUpdateResult = {
+        ok: false,
+        status: "error",
+        updateCommand: "hansonhub update",
+        message: "Could not trigger remote update. Run hansonhub update on the device.",
+      };
+      setUpdateResults((prev) => ({ ...prev, [nodeId]: fallback }));
+      onNotify?.(fallback.message, "danger");
+    } finally {
+      setUpdatingNodes((prev) => ({ ...prev, [nodeId]: false }));
+    }
+  };
+
+  const triggerAllNodeUpdates = async () => {
+    const targets = outdatedNodes.filter((item) => item.status === "online");
+    if (targets.length === 0) return;
+    setUpdatesExpanded(true);
+    await Promise.all(targets.map((item) => triggerSingleNodeUpdate(item.nodeId)));
+  };
+
   const hasRequestsTier =
     systemRequests.length > 0 ||
     pendingOwnedPairings.length > 0 ||
     actionAdvisories.length > 0 ||
     derivedNotifications.providerIssues.length > 0 ||
+    outdatedNodes.length > 0 ||
     pendingVaultPlugins.length > 0 ||
     hasProfilePendingRequests ||
     ownershipBuckets.otherSettings.length > 0 ||
@@ -1143,16 +1388,219 @@ export function WorkspaceView({
             );
           })}
           {actionAdvisories.map(renderAdvisoryRow)}
-          {derivedNotifications.providerIssues.map(issue => (
-            <div className="line-row" key={issue.focusId}>
-              <div className="person">
-                <strong>{providerLabels[issue.id]} · {nodeById.get(issue.nodeId)?.name}</strong>
-                <small>{providerActions[issue.reason]}</small>
+          {outdatedNodes.length > 0 && updateTargetVersion && updateGroupId && (
+            outdatedNodes.length === 1 ? (() => {
+              const item = outdatedNodes[0]!;
+              const isUpdating = Boolean(updatingNodes[item.nodeId]);
+              const res = updateResults[item.nodeId];
+              const isOffline = item.status !== "online";
+              return (
+                <div className="notif-update-card" data-focus-id={updateGroupId}>
+                  <div className="line-row notif-provider-row notif-update-row">
+                    <div className="notif-provider-identity">
+                      <span className="icon-bay" aria-hidden="true">
+                        <BrandMark size={16} />
+                      </span>
+                      <div className="notif-update-copy">
+                        <div className="notif-update-title-inline">
+                          <OsIdentityIcon platform={item.platform} size={13} decorative />
+                          <strong>{item.nodeName}</strong>
+                        </div>
+                        <small className="notif-version-delta mono">
+                          {formatVersionDelta(item.currentVersion, item.targetVersion)}
+                        </small>
+                      </div>
+                    </div>
+                    <div className="notif-card-actions">
+                      {isOffline ? (
+                        <span className="notif-state-pill is-offline">Offline</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-primary btn-sm"
+                          disabled={isUpdating || readOnly}
+                          onClick={() => void triggerSingleNodeUpdate(item.nodeId)}
+                        >
+                          {isUpdating ? "Checking…" : res?.restarting ? "Restarting…" : "How to update"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn notif-dismiss"
+                        aria-label={`Dismiss daemon update v${updateTargetVersion}`}
+                        title="Dismiss"
+                        onClick={() =>
+                          updateDismissedAdvisoryIds((prev) => new Set([...prev, updateGroupId]))
+                        }
+                      >
+                        <PortalIcon name="close" size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  {res && (
+                    <div className="notif-update-feedback">
+                      <small>{res.message}</small>
+                      {res.updateCommand && (res.status === "managed_externally" || !res.ok) && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => onCopyCommand(res.updateCommand!, "update command")}
+                        >
+                          <PortalIcon name="copy" size={12} />
+                          <span>Copy</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })() : (() => {
+              const onlineTargets = outdatedNodes.filter((item) => item.status === "online");
+              const anyUpdating = outdatedNodes.some((item) => updatingNodes[item.nodeId]);
+              return (
+                <div className="notif-update-card is-multi" data-focus-id={updateGroupId}>
+                  <div className="line-row notif-provider-row notif-update-row">
+                    <button
+                      type="button"
+                      className="notif-update-toggle"
+                      aria-expanded={updatesExpanded}
+                      onClick={() => setUpdatesExpanded((prev) => !prev)}
+                    >
+                      <span className="icon-bay" aria-hidden="true">
+                        <BrandMark size={16} />
+                      </span>
+                      <div className="notif-update-copy">
+                        <div className="notif-update-title-inline">
+                          <strong>{outdatedNodes.length} updates</strong>
+                          <PortalIcon
+                            name="chevronDown"
+                            size={13}
+                            className={updatesExpanded ? "disclosure-caret is-open" : "disclosure-caret"}
+                          />
+                        </div>
+                        <small className="notif-version-delta mono">
+                          → v{updateTargetVersion}
+                        </small>
+                      </div>
+                    </button>
+                    <div className="notif-card-actions">
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm"
+                        disabled={anyUpdating || onlineTargets.length === 0 || readOnly}
+                        onClick={() => void triggerAllNodeUpdates()}
+                      >
+                        {anyUpdating ? "Checking…" : "Check all"}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn notif-dismiss"
+                        aria-label={`Dismiss daemon updates to v${updateTargetVersion}`}
+                        title="Dismiss"
+                        onClick={() =>
+                          updateDismissedAdvisoryIds((prev) => new Set([...prev, updateGroupId]))
+                        }
+                      >
+                        <PortalIcon name="close" size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  {updatesExpanded && (
+                    <div className="notif-update-list" role="list" aria-label="Outdated devices">
+                      {outdatedNodes.map((item) => {
+                        const isUpdating = Boolean(updatingNodes[item.nodeId]);
+                        const res = updateResults[item.nodeId];
+                        const isOffline = item.status !== "online";
+                        return (
+                          <div key={item.nodeId} className="notif-update-device" role="listitem">
+                            <div className="notif-update-device-row">
+                              <div className="notif-update-device-info">
+                                <span className="policy-profile-device">
+                                  <OsIdentityIcon platform={item.platform} size={12} decorative />
+                                  <span>{item.nodeName}</span>
+                                </span>
+                                <small className="notif-version-delta mono">
+                                  v{item.currentVersion} → v{item.targetVersion}
+                                </small>
+                              </div>
+                              {isOffline ? (
+                                <span className="notif-state-pill is-offline">Offline</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-sm"
+                                  disabled={isUpdating || readOnly}
+                                  onClick={() => void triggerSingleNodeUpdate(item.nodeId)}
+                                >
+                                  {isUpdating ? "Checking…" : res?.restarting ? "Restarting…" : "How to update"}
+                                </button>
+                              )}
+                            </div>
+                            {res && (
+                              <div className="notif-update-feedback is-nested">
+                                <small>{res.message}</small>
+                                {res.updateCommand && (res.status === "managed_externally" || !res.ok) && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-sm"
+                                    onClick={() => onCopyCommand(res.updateCommand!, "update command")}
+                                  >
+                                    <PortalIcon name="copy" size={12} />
+                                    <span>Copy</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {updateReleaseUrl && (
+                        <a
+                          className="notif-update-release-link"
+                          href={updateReleaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          View release notes
+                        </a>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()
+          )}
+          {derivedNotifications.providerIssues.map((issue) => {
+            const issueNode = nodeById.get(issue.nodeId);
+            return (
+              <div className="line-row notif-provider-row" key={issue.focusId}>
+                <div className="notif-provider-identity">
+                  <span className="icon-bay" aria-hidden="true">
+                    <VaultIdentityIcon vaultId={issue.id} decorative />
+                  </span>
+                  <div className="person">
+                    <div className="notif-provider-title">
+                      <strong>{providerLabels[issue.id]}</strong>
+                      {issueNode?.name && (
+                        <span className="policy-profile-device">
+                          <OsIdentityIcon platform={issueNode.platform} size={12} decorative />
+                          <span>{issueNode.name}</span>
+                        </span>
+                      )}
+                    </div>
+                    <small>{providerActions[issue.reason]}</small>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={() => navigate("account", "vault-detail-" + issue.id, issue.nodeId)}
+                >
+                  Review
+                </button>
               </div>
-              <button type="button" className="btn-secondary btn-sm"
-                onClick={() => navigate("account", "vault-detail-" + issue.id, issue.nodeId)}>Review</button>
-            </div>
-          ))}
+            );
+          })}
           {pendingVaultPlugins.map((item) => (
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
@@ -1395,7 +1843,7 @@ export function WorkspaceView({
   if (mode === "cloud" && !profiles.length && nodes.some(node => node.status !== "revoked")) {
     return (
       <div className="page-stack">
-        <PageHeading title="Workspace &amp; Policies" showSessions={false} />
+        <PageHeading title="Workspace &amp; Policies" />
         {notifications}
         <OperatorPassCard {...{ mode, env, account, status, nodes, clients, navigate }} onEditAccount={onOpenAccount} />
         <section className="panel-card">
@@ -1409,7 +1857,7 @@ export function WorkspaceView({
   if (profiles.length === 0) {
     return (
       <div className="page-stack">
-        <PageHeading title="Workspace &amp; Policies" showSessions={false} />
+        <PageHeading title="Workspace &amp; Policies" />
         {notifications}
         {blockedSuggestions && <fieldset className="workspace-guard" disabled={readOnly}>{blockedSuggestions}</fieldset>}
 
@@ -1457,7 +1905,7 @@ export function WorkspaceView({
 
             {mode === "cloud" ? (
               cmdVariant === "prompt" ? (
-                <div className="code-well mcp-prompt-well portal-swap-in">
+                <div key="prompt" className="code-well mcp-prompt-well portal-swap-in">
                   <AgentPromptPreview
                     lead="Help me pair the intended device with HansOnHub:"
                     steps={[
@@ -1491,7 +1939,7 @@ export function WorkspaceView({
                   </div>
                 </div>
               ) : (
-                <div className="launch-cmd-box">
+                <div key={cmdVariant} className="launch-cmd-box portal-swap-in">
                   <div className="launch-cmd-line">
                     <span className="launch-prompt-glyph mono" aria-hidden="true">
                       $
@@ -1626,7 +2074,7 @@ export function WorkspaceView({
 
   return (
     <div className="page-stack">
-      <PageHeading title="Workspace &amp; Policies" showSessions={false} />
+      <PageHeading title="Workspace &amp; Policies" />
       {notifications}
       {signInHandoff && signInProfile && !signInProfile.isProtected && (
         <Recovery
@@ -1732,7 +2180,10 @@ export function WorkspaceView({
                   <span className={`policy-profile-dot ${statusTone}`} aria-hidden="true" />
                   <strong>{profile.name}</strong>
                   {ownerNode?.name && (
-                    <span className="policy-profile-device">{ownerNode.name}</span>
+                    <span className="policy-profile-device">
+                      <OsIdentityIcon platform={ownerNode.platform} size={12} decorative />
+                      <span>{ownerNode.name}</span>
+                    </span>
                   )}
                   {profile.isProtected && (
                     <span className="badge is-muted">
@@ -1749,7 +2200,6 @@ export function WorkspaceView({
                     <span className="badge is-good">Live</span>
                   )}
                 </div>
-                <WatchLive profile={profile} />
               </div>
               {selection.level === "profile" && profile.browserRunning && !profile.isProtected && (
                 <p className="card-sub">
@@ -1763,6 +2213,7 @@ export function WorkspaceView({
                   mode={mode}
                   profile={profile}
                   deviceName={ownerNode?.name}
+                  strictMode={strictMode}
                   clients={clients}
                   activeTab="reviewed"
                   siteRows={profileSites}
@@ -1779,6 +2230,7 @@ export function WorkspaceView({
                   onCustomizeSite={onCustomizeSite}
                   onDecideProposalTier={onDecideProposalTier}
                   onDecideApproval={onDecideApproval}
+                  onAddSite={!readOnly ? () => onOpenAddSite(pKey) : undefined}
                 />
               )}
             </div>
@@ -1793,7 +2245,7 @@ export function WorkspaceView({
           <summary className="disclosure-summary">
             <div className="disclosure-title-inline">
               <strong>Recent activity</strong>
-              <span className="badge is-muted tabular-nums">{audit.length}</span>
+              <span className="badge is-muted tabular-nums" title={auditCountTitle}>{auditCountBadge}</span>
             </div>
             <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
           </summary>
@@ -1808,6 +2260,7 @@ export function WorkspaceView({
               value={auditFilter}
               onChange={(value) => {
                 setAuditFilter(value);
+                resetAuditHistory(value);
                 setShowAllAudit(false);
               }}
               options={AUDIT_FILTERS.map((tab) => ({
@@ -1824,98 +2277,175 @@ export function WorkspaceView({
               />
             )}
             <div key={auditFilter} className={audit.length > 0 ? "audit-swap-panel portal-swap-in" : "portal-swap-in"}>
-            {filteredAudit.length === 0 ? (
-              <p className="empty-inline">No matching events yet.</p>
+            {filteredAudit.length === 0 && !showAllAudit ? (
+              <>
+                <p className="empty-inline">
+                  {snapshotLikelyTruncated && auditFilter !== "all"
+                    ? "No matching events in the latest 100."
+                    : "No matching events yet."}
+                </p>
+                {snapshotLikelyTruncated && auditFilter !== "all" && (
+                  <button
+                    type="button"
+                    className="audit-view-all link-action"
+                    aria-expanded={false}
+                    aria-label="Search older matching audit events"
+                    aria-controls="workspace-audit-list"
+                    onClick={() => {
+                      resetAuditHistory(auditFilter);
+                      setShowAllAudit(true);
+                      void loadMoreAudit();
+                    }}
+                  >
+                    Search older activity
+                    <PortalIcon name="chevronRight" size={14} />
+                  </button>
+                )}
+              </>
             ) : (
               <>
-                <div className="audit-list" id="workspace-audit-list">
-                  {(showAllAudit ? filteredAudit : filteredAudit.slice(0, AUDIT_PREVIEW_COUNT)).map((row) => {
-                    const decision = auditDecision(row.decision);
-                    const issue = readIssue(row);
-                    const badgeTone = issue ? "" : decision === "blocked" ? "is-danger"
-                      : decision === "pending" ? "is-warn" : decision === "allowed" ? "is-good" : "";
-                    const label = issue ?? (decision === "blocked" ? "Blocked"
-                      : decision === "pending" ? "Pending"
-                      : decision === "allowed"
-                        ? row.action === "mcp.sign_in" ? "Signed in"
-                          : row.action === "mcp.insert_secret" ? "Secret filled" : "Allowed"
-                        : row.decision);
-                    const formatAuditAction = (action: string): string => {
-                      const map: Record<string, string> = {
-                        "admin.profile.create": "Created profile",
-                        "admin.profile.attach": "Attached profile",
-                        "admin.profile.update": "Updated profile",
-                        "admin.profile.delete": "Deleted profile",
-                        "admin.client.create": "Created client",
-                        "admin.client.rotate": "Rotated client token",
-                        "admin.client.revoke": "Revoked client",
-                        "admin.policy.grant": "Added site policy",
-                        "admin.policy.revoke": "Removed site policy",
-                        "cloud.policy.grant": "Synced site policy",
-                        "cloud.policy.revoke": "Removed site policy",
-                        "admin.nodes.pause": "Updated pause state",
-                        "admin.auth.bootstrap": "Guest console opened",
-                        "admin.auth.session": "Guest console session",
-                        "admin.peer.upsert": "Saved peer device",
-                        "admin.peer.remove": "Removed peer device",
-                        "daemon.recovered": "Daemon started",
-                        "daemon.watchdog.restart": "Memory recycle",
-                        "cloud.pairing.auto_rotate": "Rotated pairing key",
+                <div
+                  ref={auditListRef}
+                  className={showAllAudit ? "audit-list is-expanded" : "audit-list"}
+                  id="workspace-audit-list"
+                >
+                  {filteredAudit.length === 0 && showAllAudit && !auditLoadingMore && !hasMoreAudit ? (
+                    <p className="empty-inline">No matching events in stored history.</p>
+                  ) : (
+                    (showAllAudit ? filteredAudit : filteredAudit.slice(0, AUDIT_PREVIEW_COUNT)).map((row) => {
+                      const decision = auditDecision(row.decision);
+                      const issue = readIssue(row);
+                      const badgeTone = issue ? "" : decision === "blocked" ? "is-danger"
+                        : decision === "pending" ? "is-warn" : decision === "allowed" ? "is-good" : "";
+                      const label = issue ?? (decision === "blocked" ? "Blocked"
+                        : decision === "pending" ? "Pending"
+                        : decision === "allowed"
+                          ? row.action === "mcp.sign_in" ? "Signed in"
+                            : row.action === "mcp.insert_secret" ? "Secret filled" : "Allowed"
+                          : row.decision);
+                      const formatAuditAction = (action: string): string => {
+                        const map: Record<string, string> = {
+                          "admin.profile.create": "Created profile",
+                          "admin.profile.attach": "Attached profile",
+                          "admin.profile.update": "Updated profile",
+                          "admin.profile.delete": "Deleted profile",
+                          "admin.client.create": "Created client",
+                          "admin.client.rotate": "Rotated client token",
+                          "admin.client.revoke": "Revoked client",
+                          "admin.policy.grant": "Added site policy",
+                          "admin.policy.revoke": "Removed site policy",
+                          "cloud.policy.grant": "Synced site policy",
+                          "cloud.policy.revoke": "Removed site policy",
+                          "admin.nodes.pause": "Updated pause state",
+                          "admin.auth.bootstrap": "Guest console opened",
+                          "admin.auth.session": "Guest console session",
+                          "admin.peer.upsert": "Saved peer device",
+                          "admin.peer.remove": "Removed peer device",
+                          "daemon.recovered": "Daemon started",
+                          "daemon.watchdog.restart": "Memory recycle",
+                          "cloud.pairing.auto_rotate": "Rotated pairing key",
+                        };
+                        if (map[action]) return map[action];
+                        const clean = action.replace(/^(admin|cloud|mcp|relay)\./, "").replace(/[._]+/g, " ").trim();
+                        return clean ? clean[0]!.toUpperCase() + clean.slice(1) : "Local event";
                       };
-                      if (map[action]) return map[action];
-                      const clean = action.replace(/^(admin|cloud|mcp|relay)\./, "").replace(/[._]+/g, " ").trim();
-                      return clean ? clean[0]!.toUpperCase() + clean.slice(1) : "Local event";
-                    };
-                    return (
-                      <div key={row.id} className="audit-row">
-                        {row.clientId ? (
-                          <ClientBadge
-                            client={formatClientName(row.clientId)}
-                            iconOnly
-                            size="xs"
-                            className="audit-client-icon"
-                          />
-                        ) : (
-                          <span className="audit-client-icon" aria-label="System or operator event">
-                            <PortalIcon name="layers" size={15} />
-                          </span>
-                        )}
-                        <time className="audit-time mono" dateTime={row.ts} title={row.ts}>
-                          {formatAuditAge(row.ts, nowTick)}
-                        </time>
-                        {verifiedRead(row) && row.origin && row.profileId && row.clientId && row.nodeId ? (
+                      return (
+                        <div key={row.id} className="audit-row">
+                          {row.clientId ? (
+                            <ClientBadge
+                              client={formatClientName(row.clientId)}
+                              iconOnly
+                              size="xs"
+                              className="audit-client-icon"
+                            />
+                          ) : (
+                            <span className="audit-client-icon" aria-label="System or operator event">
+                              <PortalIcon name="layers" size={15} />
+                            </span>
+                          )}
+                          <time className="audit-time mono" dateTime={row.ts} title={row.ts}>
+                            {formatAuditAge(row.ts, nowTick)}
+                          </time>
+                          {verifiedRead(row) && row.origin && row.profileId && row.clientId && row.nodeId ? (
+                            <button
+                              type="button"
+                              className="audit-origin audit-origin-with-icon link-action"
+                              aria-label={"View verified read for " + formatHost(row.origin)}
+                              onClick={() => setReceipt(row)}
+                            >
+                              <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
+                              <span className="mono-truncate">{formatHost(row.origin)} ›</span>
+                            </button>
+                          ) : (
+                            <span className="audit-origin audit-origin-with-icon" title={row.origin || row.action}>
+                              {row.origin && (
+                                <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
+                              )}
+                              <span className="mono-truncate">
+                                {row.origin ? formatHost(row.origin) : formatAuditAction(row.action)}
+                              </span>
+                            </span>
+                          )}
+                          <span className={("badge " + badgeTone).trim()}>{label}</span>
+                        </div>
+                      );
+                    })
+                  )}
+                  {showAllAudit && (
+                    <div className="audit-pagination-status" role="status" aria-live="polite">
+                      {auditLoadingMore ? (
+                        <span className="audit-pagination-hint">Loading older activity…</span>
+                      ) : auditLoadError ? (
+                        <div className="audit-pagination-error">
+                          <span>{auditLoadError}</span>
                           <button
                             type="button"
-                            className="audit-origin audit-origin-with-icon link-action"
-                            aria-label={"View verified read for " + formatHost(row.origin)}
-                            onClick={() => setReceipt(row)}
+                            className="link-action"
+                            onClick={() => void loadMoreAudit()}
                           >
-                            <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
-                            <span className="mono-truncate">{formatHost(row.origin)} ›</span>
+                            Retry
                           </button>
-                        ) : (
-                          <span className="audit-origin audit-origin-with-icon" title={row.origin || row.action}>
-                            {row.origin && (
-                              <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
-                            )}
-                            <span className="mono-truncate">
-                              {row.origin ? formatHost(row.origin) : formatAuditAction(row.action)}
-                            </span>
-                          </span>
-                        )}
-                        <span className={("badge " + badgeTone).trim()}>{label}</span>
-                      </div>
-                    );
-                  })}
+                        </div>
+                      ) : hasMoreAudit ? (
+                        <button
+                          type="button"
+                          className="audit-load-more link-action"
+                          onClick={() => void loadMoreAudit()}
+                        >
+                          Load more
+                        </button>
+                      ) : filteredAudit.length > AUDIT_PREVIEW_COUNT ? (
+                        <span className="audit-pagination-hint">
+                          {mode === "cloud"
+                            ? "End of 60-day cloud history"
+                            : "End of stored history (14d / 10k cap)"}
+                        </span>
+                      ) : null}
+                      {hasMoreAudit && !auditLoadError && (
+                        <div
+                          ref={auditSentinelRef}
+                          className="audit-pagination-sentinel"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+                  )}
                 </div>
-                {filteredAudit.length > AUDIT_PREVIEW_COUNT && (
+                {(filteredAudit.length > AUDIT_PREVIEW_COUNT || snapshotLikelyTruncated || showAllAudit) && (
                   <button
                     type="button"
                     className="audit-view-all link-action"
                     aria-expanded={showAllAudit}
-                    aria-label={showAllAudit ? "Show recent audit events" : "View all loaded audit events"}
+                    aria-label={showAllAudit ? "Show recent audit events" : "View all audit events"}
                     aria-controls="workspace-audit-list"
-                    onClick={() => setShowAllAudit((prev) => !prev)}
+                    onClick={() => {
+                      if (showAllAudit) {
+                        resetAuditHistory(auditFilter);
+                        setShowAllAudit(false);
+                      } else {
+                        setShowAllAudit(true);
+                      }
+                    }}
                   >
                     {showAllAudit ? "Show recent" : "View all"}
                     <PortalIcon name={showAllAudit ? "chevronDown" : "chevronRight"} size={14} />

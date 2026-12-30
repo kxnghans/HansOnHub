@@ -180,6 +180,123 @@ const isNotExpiredAt = (iso: string, nowMs: number): boolean => {
 const hasId = (collection: ReadonlySet<string> | Record<string, unknown> | undefined, id: string): boolean =>
   !collection ? false : collection instanceof Set ? collection.has(id) : Object.prototype.hasOwnProperty.call(collection, id);
 
+export interface PortalOutdatedNode {
+  nodeId: string;
+  nodeName: string;
+  platform: string;
+  status: PortalNode["status"];
+  currentVersion: string;
+  targetVersion: string;
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+function parseVersionTuple(raw?: string | null): ParsedSemver | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
+  const [core, pre] = cleaned.split("-", 2);
+  const parts = (core ?? "").split(".");
+  if (parts.length !== 3) return null;
+  const major = Number(parts[0]);
+  const minor = Number(parts[1]);
+  const patch = Number(parts[2]);
+  if (![major, minor, patch].every((n) => Number.isInteger(n) && n >= 0)) return null;
+  return {
+    major,
+    minor,
+    patch,
+    prerelease: pre ? pre.split(".").filter(Boolean) : [],
+  };
+}
+
+export function compareDaemonSemver(a: string, b: string): number {
+  const pa = parseVersionTuple(a);
+  const pb = parseVersionTuple(b);
+  if (!pa || !pb) return 0;
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = pa.prerelease[i];
+    const y = pb.prerelease[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x) ? Number(x) : null;
+    const ny = /^\d+$/.test(y) ? Number(y) : null;
+    if (nx !== null && ny !== null) {
+      if (nx !== ny) return nx - ny;
+    } else if (nx !== null) {
+      return -1;
+    } else if (ny !== null) {
+      return 1;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function deriveOutdatedNodes(
+  nodes: readonly (Pick<PortalNode, "id" | "status"> & {
+    name?: string;
+    platform?: string;
+    daemonVersion?: string;
+  })[] = [],
+  update?: PortalStatusSummary["update"],
+  referenceVersion?: string | null,
+): { targetVersion: string | null; outdatedNodes: PortalOutdatedNode[] } {
+  const activeNodes = nodes.filter((node) => node.status !== "revoked");
+  const candidates: string[] = [];
+  if (update?.updateAvailable && update.latestVersion && parseVersionTuple(update.latestVersion)) {
+    candidates.push(update.latestVersion.trim().replace(/^v/i, ""));
+  }
+  if (referenceVersion && parseVersionTuple(referenceVersion)) {
+    candidates.push(referenceVersion.trim().replace(/^v/i, ""));
+  }
+  for (const node of activeNodes) {
+    if (node.daemonVersion && parseVersionTuple(node.daemonVersion)) {
+      candidates.push(node.daemonVersion.trim().replace(/^v/i, ""));
+    }
+  }
+  if (candidates.length === 0) {
+    return { targetVersion: null, outdatedNodes: [] };
+  }
+  let targetVersion = candidates[0]!;
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (compareDaemonSemver(candidates[i]!, targetVersion) > 0) {
+      targetVersion = candidates[i]!;
+    }
+  }
+  const outdatedNodes: PortalOutdatedNode[] = activeNodes
+    .filter((node) => {
+      const current = node.daemonVersion?.trim().replace(/^v/i, "");
+      return Boolean(current && parseVersionTuple(current) && compareDaemonSemver(current, targetVersion) < 0);
+    })
+    .map((node) => ({
+      nodeId: node.id,
+      nodeName: node.name?.trim() || node.id,
+      platform: node.platform || "unknown",
+      status: node.status,
+      currentVersion: node.daemonVersion!.trim().replace(/^v/i, ""),
+      targetVersion,
+    }))
+    .sort((a, b) => {
+      if (a.status === "online" && b.status !== "online") return -1;
+      if (a.status !== "online" && b.status === "online") return 1;
+      return a.nodeName.localeCompare(b.nodeName);
+    });
+  return { targetVersion, outdatedNodes };
+}
+
 export interface DerivePortalNotificationsInput {
   approvals: readonly PortalApproval[];
   proposals: readonly PortalPolicyProposal[];
@@ -189,7 +306,9 @@ export interface DerivePortalNotificationsInput {
   nodes?: readonly (Pick<
     PortalNode,
     "id" | "status" | "issues" | "loginService" | "pairingTokenExpiresAt"
-  > & { name?: string })[];
+  > & { name?: string; platform?: string; daemonVersion?: string })[];
+  /** Optional Portal release version used to spot nodes lagging behind the active Portal build. */
+  referenceVersion?: string | null;
   status?: Pick<
     PortalStatusSummary,
     | "stripeStatus"
@@ -241,6 +360,10 @@ export interface NewNotificationAlert {
 
 export interface DerivedPortalNotifications {
   providerIssues: (ProviderIssue & { nodeId: string; focusId: string })[];
+  outdatedNodes: PortalOutdatedNode[];
+  updateTargetVersion: string | null;
+  updateGroupId: string | null;
+  updateReleaseUrl: string | null;
   approvals: PortalApproval[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
@@ -408,7 +531,12 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
     }
   }
 
-  if (status?.update?.updateAvailable && status.update.latestVersion) {
+  const { outdatedNodes: detectedOutdated } = deriveOutdatedNodes(
+    input.nodes,
+    status?.update,
+    input.referenceVersion,
+  );
+  if (status?.update?.updateAvailable && status.update.latestVersion && detectedOutdated.length === 0) {
     out.push({
       id: `advisory:update:${status.update.latestVersion}`,
       kind: "update_available",
@@ -512,11 +640,28 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
       : []
   );
 
+  const dismissedAdvisories = input.dismissedAdvisoryIds ?? new Set<string>();
+  const { targetVersion: rawUpdateTarget, outdatedNodes: rawOutdatedNodes } = deriveOutdatedNodes(
+    input.nodes,
+    input.status?.update,
+    input.referenceVersion,
+  );
+  const rawUpdateGroupId =
+    rawOutdatedNodes.length > 0 && rawUpdateTarget
+      ? `advisory:daemon-update:${rawUpdateTarget}`
+      : null;
+  const updateDismissed = Boolean(rawUpdateGroupId && dismissedAdvisories.has(rawUpdateGroupId));
+  const outdatedNodes = updateDismissed ? [] : rawOutdatedNodes;
+  const updateTargetVersion = outdatedNodes.length > 0 ? rawUpdateTarget : null;
+  const updateGroupId = outdatedNodes.length > 0 ? rawUpdateGroupId : null;
+  const updateReleaseUrl = outdatedNodes.length > 0 ? (input.status?.update?.releaseUrl ?? null) : null;
+
   const commonIds = [
     ...challenges.map((c) => `challenge:${c.id}`),
     ...ownedDevicePairings.map((p) => `device-pair:${p.id}`),
     ...vaultPluginProposals.map((item) => `vault-plugin:${item.id}`),
     ...providerIssues.map((issue) => issue.focusId),
+    ...(updateGroupId ? [updateGroupId] : []),
     ...approvals.map((a) => `approval:${a.id}`),
     ...proposals.map((p) => `proposal:${p.id}`),
     ...settingProposals.map((sp) => `setting:${sp.id}`),
@@ -550,7 +695,10 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
 
   const describeNewItems = (prev: ReadonlySet<string>): NewNotificationAlert | null => {
     const newCh = challenges.filter((c) => !prev.has(`challenge:${c.id}`));
-    const newRec = liveRecoveries.filter((p) => !prev.has(`recovery:${makeProfileKey(p.nodeId, p.id)}`));
+    // The operator already has control. Keep recovery visible without sending a false sign-in alert.
+    const newRec = liveRecoveries.filter((p) =>
+      (p.streamMode !== "control" || p.recovery?.pending) &&
+      !prev.has(`recovery:${makeProfileKey(p.nodeId, p.id)}`));
     const newPair = ownedDevicePairings.filter((p) => !prev.has(`device-pair:${p.id}`));
     const newApp = approvals.filter((a) => !prev.has(`approval:${a.id}`));
     const newProp = proposals.filter((p) => !prev.has(`proposal:${p.id}`));
@@ -625,6 +773,10 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
 
   return {
     providerIssues,
+    outdatedNodes,
+    updateTargetVersion,
+    updateGroupId,
+    updateReleaseUrl,
     approvals,
     proposals,
     settingProposals,

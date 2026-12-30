@@ -12,7 +12,9 @@ An agent acts because the user asked it to, and modern AI models already enforce
 
 - **Default to Ask, not hard blocks:** If a normal browser can do it and the user has not explicitly placed a Block, HansOnHub should guide or ask rather than dead-ending.
 - **Hub Controls are authoritative (One Control = One Path):** `Block`, `Ask`, and `Allow` mean exactly what they say across the entire inheritance hierarchy (`Global → Device → Profile → Site / Client`) and across every enforcement surface (shared contracts, both policy engines, daemon runtime, MCP tool catalog, Relay, and Portal UI).
-  - Never ship a dead toggle, a shadow legacy flag (`stagingEnabled` / `autoLaunch`) that silently overrides a canonical Hub Control, or a hidden second lock (`advanced` / unpublished grant lists) that defeats an operator's `Allow` setting.
+  - Never ship a dead toggle, a shadow legacy flag (`stagingEnabled` / `autoLaunch`) that silently overrides a canonical Hub Control, or an unpublished restriction that defeats an operator's `Allow` setting.
+  - Arbitrary page JavaScript (`evaluate`) requires explicit Advanced client enrollment. Show this requirement in the Portal and explain it on denial. Enrollment still respects Write, site rules and sensitive-field protections.
+  - Protected profiles require explicit profile opt-in for Files and auto-launch. Site and client rules can narrow these permissions. Temporary approvals can satisfy Ask while Files is enabled and must expire on time.
   - Never stamp default `false` / `block` overrides onto lower scopes (profiles or devices) during migration or sync—**missing means inherit**; only explicit operator overrides live on lower scopes.
   - When the operator sets `Files`, `Submit & delete`, `Secrets & sign-in`, `Payments`, or `Add sites` to `Allow` / `On`, HansOnHub must execute (or propose, for `securityConfig: ask`) without hidden extra confirmation walls—while keeping invariant security boundaries intact.
 - **Opt-out by default:** Sites are accessible unless explicitly denied or caught by built-in guardrails.
@@ -33,11 +35,12 @@ HansOnHub is **node-first**. Your browser profiles, cookies, and local vault int
 - Hosted relays route MCP tool calls, never raw credentials.
 - Local password managers and secret vaults (1Password, Bitwarden, Infisical CLI or Direct API, KeePassXC, and custom bridges) execute strictly on the host machine—both domain-bound logins and user-identified non-domain-bound keys/notes/cards are injected locally without raw values ever entering an LLM prompt or cloud database.
 
-## 5. Recover automatically; interrupt only when a human is needed
-When a session expires, the node should resolve it quietly before bothering the operator:
+## 5. Self-heal automatically; interrupt only when a human is needed
+The product should just work. Outside of explicit operator permissions (`Block`, `Ask`, `Protected`, global `NODES_PAUSED`) and real safety boundaries, operational friction must self-heal automatically—never forcing the operator back to their computer to clean up stale locks or pauses:
 
-1. **Zero-tap local autofill:** If the host has a mapped local vault entry for the site, authenticate locally and resume the task automatically.
-2. **Interactive remote takeover:** Only escalate to the user when human presence is genuinely required—such as 2FA, CAPTCHAs, or an unmapped sign-in—and provide a live interactive view so it can be resolved from anywhere.
+1. **Self-healing daemon & MCP unblocking:** Idle-expired or closed remote Take Over sessions (with no unresolved interrupted write), orphaned startup pauses, stale Chromium lockfiles, wedged CDP targets, expired handoffs, and transient sign-in circuit-breaker state must clear automatically or be directly recoverable by the MCP agent through permission-governed self-healing tools (`restart_profile(mode: "recover")`, `clear_takeover_handoff`, `manage_tabs`, live vault re-probing)—while strictly respecting every explicit Hub Control, active human Take Over session, and interrupted-write (`pending !== null`) recovery guard.
+2. **Zero-tap local autofill:** If the host has a mapped local vault entry for the site and Hub Controls allow it, authenticate locally and resume the task automatically.
+3. **Interactive remote takeover:** Escalate to the operator only when human presence or an explicit permission decision is genuinely required—such as 2FA, CAPTCHAs, passkeys, unmapped sign-ins, or high-stakes approvals—and provide a live interactive view so it can be resolved from anywhere.
 
 ## 6. Stay invisible until visibility is required
 Background execution (`--headless=new`) should be the quiet default, not a rigid trap. Under `Auto` visibility, a profile runs headlessly for routine work, steps up to a visible window only when a site demands a real browser surface to clear sign-in or anti-bot checks, and returns cleanly to the background once idle.

@@ -47,10 +47,16 @@
 @keyframes portalPageSettle {
   from {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
+    filter: blur(2.5px);
+    transform: translate3d(0, 8px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
+    filter: blur(0px);
     transform: none;
   }
 }
@@ -58,25 +64,26 @@
 @keyframes portalSwapIn {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    filter: blur(2.5px);
+    transform: translate3d(0, 6px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
   }
   to {
     opacity: 1;
+    filter: blur(0px);
     transform: none;
   }
 }
 
-.page-transition {
-  transform-origin: center top;
-  animation: portalPageSettle var(--dur-slow) var(--ease-silk) backwards;
-}
-
 .portal-swap-in {
-  animation: portalSwapIn var(--dur-glide) var(--ease-silk) backwards;
+  animation: portalSwapIn var(--dur-glide) var(--ease-morph) backwards;
 }
 
 .page-stack > * {
-  animation: portalSwapIn var(--dur-slow) var(--ease-silk) backwards;
+  animation: portalSwapIn var(--dur-slow) var(--ease-morph) backwards;
 }
 
 .page-stack > *:nth-child(1) {
@@ -99,7 +106,6 @@
   .drawer-backdrop,
   .burger-drawer,
   .toast-bar,
-  .page-transition,
   .portal-swap-in,
   .page-stack > * {
     animation: none;
@@ -337,7 +343,7 @@
   padding: 10px 14px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: var(--drawer-bg);
+  background: var(--surface-elevated);
   color: var(--ink);
   box-shadow: var(--shadow-md);
   font-size: 13.5px;
@@ -399,10 +405,12 @@
     gap: 6px;
     flex: 1 1 auto;
     min-width: 0;
+    overflow: hidden;
   }
 
   .portal-brand {
     gap: 6px;
+    flex: 0 1 auto;
     min-width: 0;
   }
 
@@ -411,6 +419,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .portal-brand-pill {
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 11.5px;
   }
 
   .surface-switch {
@@ -438,6 +454,45 @@
     padding: 0 7px;
     gap: 4px;
   }
+}
+
+@media (max-width: 380px) {
+  .portal-header-inner {
+    padding: 0 8px;
+    gap: 4px;
+  }
+
+  .portal-brand-cluster {
+    gap: 5px;
+  }
+
+  .portal-brand {
+    gap: 5px;
+  }
+
+  .portal-brand-name {
+    font-size: 14px;
+  }
+
+  .portal-brand-pill {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  .portal-header-right {
+    gap: 3px;
+  }
+
+  .header-alert-pill {
+    min-width: 32px;
+    height: 30px;
+    padding: 0 6px;
+    gap: 3px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 640px) {
 
   .portal-main {
     padding: 18px 14px 56px;

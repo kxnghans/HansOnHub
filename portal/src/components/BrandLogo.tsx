@@ -23,7 +23,10 @@ export function BrandLogo({
 
   // Private previews can serve either environment. Keep the mark same-origin
   // before runtime configuration resolves and avoid cross-environment asset requests.
-  if (mode === "local" || fallbackLevel === 2 || (typeof window !== "undefined" && window.location.hostname.endsWith(".ts.net"))) {
+  const host = typeof window !== "undefined" ? window.location.hostname : "";
+  const isLocalPreview =
+    host === "localhost" || host.endsWith(".ts.net") || /^\d+(?:\.\d+){3}$/.test(host);
+  if (mode === "local" || fallbackLevel === 2 || isLocalPreview) {
     return <BrandMark size={size} />;
   }
 

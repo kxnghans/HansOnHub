@@ -9,6 +9,7 @@ import { resolveKeychainBackend } from "../../core/config-store";
 import type { VaultReadErrorCode } from "../../contracts";
 import {
   buildVaultSubprocessEnv,
+  httpsApiUrl,
   buildVaultTotpProvider,
   decodeCredential,
   detectPresetForSource,
@@ -237,6 +238,107 @@ export async function listScopedInfisicalApiKeys(
     return (await fetchList(true)).keys ?? [];
   }
   return first.keys ?? [];
+}
+
+export interface InfisicalDiscoveredProject {
+  id: string;
+  name: string;
+  environments: Array<{ slug: string; name: string }>;
+}
+
+/**
+ * Exchange operator-supplied Infisical credentials strictly in memory to discover non-secret
+ * projects and environments so the UI can populate dropdowns instead of asking for raw UUIDs.
+ * Never persists, logs, or echoes credentials.
+ */
+export async function discoverInfisicalProjects(
+  input: {
+    apiUrl?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  },
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ projects: InfisicalDiscoveredProject[] }> {
+  const apiUrl = input.apiUrl?.trim() || "https://app.infisical.com";
+  if (!httpsApiUrl.safeParse(apiUrl).success) return { projects: [] };
+  const parsedBase = new URL(apiUrl);
+
+  let accessToken = "";
+  if (input.authMode === "token") {
+    accessToken = input.token?.trim() ?? "";
+  } else {
+    const clientId = input.clientId?.trim() ?? "";
+    const clientSecret = input.clientSecret?.trim() ?? "";
+    if (!clientId || !clientSecret) return { projects: [] };
+    try {
+      const loginRes = await fetchImpl(new URL("/api/v1/auth/universal-auth/login", parsedBase.origin), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clientId, clientSecret }),
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!loginRes.ok) return { projects: [] };
+      const loginBody = (await loginRes.json()) as { accessToken?: unknown };
+      if (typeof loginBody.accessToken === "string") {
+        accessToken = loginBody.accessToken;
+      }
+    } catch {
+      return { projects: [] };
+    }
+  }
+  if (!accessToken) return { projects: [] };
+
+  for (const endpoint of ["/api/v1/workspace", "/api/v2/workspace"]) {
+    try {
+      const res = await fetchImpl(new URL(endpoint, parsedBase.origin), {
+        method: "GET",
+        headers: { Authorization: `Bearer ${accessToken}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status === 404 || res.status === 405) continue;
+      if (!res.ok) return { projects: [] };
+      const body = (await res.json()) as { workspaces?: unknown[]; projects?: unknown[] };
+      const rows = Array.isArray(body.workspaces)
+        ? body.workspaces
+        : Array.isArray(body.projects)
+          ? body.projects
+          : [];
+      const projects: InfisicalDiscoveredProject[] = [];
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const rec = row as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim() : typeof rec._id === "string" ? rec._id.trim() : "";
+        const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 120) : id;
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) continue;
+        const rawEnvs = Array.isArray(rec.environments) ? rec.environments : [];
+        const environments: Array<{ slug: string; name: string }> = [];
+        for (const envRow of rawEnvs) {
+          if (!envRow || typeof envRow !== "object") continue;
+          const envRec = envRow as Record<string, unknown>;
+          const slug = typeof envRec.slug === "string" ? envRec.slug.trim() : "";
+          const envName = typeof envRec.name === "string" && envRec.name.trim() ? envRec.name.trim().slice(0, 64) : slug;
+          if (/^[a-z0-9-]+$/i.test(slug) && !environments.some((item) => item.slug === slug)) {
+            environments.push({ slug, name: envName });
+          }
+        }
+        if (environments.length === 0) {
+          environments.push({ slug: "dev", name: "Development" });
+        }
+        if (!projects.some((item) => item.id === id)) {
+          projects.push({ id, name, environments });
+        }
+        if (projects.length >= 50) break;
+      }
+      return { projects };
+    } catch {
+      return { projects: [] };
+    }
+  }
+  return { projects: [] };
 }
 
 function buildCliReadArgs(source: RuntimeCredentialProvider, key: string): string[] {

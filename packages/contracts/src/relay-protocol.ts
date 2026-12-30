@@ -106,8 +106,8 @@ export function isCatalogListen(headers: Headers): boolean {
     headers
       .get("accept")
       ?.split(",")
-      .some((value) => value.trim() === "text/event-stream") === true &&
-    !headers.has("last-event-id") &&
+      .some((value) => value.split(";")[0]?.trim().toLowerCase() === "text/event-stream") === true &&
+    !(headers.get("last-event-id")?.trim()) &&
     CATALOG_PROTOCOLS.has(headers.get("mcp-protocol-version") ?? "2025-03-26")
   );
 }
@@ -197,6 +197,7 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "challenge_cancel",
   "vault_setup",
   "vault_plugin_decision",
+  "daemon_update",
 ] as const;
 
 export type RelayTakeoverAction = (typeof RELAY_TAKEOVER_ACTIONS)[number];

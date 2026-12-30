@@ -117,6 +117,7 @@ export interface ResolvedControls extends PermissionControlSet {
 }
 
 export interface ControlScopeTarget {
+  profileProtected?: boolean;
   profileId?: string;
   origin?: string;
   clientId?: string;
@@ -346,14 +347,14 @@ export function matchingSiteKey(
   const exact = sites[origin];
   if (exact) return origin;
 
-  const wildcardMatches = Object.entries(sites)
-    .filter(([pattern]) => pattern.includes("*") && matchesPolicyOrigin(pattern, origin))
-    .sort(([a], [b]) => {
-      if (b.length !== a.length) return b.length - a.length;
-      return a.localeCompare(b);
-    });
-
-  return wildcardMatches[0]?.[0];
+  // One pass, with no cached decisions across mutable control snapshots.
+  let best: string | undefined;
+  for (const key in sites) {
+    if (!Object.hasOwn(sites, key) || !key.includes("*")) continue;
+    if (best && (key.length < best.length || (key.length === best.length && key.localeCompare(best) >= 0))) continue;
+    if (matchesPolicyOrigin(key, origin)) best = key;
+  }
+  return best;
 }
 
 interface ControlOverrides {
@@ -460,6 +461,16 @@ export function controlOverrides(layer?: ScopeFlags): ControlOverrides {
   if (nextInternalPages !== undefined) out.internalPages = nextInternalPages;
 
   return out;
+}
+
+/** Materialize aliases and presets before editing so unrelated choices survive a save. */
+export function canonicalLayer(layer: ScopeFlags): ScopeFlags {
+  const output = { ...layer, ...controlOverrides(layer) };
+  for (const key of [
+    "autoLaunch", "headlessMode", "awake", "stagingEnabled", "filesAndStaging",
+    "submitDelete", "submitAndDestructive", "destructive", "permissionsPreset", "agentActionsPreset",
+  ] as const) delete output[key];
+  return output;
 }
 
 function mergeRestrictiveTriState<T extends TriStateControlMode>(
@@ -606,6 +617,10 @@ export function resolveControls(
   const scopeTarget: ControlScopeTarget =
     typeof target === "string" ? { profileId: target } : (target ?? {});
 
+  return resolveControlsWithSite(c, scopeTarget).resolved;
+}
+
+export function resolveControlsWithSite(c: Controls, scopeTarget: ControlScopeTarget) {
   const resolved: ResolvedControls = { ...defaults };
   applyScopeLayer(resolved, c.hub, true);
   applyScopeLayer(resolved, c.node, true);
@@ -616,7 +631,16 @@ export function resolveControls(
   const siteLayer = siteKey ? c.sites?.[siteKey] : undefined;
   const clientLayer = scopeTarget.clientId && c.clients ? c.clients[scopeTarget.clientId] : undefined;
   applyMergedSiteAndClient(resolved, siteLayer, clientLayer);
+  if (scopeTarget.profileProtected) {
+    // Only a profile opt-in can enable Files or browser launch. Siblings can narrow it.
+    const profile = controlOverrides(scopeTarget.profileId ? c.profiles[scopeTarget.profileId] : undefined);
+    resolved.files = resolved.stagingEnabled = profile.files === true && resolved.files;
+    resolved.autoLaunchBrowser = mergeRestrictiveTriState(
+      profile.autoLaunchBrowser ?? "block", resolved.autoLaunchBrowser,
+    )!;
+    resolved.autoLaunch = resolved.autoLaunchBrowser === "allow";
+  }
   resolved.permissionsPreset = derivePermissionsPreset(resolved);
   resolved.agentActionsPreset = deriveAgentActionsPreset(resolved);
-  return resolved;
+  return { resolved, matchedSiteKey: siteKey ?? null };
 }

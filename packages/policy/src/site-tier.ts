@@ -25,7 +25,7 @@ export function resolveEffectiveSiteTier({
   }
   if (tier === "auto" && !passive) {
     if (policy.grantedBy === "agent") return "ask";
-    if (category === "submit" && submitAndDelete === false && policy.interactMode !== "allow" && !explicit) return "ask";
+    if (category === "submit" && submitAndDelete === false && !explicit) return "ask";
   }
   return tier;
 }

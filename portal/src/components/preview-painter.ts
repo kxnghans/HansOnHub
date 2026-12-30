@@ -4,13 +4,13 @@ export function createPreviewPainter() {
   let canvas: HTMLCanvasElement | null = null;
   let generation = 0;
   let busy = false;
-  let pending: { source: Blob | string; onError?: () => void } | null = null;
+  let pending: { source: Blob | string; onError?: () => void; onPainted?: () => void } | null = null;
 
   async function paint() {
     if (!canvas || !pending || busy) return;
     const target = canvas;
     const current = generation;
-    const { source, onError } = pending;
+    const { source, onError, onPainted } = pending;
     pending = null;
     busy = true;
     let bitmap: ImageBitmap | undefined;
@@ -32,6 +32,7 @@ export function createPreviewPainter() {
       if (target.width !== image.width) target.width = image.width;
       if (target.height !== image.height) target.height = image.height;
       ctx.drawImage(image, 0, 0);
+      onPainted?.();
     } catch {
       if (generation === current && !pending) onError?.();
     } finally {
@@ -54,8 +55,8 @@ export function createPreviewPainter() {
       if (!node) reset();
       else void paint();
     },
-    push(source: Blob | string, onError?: () => void) {
-      pending = { source, onError };
+    push(source: Blob | string, onError?: () => void, onPainted?: () => void) {
+      pending = { source, onError, onPainted };
       void paint();
     },
   };

@@ -860,7 +860,7 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
     }
   });
 
-  test("injects Infisical project/env/path scope, forwards vault session env safely, and persists portal selection", async () => {
+  test("injects Infisical project/env/path scope, forwards vault session env safely, and persists portal selection", () => {
     const dir = makeTempDir("hansonhub-b13-infisical-scope-");
     const fakeInfisical = path.join(dir, process.platform === "win32" ? "infisical.exe" : "infisical");
     fs.writeFileSync(fakeInfisical, "", "utf8");
@@ -1032,7 +1032,10 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
     expect(atomicBreaker.tryReserve("work", "https://app.example")).toBe(true);
     expect(atomicBreaker.tryReserve("work", "https://app.example")).toBe(false);
 
-    // Live Infisical binary check when installed locally: safely classifies failure without throwing
+  });
+
+  // Keep live CLI credentials and network latency out of the hermetic unit suite.
+  test.if(process.env.HH_TEST_LIVE_INFISICAL === "1")("installed Infisical CLI safely classifies a missing key", async () => {
     const detected = detectInstalledVaultProviders();
     const liveInf = detected.find((d) => d.id === "infisical");
     if (liveInf) {
@@ -1045,5 +1048,5 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
       expect(outcome.value).toBeUndefined();
       expect(typeof outcome.locked).toBe("boolean");
     }
-  });
+  }, 30_000);
 });

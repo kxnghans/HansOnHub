@@ -431,7 +431,51 @@ export class FakeStateStore implements IStateStore {
   }
 
   public listAudit(limit = 100): AuditLogRecord[] {
-    return this.audits.slice(0, limit);
+    return [...this.audits]
+      .sort((a, b) => b.ts.localeCompare(a.ts) || b.id.localeCompare(a.id))
+      .slice(0, limit);
+  }
+
+  public listAuditPage(options?: {
+    limit?: number;
+    beforeTs?: string;
+    beforeId?: string;
+    decision?: "all" | "allowed" | "pending" | "blocked";
+  }) {
+    const limit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 50)));
+    const sorted = [...this.audits].sort((a, b) => b.ts.localeCompare(a.ts) || b.id.localeCompare(a.id));
+    const filtered = sorted.filter((row) => {
+      if (options?.decision === "allowed" && row.decision !== "allow") return false;
+      if (options?.decision === "pending" && row.decision !== "pending_approval") return false;
+      if (options?.decision === "blocked" && row.decision !== "deny" && row.decision !== "error") return false;
+      if (options?.beforeTs) {
+        if (row.ts > options.beforeTs) return false;
+        if (row.ts === options.beforeTs) {
+          if (!options.beforeId || row.id >= options.beforeId) return false;
+        }
+      }
+      return true;
+    });
+    const hasMore = filtered.length > limit;
+    const auditLogs = filtered.slice(0, limit);
+    const tail = auditLogs[auditLogs.length - 1];
+    return {
+      auditLogs,
+      nextCursor: hasMore && tail ? { ts: tail.ts, id: tail.id } : null,
+      hasMore,
+    };
+  }
+
+  public countAuditByDecision() {
+    let allowed = 0;
+    let pending = 0;
+    let blocked = 0;
+    for (const row of this.audits) {
+      if (row.decision === "allow") allowed += 1;
+      else if (row.decision === "pending_approval") pending += 1;
+      else if (row.decision === "deny" || row.decision === "error") blocked += 1;
+    }
+    return { all: this.audits.length, allowed, pending, blocked };
   }
 
   public getSettings(): NodeSettings {

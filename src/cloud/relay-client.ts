@@ -70,9 +70,15 @@ const MUTATING_MCP_TOOL_NAMES = new Set([
   "fill_payment_method",
 ]);
 
+const SLOW_CONTROL_TOOL_NAMES = new Set([
+  "list_vault_accounts",
+  "list_payment_methods",
+]);
+
 function classifyMcpRequestBody(decodedBody?: Uint8Array): {
   lane: "control" | "probe" | "browser";
   isMutatingWrite: boolean;
+  extendedTimeout?: boolean;
 } {
   if (!decodedBody || decodedBody.byteLength === 0) {
     return { lane: "browser", isMutatingWrite: false };
@@ -97,7 +103,11 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
         return { lane: "browser", isMutatingWrite: action === "open" || action === "close" };
       }
       if (CONTROL_PLANE_TOOL_NAMES.has(toolName)) {
-        return { lane: "control", isMutatingWrite: false };
+        return {
+          lane: "control",
+          isMutatingWrite: false,
+          ...(SLOW_CONTROL_TOOL_NAMES.has(toolName) ? { extendedTimeout: true } : {}),
+        };
       }
       return { lane: "browser", isMutatingWrite: MUTATING_MCP_TOOL_NAMES.has(toolName) };
     }
@@ -937,7 +947,7 @@ export class NodeRelayClient {
   private readonly catalogWaiters = new Map<string, AbortController>();
 
   private async handleCatalogListen(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
-    if (this.catalogWaiters.size >= 2 || this.catalogWaiters.has(frame.id)) {
+    if (this.catalogWaiters.size >= 4 || this.catalogWaiters.has(frame.id)) {
       this.safeSend(ws, buildJsonErrorFrame(frame.id, 429, "RELAY_BUSY", "Catalog listener capacity reached"));
       return;
     }
@@ -986,7 +996,7 @@ export class NodeRelayClient {
       }
     }
 
-    const { lane, isMutatingWrite } = classifyMcpRequestBody(decodedBody);
+    const { lane, isMutatingWrite, extendedTimeout } = classifyMcpRequestBody(decodedBody);
     const isControlLane = lane === "control";
     // Live status remains reachable behind a hung write, but cannot occupy ping/health slots.
     const probe = lane === "probe";
@@ -1036,7 +1046,10 @@ export class NodeRelayClient {
 
       try {
         const delivered: Array<() => void> = [];
-        const dispatchTimeoutMs = isControlLane || probe ? this.controlDispatchTimeoutMs : this.mcpDispatchTimeoutMs;
+        const dispatchTimeoutMs =
+          (isControlLane || probe) && !extendedTimeout
+            ? this.controlDispatchTimeoutMs
+            : this.mcpDispatchTimeoutMs;
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutTimer = setTimeout(() => {
             controller.abort();

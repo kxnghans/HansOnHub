@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { ClientTabManager } from "../../src/browser/tab-manager";
 import { downloadStatus } from "../../src/browser/download-jobs";
 import { PlaywrightBrowserRuntime } from "../../src/browser/runtime";
 import { forceKillPid, removeTempDirWithRetry } from "../helpers/test-cleanup";
@@ -392,7 +393,10 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
         res.end(`<!doctype html><html><head><title>Native Fallback Test</title></head><body>
           <a id="blob-2mb" download="blob-2mb.bin">Blob 2MB</a>
           <a id="blob-8mb" download="blob-8mb.bin">Blob 8MB</a>
-          <a id="main-data" download="main-note.txt" href="data:text/plain,hello-from-main">Main Data</a>
+          <label><input id="agree" type="checkbox" style="position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden">Test checkbox <a href="#terms">Terms</a></label>
+          <button id="del" type="button" onclick="this.remove()"><span>Delete item</span></button>
+          <button id="deleted" type="button">Deleted items</button>
+          <a id="main-data" download="main-note.txt" >Main Data</a>
           <button id="trigger-iframe" type="button">Trigger Iframe Data Download</button>
           <iframe id="xframe" src="${iframeOrigin}/frame"></iframe>
           <div id="harness-ready">booting</div>
@@ -402,6 +406,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
               for (let i = 0; i < arr.length; i += 4096) arr[i] = (i >>> 12) & 0xff;
               return URL.createObjectURL(new Blob([arr], { type: "application/octet-stream" }));
             }
+            document.getElementById("main-data").href = "data:application/octet-stream;base64," + "QUJD".repeat(1048576);
             document.getElementById("blob-2mb").href = makeBlobUrl(${2 * 1024 * 1024});
             document.getElementById("blob-8mb").href = makeBlobUrl(${8 * 1024 * 1024});
             window.addEventListener("message", (ev) => {
@@ -457,6 +462,38 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           timeoutMs: 5_000,
         });
 
+        // Prove browser telemetry works independently of deprecated Page events.
+        const { tabs } = runtime as unknown as { tabs: ClientTabManager };
+        const tab = tabs.getExistingTab("native", client.id)!;
+        for (const type of ["check", "check", "uncheck"] as const) {
+          const result = await runtime.interact(client.id, "native", { type, selector: "#agree" });
+          expect(result.executed).toBe(true);
+          expect(await tab.page.locator("#agree").isChecked()).toBe(type === "check");
+        }
+        expect(tab.page.url()).not.toContain("#terms");
+        await expect(runtime.interact(client.id, "native", { type: "click", selector: "#del span" }))
+          .rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+        expect((await runtime.interact(client.id, "native", { type: "click", selector: "#deleted" })).executed).toBe(true);
+        const deleteButton = tab.page.locator("#del");
+        await deleteButton.focus();
+        await expect(runtime.interact(client.id, "native", { type: "press", selector: "", key: "Enter" }))
+          .rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+        const box = (await deleteButton.boundingBox())!;
+        await expect(runtime.interact(client.id, "native", { type: "click", selector: "", x: Math.floor(box.x + 2), y: Math.floor(box.y + 2) }))
+          .rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+        expect(await deleteButton.count()).toBe(1);
+        const current = store.controls.read();
+        store.controls.save(current.revision, {
+          ...current.controls, hub: { ...current.controls.hub, submitAndDelete: true },
+        });
+        expect((await runtime.interact(client.id, "native", { type: "click", selector: "#del" })).executed).toBe(true);
+        expect(await deleteButton.count()).toBe(0);
+        const { cdpSession } = tab.interceptor as unknown as {
+          cdpSession: { removeAllListeners(event: string): void };
+        };
+        cdpSession.removeAllListeners("Page.downloadWillBegin");
+        cdpSession.removeAllListeners("Page.downloadProgress");
+
         // 1. Real Chromium native blob: download (2 MiB) succeeds via GUID-correlated telemetry.
         const blobOk = await runtime.interact(client.id, "native", {
           type: "capture_download",
@@ -483,7 +520,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           selector: "#main-data",
         });
         expect(mainData.executed).toBe(true);
-        expect(mainData.downloadReceipt?.bytes).toBe("hello-from-main".length);
+        expect(mainData.downloadReceipt?.bytes).toBe(3 * 1024 * 1024);
 
         // 4. Real Chromium cross-origin OOPIF iframe data: download MUST fail closed (never attributed to parent page).
         await expect(

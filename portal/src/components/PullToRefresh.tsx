@@ -6,6 +6,7 @@ import {
   PTR_SHARDS,
   clamp,
   computeEmblemPose,
+  computeGlobeMeridianPaths,
   computeRubberBandDistance,
   computeShardPose,
   createSnapBurstGeometry,
@@ -366,7 +367,12 @@ export function PullToRefresh({
   const frontCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const emblemWrapRef = useRef<HTMLDivElement | null>(null);
   const globeWrapRef = useRef<SVGGElement | null>(null);
+  const meridianLRef = useRef<SVGPathElement | null>(null);
+  const meridianRRef = useRef<SVGPathElement | null>(null);
+  const backShardsRef = useRef<SVGGElement | null>(null);
+  const frontShardsRef = useRef<SVGGElement | null>(null);
   const shardRefs = useRef<Array<SVGGElement | null>>([]);
+  const shardInFrontRef = useRef<boolean[]>(PTR_SHARDS.map(() => false));
 
   const mountedRef = useRef(true);
   const disabledRef = useRef(disabled);
@@ -632,6 +638,14 @@ export function PullToRefresh({
           `scale(${pose.globeScale.toFixed(3)}, ${(pose.globeScale * round).toFixed(3)}) rotate(${tilt.toFixed(2)}deg)`;
       }
 
+      const meridians = computeGlobeMeridianPaths(eng.orbitSpin, eng.orbitBlend);
+      meridianLRef.current?.setAttribute("d", meridians.left);
+      meridianRRef.current?.setAttribute("d", meridians.right);
+
+      const backGroup = backShardsRef.current;
+      const frontGroup = frontShardsRef.current;
+      const allowFrontLayer = eng.orbitBlend > 0.14 && eng.fracture > 0.14 && pose.diamondFold < 0.2;
+
       for (let i = 0; i < PTR_SHARDS.length; i++) {
         const el = shardRefs.current[i];
         if (!el) continue;
@@ -640,6 +654,11 @@ export function PullToRefresh({
         );
         el.setAttribute("transform", shard.svgTransform);
         el.style.opacity = shard.opacity.toFixed(3);
+        const wantFront = allowFrontLayer && shard.depthZ >= 0;
+        if (backGroup && frontGroup && shardInFrontRef.current[i] !== wantFront) {
+          shardInFrontRef.current[i] = wantFront;
+          (wantFront ? frontGroup : backGroup).appendChild(el);
+        }
       }
 
       if (h < 2) return;
@@ -847,6 +866,10 @@ export function PullToRefresh({
         }
 
         portalHaptic("success");
+        // Wrap orbital phase to the shortest signed offset (-PI..PI) so shards glide
+        // cleanly into magnetic Winged-H lock without unwinding previous full revolutions.
+        const wrappedSpin = ((eng.orbitSpin % TAU) + TAU) % TAU;
+        eng.orbitSpin = wrappedSpin > Math.PI ? wrappedSpin - TAU : wrappedSpin;
         eng.snapBurstT = 0;
         eng.foldT = 0;
         eng.fractureVel = -4.4;
@@ -1120,7 +1143,17 @@ export function PullToRefresh({
       />
 
       <div ref={emblemWrapRef} className="ptr-emblem-wrap" aria-hidden="true">
-        <BrandMark size={116} motion={{ shards: shardRefs, globe: globeWrapRef }} />
+        <BrandMark
+          size={116}
+          motion={{
+            shards: shardRefs,
+            backShards: backShardsRef,
+            frontShards: frontShardsRef,
+            globe: globeWrapRef,
+            left: meridianLRef,
+            right: meridianRRef,
+          }}
+        />
       </div>
 
       <canvas

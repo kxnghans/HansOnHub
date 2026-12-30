@@ -57,7 +57,7 @@ export function OperatorPassCard({
     : account.email
       ? `@${account.email.split("@")[0]}`
       : "localhost";
-  const shortId = account.id ? account.id.slice(0, 8).toUpperCase() : "LOCAL-01";
+  const shortId = account.id === "local-guest" ? "GUEST" : account.id ? account.id.slice(0, 8).toUpperCase() : "LOCAL-01";
   return (
     <article className="panel-card identity-pass hoh-hero-grid" aria-label="Operator Pass">
       <div className="line-row">

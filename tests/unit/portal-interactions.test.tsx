@@ -47,18 +47,18 @@ test("session actions respect device identity, viewer access, and revocation", (
   const render = (offline = false, mode = "cloud") => act(async () => root.render(
     h(LiveSessions, { snapshot, adapter: { mode, takeover: async () => ({}) }, offline, refresh() {} },
       h(PageRefreshContext.Provider, { value: { refreshing: snapshot.status.paused, onRefresh: () => calls++ } },
-        h(PageHeading, { title: "Workspace" }), h(WatchLive, { profile: { ...work } }))),
+        h(PageHeading, { title: "Workspace" }), h(SessionIcons), h(WatchLive, { profile: { ...work } }))),
   ));
   const buttons = () => win.document.querySelectorAll("button.session-icon");
   await render();
   expect(Array.from(buttons(), b => b.title)).toEqual([
     "Watch Work live · Chrome on Mac", "Watch Work live · Chrome on Laptop",
-    "Work · Take Over in progress · Chrome on Mac",
+    "Work · Reopen Take Over · Chrome on Mac",
   ]);
-  expect(buttons()[2]?.getAttribute("aria-disabled")).toBe("true");
+  expect(buttons()[2]?.getAttribute("aria-disabled")).toBeNull();
+  expect(buttons()[2]?.getAttribute("aria-haspopup")).toBe("dialog");
+  expect(buttons()[2]?.classList.contains("is-controlled")).toBe(true);
   expect(buttons()[2]?.querySelector(".session-site")).toBeNull();
-  await act(async () => buttons()[2]!.click());
-  expect(win.document.querySelector(".toast-bar, [role=dialog]")).toBeNull();
   snapshot.profiles[0] = { ...work, watchHost: "mail.yahoo.com", headless: true };
   snapshot.profiles[1] = { ...work, nodeId: "two", headless: false, watchHost: "private.local" };
   await render();
@@ -75,7 +75,10 @@ test("session actions respect device identity, viewer access, and revocation", (
   expect(buttons()[0]?.querySelector(".session-site img")).toBeNull();
   snapshot.profiles[0] = { ...work, watchHost: "news.ycombinator.com" };
   await render(false, "local");
-  expect(win.document.querySelector(".session-site")).toBeNull();
+  expect(buttons()[0]?.querySelector(".session-site img")?.getAttribute("src")).toBe(
+    "/api/favicon?host=news.ycombinator.com",
+  );
+  expect(buttons()[1]?.querySelector(".session-site")).toBeNull();
   await render();
   expect(buttons()[0]?.querySelector(".session-site img")).not.toBeNull();
   expect(win.document.querySelector(".btn-watch-live")?.textContent).toContain("Watch live");
@@ -318,8 +321,8 @@ test("Account opens the selected remote vault and mounts the import guide only w
     toggle.click();
     await import("../../portal/src/components/VaultRemoteSetup");
   });
-  await waitForDom(() => Boolean(doc.querySelector("#vault-detail-bitwarden details")?.textContent?.includes("Unlock Bitwarden on a paired device")));
-  expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden on a paired device");
+  await waitForDom(() => Boolean(doc.querySelector("#vault-detail-bitwarden details")?.textContent?.includes("Unlock Bitwarden remotely")));
+  expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden remotely");
   expect(doc.querySelector("#vault-detail-infisical details")).toBeNull();
   await act(async () => toggle.click());
   expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();
@@ -337,7 +340,7 @@ test("Account opens the selected remote vault and mounts the import guide only w
   expect(doc.activeElement).toBe(trigger);
 }));
 
-function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "control", input = async () => ({})) {
+function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "control", input = async () => ({}), changeMode = null) {
   const frame = {
     profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
     url: "https://example.com/", origin: "https://example.com", title: "Example", mode,
@@ -349,6 +352,7 @@ function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "con
       profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
       adapter: { mode: "cloud", takeover: async (_, action, options) => {
         if (action === "input") return input(options.event, frame);
+        if (action === "take_control" && changeMode) return changeMode();
         return { frame };
       } },
       refresh() {},
@@ -411,9 +415,56 @@ test("mobile keyboard focuses inside both gestures, handles soft edits and ignor
     });
     expect(events.some(event => event.text === "discard")).toBe(false);
     expect(focused()).toBe(false);
+    expect(tucked()).toBe(false);
+    await act(async () => win.document.querySelector('[aria-label="Temporarily hide browser controls"]')!.click());
     expect(tucked()).toBe(true);
     await act(async () => win.document.querySelector(".takeover-hud-reveal")!.click());
     expect(tucked()).toBe(false);
+  }));
+
+test("Take Over waits for confirmation, ignores repeated taps and stale watch polls", () =>
+  withPortal(async (win, root) => {
+    let confirm;
+    let switches = 0;
+    let inputs = 0;
+    await renderPreview(root, "watch", async () => { inputs++; return {}; }, () => {
+      switches++;
+      return new Promise(resolve => { confirm = resolve; });
+    });
+    const take = win.document.querySelector('[aria-label="Take over browser control"]')!;
+    const stage = win.document.querySelector(".takeover-canvas-stage")!;
+    await act(async () => { take.click(); take.click(); });
+    await act(async () => stage.click());
+    expect(switches).toBe(1);
+    expect(inputs).toBe(0);
+    expect(stage.classList.contains("is-watching")).toBe(true);
+    expect(win.document.querySelector(".is-hud-tucked")).toBeNull();
+    await act(async () => confirm({ mode: "control" }));
+    expect(stage.classList.contains("is-interactive")).toBe(true);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)); });
+    expect(stage.classList.contains("is-interactive")).toBe(true);
+  }));
+
+test("closing during a delayed switch allows the same profile to reconnect and switch again", () =>
+  withPortal(async (win, root) => {
+    let finish;
+    const adapter = { mode: "cloud", takeover: async (_, action) => action === "take_control"
+      ? new Promise(resolve => { finish = resolve; }) : { mode: "watch" } };
+    const render = handoffId => act(async () => root.render(h(Recovery, {
+      adapter, studioOnly: true, initialMode: "watch", focus: "work", clients: [], policies: [], nodes: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }], refresh() {}, handoffId,
+    })));
+    await render("first");
+    const take = () => win.document.querySelector('[aria-label="Take over browser control"]')!;
+    await act(async () => take().click());
+    expect(take().disabled).toBe(true);
+    await act(async () => win.document.querySelector('[aria-label="Close remote studio"]')!.click());
+    await render("second");
+    await act(async () => finish({ mode: "control" }));
+    expect(take().disabled).toBe(false);
+    await act(async () => take().click());
+    await act(async () => finish({ mode: "control" }));
+    expect(win.document.querySelector(".takeover-canvas-stage.is-interactive")).toBeTruthy();
   }));
 
 test("Watch taps toggle controls, settle timer resets on activity and the tab menu pins the HUD", () =>
@@ -505,6 +556,9 @@ test("preview painter keeps only the newest waiting JPEG, closes bitmaps and dis
 test("binary push acknowledges immediately without React commits for new pixels and pauses hidden viewers", () =>
   withPortal(async (win, root) => {
     const acks: string[] = [];
+    const painted: number[] = [];
+    let release;
+    Object.assign(win.HTMLCanvasElement.prototype, { getContext: () => ({ drawImage: image => painted.push(image.width) }) });
     let commits = 0;
     class MockViewer {
       static OPEN = 1;
@@ -518,8 +572,8 @@ test("binary push acknowledges immediately without React commits for new pixels 
     const originalWs = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
     const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
     Object.defineProperty(globalThis, "WebSocket", { value: MockViewer, configurable: true });
-    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async () =>
-      ({ width: 100, height: 80, close() {} }) });
+    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async source =>
+      ({ width: (await source.arrayBuffer()).byteLength === 2 ? 240 : 100, height: 80, close() {} }) });
     const push = (seq: number, origin = "https://example.com") => MockViewer.instance.onmessage!({
       data: encodeTakeoverStreamPacket({
         type: "takeover_frame_push", profileId: "work", width: 100, height: 80, origin, mode: "watch",
@@ -531,7 +585,11 @@ test("binary push acknowledges immediately without React commits for new pixels 
         h(Recovery, {
           studioOnly: true, initialMode: "watch", focus: "work", clients: [], nodes: [], policies: [],
           profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
-          adapter: { mode: "cloud", takeover: async () => ({ streamTicket: "one", streamPath: "/stream" }),
+          adapter: { mode: "cloud", takeover: async (_, action) => {
+              if (action === "take_control") return { mode: "control" };
+              if (action === "release_control") return new Promise(resolve => { release = resolve; });
+              return { streamTicket: "one", streamPath: "/stream" };
+            },
             resolveTakeoverStreamUrl: () => "wss://example.com/stream" },
           refresh() {},
         }))));
@@ -552,6 +610,18 @@ test("binary push acknowledges immediately without React commits for new pixels 
       await act(async () => push(5, "https://other.example"));
       expect(commits).toBeGreaterThan(first);
       expect(win.document.querySelector(".takeover-pill-host")?.textContent).toBe("other.example");
+      await act(async () => win.document.querySelector('[aria-label="Take over browser control"]')!.click());
+      await act(async () => win.document.querySelector('[aria-label="Hand back control to agent"]')!.click());
+      await act(async () => MockViewer.instance.onmessage!({
+        data: encodeTakeoverStreamPacket({
+          type: "takeover_frame_push", profileId: "work", width: 240, height: 80, mode: "watch",
+          timestamp: "6", frameRevision: 6,
+        }, new Uint8Array([6, 7])).buffer,
+      }));
+      expect(painted.at(-1)).toBe(100);
+      await act(async () => { release({ mode: "watch" }); await Bun.sleep(0); });
+      expect(painted.at(-1)).toBe(240);
+      expect(win.document.querySelector(".takeover-canvas-stage canvas")!.width).toBe(240);
     } finally {
       for (const [name, descriptor] of [["WebSocket", originalWs], ["createImageBitmap", originalBitmap]] as const) {
         if (descriptor) Object.defineProperty(globalThis, name, descriptor);
@@ -643,7 +713,9 @@ test("Take Over picker, ephemeral reveal expiry, local fill, and keyboard access
     await click("Hide password for second@example.org");
     expect(doc.body.textContent).not.toContain(preview);
     await show();
-    await act(async () => win.dispatchEvent(new win.Event("pagehide")));
+    // Returning from the back-forward cache keeps control but must clear secrets.
+    await act(async () => win.dispatchEvent(Object.assign(new win.Event("pagehide"), { persisted: true })));
+    expect(calls.some(c => c.action === "stop")).toBe(false);
     expect(doc.body.textContent).not.toContain(preview);
     await show();
     await click("Close vaults");

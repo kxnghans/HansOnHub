@@ -1,4 +1,6 @@
 import type { ResolvedVaultBinding } from "./bindings";
+import { spawn } from "node:child_process";
+import { stripVTControlCharacters } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -10,6 +12,7 @@ import {
   resolveEnabledSourcesForEntry,
   detectInstalledVaultProviders,
   infisicalApiProvider,
+  httpsApiUrl,
   infisicalScopeSchema,
   isInfisicalProvider,
   name,
@@ -198,6 +201,157 @@ export function configureInfisicalCliScope(
     try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
   }
   return { configured: true, folder: scope.folder };
+}
+
+export interface InfisicalScopeMetadata {
+  configured: boolean;
+  apiUrl: string;
+  projectId: string;
+  environment: string;
+  folder: string;
+  authMode: "universal_auth" | "token" | "cli";
+  cliInstalled: boolean;
+}
+
+/**
+ * Return only non-secret Infisical configuration metadata so the local setup form can auto-fill
+ * region, project, environment, and folder without asking the operator to re-enter them.
+ */
+export function readInfisicalScopeMetadata(
+  home: string,
+  detectInstalled: () => DetectedVaultProvider[] = detectInstalledVaultProviders,
+): InfisicalScopeMetadata {
+  const cliInstalled = detectInstalled().some((item) => item.id === "infisical");
+  const defaults: InfisicalScopeMetadata = {
+    configured: false,
+    apiUrl: "https://app.infisical.com",
+    projectId: "",
+    environment: "dev",
+    folder: "/browser",
+    authMode: "universal_auth",
+    cliInstalled,
+  };
+  const configPath = path.join(home, "credential-providers.json");
+  if (!existsSync(configPath)) return defaults;
+  try {
+    const parsed = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+    const apiEntry = Object.entries(parsed.providers).find(
+      ([, src]) => src.kind === "infisical-api",
+    )?.[1];
+    const cliEntry = Object.entries(parsed.providers).find(
+      ([id, src]) => src.kind === "cli" && isInfisicalProvider(id, src),
+    )?.[1];
+    const scope = parsed.infisicalScope;
+    if (apiEntry && apiEntry.kind === "infisical-api") {
+      return {
+        configured: true,
+        apiUrl: apiEntry.apiUrl || "https://app.infisical.com",
+        projectId: apiEntry.projectId || scope?.projectId || "",
+        environment: apiEntry.environment || scope?.environment || "dev",
+        folder: apiEntry.folder || scope?.folder || "/browser",
+        authMode: apiEntry.authMode,
+        cliInstalled,
+      };
+    }
+    if (cliEntry || scope) {
+      return {
+        configured: Boolean(scope?.projectId),
+        apiUrl: "https://app.infisical.com",
+        projectId: scope?.projectId ?? "",
+        environment: scope?.environment ?? "dev",
+        folder: scope?.folder ?? "/browser",
+        authMode: "cli",
+        cliInstalled,
+      };
+    }
+  } catch {
+    // Ignore malformed local file and return safe defaults.
+  }
+  return defaults;
+}
+
+const defaultLoginLifetime = new AbortController();
+const pendingCliLogins = new WeakMap<AbortSignal, Map<string, Promise<{ started: true; authUrl?: string }>>>();
+
+/**
+ * Launch the official `infisical login` browser OAuth handshake locally on this device.
+ * Never passes shell strings; captures only an optional HTTPS login URL printed by the CLI.
+ */
+export async function startInfisicalCliBrowserLogin(
+  input: { apiUrl?: string; signal?: AbortSignal } = {},
+  detectInstalled: () => DetectedVaultProvider[] = detectInstalledVaultProviders,
+): Promise<{ started: true; authUrl?: string }> {
+  const rawUrl = input.apiUrl?.trim() || "https://app.infisical.com";
+  if (!httpsApiUrl.safeParse(rawUrl).success) {
+    throw new HansonError("VALIDATION_ERROR", "Use a public HTTPS Infisical URL without embedded credentials.");
+  }
+  const { origin } = new URL(rawUrl);
+  const signal = input.signal ?? defaultLoginLifetime.signal;
+  signal.throwIfAborted();
+  const logins = pendingCliLogins.get(signal) ?? new Map<string, Promise<{ started: true; authUrl?: string }>>();
+  pendingCliLogins.set(signal, logins);
+  const pending = logins.get(origin);
+  if (pending) return pending;
+  const detected = detectInstalled().find((item) => item.id === "infisical");
+  const executable = detected?.provider.kind === "cli" ? detected.provider.executable : undefined;
+  if (!executable) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Infisical CLI is not installed on this device. Install @infisical/cli or use Universal Auth.",
+    );
+  }
+  const args = ["login", "--method=user"];
+  if (input.apiUrl?.trim()) args.push("--domain", origin + "/api");
+  const login = new Promise<{ started: true; authUrl?: string }>((resolve, reject) => {
+    let settled = false;
+    let combined = "";
+    const child = spawn(executable, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      signal,
+      timeout: 5 * 60_000,
+      env: { ...process.env, INFISICAL_DISABLE_UPDATE_CHECK: "true" },
+    });
+    const finish = (authUrl?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off("data", scan).resume();
+      child.stderr?.off("data", scan).resume();
+      resolve(authUrl ? { started: true, authUrl } : { started: true });
+    };
+    const scan = (chunk: Buffer) => {
+      combined = (combined + chunk.toString("utf8")).slice(-8192);
+      for (const match of stripVTControlCharacters(combined).matchAll(/https:\/\/[^\s"'<>]+/gi)) {
+        const url = match[0].replace(/[.,;)]+$/, "");
+        if (!httpsApiUrl.safeParse(url).success) continue;
+        const parsed = new URL(url);
+        if (parsed.origin === origin && /(?:login|auth|cli)/i.test(parsed.pathname)) {
+          finish(parsed.href);
+          break;
+        }
+      }
+    };
+    child.once("close", code => {
+      if (logins.get(origin) === login) logins.delete(origin);
+      if (!settled && code !== 0) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new HansonError("INTERNAL_ERROR", "Infisical browser sign-in exited before it opened."));
+      } else finish();
+    });
+    child.stdout?.on("data", scan);
+    child.stderr?.on("data", scan);
+    child.once("error", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new HansonError("INTERNAL_ERROR", "Could not start Infisical browser sign-in."));
+    });
+    const timer = setTimeout(() => finish(), 1500);
+  });
+  logins.set(origin, login);
+  void login.catch(() => { if (logins.get(origin) === login) logins.delete(origin); });
+  return login;
 }
 
 /** Save an operator-picked Infisical reference (secret or site login), never a secret value or policy grant. */

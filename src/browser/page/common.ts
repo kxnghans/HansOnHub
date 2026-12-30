@@ -208,6 +208,8 @@ export const PASSWORD_CHANGE_SELECTOR_PATTERN =
   /(?:change[-_]?password|new[-_]?password|current[-_]?password|reset[-_]?password|(?:disable|remove|turn[-_]?off|reset)[-_]?(?:2fa|two[-_]?factor))/i;
 export const ACCOUNT_DELETE_SELECTOR_PATTERN =
   /(?:delete[-_]?account|account[-_]?delete|close[-_]?account|deactivate[-_]?account)/i;
+// Match the control's human-facing action, never arbitrary IDs or surrounding page text.
+export const DELETE_ACTION_PATTERN = /^(?:(?:confirm|permanently)\s+)?delete(?:\s|$|[.…!?])/i;
 export const PAYMENT_SUBMIT_PATTERN =
   /\b(?:pay\s+now|pay\s*\$|place\s+(?:your\s+)?order|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|submit\s+payment|authorize\s+payment|buy\s+now)\b/i;
 export const PAYMENT_IFRAME_HINT_SOURCE =

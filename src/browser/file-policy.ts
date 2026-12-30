@@ -1,11 +1,11 @@
 import {
-  PERMISSION_PRESET_CONFIGS,
+  type Controls,
   resolveControls,
   type IPolicyEvaluator,
   type IStateStore,
-  type ScopeFlags,
+  type ProfileRecord,
 } from "../contracts";
-import { matchingSiteKey } from "@hansonhub/contracts/resolve-controls";
+import { controlOverrides } from "@hansonhub/contracts/resolve-controls";
 import { DEFAULT_MAX_STAGING_FILE_BYTES } from "./staging";
 
 export interface EffectiveFilePolicy {
@@ -16,40 +16,6 @@ export interface EffectiveFilePolicy {
   retentionMs?: number;
 }
 
-/**
- * Determine whether a single scope layer (`sites[origin]` or `clients[clientId]`) explicitly
- * sets `files` — honoring canonical `files`, legacy aliases (`filesAndStaging`, `stagingEnabled`),
- * AND preset-derived `permissionsPreset` (`block`/`ask` -> false, `allow` -> true).
- */
-function resolveExplicitLayerFiles(layer?: ScopeFlags): boolean | undefined {
-  if (!layer) return undefined;
-  const direct = layer.files ?? layer.filesAndStaging ?? layer.stagingEnabled;
-  if (direct !== undefined) {
-    return direct;
-  }
-  if (
-    layer.permissionsPreset === "block" ||
-    layer.permissionsPreset === "ask" ||
-    layer.permissionsPreset === "allow"
-  ) {
-    return PERMISSION_PRESET_CONFIGS[layer.permissionsPreset].files;
-  }
-  return undefined;
-}
-
-/**
- * Single authoritative resolver for file staging governance across the 4-tier inheritance chain
- * (`Global -> Device -> Profile -> Site / Client`).
- *
- * Rules:
- * - Protected profiles require `profile.stagingEnabled === true`, and narrower explicit denials
- *   (`sites[origin]` or `clients[clientId]` resolving `files` to `false` directly, via legacy
- *   aliases, or via `permissionsPreset: "block" | "ask"`) still block.
- * - Unprotected profiles resolve via `resolveControls({ profileId, clientId, origin })` when
- *   Hub Controls are present, supporting both site/client-only enablement (`profile.files=false`,
- *   `site.files=true` or `site.permissionsPreset="allow"`) and site/client-only revocation.
- * - Legacy stores without `store.controls` fall back to `profile.stagingEnabled === true`.
- */
 function normalizeOriginKey(origin?: string): string | undefined {
   if (!origin) return undefined;
   try {
@@ -70,47 +36,22 @@ export function resolveEffectiveFilePolicy(params: {
   origin?: string;
 }): EffectiveFilePolicy {
   const { store, profileId, clientId } = params;
-  const origin = normalizeOriginKey(params.origin);
-  const profile = store?.getProfile(profileId);
-  if (!profile) {
-    return {
-      enabled: false,
-      maxFileBytes: DEFAULT_MAX_STAGING_FILE_BYTES,
-    };
-  }
+  return filePolicyForSnapshot(store?.getProfile(profileId), store?.controls?.read().controls,
+    clientId, normalizeOriginKey(params.origin));
+}
 
-  const controls = store?.controls?.read().controls;
-  if (!controls) {
-    return {
-      enabled: profile.stagingEnabled === true,
-      maxFileBytes: DEFAULT_MAX_STAGING_FILE_BYTES,
-    };
+function filePolicyForSnapshot(
+  profile: ProfileRecord | null | undefined,
+  controls: Controls | undefined,
+  clientId?: string,
+  origin?: string,
+): EffectiveFilePolicy {
+  if (!profile || !controls) {
+    return { enabled: profile?.stagingEnabled === true, maxFileBytes: DEFAULT_MAX_STAGING_FILE_BYTES };
   }
-
   const resolved = resolveControls(controls, {
-    profileId,
-    ...(clientId ? { clientId } : {}),
-    ...(origin ? { origin } : {}),
+    profileId: profile.id, profileProtected: profile.isProtected, clientId, origin,
   });
-
-  if (profile.isProtected) {
-    // Protected profiles never widen via inherited Global/Device opt-out flags, but honor
-    // explicit profile-level opt-in/denial and narrower site (including wildcard) or client denials.
-    const profileExplicit = resolveExplicitLayerFiles(controls.profiles?.[profileId]);
-    const matchedSite = origin ? matchingSiteKey(controls.sites, origin) : undefined;
-    const siteExplicit = matchedSite ? resolveExplicitLayerFiles(controls.sites?.[matchedSite]) : undefined;
-    const clientExplicit = clientId ? resolveExplicitLayerFiles(controls.clients?.[clientId]) : undefined;
-    const deniedByNarrowerScope =
-      profileExplicit === false || siteExplicit === false || clientExplicit === false;
-    const explicitlyEnabled = profileExplicit === true || profile.stagingEnabled === true;
-    return {
-      enabled: explicitlyEnabled && !deniedByNarrowerScope,
-      maxFileBytes: resolved.maxStagingFileBytes,
-      diskReserveBytes: resolved.stagingDiskReserveBytes,
-      retentionMs: resolved.stagingRetentionMs,
-    };
-  }
-
   return {
     enabled: resolved.files,
     maxFileBytes: resolved.maxStagingFileBytes,
@@ -131,26 +72,34 @@ export function hasAnyEffectiveFileAccess(params: {
   clientId?: string;
 }): boolean {
   const { store, policy, profileId, clientId } = params;
-  const base = resolveEffectiveFilePolicy({ store, profileId, clientId });
-  if (base.enabled) {
-    return true;
-  }
-
   const profile = store?.getProfile(profileId);
   const controls = store?.controls?.read().controls;
-  if (!profile || profile.isProtected || !controls?.sites) {
-    return false;
+  if (filePolicyForSnapshot(profile, controls, clientId).enabled) return true;
+  if (!profile || profile.isProtected || !controls?.sites ||
+      (clientId && controlOverrides(controls.clients?.[clientId]).files === false)) return false;
+
+  const sites = Object.entries(controls.sites);
+  // In Strict Mode a wildcard may be usable only on an explicitly granted host.
+  if (store && policy && clientId && sites.some(([key, layer]) => key.includes("*.") && controlOverrides(layer).files === true)) {
+    for (const grant of store.listPolicies({ clientId, profileId: profile.id, activeOnly: true })) {
+      const origin = grant.origin.replace("*.", "sub.");
+      if (filePolicyForSnapshot(profile, controls, clientId, origin).enabled &&
+          policy.evaluateNavigation(clientId, profile.id, origin).allowed) return true;
+    }
   }
 
-  for (const siteOrigin of Object.keys(controls.sites)) {
-    const probeOrigin = siteOrigin.includes("*.") ? siteOrigin.replace("*.", "sub.") : siteOrigin;
-    const siteEffective = resolveEffectiveFilePolicy({
-      store,
-      profileId,
-      clientId,
-      origin: probeOrigin,
-    });
-    if (!siteEffective.enabled) continue;
+  for (const [siteOrigin, layer] of sites) {
+    if (controlOverrides(layer).files !== true) continue;
+    // A more specific exception may cover the first probe hostname.
+    let probeOrigin = siteOrigin;
+    if (siteOrigin.includes("*.")) {
+      let index = 0;
+      do {
+        probeOrigin = siteOrigin.replace("*.", index ? `sub${index}.` : "sub.");
+        index++;
+      } while (Object.hasOwn(controls.sites, probeOrigin));
+    }
+    if (!filePolicyForSnapshot(profile, controls, clientId, probeOrigin).enabled) continue;
     if (!policy || !clientId || policy.evaluateNavigation(clientId, profileId, probeOrigin).allowed) {
       return true;
     }
