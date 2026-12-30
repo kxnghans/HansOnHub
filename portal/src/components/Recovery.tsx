@@ -791,6 +791,7 @@ export function Recovery({
   const lockIdRef = useRef<string | undefined>(undefined);
   const streamModeRef = useRef<TakeoverMode>(initialMode ?? "control");
   const switchingRef = useRef(false);
+  const switchingFrame = useRef<{ snap: TakeoverFrameSnapshot; image: Blob } | null>(null);
   const probingKeyboard = useRef(false);
   const cleanupRef = useRef<Promise<void>>(Promise.resolve());
   const takeoverSessionSeqRef = useRef(0);
@@ -927,6 +928,7 @@ export function Recovery({
       reqSeq: number,
       sessionSeq: number,
       viewportRev: number,
+      modeImage?: Blob | "response",
     ): boolean => {
       if (
         takeoverSessionSeqRef.current !== sessionSeq ||
@@ -941,7 +943,8 @@ export function Recovery({
       if (snap.lockId) lockIdRef.current = snap.lockId;
 
       if (snap.bandwidthProfile) setBandwidthProfile(snap.bandwidthProfile);
-      if (snap.base64 && !streamWsActiveRef.current) {
+      if (modeImage && modeImage !== "response") painter.push(modeImage);
+      else if (snap.base64 && (!streamWsActiveRef.current || modeImage === "response")) {
         painter.push(`data:image/jpeg;base64,${snap.base64}`);
       }
       setFrame(snap);
@@ -951,6 +954,12 @@ export function Recovery({
     [painter]
   );
 
+  const resetSwitch = useCallback(() => {
+    switchingRef.current = false;
+    switchingFrame.current = null;
+    setSwitchingMode(false);
+  }, []);
+
   const dispatchStop = useCallback(() => {
     closeStreamSocket();
     clearInputRefreshTimer();
@@ -959,7 +968,7 @@ export function Recovery({
       resizeTimerRef.current = null;
     }
     takeoverSessionSeqRef.current += 1;
-    switchingRef.current = false;
+    resetSwitch();
     takeoverActiveRef.current = false;
     frameGateRef.current.reset();
     inputQueueRef.current.reset();
@@ -986,13 +995,14 @@ export function Recovery({
         }),
       )
       .then(() => {}, () => {});
-  }, [adapter, clearInputRefreshTimer, closeStreamSocket]);
+  }, [adapter, clearInputRefreshTimer, closeStreamSocket, resetSwitch]);
 
   const handleTerminalFailure = useCallback(
     (kind: "expired" | "disconnected") => {
       closeStreamSocket();
       clearInputRefreshTimer();
       takeoverSessionSeqRef.current += 1;
+      resetSwitch();
       takeoverActiveRef.current = false;
       frameGateRef.current.reset();
       inputQueueRef.current.reset();
@@ -1010,14 +1020,14 @@ export function Recovery({
           : "Connection lost. Reconnect when the device is online."
       );
     },
-    [clearInputRefreshTimer, closeStreamSocket]
+    [clearInputRefreshTimer, closeStreamSocket, resetSwitch]
   );
 
   useEffect(() => {
     closeStreamSocket();
     clearInputRefreshTimer();
     takeoverSessionSeqRef.current += 1;
-    switchingRef.current = false;
+    resetSwitch();
     takeoverActiveRef.current = false;
     frameGateRef.current.reset();
     inputQueueRef.current.reset();
@@ -1035,7 +1045,6 @@ export function Recovery({
     setMagnified(false);
     streamModeRef.current = initialMode ?? "control";
     setStreamMode(streamModeRef.current);
-    setSwitchingMode(false);
     setTouchKeyboardOpen(false);
     setRemoteInputType(undefined);
     setPasteFallbackOpen(false);
@@ -1395,14 +1404,7 @@ export function Recovery({
       if (document.hidden) deferredAcks++;
       else acknowledge();
       // Acknowledge stale packets, but only the mode RPC can change ownership.
-      if (closed || switchingRef.current || (hdr.mode && hdr.mode !== streamModeRef.current)) return;
-      if (decoded.imageBytes.byteLength) {
-        painter.push(new Blob([decoded.imageBytes], { type: "image/jpeg" }), () => {
-          if (closed) return;
-          lastFrameHashRef.current = undefined;
-          fallbackToHttp("Image decode failed");
-        });
-      }
+      if (closed || (!switchingRef.current && hdr.mode && hdr.mode !== streamModeRef.current)) return;
       const nextSnap: TakeoverFrameSnapshot = {
         profileId: typeof hdr.profileId === "string" ? hdr.profileId : activeProfileId,
         mimeType: "image/jpeg",
@@ -1431,6 +1433,20 @@ export function Recovery({
         ...(hdr.activeInput !== undefined ? { activeInput: hdr.activeInput as TakeoverFrameSnapshot["activeInput"] } : {}),
         ...(Array.isArray(hdr.openPages) ? { openPages: hdr.openPages as TakeoverOpenPageSummary[] } : {}),
       };
+      if (switchingRef.current) {
+        // A quiet page may send its only resized JPEG before the mode request returns.
+        if (nextSnap.mode && nextSnap.mode !== streamModeRef.current && decoded.imageBytes.byteLength) {
+          switchingFrame.current = { snap: nextSnap, image: new Blob([decoded.imageBytes], { type: "image/jpeg" }) };
+        }
+        return;
+      }
+      if (decoded.imageBytes.byteLength) {
+        painter.push(new Blob([decoded.imageBytes], { type: "image/jpeg" }), () => {
+          if (closed) return;
+          lastFrameHashRef.current = undefined;
+          fallbackToHttp("Image decode failed");
+        });
+      }
       if (decoded.imageBytes.byteLength) lastFrameHashRef.current = nextSnap.frameHash;
       if (nextSnap.lockId) lockIdRef.current = nextSnap.lockId;
       if (samePreviewMetadata(lastMetadata, nextSnap)) return;
@@ -1689,6 +1705,7 @@ export function Recovery({
     const requestedMode = opts?.mode ?? streamModeRef.current;
     const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
     if (kind === "start") {
+      resetSwitch();
       frameGateRef.current.reset();
       inputQueueRef.current.reset();
       lastFrameHashRef.current = undefined;
@@ -1814,6 +1831,7 @@ export function Recovery({
     }
     const sessionSeq = takeoverSessionSeqRef.current;
     switchingRef.current = true;
+    switchingFrame.current = null;
     viewportRevRef.current += 1;
     setSwitchingMode(true);
     setMagnified(false);
@@ -1869,8 +1887,12 @@ export function Recovery({
       const reqSeq = frameGateRef.current.next();
       setStreamMode(confirmedMode);
       const snap = extractFrame(res);
-      if (snap) {
-        applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
+      const buffered = switchingFrame.current as { snap: TakeoverFrameSnapshot; image: Blob } | null;
+      if (buffered && buffered.snap.mode === confirmedMode &&
+          (!snap?.base64 || (buffered.snap.frameRevision ?? 0) > (snap.frameRevision ?? 0))) {
+        applyFrameIfFresh(buffered.snap, reqSeq, sessionSeq, viewportRev, buffered.image);
+      } else if (snap) {
+        applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev, "response");
       } else {
         frameKickRef.current?.();
       }
@@ -1882,8 +1904,7 @@ export function Recovery({
       setError(err instanceof Error && err.message ? err.message : "Could not switch stream mode.");
     } finally {
       if (takeoverSessionSeqRef.current === sessionSeq) {
-        switchingRef.current = false;
-        setSwitchingMode(false);
+        resetSwitch();
       }
     }
   };
@@ -2122,7 +2143,7 @@ export function Recovery({
   };
 
   const sendProxyBatch = (events: readonly TakeoverInputEvent[]): Promise<boolean> => {
-    if (!p || !adapter.takeover || !takeover || events.length === 0) return Promise.resolve(false);
+    if (!p || !adapter.takeover || !takeover || switchingRef.current || events.length === 0) return Promise.resolve(false);
     const sessionSeq = takeoverSessionSeqRef.current;
     // Keystrokes during a pending tap must never reach the previous field
     // if the remote click failed or did not focus an editor.

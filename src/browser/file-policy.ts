@@ -78,7 +78,17 @@ export function hasAnyEffectiveFileAccess(params: {
   if (!profile || profile.isProtected || !controls?.sites ||
       (clientId && controlOverrides(controls.clients?.[clientId]).files === false)) return false;
 
-  for (const [siteOrigin, layer] of Object.entries(controls.sites)) {
+  const sites = Object.entries(controls.sites);
+  // In Strict Mode a wildcard may be usable only on an explicitly granted host.
+  if (store && policy && clientId && sites.some(([key, layer]) => key.includes("*.") && controlOverrides(layer).files === true)) {
+    for (const grant of store.listPolicies({ clientId, profileId: profile.id, activeOnly: true })) {
+      const origin = grant.origin.replace("*.", "sub.");
+      if (filePolicyForSnapshot(profile, controls, clientId, origin).enabled &&
+          policy.evaluateNavigation(clientId, profile.id, origin).allowed) return true;
+    }
+  }
+
+  for (const [siteOrigin, layer] of sites) {
     if (controlOverrides(layer).files !== true) continue;
     // A more specific exception may cover the first probe hostname.
     let probeOrigin = siteOrigin;

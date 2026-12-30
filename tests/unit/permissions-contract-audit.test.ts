@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { explainPermissionDenial } from "../../src/core/permission-diagnostics";
 import { canonicalLayer, defaults } from "../../packages/contracts/src/resolve-controls";
@@ -204,6 +206,15 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
       // Wildcard site override must make hasAnyEffectiveFileAccess return true.
       expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(true);
 
+      const current = store.controls.read();
+      store.controls.save(current.revision, { ...current.controls, hub: { files: false, strictMode: true } });
+      expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(false);
+      store.upsertPolicy({ clientId: client.id, profileId: "work", origin: "https://docs.example.com",
+        readAllowed: true, interactMode: "allow" });
+      expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(true);
+      store.controls.overrideSite("https://docs.example.com", { files: false });
+      expect(hasAnyEffectiveFileAccess({ store, policy, profileId: "work", clientId: client.id })).toBe(false);
+
       // Protected profile honors explicit profile-level `files: true` and still honors wildcard site `files: false`.
       expect(resolveEffectiveFilePolicy({ store, profileId: "vault", origin: "https://app.example.org" }).enabled).toBe(true);
       expect(resolveEffectiveFilePolicy({ store, profileId: "vault", origin: "https://sub.blocked.example" }).enabled).toBe(false);
@@ -312,6 +323,13 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
       autoLaunchBrowser: "block", runInBackground: "off", keepAwake: "always", autoUpdate: false,
       maxStagingFileBytes: null, stagingDiskReserveBytes: 512 * 1024 * 1024, stagingRetentionMs: 60_000,
     } satisfies Partial<ResolvedControls>;
+    // Require an enforcement consumer as well as checking resolution and inheritance.
+    const consumers = [
+      "src/core/policy.ts", "src/core/controls.ts", "src/browser/file-policy.ts", "src/browser/runtime.ts",
+      "src/browser/runtime/headless-fallback.ts", "src/server/daemon.ts", "src/server/idle-updater.ts",
+      "src/server/mcp-tools.ts", "packages/policy/src/evaluate.ts",
+    ].map(file => readFileSync(join(import.meta.dir, "../..", file), "utf8")).join("\n");
+    for (const key of Object.keys(overrides)) expect(consumers).toContain(key);
     expect(Object.keys(overrides).sort()).toEqual(Object.keys(defaults).filter(k => !mirrors.has(k)).sort());
     const store = new SqliteStateStore(":memory:");
     try {

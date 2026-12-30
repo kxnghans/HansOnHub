@@ -442,6 +442,28 @@ test("Take Over waits for confirmation, ignores repeated taps and stale watch po
     expect(stage.classList.contains("is-interactive")).toBe(true);
   }));
 
+test("closing during a delayed switch allows the same profile to reconnect and switch again", () =>
+  withPortal(async (win, root) => {
+    let finish;
+    const adapter = { mode: "cloud", takeover: async (_, action) => action === "take_control"
+      ? new Promise(resolve => { finish = resolve; }) : { mode: "watch" } };
+    const render = handoffId => act(async () => root.render(h(Recovery, {
+      adapter, studioOnly: true, initialMode: "watch", focus: "work", clients: [], policies: [], nodes: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }], refresh() {}, handoffId,
+    })));
+    await render("first");
+    const take = () => win.document.querySelector('[aria-label="Take over browser control"]')!;
+    await act(async () => take().click());
+    expect(take().disabled).toBe(true);
+    await act(async () => win.document.querySelector('[aria-label="Close remote studio"]')!.click());
+    await render("second");
+    await act(async () => finish({ mode: "control" }));
+    expect(take().disabled).toBe(false);
+    await act(async () => take().click());
+    await act(async () => finish({ mode: "control" }));
+    expect(win.document.querySelector(".takeover-canvas-stage.is-interactive")).toBeTruthy();
+  }));
+
 test("Watch taps toggle controls, settle timer resets on activity and the tab menu pins the HUD", () =>
   withPortal(async (win, root) => {
     const timers = new Map();
@@ -531,6 +553,9 @@ test("preview painter keeps only the newest waiting JPEG, closes bitmaps and dis
 test("binary push acknowledges immediately without React commits for new pixels and pauses hidden viewers", () =>
   withPortal(async (win, root) => {
     const acks: string[] = [];
+    const painted: number[] = [];
+    let release;
+    Object.assign(win.HTMLCanvasElement.prototype, { getContext: () => ({ drawImage: image => painted.push(image.width) }) });
     let commits = 0;
     class MockViewer {
       static OPEN = 1;
@@ -544,8 +569,8 @@ test("binary push acknowledges immediately without React commits for new pixels 
     const originalWs = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
     const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
     Object.defineProperty(globalThis, "WebSocket", { value: MockViewer, configurable: true });
-    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async () =>
-      ({ width: 100, height: 80, close() {} }) });
+    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async source =>
+      ({ width: (await source.arrayBuffer()).byteLength === 2 ? 240 : 100, height: 80, close() {} }) });
     const push = (seq: number, origin = "https://example.com") => MockViewer.instance.onmessage!({
       data: encodeTakeoverStreamPacket({
         type: "takeover_frame_push", profileId: "work", width: 100, height: 80, origin, mode: "watch",
@@ -557,7 +582,11 @@ test("binary push acknowledges immediately without React commits for new pixels 
         h(Recovery, {
           studioOnly: true, initialMode: "watch", focus: "work", clients: [], nodes: [], policies: [],
           profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
-          adapter: { mode: "cloud", takeover: async () => ({ streamTicket: "one", streamPath: "/stream" }),
+          adapter: { mode: "cloud", takeover: async (_, action) => {
+              if (action === "take_control") return { mode: "control" };
+              if (action === "release_control") return new Promise(resolve => { release = resolve; });
+              return { streamTicket: "one", streamPath: "/stream" };
+            },
             resolveTakeoverStreamUrl: () => "wss://example.com/stream" },
           refresh() {},
         }))));
@@ -578,6 +607,18 @@ test("binary push acknowledges immediately without React commits for new pixels 
       await act(async () => push(5, "https://other.example"));
       expect(commits).toBeGreaterThan(first);
       expect(win.document.querySelector(".takeover-pill-host")?.textContent).toBe("other.example");
+      await act(async () => win.document.querySelector('[aria-label="Take over browser control"]')!.click());
+      await act(async () => win.document.querySelector('[aria-label="Hand back control to agent"]')!.click());
+      await act(async () => MockViewer.instance.onmessage!({
+        data: encodeTakeoverStreamPacket({
+          type: "takeover_frame_push", profileId: "work", width: 240, height: 80, mode: "watch",
+          timestamp: "6", frameRevision: 6,
+        }, new Uint8Array([6, 7])).buffer,
+      }));
+      expect(painted.at(-1)).toBe(100);
+      await act(async () => { release({ mode: "watch" }); await Bun.sleep(0); });
+      expect(painted.at(-1)).toBe(240);
+      expect(win.document.querySelector(".takeover-canvas-stage canvas")!.width).toBe(240);
     } finally {
       for (const [name, descriptor] of [["WebSocket", originalWs], ["createImageBitmap", originalBitmap]] as const) {
         if (descriptor) Object.defineProperty(globalThis, name, descriptor);

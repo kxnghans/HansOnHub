@@ -108,6 +108,12 @@ test("Portal watches a repaint without input and refreshes without shifting the 
             inside(img) && inside(top) && inside(bottom) && top.bottom < bottom.top;
         });
         expect(await image.evaluate(el => getComputedStyle(el).objectFit)).toBe("contain");
+        // Let visualViewport and the compositor catch up after rotation, then hit-test the actual control.
+        await viewer.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        expect(await viewer.getByRole("button", { name: "Take over browser control" }).evaluate(button => {
+          const rect = button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        })).toBe(true);
         if (width !== 390) await evidence("watch-" + width + "x" + height);
       }
       expect(await target.evaluate(() => window.innerWidth)).toBe(remoteWidth);
