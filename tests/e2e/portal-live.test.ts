@@ -183,13 +183,42 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       for (const [route, title] of Object.entries(headings)) {
         await viewer.goto(base + "#/" + route);
         await viewer.getByRole("heading", { name: title, exact: true }).waitFor();
-        await viewer.locator(".session-icon").first().waitFor();
+        // Session buttons live under Workspace notifications, not in the shared header.
+        if (route === "workspace") await icon.waitFor();
         await viewer.locator(".page-refresh-btn").click();
         await viewer.locator(".ptr-stage.is-reduced.is-active").waitFor();
         await viewer.waitForFunction(() => !document.querySelector(".ptr-stage.is-active"));
         expect(await viewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await evidence(route + "-desktop-light");
       }
+      // Render real pending alerts on a narrow screen and verify the lane label fits.
+      const { client } = hub.runtime.store.createClient("Mobile test");
+      hub.runtime.store.createApproval({
+        clientId: client.id, profileId: profile.id, origin: "https://example.org",
+        actionType: "submit", targetHash: "test", targetSummary: "Review submission",
+      });
+      await viewer.setViewportSize({ width: 320, height: 740 });
+      await viewer.reload();
+      await viewer.locator(".header-alert-pill").waitFor();
+      expect(await viewer.locator(".portal-brand-pill").evaluate(pill => {
+        const alert = document.querySelector(".header-alert-pill")!;
+        return pill.getBoundingClientRect().right <= alert.getBoundingClientRect().left &&
+          pill.scrollWidth <= pill.clientWidth;
+      })).toBe(true);
+      await evidence("pending-320");
+
+      await icon.tap();
+      await viewer.getByRole("button", { name: "Take over browser control" }).tap();
+      await control.waitFor();
+      await viewer.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("control");
+      await viewer.reload();
+      const deadline = Date.now() + 3000;
+      while (hub.runtime.browser.getTakeoverStreamMode(profile.id) && Date.now() < deadline) {
+        await viewer.waitForTimeout(50);
+      }
+      expect(hub.runtime.store.recovery?.state(profile.id).paused).toBe(false);
+      expect(target.isClosed()).toBe(false);
       expect(errors).toEqual([]);
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
     } finally {

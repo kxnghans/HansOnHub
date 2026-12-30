@@ -171,6 +171,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
     }
     if (action === "stop") {
       return localFetch(base + "/takeover/stop", {
+        keepalive: true,
         method: "POST",
         body: JSON.stringify({
           ...(input.lockId ? { lockId: input.lockId } : {}),

@@ -1699,7 +1699,14 @@ export function Recovery({
   ]);
 
   useEffect(() => {
+    // A tab close or reload need not unmount React. Release only this viewer's
+    // acquired lock. A backgrounded or back-forward cached page can still return.
+    const leave = (event: PageTransitionEvent) => {
+      if (!event.persisted && lockIdRef.current) dispatchStop();
+    };
+    window.addEventListener("pagehide", leave);
     return () => {
+      window.removeEventListener("pagehide", leave);
       dispatchStop();
     };
   }, [dispatchStop, activeProfileKey]);

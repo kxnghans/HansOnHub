@@ -944,6 +944,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       `${this.cfg().relayUrl}/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
       {
         method: "POST",
+        keepalive: action === "stop",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
