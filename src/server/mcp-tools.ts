@@ -346,17 +346,35 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const state = await browser.getProfileRuntimeStatus(profileId);
     const authPromptDetected = auth === "needs_reauth";
     const streamMode = browser.getTakeoverStreamMode?.(profileId);
-    const paused = !!store.recovery?.state(profileId).paused || streamMode === "control";
+    const globalPaused = store.getPaused() === true;
+    const recovery = store.recovery?.state(profileId);
+    const profilePaused = !!recovery?.paused || streamMode === "control";
+    const paused = globalPaused || profilePaused;
     const runtimeStateReason = paused ? "paused" : !state.running ? "stopped" : !state.attached ? "detached" :
       challenge ? "challenge" : blocked.length ? "blocked_companion" : authPromptDetected ? "sign_in" :
       auth === "unknown" ? "unknown" : "running";
+    const pausedHandoffId = profilePaused && !globalPaused
+      ? activeTakeoverHandoffId(profileId, recovery?.origin)
+      : undefined;
+    const pauseUrl = globalPaused
+      ? portalUrl("controls", clientId)
+      : profilePaused
+        ? (pausedHandoffId ? observedTakeoverUrl(profileId, pausedHandoffId) : portalUrl("takeover", profileId))
+        : undefined;
     return {
       profileKind: profile?.unmanaged ? "attached" : "managed",
       browserKind: state.runtime?.browserKind ?? profile?.browserKind ?? "unknown",
       headless: state.runtime?.headless ?? null, runtimeStateReason,
       authPromptDetected, challengeDetected:challenge, blockedCompanions: [...new Set(blocked)],
-      ...(paused ? { paused, retry: false, canRequestAccess: false, streamMode } :
-        blocked.length ? { canRequestAccess: !profile?.isProtected && !store.getPaused() } : {}),
+      ...(paused
+        ? {
+            paused,
+            retry: false,
+            canRequestAccess: false,
+            streamMode,
+            ...(pauseUrl ? { takeoverUrl: pauseUrl, resumeUrl: pauseUrl } : {}),
+          }
+        : blocked.length ? { canRequestAccess: !profile?.isProtected && !globalPaused } : {}),
     };
   };
   const hostedPortal = () => (connection().portalOrigin ?? "https://hansonhub.dev") + "/portal";
@@ -712,6 +730,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   };
   const disabled = (feature:string) => new HansonError("FEATURE_DISABLED",feature+" is disabled.",
     {portalUrl:portalUrl("controls",clientId)});
+  const filesDisabled = () => new HansonError("FEATURE_DISABLED", "File staging is disabled.", {
+    reasonCode: "STAGING_DISABLED", portalUrl: portalUrl("controls", clientId),
+  });
   const resolveEffectiveFileTransfer = (profile: { id: string; isProtected?: boolean; stagingEnabled?: boolean }, origin?: string) => {
     const resolved = resolveEffectiveFilePolicy({
       store,
@@ -1384,7 +1405,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           normalizedType === "print_to_pdf"
         ) {
           const { profile } = assertProfileVisible(args.profileId, true);
-          if (!resolveEffectiveFileTransfer(profile).enabled) throw disabled("File staging");
+          if (!resolveEffectiveFileTransfer(profile).enabled) throw filesDisabled();
         }
         if (
           args.ref &&
@@ -2144,7 +2165,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           );
         }
         const ft = resolveEffectiveFileTransfer(profile);
-        if (!ft.enabled) throw disabled("File staging");
+        if (!ft.enabled) throw filesDisabled();
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
@@ -2420,13 +2441,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   catalog.set("restart_profile", server.registerTool(
     "restart_profile",
     {
-      title: "Restart Profile Browser",
+      title: "Restart or Recover Profile Browser",
       description:
-        "Restart, stop, or switch visibility (headed/headless) for ONE managed profile when this client is the sole active holder and Hub Controls allow it. Leaves other profiles untouched, gracefully flushes cookies to disk (persistent cookies survive headed <-> headless switches), and restores safe owned tabs. Never restart mid-OTP/CAPTCHA or steal another client's tab; re-verify auth with read_page after switching. If Portal approval is required, re-run the exact same mode call after approval (no approvalId parameter).",
+        "Restart, stop, switch visibility (headed/headless), or self-heal (`mode: 'recover'`) ONE managed profile when Hub Controls allow it. `mode: 'recover'` safely clears stale/orphaned pauses (when no live operator Take Over or interrupted write is pending), cleans stale Chromium locks, and resets transient sign-in breakers without restarting a healthy browser. Leaves other profiles untouched, gracefully flushes cookies on restarts/mode switches, and restores safe owned tabs. Never restart mid-OTP/CAPTCHA or steal another client's tab.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
-        mode: z.enum(["headed", "headless", "restart", "stop"]).optional(),
+        mode: z.enum(["headed", "headless", "restart", "stop", "recover"]).optional(),
       },
     },
     async (args) => {

@@ -250,6 +250,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
         origin: sites.siteAOrigin,
         readAllowed: true,
         interactMode: "allow",
+        actionRules: { submit: "auto" },
       });
 
       // Authenticate inside the dedicated profile via Site A's login form.

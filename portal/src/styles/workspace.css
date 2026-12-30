@@ -242,6 +242,58 @@
   font-size: 13.5px;
 }
 
+.empty-policy-well {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--line-strong);
+  background: var(--well-bg);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.empty-policy-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.empty-policy-icon {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  opacity: 0.75;
+}
+
+.empty-policy-action {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.notif-provider-row {
+  align-items: center;
+  gap: 10px;
+}
+
+.notif-provider-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.notif-provider-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .cmd-well {
   width: 100%;
   max-width: 520px;
@@ -1142,14 +1194,6 @@
   font-weight: 500;
 }
 
-.security-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding-top: 6px;
-}
-
 .password-box {
   display: flex;
   flex-direction: column;
@@ -1842,12 +1886,19 @@
 }
 
 .policy-profile-device {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12px;
   color: var(--ink-muted);
-  padding: 1px 7px;
+  padding: 2px 8px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--line);
   background: var(--surface-alt);
+}
+
+.policy-profile-device svg {
+  flex-shrink: 0;
 }
 
 .policy-profile-dot {
@@ -2067,28 +2118,6 @@
   }
 }
 
-.header-back-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--well-bg);
-  color: var(--ink-muted);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
-}
-
-.header-back-link:hover {
-  color: var(--ink);
-  border-color: var(--line-strong);
-  background: var(--surface-alt);
-}
 .line-row, .plan-lock, .pass-links {
   display: flex;
   align-items: center;
@@ -2342,9 +2371,9 @@
 }
 
 @media (max-width: 380px) {
-  /* Keep the wordmark visible like hansonhub.dev's 375px header; the portal header has room. */
+  /* Keep the wordmark visible while preserving room for Local pill and mobile alert badge. */
   .portal-brand-name {
-    font-size: 15px;
+    font-size: 14px;
   }
   .portal-header-right {
     flex-shrink: 0;
@@ -2481,7 +2510,7 @@ body:has(.modal-backdrop) {
 }
 
 /* Stitch Parity v2 layout rules */
-.hub-toggle-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}.hub-toggle-tile {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.hub-toggle-tile.is-full {grid-column:1 / -1;}.hub-toggle-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.hub-toggle-label {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-toggle-sub {font-size:12px;color:var(--ink-muted);}.hub-toggle-tile .toggle-switch.is-on {background-color:var(--good);border-color:var(--good);}.hub-runtime-stack {display:flex;flex-direction:column;gap:12px;margin-top:4px;padding-top:12px;border-top:1px solid var(--line);}.hub-runtime-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}.hub-runtime-copy {display:flex;flex-direction:column;gap:2px;}.hub-runtime-copy strong {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-runtime-copy small {font-size:12px;color:var(--ink-muted);}.vault-identity {display:flex;align-items:center;gap:10px;min-width:0;}.vault-list {display:flex;flex-direction:column;gap:8px;}.vault-row {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.vault-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.vault-copy small {font-size:12px;color:var(--ink-muted);margin:0;}.vault-actions {display:flex;align-items:center;gap:8px;flex-shrink:0;}.provider-divider {height:1px;background:var(--line);margin:6px 0;}.session-footer-line {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-top:12px;margin-top:12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-muted);}.vault-custom-form {display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--well-bg);}.takeover-stage-placeholder {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px;text-align:center;color:var(--ink-muted);font-size:12.5px;}
+.hub-toggle-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}.hub-toggle-tile {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.hub-toggle-tile.is-full {grid-column:1 / -1;}.hub-toggle-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.hub-toggle-label {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-toggle-sub {font-size:12px;color:var(--ink-muted);}.hub-toggle-tile .toggle-switch.is-on {background-color:var(--good);border-color:var(--good);}.hub-runtime-stack {display:flex;flex-direction:column;gap:12px;margin-top:4px;padding-top:12px;border-top:1px solid var(--line);}.hub-runtime-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}.hub-runtime-copy {display:flex;flex-direction:column;gap:2px;}.hub-runtime-copy strong {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-runtime-copy small {font-size:12px;color:var(--ink-muted);}.vault-identity {display:flex;align-items:center;gap:10px;min-width:0;}.vault-list {display:flex;flex-direction:column;gap:8px;}.vault-row {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.vault-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.vault-copy small {font-size:12px;color:var(--ink-muted);margin:0;}.vault-actions {display:flex;align-items:center;gap:8px;flex-shrink:0;}.session-footer-line {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-top:12px;margin-top:12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-muted);}.vault-custom-form {display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--well-bg);}.takeover-stage-placeholder {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px;text-align:center;color:var(--ink-muted);font-size:12.5px;}
 
 /* Stitch parity v2 follow-ups: mobile layout corrections (tiles, stacked runtime rows, Agent access panel). */
 .scope-picker > .line-row { display: flex; align-items: center; gap: 12px; }
@@ -2833,10 +2862,6 @@ body:has(.modal-backdrop) {
   height: 12px;
   background: var(--line-strong);
   flex-shrink: 0;
-}
-
-.needs-you-hint {
-  color: var(--ink-muted);
 }
 
 .needs-you-otp-row {
@@ -3306,6 +3331,50 @@ body:has(.modal-backdrop) {
 }
 .audit-list .audit-row:last-child { border-bottom: 1px solid var(--line); }
 .audit-list { gap: 6px; border-top: 0; }
+.audit-list.is-expanded {
+  max-height: min(62vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding-right: 2px;
+  scrollbar-gutter: stable;
+}
+.audit-list.is-expanded .audit-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 42px;
+}
+.audit-pagination-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 4px 2px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.audit-pagination-hint {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+.audit-pagination-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--danger);
+}
+.audit-load-more {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+  font-size: 12px;
+}
+.audit-pagination-sentinel {
+  width: 100%;
+  height: 1px;
+  pointer-events: none;
+}
 .audit-row .audit-time, .audit-row .badge { white-space: nowrap; }
 .audit-row .audit-origin { min-width: 0; }
 .audit-view-all, .audit-view-all.link-action {
@@ -3366,10 +3435,201 @@ body:has(.modal-backdrop) {
 .plan-quota small { color: var(--ink-muted); }
 
 /* Account & Devices and CLI setup surfaces (prompt/copy styles live in prompts.css) */
-.vault-custom-disclosure > summary { display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; list-style: none; }
-.vault-custom-disclosure > summary::-webkit-details-marker { display: none; }
-.vault-custom-disclosure[open] .disclosure-caret { transform: rotate(180deg); }
-.vault-custom-disclosure > .card-sub { margin: 8px 12px 0; }
+/* Sculpted, single-layer Vault Connect flow using canonical SegmentedControl */
+.vault-inline-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.vault-inline-flow .row-actions {
+  flex-wrap: wrap;
+}
+
+.vault-detail-panel > .vault-custom-form {
+  background: var(--surface);
+  border-color: var(--line);
+  gap: 12px;
+}
+
+.vault-method-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.seg-pill-track.vault-method-seg {
+  width: 100%;
+}
+
+.seg-pill-track.vault-method-seg .seg-pill-btn {
+  min-width: 0;
+  gap: 4px;
+  font-size: 12px;
+  padding-inline: 8px;
+}
+
+.vault-custom-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.vault-custom-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vault-custom-devices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.vault-method-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.vault-method-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.vault-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vault-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
+.vault-device-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.vault-device-identity strong {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-remote-disclosure {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.vault-remote-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 0;
+}
+
+.vault-remote-summary::-webkit-details-marker {
+  display: none;
+}
+
+.vault-remote-disclosure[open] .vault-remote-summary .disclosure-caret {
+  transform: rotate(180deg);
+}
+
+.vault-remote-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.vault-method-cmd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vault-method-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.vault-custom-agent-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vault-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
+.vault-scope-summary {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.vault-scope-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.vault-scope-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
 .account-connection > summary .person { min-width: 0; flex: 1; }
 .account-connection > summary .person > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-connection > summary > .badge { flex: none; white-space: nowrap; }
@@ -3398,17 +3658,6 @@ body:has(.modal-backdrop) {
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
-}
-.vault-star-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  background: var(--warm-wash);
-  color: var(--warm);
-  flex: none;
 }
 .vault-setup-steps {
   margin: 0;
@@ -3465,24 +3714,44 @@ body:has(.modal-backdrop) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 12px;
+  flex-wrap: nowrap;
   padding-top: 10px;
   border-top: 1px solid var(--line);
 }
+.vault-sub-row .vault-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.vault-sub-row .vault-actions {
+  flex-shrink: 0;
+}
 @media (max-width: 540px) {
   #vaults .vault-row {
-    flex-wrap: nowrap;
-    align-items: center;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 10px;
   }
   #vaults .vault-identity {
-    flex: 1 1 auto;
+    width: 100%;
     min-width: 0;
+    align-items: flex-start;
   }
   #vaults .vault-actions {
-    flex-shrink: 0;
-    gap: 6px;
+    width: 100%;
+    justify-content: space-between;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+    gap: 8px;
+  }
+  #vaults .vault-sub-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  #vaults .vault-sub-row .vault-actions {
+    padding-top: 0;
+    border-top: 0;
   }
 }
 
@@ -3559,6 +3828,24 @@ body:has(.modal-backdrop) {
   background: var(--bg);
   overflow: hidden;
   box-shadow: var(--shadow-md);
+  animation: takeoverStudioEnter var(--dur-med) var(--ease-silk) both;
+}
+
+@keyframes takeoverStudioEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.978);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .takeover-shell {
+    animation: none;
+  }
 }
 
 .takeover-overlay.is-fullscreen .takeover-shell {
@@ -3569,7 +3856,7 @@ body:has(.modal-backdrop) {
   box-shadow: none;
 }
 
-/* Avoid recompositing live video behind the controls on every frame and rotation. */
+/* Translucent floating top bar: zero heavy dark scrim so the full-screen site shines through. */
 .takeover-floating-top {
   position: absolute;
   top: 0;
@@ -3584,7 +3871,7 @@ body:has(.modal-backdrop) {
   pointer-events: none;
   background: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--bg) 34%, transparent) 0%,
+    color-mix(in srgb, var(--bg) 14%, transparent) 0%,
     transparent 100%
   );
 }
@@ -3600,6 +3887,51 @@ body:has(.modal-backdrop) {
   flex-shrink: 0;
 }
 
+/* Rolled-off Apple Liquid Glass overlays: directional masked specular rim (zero harsh flat border),
+   soft volumetric inner bevel bloom, and saturated frosted pass-through refraction. */
+.takeover-glass-circle,
+.takeover-glass-pill,
+.takeover-glass-badge,
+.takeover-dock-pill,
+.takeover-toast {
+  position: relative;
+  border: 0;
+  background: color-mix(in srgb, var(--surface-elevated) 38%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(1.85);
+  backdrop-filter: blur(24px) saturate(1.85);
+  box-shadow:
+    0 10px 28px -8px color-mix(in srgb, var(--bg) 44%, transparent),
+    0 2px 6px color-mix(in srgb, var(--bg) 20%, transparent),
+    inset 0 1px 1.5px color-mix(in srgb, var(--hh-mark-specular) 42%, transparent),
+    inset 0 8px 18px -6px color-mix(in srgb, var(--hh-mark-specular) 14%, transparent),
+    inset 0 -3px 10px -2px color-mix(in srgb, var(--bg) 26%, transparent);
+}
+
+.takeover-glass-circle::before,
+.takeover-glass-pill::before,
+.takeover-glass-badge::before,
+.takeover-dock-pill::before,
+.takeover-toast::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--hh-mark-specular) 52%, transparent) 0%,
+    color-mix(in srgb, var(--hh-mark-specular) 14%, transparent) 30%,
+    transparent 55%,
+    color-mix(in srgb, var(--hh-mark-specular) 8%, transparent) 78%,
+    color-mix(in srgb, var(--hh-mark-specular) 28%, transparent) 100%
+  );
+  -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
 .takeover-glass-circle {
   display: inline-flex;
   align-items: center;
@@ -3609,32 +3941,28 @@ body:has(.modal-backdrop) {
   width: 44px;
   height: 44px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
   color: var(--ink);
   cursor: pointer;
   flex-shrink: 0;
   transition:
     color var(--dur-fast) var(--ease-silk),
-    border-color var(--dur-fast) var(--ease-silk),
     background-color var(--dur-fast) var(--ease-silk),
+    box-shadow var(--dur-fast) var(--ease-silk),
     transform var(--dur-fast) var(--ease-silk);
 }
 
 .takeover-glass-circle:hover {
-  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 50%, transparent);
   color: var(--accent);
 }
 
 .takeover-glass-circle.is-active {
   color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  background: color-mix(in srgb, var(--accent) 20%, var(--surface-elevated));
+  background: color-mix(in srgb, var(--accent) 20%, color-mix(in srgb, var(--surface-elevated) 44%, transparent));
 }
 
 .takeover-glass-circle:active {
-  transform: scale(0.95);
+  transform: scale(0.94);
 }
 
 .takeover-hud-center {
@@ -3652,12 +3980,9 @@ body:has(.modal-backdrop) {
   gap: 5px;
   min-width: 0;
   max-width: min(400px, calc(100vw - 112px));
-  height: 46px;
+  height: 44px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
   font-size: 12px;
   color: var(--ink);
 }
@@ -3712,12 +4037,12 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 44px;
+  width: 38px;
+  height: 38px;
   padding: 0;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
-  background: var(--surface-elevated);
+  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 38%, transparent);
   color: var(--ink);
   cursor: pointer;
   flex-shrink: 0;
@@ -3773,9 +4098,11 @@ body:has(.modal-backdrop) {
   gap: 3px;
   padding: 6px;
   border-radius: 16px;
-  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 78%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(1.55);
+  backdrop-filter: blur(22px) saturate(1.55);
+  box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 18%, transparent);
   animation: portalFadeSlide var(--dur-fast) var(--ease-silk) both;
 }
 
@@ -3870,19 +4197,17 @@ body:has(.modal-backdrop) {
   height: 44px;
   padding: 0 11px;
   border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
-  background: color-mix(in srgb, var(--surface-elevated) 84%, transparent);
   color: var(--ink);
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  transition: background-color var(--dur-fast) var(--ease-silk), color var(--dur-fast) var(--ease-silk);
 }
 
 .takeover-glass-badge:hover {
-  border-color: var(--accent);
+  background: color-mix(in srgb, var(--surface-elevated) 50%, transparent);
   color: var(--accent);
 }
 
@@ -3979,6 +4304,14 @@ body:has(.modal-backdrop) {
   .takeover-stage-hint {
     display: none;
   }
+}
+
+.takeover-stage-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .takeover-retry-btn {
@@ -4146,6 +4479,17 @@ body:has(.modal-backdrop) {
   display: block;
   user-select: none;
   -webkit-user-select: none;
+  transition:
+    filter 260ms var(--ease-silk),
+    transform 260ms var(--ease-silk),
+    opacity 220ms var(--ease-silk);
+}
+
+/* Soft frosted veil during Watch -> Control / viewport transitions so resizes glide instead of snapping. */
+.takeover-canvas-stage.is-transitioning canvas {
+  filter: blur(7px) brightness(0.95);
+  transform: scale(0.985);
+  opacity: 0.78;
 }
 
 /* Keep full-bleed edge-to-edge overlay HUD in both Watch and Control modes so switching never shifts or shrinks the preview. */
@@ -4218,7 +4562,7 @@ body:has(.modal-backdrop) {
   pointer-events: none;
   background: linear-gradient(
     to top,
-    color-mix(in srgb, var(--bg) 32%, transparent) 0%,
+    color-mix(in srgb, var(--bg) 12%, transparent) 0%,
     transparent 100%
   );
 }
@@ -4230,17 +4574,39 @@ body:has(.modal-backdrop) {
 .takeover-dock-pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 5px;
+  gap: 2px;
+  padding: 4px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
+  transition:
+    transform var(--dur-med) var(--ease-silk),
+    opacity var(--dur-med) var(--ease-silk);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .takeover-glass-circle,
+  .takeover-glass-pill,
+  .takeover-glass-badge,
+  .takeover-pages-popover,
+  .takeover-toast,
+  .takeover-dock-pill {
+    border: 1px solid var(--line-strong);
+    background: var(--surface-elevated);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .takeover-glass-circle::before,
+  .takeover-glass-pill::before,
+  .takeover-glass-badge::before,
+  .takeover-dock-pill::before,
+  .takeover-toast::before {
+    display: none;
+  }
 }
 
 .takeover-dock-divider {
   width: 1px;
-  height: 22px;
+  height: 18px;
   margin: 0 2px;
   background: color-mix(in srgb, var(--ink) 16%, transparent);
   flex-shrink: 0;
@@ -4250,10 +4616,10 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 44px;
-  min-height: 44px;
-  width: 44px;
-  height: 44px;
+  min-width: 38px;
+  min-height: 38px;
+  width: 38px;
+  height: 38px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
@@ -4275,8 +4641,8 @@ body:has(.modal-backdrop) {
 
 .takeover-dock-icon-btn.is-active {
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ink) 14%, transparent);
 }
 
@@ -4292,14 +4658,14 @@ body:has(.modal-backdrop) {
 .takeover-input-toggle {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(2, 44px);
+  grid-template-columns: repeat(2, 38px);
   align-items: center;
   padding: 2px;
-  height: 50px;
+  height: 42px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
-  background: color-mix(in srgb, var(--bg) 34%, transparent);
-  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--bg) 42%, transparent);
+  background: color-mix(in srgb, var(--bg) 30%, transparent);
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--bg) 36%, transparent);
   flex-shrink: 0;
 }
 
@@ -4307,12 +4673,12 @@ body:has(.modal-backdrop) {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 44px;
-  height: 44px;
+  width: 36px;
+  height: 36px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--ink) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 88%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--ink) 20%, transparent);
   transition:
     transform var(--dur-med) var(--ease-silk),
     background-color var(--dur-fast) var(--ease-silk),
@@ -4321,9 +4687,9 @@ body:has(.modal-backdrop) {
 }
 
 .takeover-input-toggle.is-trackpad .takeover-input-thumb {
-  transform: translate3d(44px, 0, 0);
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  background: color-mix(in srgb, var(--accent) 26%, var(--surface-elevated));
+  transform: translate3d(38px, 0, 0);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  background: color-mix(in srgb, var(--accent) 24%, var(--surface-elevated));
 }
 
 .takeover-input-opt {
@@ -4332,13 +4698,13 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 44px;
+  width: 38px;
+  height: 38px;
   padding: 0;
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: color-mix(in srgb, var(--ink) 52%, transparent);
+  color: color-mix(in srgb, var(--ink) 56%, transparent);
   cursor: pointer;
   transition: color var(--dur-fast) var(--ease-silk);
 }
@@ -4361,10 +4727,12 @@ body:has(.modal-backdrop) {
   align-items: center;
   gap: 6px;
   width: min(360px, calc(100vw - 24px));
-  padding: 5px 6px 5px 14px;
+  padding: 4px 5px 4px 12px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: var(--surface-elevated);
+  background: color-mix(in srgb, var(--glass-bg-dense) 94%, transparent);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
   box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
 }
 
@@ -4429,18 +4797,18 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-width: 44px;
-  min-height: 44px;
-  height: 44px;
-  padding: 0 18px;
+  gap: 5px;
+  min-width: 38px;
+  min-height: 38px;
+  height: 38px;
+  padding: 0 14px;
   border-radius: 999px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
   border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: color-mix(in srgb, var(--accent) 84%, transparent);
+  background: color-mix(in srgb, var(--accent) 88%, transparent);
   color: var(--accent-ink);
   box-shadow: var(--btn-primary-shadow), inset 0 1px 0 color-mix(in srgb, var(--ink) 22%, transparent);
   transition:
@@ -4471,10 +4839,7 @@ body:has(.modal-backdrop) {
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 500;
-  color: color-mix(in srgb, var(--ink) 88%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
-  background: var(--surface-elevated);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ink) 12%, transparent);
+  color: color-mix(in srgb, var(--ink) 92%, transparent);
   max-width: min(370px, calc(100vw - 24px));
   animation: portalFadeSlide var(--dur-fast) var(--ease-silk) both;
 }
@@ -4650,7 +5015,14 @@ body:has(.modal-backdrop) {
 }
 
 @media (max-width: 480px) {
+  .takeover-floating-bottom:has(.is-control-dock) {
+    padding-inline: 3px;
+  }
+
   .takeover-dock-pill.is-control-dock {
+    /* Keep Done beside the input toggle, even when all clipboard actions appear. */
+    max-width: 100%;
+    flex-wrap: nowrap;
     gap: 0;
     padding: 3px;
     border-radius: 26px;
@@ -4665,6 +5037,11 @@ body:has(.modal-backdrop) {
 
   .is-control-dock .takeover-dock-primary {
     padding: 0;
+  }
+
+  .is-control-dock .takeover-dock-icon-btn {
+    flex: 0 1 38px;
+    min-width: 32px;
   }
 }
 
@@ -4699,8 +5076,7 @@ body:has(.modal-backdrop) {
 
 .plan-head,
 .pass-links button,
-.site-customize-btn,
-.header-back-link {
+.site-customize-btn {
   transition:
     color var(--dur-fast) var(--ease-silk),
     background-color var(--dur-fast) var(--ease-silk),
@@ -4710,8 +5086,7 @@ body:has(.modal-backdrop) {
 
 .plan-head:active,
 .pass-links button:active,
-.site-customize-btn:active,
-.header-back-link:active {
+.site-customize-btn:active {
   transform: scale(0.985);
 }
 
@@ -4768,11 +5143,7 @@ body:has(.modal-backdrop) {
 .account-support-details[open] > .readonly-well,
 .connection[open] > :not(summary),
 .disclosure-card[open] > .disclosure-body,
-.disclosure-card[open] > .pending-list,
-.vault-custom-disclosure[open] > .vault-custom-form,
-.vault-custom-disclosure[open] > .vault-list,
-.vault-custom-disclosure[open] > .vault-keys-list,
-.vault-custom-disclosure[open] > .card-sub {
+.disclosure-card[open] > .pending-list {
   animation: portalRevealDown var(--dur-med) var(--ease-silk) both;
 }
 
@@ -4823,10 +5194,6 @@ body:has(.modal-backdrop) {
   .connection[open] > :not(summary),
   .disclosure-card[open] > .disclosure-body,
   .disclosure-card[open] > .pending-list,
-  .vault-custom-disclosure[open] > .vault-custom-form,
-  .vault-custom-disclosure[open] > .vault-list,
-  .vault-custom-disclosure[open] > .vault-keys-list,
-  .vault-custom-disclosure[open] > .card-sub,
   .modal-card,
   .modal-card.is-fullscreen,
   .takeover-action-ticker,
@@ -4998,8 +5365,8 @@ fieldset.workspace-guard:not(.disclosure-body) {
   background: var(--glass-bg-dense);
   color: var(--ink);
   box-shadow: var(--specular-inset);
-  backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(22px);
   font-size: 14px;
 }
 .takeover-accessory {
@@ -5054,14 +5421,18 @@ fieldset.workspace-guard:not(.disclosure-body) {
   align-items: flex-end;
   justify-content: center;
   padding: 10px 10px max(10px, env(safe-area-inset-bottom));
-  background: color-mix(in srgb, var(--well-bg) 38%, transparent);
+  background: color-mix(in srgb, var(--bg) 56%, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
 }
 .takeover-vault-sheet {
   width: min(420px, 100%);
   display: flex;
   flex-direction: column;
   max-height: 86%;
+  background: color-mix(in srgb, var(--surface-elevated) 97%, var(--glass-bg-dense));
   border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-md), var(--specular-inset);
   border-radius: 22px;
   padding: 4px 8px 8px;
   overflow: hidden;
@@ -5150,7 +5521,7 @@ fieldset.workspace-guard:not(.disclosure-body) {
 }
 .takeover-vault-sheet p { margin: 12px 10px 18px; color: var(--ink-muted); }
 .takeover-vault-list { display: grid; gap: 6px; overflow-y: auto; overscroll-behavior: contain; }
-.takeover-vault-item { min-width: 0; border-radius: 15px; background: var(--inner-row-bg); border: 1px solid var(--line); }
+.takeover-vault-item { min-width: 0; border-radius: 15px; background: var(--surface); border: 1px solid var(--line-strong); }
 .takeover-vault-row { position: relative; gap: 0; padding: 4px 8px 4px 2px; color: var(--status-idle); }
 .takeover-vault-row button { color: var(--ink-muted); }
 .takeover-vault-row .takeover-vault-login { min-width: 0; flex: 1; gap: 9px; padding-right: 4px; }
@@ -5170,8 +5541,8 @@ fieldset.workspace-guard:not(.disclosure-body) {
   position: relative;
   overflow: hidden;
   margin: 0 6px 6px;
-  background: var(--well-bg);
-  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  border: 1px solid var(--line-strong);
   border-radius: 11px;
   padding: 4px 5px 4px 10px;
   min-height: 50px;

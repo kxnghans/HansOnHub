@@ -361,6 +361,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       ]) {
         const denied=extractFirstTextJson(await client.callTool(input));
         expect(denied.code).toBe("FEATURE_DISABLED");
+        expect(denied.reasonCode).toBe("STAGING_DISABLED");
       }
 
       // 1. list_profiles — sees only "work", never "personal", never userDataDir or tokens
@@ -802,6 +803,23 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
         expect(byName.get("node_diagnostics")?.annotations?.readOnlyHint).toBe(true);
         expect(byName.get("navigate")?.annotations?.readOnlyHint).toBeUndefined();
         expect(byName.get("request_setting_change")?.annotations?.readOnlyHint).toBeUndefined();
+
+        const snapshot = store.controls.read();
+        store.controls.save(snapshot.revision, {
+          ...snapshot.controls,
+          profiles: { ...snapshot.controls.profiles, work: { files: true } },
+          clients: { [primary.client.id]: { files: false } },
+        });
+        for (const input of [
+          { name: "read_staged_file", arguments: { profileId: "work" } },
+          { name: "interact", arguments: { profileId: "work", type: "capture_download", selector: "#file" } },
+        ]) {
+          const denied = extractFirstTextJson(await client.callTool(input));
+          expect(denied.permission).toEqual({
+            reasonCode: "STAGING_DISABLED", winningScope: "client", control: "files", effectiveValue: false,
+          });
+        }
+        store.controls.save(store.controls.read().revision, snapshot.controls);
 
         const policyProposalRes = await client.callTool({
           name: "request_policy_change",

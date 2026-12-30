@@ -14,6 +14,7 @@ export {
   type VaultPresetOptions,
 } from "./vault/schemas-and-presets";
 export {
+  discoverInfisicalProjects,
   readCredential,
   readCredentialFromProviders,
   readCredentialFromProvidersWithStatus,
@@ -21,6 +22,7 @@ export {
   readTotpCode,
   readTotpFromProviders,
   type CredentialReadOutcome,
+  type InfisicalDiscoveredProject,
 } from "./vault/readers";
 export {
   computeBindingFingerprint,
@@ -53,8 +55,11 @@ export {
   bindVaultEntryForCli,
   configureInfisicalApiProvider,
   configureInfisicalCliScope,
+  readInfisicalScopeMetadata,
   readLocalVaultBindingsForCloudSync,
+  startInfisicalCliBrowserLogin,
   writeSyncedAccountVaultBindings,
+  type InfisicalScopeMetadata,
   type SyncedAccountVaultBindingRecord,
 } from "./vault/setup";
 export {

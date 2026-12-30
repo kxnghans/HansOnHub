@@ -5,7 +5,6 @@ import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { StatusDot } from "./StatusDot";
 import { OverrideBadge } from "./OverrideBadge";
-import { WatchLive } from "./LiveSessions";
 import { BrowserIdentityIcon, OsIdentityIcon, PortalIcon, resolveOsIdentity } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
 import { PortalModal } from "./Modals";
@@ -351,14 +350,11 @@ function Connection({
             {owned.map(p => (
               <div key={p.id} className="line-row">
                 <span className="inline-flex items-center gap-1.5">
-                  {(!p.browserRunning || p.local?.unmanaged || p.isProtected || p.streamMode === "control") && (
-                    <BrowserIdentityIcon browserKind={p.local?.browserKind ?? p.browserKind} size={13} decorative />
-                  )}
+                  <BrowserIdentityIcon browserKind={p.local?.browserKind ?? p.browserKind} size={13} decorative />
                   <span>
                     {p.name}{p.local && ` · ${p.local.unmanaged ? "Attached" : "Managed"} · ${p.local.browserKind || "Not launched"}`}
                   </span>
                 </span>
-                <WatchLive profile={p} />
                 {p.local && (
                   <small>{p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests</small>
                 )}

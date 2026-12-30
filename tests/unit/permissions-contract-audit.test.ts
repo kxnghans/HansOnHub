@@ -112,6 +112,14 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
       ({ controls, revision } = store.controls.read());
       store.controls.save(revision, { ...controls, hub: { ...controls.hub, files: false, submitAndDelete: false } });
 
+      // An ordinary site write grant does not opt the operator into automatic submission.
+      expect(policy.evaluateInteraction({
+        clientId: client.id, profileId: "work", currentUrl: origin, actionType: "submit", targetHash: "submit",
+      }).requiresApproval).toBe(true);
+      expect(evaluatePolicy({
+        controls: store.controls.read().controls, target: { clientId: client.id, profileId: "work", origin },
+        action: "submit", sitePolicy: allowGrant,
+      }).requiresApproval).toBe(true);
       const coreDlOff = policy.evaluateInteraction({
         clientId: client.id,
         profileId: "work",

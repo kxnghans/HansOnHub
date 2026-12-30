@@ -1,25 +1,24 @@
-import { transitionPage } from "./utils/globe-transition";
 import { portalHome } from "./utils/runtime-config";
 import { providerLabels } from "@hansonhub/contracts/provider-issues";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AddSitePolicy } from "./components/AddSitePolicy";
-import { ConnectClientModal } from "./components/Modals";
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import { PortalShell } from "./components/PortalShell";
 import { PullToRefresh, type PullToRefreshTriggerRun } from "./components/PullToRefresh";
-import { SetupWizardModal } from "./components/SetupWizardModal";
-import { SignInScreen, type SignInFormProps } from "./components/SignInScreen";
+import type { SignInFormProps } from "./components/SignInScreen";
 import { usePortalActions, type ToastState } from "./hooks/usePortalActions";
 import { usePortalSnapshot } from "./hooks/usePortalSnapshot";
 import { createPortalQueryClient } from "./query-client";
 import {
   createPortalRouter,
+  installChunkReloadGuard,
+  isChunkLoadError,
   LazyAccountView,
   LazyDataPrivacyView,
   LazyDevicePairView,
   LazyOAuthConsentView,
   LazyUsageBillingView,
+  withChunkReload,
   pageToRoutePath,
   routePathToPage,
   type PortalRouter,
@@ -67,9 +66,83 @@ import {
   resolveProfileFromIndex,
   type WorkspaceJumpTarget,
 } from "./utils/workspace";
-const LazyWorkspaceView = lazy(() =>
-  import("./views/WorkspaceView").then((m) => ({ default: m.WorkspaceView }))
+const LazyWorkspaceView = lazy(
+  withChunkReload(() =>
+    import("./views/WorkspaceView").then((m) => ({ default: m.WorkspaceView }))
+  )
 );
+const LazySignInScreen = lazy(
+  withChunkReload(() =>
+    import("./components/SignInScreen").then((m) => ({ default: m.SignInScreen }))
+  )
+);
+const LazyAddSitePolicy = lazy(
+  withChunkReload(() =>
+    import("./components/AddSitePolicy").then((m) => ({ default: m.AddSitePolicy }))
+  )
+);
+const LazyConnectClientModal = lazy(
+  withChunkReload(() =>
+    import("./components/Modals").then((m) => ({ default: m.ConnectClientModal }))
+  )
+);
+const LazySetupWizardModal = lazy(
+  withChunkReload(() =>
+    import("./components/SetupWizardModal").then((m) => ({ default: m.SetupWizardModal }))
+  )
+);
+
+interface PortalRouteErrorBoundaryProps {
+  resetKey: string;
+  children: ReactNode;
+}
+
+interface PortalRouteErrorBoundaryState {
+  error: unknown;
+}
+
+class PortalRouteErrorBoundary extends Component<
+  PortalRouteErrorBoundaryProps,
+  PortalRouteErrorBoundaryState
+> {
+  public override state: PortalRouteErrorBoundaryState = { error: null };
+
+  public static getDerivedStateFromError(error: unknown): PortalRouteErrorBoundaryState {
+    return { error };
+  }
+
+  public override componentDidUpdate(prevProps: PortalRouteErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  public override render() {
+    if (!this.state.error) return this.props.children;
+    const staleChunk = isChunkLoadError(this.state.error);
+    return (
+      <section className="panel-card" role="alert">
+        <div className="panel-head">
+          <h2>{staleChunk ? "Portal updated" : "Could not load this view"}</h2>
+        </div>
+        <p className="muted-copy">
+          {staleChunk
+            ? "A newer Control Portal build is ready. Reload once to open this screen."
+            : "Something went wrong loading this screen. Reload to recover."}
+        </p>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => window.location.reload()}
+          >
+            Reload Portal
+          </button>
+        </div>
+      </section>
+    );
+  }
+}
 
 const VALID_PAGES: ReadonlyArray<PortalPage> = [
   "workspace",
@@ -95,6 +168,8 @@ function readInitialPage(router: PortalRouter, mode: PortalAdapter["mode"]): Por
 export function App({ adapter }: { adapter: PortalAdapter }) {
   const [queryClient] = useState(() => createPortalQueryClient());
   const [router] = useState(() => createPortalRouter(adapter.mode));
+
+  useEffect(() => installChunkReloadGuard(), []);
 
   return (
     <QueryClientProvider client={queryClient}>
@@ -311,10 +386,18 @@ function PortalAppContent({
     flight.current?.abort();
     const controller = new AbortController();
     flight.current = controller;
-    transitionPage(routeRoot.current, displayedPage.current, page, controller.signal, () => {
+    const commit = () => {
       displayedPage.current = page;
       setActivePage(page);
-    });
+    };
+    void import("./utils/globe-transition")
+      .then(({ transitionPage }) => {
+        if (controller.signal.aborted) return;
+        transitionPage(routeRoot.current, displayedPage.current, page, controller.signal, commit);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) commit();
+      });
   }, []);
 
   // Keep TanStack Router synchronized with browser/hash navigation and legacy #profiles/#policies links.
@@ -560,6 +643,7 @@ function PortalAppContent({
         profiles: snapshot.profiles,
         nodes: snapshot.nodes,
         status: snapshot.status,
+        referenceVersion: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : snapshot.status.version,
         env: snapshot.auth.env,
         ownedDevicePairings: snapshot.ownedDevicePairings ?? [],
         vaultPluginProposals,
@@ -941,9 +1025,19 @@ function PortalAppContent({
             <div className="skeleton-card is-short" />
           </section>
         ) : showSignIn ? (
-          <SignInScreen {...signInProps} />
+          <Suspense
+            fallback={
+              <section className="loading-stage" aria-label="Loading sign in">
+                <div className="skeleton-bar is-title" />
+                <div className="skeleton-card" />
+              </section>
+            }
+          >
+            <LazySignInScreen {...signInProps} />
+          </Suspense>
         ) : (
           <div ref={routeRoot} className="portal-route">
+            <PortalRouteErrorBoundary resetKey={activePage}>
             <Suspense
               key={activePage}
               fallback={
@@ -1002,6 +1096,7 @@ function PortalAppContent({
                 settingProposals={snapshot.settingProposals}
                 blockedOrigins={snapshot.blockedOrigins}
                 audit={snapshot.audit}
+                auditCounts={snapshot.auditCounts}
                 busy={actions.busy || Boolean(connectionError)}
                 readOnly={Boolean(connectionError)}
                 selectedProfileKey={selectedProfileKey}
@@ -1203,64 +1298,73 @@ function PortalAppContent({
               />
             )}
             </Suspense>
+            </PortalRouteErrorBoundary>
           </div>
         )}
       </PortalShell>
 
       {addSite !== null && (
-        <AddSitePolicy
-          readOnly={Boolean(connectionError)}
-          snapshot={snapshot}
-          initial={addSite.key}
-          review={addSite.site && addSite.client ? { site: addSite.site, client: addSite.client } : undefined}
-          onClose={() => setAddSite(null)}
-          save={(input) =>
-            actions.runAction(
-              async () => {
-                try {
-                  await adapter.addReviewedSite(input);
-                } catch (err) {
-                  await refresh();
-                  throw err;
-                }
-              },
-              "Saved site policy",
-              { rethrow: true }
-            )
-          }
-        />
+        <Suspense fallback={null}>
+          <LazyAddSitePolicy
+            readOnly={Boolean(connectionError)}
+            snapshot={snapshot}
+            initial={addSite.key}
+            review={addSite.site && addSite.client ? { site: addSite.site, client: addSite.client } : undefined}
+            onClose={() => setAddSite(null)}
+            save={(input) =>
+              actions.runAction(
+                async () => {
+                  try {
+                    await adapter.addReviewedSite(input);
+                  } catch (err) {
+                    await refresh();
+                    throw err;
+                  }
+                },
+                "Saved site policy",
+                { rethrow: true }
+              )
+            }
+          />
+        </Suspense>
       )}
 
-      <ConnectClientModal
-        open={connectModalOpen}
-        onClose={() => setConnectModalOpen(false)}
-        mode={adapter.mode}
-        endpoint={snapshot.status.endpoint}
-        onCopy={actions.handleCopy}
-        onCreateLocalClient={
-          adapter.createClient
-            ? async (name) => {
-                const res = await adapter.createClient?.(name);
-                await refresh();
-                showToast({ message: `Issued token for ${name}`, tone: "good" });
-                return res?.token;
-              }
-            : undefined
-        }
-      />
+      {connectModalOpen && (
+        <Suspense fallback={null}>
+          <LazyConnectClientModal
+            open={connectModalOpen}
+            onClose={() => setConnectModalOpen(false)}
+            mode={adapter.mode}
+            endpoint={snapshot.status.endpoint}
+            onCopy={actions.handleCopy}
+            onCreateLocalClient={
+              adapter.createClient
+                ? async (name) => {
+                    const res = await adapter.createClient?.(name);
+                    await refresh();
+                    showToast({ message: `Issued token for ${name}`, tone: "good" });
+                    return res?.token;
+                  }
+                : undefined
+            }
+          />
+        </Suspense>
+      )}
 
       {setupWizardOpen && !connectModalOpen && activePage !== "oauth" && activePage !== "pair" && (
-        <SetupWizardModal
-          adapter={adapter}
-          snapshot={snapshot}
-          connect={() => setConnectModalOpen(true)}
-          onCopy={actions.handleCopy}
-          refresh={() => refresh(true)}
-          close={() => {
-            markSetupWizardSeen(snapshot.account.id);
-            setSetupWizardOpen(false);
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazySetupWizardModal
+            adapter={adapter}
+            snapshot={snapshot}
+            connect={() => setConnectModalOpen(true)}
+            onCopy={actions.handleCopy}
+            refresh={() => refresh(true)}
+            close={() => {
+              markSetupWizardSeen(snapshot.account.id);
+              setSetupWizardOpen(false);
+            }}
+          />
+        </Suspense>
       )}
     </>
   );

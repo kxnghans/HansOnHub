@@ -726,6 +726,7 @@ export interface PointHitInspection {
   role: string;
   implicitSubmit: boolean;
   paymentSubmit: boolean;
+  activationLabel?: string;
 }
 
 /**
@@ -880,6 +881,9 @@ export async function inspectPointHit(
         .filter(Boolean)
         .join(" ")
         .trim();
+      const activationLabel = interactive.matches('button, a, [role="button"], [role="menuitem"], input[type="button"]')
+        ? (interactive.getAttribute("aria-label") || (tagName === "input" ? interactive.getAttribute("value") : interactive.textContent) ||
+          interactive.getAttribute("title") || "").trim().slice(0, 120) : "";
       const implicitSubmit =
         (interactive instanceof HTMLButtonElement &&
           Boolean(interactive.form) &&
@@ -897,6 +901,7 @@ export async function inspectPointHit(
         label,
         tagName,
         role,
+        activationLabel,
         implicitSubmit,
       };
     },

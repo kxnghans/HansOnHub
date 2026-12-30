@@ -46,6 +46,7 @@ export interface ProfilePoliciesProps {
   mode: PortalMode;
   profile: PortalProfile;
   deviceName?: string;
+  strictMode?: boolean;
   clients: PortalClient[];
   activeTab: "pending" | "reviewed";
   siteRows: SiteRow[];
@@ -81,6 +82,7 @@ export interface ProfilePoliciesProps {
     decision: "approved" | "denied",
     remember?: boolean
   ) => Promise<void>;
+  onAddSite?: () => void;
 }
 
 const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">> = [
@@ -189,6 +191,7 @@ export function ProfilePolicies({
   adapter,
   mode,
   profile,
+  strictMode = false,
   clients,
   activeTab,
   siteRows,
@@ -206,6 +209,7 @@ export function ProfilePolicies({
   onCustomizeSite,
   onDecideProposalTier,
   onDecideApproval,
+  onAddSite,
 }: ProfilePoliciesProps) {
   const [expandedSiteKey, setExpandedSiteKey] = useState<string | null>(null);
   const [wildcardProposalIds, setWildcardProposalIds] = useState<Record<string, boolean>>({});
@@ -421,7 +425,22 @@ export function ProfilePolicies({
           </div>
         )
       ) : isEmptyReviewed ? (
-        <p className="empty-inline">No site policies yet.</p>
+        <div className="empty-policy-well">
+          <div className="empty-policy-copy">
+            <PortalIcon name="shield" size={14} className="empty-policy-icon" />
+            <span>
+              {strictMode
+                ? "No sites allowed yet — add a site to grant access."
+                : "Open by default — add a site to set Ask or Block."}
+            </span>
+          </div>
+          {onAddSite && (
+            <button type="button" className="btn-ghost btn-sm empty-policy-action" onClick={onAddSite}>
+              <PortalIcon name="plus" size={12} />
+              <span>Add site</span>
+            </button>
+          )}
+        </div>
       ) : (
         <div className="site-list" role="list">
           {siteRows.map((row) => {

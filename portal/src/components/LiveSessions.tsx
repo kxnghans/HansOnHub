@@ -1,5 +1,5 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../types";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import type { PortalAdapter, PortalProfile, PortalSnapshot, TakeoverMode } from "../types";
 import { makeProfileKey } from "../utils/workspace";
 import { SiteFavicon } from "./SiteFavicon";
 import { BrowserIdentityIcon, PortalIcon, resolveBrowserIdentity } from "./Icons";
@@ -32,8 +32,12 @@ export function sessionAvailability(snapshot: PortalSnapshot, offline = false, t
 }
 
 const WatchContext = createContext<(ReturnType<typeof sessionAvailability> & {
-  mode: PortalAdapter["mode"]; open: (key: string) => void;
+  mode: PortalAdapter["mode"];
+  recentlyStopped: ReadonlySet<string>;
+  open: (key: string, initialMode?: TakeoverMode) => void;
 }) | null>(null);
+
+const RECENT_STOP_GRACE_MS = 8_000;
 
 export function LiveSessions({ snapshot, adapter, offline, refresh, children }: {
   snapshot: PortalSnapshot;
@@ -42,23 +46,81 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
   refresh: () => void;
   children: ReactNode;
 }) {
-  const [key, setKey] = useState<string | null>(null);
+  const [selected, setSelected] = useState<{ key: string; mode: TakeoverMode } | null>(null);
+  const [stoppedKeys, setStoppedKeys] = useState<Record<string, number>>({});
   const { sessions, unavailable } = sessionAvailability(snapshot, offline, Boolean(adapter.takeover));
-  const active = sessions.find(s => s.key === key);
+  const active = selected ? sessions.find(s => s.key === selected.key) : undefined;
   // Never reconnect a previous viewer automatically after protection or connectivity changes.
   useEffect(() => {
-    if (key && !active) setKey(null);
-  }, [key, active]);
+    if (selected && !active) setSelected(null);
+  }, [selected, active]);
+
+  // Clear optimistic stopped markers once the backend snapshot catches up or the grace window expires.
+  useEffect(() => {
+    const entries = Object.entries(stoppedKeys);
+    if (!entries.length) return;
+    const now = Date.now();
+    const byKey = new Map(sessions.map((s) => [s.key, s]));
+    let changed = false;
+    let soonestExpiry = Infinity;
+    const next: Record<string, number> = {};
+    for (const [k, ts] of entries) {
+      const s = byKey.get(k);
+      const remaining = RECENT_STOP_GRACE_MS - (now - ts);
+      if (!s || s.profile.streamMode !== "control" || remaining <= 0) {
+        changed = true;
+      } else {
+        next[k] = ts;
+        if (remaining < soonestExpiry) soonestExpiry = remaining;
+      }
+    }
+    if (changed) {
+      setStoppedKeys(next);
+      return;
+    }
+    if (Number.isFinite(soonestExpiry)) {
+      const timer = window.setTimeout(() => {
+        setStoppedKeys((prev) => {
+          const cutoff = Date.now() - RECENT_STOP_GRACE_MS;
+          let pruned = false;
+          const kept: Record<string, number> = {};
+          for (const [k, ts] of Object.entries(prev)) {
+            if (ts > cutoff) kept[k] = ts;
+            else pruned = true;
+          }
+          return pruned ? kept : prev;
+        });
+      }, Math.max(50, soonestExpiry));
+      return () => window.clearTimeout(timer);
+    }
+  }, [stoppedKeys, sessions]);
+
+  const openSession = useCallback((key: string, initialMode: TakeoverMode = "watch") => {
+    setStoppedKeys((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setSelected({ key, mode: initialMode });
+  }, []);
+
+  const recentlyStopped = new Set(Object.keys(stoppedKeys));
 
   return (
-    <WatchContext.Provider value={{ mode: adapter.mode, sessions, unavailable, open: setKey }}>
+    <WatchContext.Provider value={{ mode: adapter.mode, sessions, unavailable, recentlyStopped, open: openSession }}>
       {children}
-      {active && (
+      {active && selected && (
         <Suspense fallback={<div role="status" className="toast-bar">Opening live view…</div>}>
-          <Studio key={active.key} studioOnly initialMode="watch" adapter={adapter}
+          <Studio key={active.key} studioOnly initialMode={selected.mode} adapter={adapter}
             clients={snapshot.clients} nodes={snapshot.nodes} policies={snapshot.policies}
             profiles={[active.profile]} focus={active.profile.id} refresh={refresh}
-            onStudioClose={() => setKey(null)} />
+            onStudioClose={() => {
+              const closedKey = active.key;
+              setStoppedKeys((prev) => ({ ...prev, [closedKey]: Date.now() }));
+              setSelected(null);
+              refresh();
+            }} />
         </Suspense>
       )}
     </WatchContext.Provider>
@@ -94,31 +156,188 @@ function SessionGlint({ profile }: { profile: PortalProfile }) {
   return <span className="session-glint" aria-hidden="true" ref={arc} />;
 }
 
+function SessionSparks({ avoidTopRight }: { avoidTopRight: boolean }) {
+  const hostRef = useRef<HTMLSpanElement>(null);
+  const avoidRef = useRef(avoidTopRight);
+  avoidRef.current = avoidTopRight;
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || typeof Element === "undefined" || typeof Element.prototype.animate !== "function") return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+
+    // Pooled WAAPI micro-sparks (Dispatch pattern): zero per-burst DOM churn, pure GPU transform/opacity,
+    // and automatic pause whenever the document is hidden.
+    const pool = Array.from({ length: 5 }, () => {
+      const node = document.createElement("span");
+      node.className = "session-spark";
+      node.dataset.kind = "bolt";
+      node.dataset.tone = "accent";
+      host.appendChild(node);
+      return { node, anim: null as Animation | null, busy: false };
+    });
+
+    let alive = true;
+    let lastAngle = Math.random() * Math.PI * 2;
+    const timers = new Set<number>();
+
+    const trackTimeout = (fn: () => void, ms: number) => {
+      const id = window.setTimeout(() => {
+        timers.delete(id);
+        if (alive) fn();
+      }, ms);
+      timers.add(id);
+    };
+
+    const pickAngle = () => {
+      // Sample around the full 360° globe rim while lightly avoiding the top-right favicon wedge.
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const angle = Math.random() * Math.PI * 2 - Math.PI;
+        const inFaviconWedge = avoidRef.current && angle > -1.25 && angle < -0.12;
+        if (!inFaviconWedge && Math.abs(angle - lastAngle) > 0.55) {
+          lastAngle = angle;
+          return angle;
+        }
+      }
+      lastAngle = (lastAngle + 1.7 + Math.random() * 1.1) % (Math.PI * 2) - Math.PI;
+      return lastAngle;
+    };
+
+    const emitOne = () => {
+      if (!alive || document.hidden) return;
+      const slot = pool.find((entry) => !entry.busy);
+      if (!slot) return;
+
+      const angle = pickAngle();
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const rimR = 10.2 + Math.random() * 1.1;
+      const roll = Math.random();
+      const kind = roll < 0.48 ? "bolt" : roll < 0.78 ? "star" : "ember";
+      const toneRoll = Math.random();
+      const tone = toneRoll < 0.55 ? "accent" : toneRoll < 0.85 ? "good" : "ink";
+
+      slot.node.dataset.kind = kind;
+      slot.node.dataset.tone = tone;
+      slot.busy = true;
+
+      const sx = cos * rimR;
+      const sy = sin * rimR;
+      const radialDeg = (angle * 180) / Math.PI + 90;
+
+      let keyframes: Keyframe[];
+      let duration: number;
+      if (kind === "bolt") {
+        // Quick jagged electric discharge hugging the globe rim with authentic double-flicker.
+        const jitter = (Math.random() - 0.5) * 28;
+        const rot = radialDeg + jitter;
+        const drift = 2.6 + Math.random() * 2.4;
+        const mx = cos * (rimR + drift * 0.55);
+        const my = sin * (rimR + drift * 0.55);
+        const ex = cos * (rimR + drift);
+        const ey = sin * (rimR + drift);
+        duration = 260 + Math.random() * 190;
+        keyframes = [
+          { transform: `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) rotate(${rot.toFixed(0)}deg) scale(0.45)`, opacity: 0 },
+          { transform: `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0) rotate(${(rot + 6).toFixed(0)}deg) scale(1.05)`, opacity: 0.96, offset: 0.22 },
+          { transform: `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0) rotate(${(rot - 5).toFixed(0)}deg) scale(0.75)`, opacity: 0.24, offset: 0.44 },
+          { transform: `translate3d(${ex.toFixed(1)}px, ${ey.toFixed(1)}px, 0) rotate(${(rot + 4).toFixed(0)}deg) scale(1.0)`, opacity: 0.88, offset: 0.66 },
+          { transform: `translate3d(${ex.toFixed(1)}px, ${ey.toFixed(1)}px, 0) rotate(${rot.toFixed(0)}deg) scale(0.3)`, opacity: 0 },
+        ];
+      } else {
+        // Dispatch-style star glint or tangential ember drifting smoothly off the globe edge.
+        const drift = 4.2 + Math.random() * 4.6;
+        const tangent = (Math.random() - 0.5) * 4.4;
+        const ex = cos * (rimR + drift) - sin * tangent;
+        const ey = sin * (rimR + drift) + cos * tangent;
+        const mx = sx + (ex - sx) * 0.36;
+        const my = sy + (ey - sy) * 0.36;
+        const spin = kind === "star" ? (Math.random() < 0.5 ? 1 : -1) * (28 + Math.random() * 42) : 0;
+        const peak = kind === "star" ? 0.72 + Math.random() * 0.36 : 0.8 + Math.random() * 0.35;
+        duration = (kind === "star" ? 640 : 480) + Math.random() * 380;
+        keyframes = [
+          { transform: `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) scale(0.25) rotate(0deg)`, opacity: 0 },
+          { transform: `translate3d(${mx.toFixed(1)}px, ${my.toFixed(1)}px, 0) scale(${peak.toFixed(2)}) rotate(${(spin * 0.45).toFixed(0)}deg)`, opacity: 0.88, offset: 0.28 },
+          { transform: `translate3d(${ex.toFixed(1)}px, ${ey.toFixed(1)}px, 0) scale(0.12) rotate(${spin.toFixed(0)}deg)`, opacity: 0 },
+        ];
+      }
+
+      const anim = slot.node.animate(keyframes, {
+        duration,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        fill: "none",
+      });
+      slot.anim = anim;
+      const done = () => {
+        slot.busy = false;
+        slot.anim = null;
+      };
+      anim.onfinish = done;
+      anim.oncancel = done;
+    };
+
+    const scheduleNext = (initial = false) => {
+      if (!alive) return;
+      const delay = initial
+        ? 450 + Math.random() * 1400
+        : 1350 + Math.random() * 2400;
+      trackTimeout(() => {
+        if (!document.hidden) {
+          emitOne();
+          // Occasional rapid twin crackle for natural lightning feel, followed by quiet rest.
+          if (Math.random() < 0.44) {
+            trackTimeout(() => emitOne(), 75 + Math.random() * 115);
+          }
+        }
+        scheduleNext(false);
+      }, delay);
+    };
+
+    scheduleNext(true);
+    return () => {
+      alive = false;
+      for (const id of timers) window.clearTimeout(id);
+      timers.clear();
+      for (const slot of pool) {
+        slot.anim?.cancel();
+        slot.node.remove();
+      }
+    };
+  }, []);
+
+  return <span className="session-live-sparks" aria-hidden="true" ref={hostRef} />;
+}
+
 function WatchButton({ session, compact }: { session: Session; compact?: boolean }) {
   const watch = useContext(WatchContext)!;
   const { profile, device, key } = session;
   const kind = profile.local?.browserKind ?? profile.browserKind;
   const mode = browserMode(profile);
-  const controlled = profile.streamMode === "control";
+  const controlled = profile.streamMode === "control" && !watch.recentlyStopped.has(key);
   const host = controlled ? undefined : profile.watchHost;
-  const action = controlled ? `${profile.name} · Take Over in progress` : `Watch ${profile.name} live`;
-  const label = `${action} · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${host ? " · " + host : ""}`;
+  const tabsNote = profile.tabCount && profile.tabCount > 1 ? ` · ${profile.tabCount} tabs` : "";
+  const action = controlled ? `${profile.name} · Reopen Take Over` : `Watch ${profile.name} live`;
+  const label = `${action}${tabsNote} · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${host ? " · " + host : ""}`;
   return (
-    <button type="button" aria-haspopup={controlled ? undefined : "dialog"} aria-label={label} title={label}
-      aria-disabled={controlled || undefined}
+    <button type="button" aria-haspopup="dialog" aria-label={label} title={label}
       className={compact ? (controlled ? "icon-btn session-icon is-controlled" : "icon-btn session-icon is-live") : "btn-watch-live"}
-      onClick={controlled ? undefined : () => watch.open(key)}>
-      {compact && !controlled && <span className="session-live-aura" aria-hidden="true" />}
-      {compact && <SessionGlint profile={profile} />}
+      onClick={() => watch.open(key, controlled ? "control" : "watch")}>
       <span className="session-icon-media" aria-hidden="true">
-        {compact ? <PortalIcon name="globe" size={21} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
+        {compact && !controlled && (
+          <>
+            <span className="session-live-aura" aria-hidden="true" />
+            <SessionSparks avoidTopRight={Boolean(host)} />
+          </>
+        )}
+        {compact && <SessionGlint profile={profile} />}
+        {compact ? <PortalIcon name="globe" size={24} /> : <BrowserIdentityIcon browserKind={kind} size={16} decorative />}
         {controlled && <span className="session-control"><PortalIcon name="hand" size={11} /></span>}
         {compact && host && (
           <SiteFavicon key={host} originOrHost={host} mode={watch.mode}
             size={12} className="session-site" fallback="none" />
         )}
       </span>
-      {!compact && "Watch live"}
+      {!compact && (controlled ? "Open Take Over" : "Watch live")}
     </button>
   );
 }
@@ -155,6 +374,6 @@ export function SessionIcons({ label = "Watch active sessions" }: { label?: stri
 
 export function WatchLive({ profile }: { profile: PortalProfile }) {
   const session = useContext(WatchContext)?.sessions.find(s => s.key === makeProfileKey(profile.nodeId, profile.id));
-  if (!session || profile.streamMode === "control") return null;
+  if (!session) return null;
   return <WatchButton session={session} />;
 }

@@ -1,5 +1,4 @@
 import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
-import { SessionIcons } from "./LiveSessions";
 import { PortalIcon } from "./Icons";
 
 export const PageRefreshContext = createContext<{
@@ -10,12 +9,10 @@ export const PageRefreshContext = createContext<{
 export function PageHeading({
   title,
   subtitle,
-  showSessions = true,
   children,
 }: {
   title: string;
   subtitle?: string;
-  showSessions?: boolean;
   children?: ReactNode;
 }) {
   const refresh = useContext(PageRefreshContext);
@@ -61,12 +58,7 @@ export function PageHeading({
         </div>
         {subtitle && <p className="page-sub">{subtitle}</p>}
       </div>
-      {(showSessions || children) && (
-        <div className="page-head-actions">
-          {showSessions && <SessionIcons />}
-          {children}
-        </div>
-      )}
+      {children && <div className="page-head-actions">{children}</div>}
     </div>
   );
 }

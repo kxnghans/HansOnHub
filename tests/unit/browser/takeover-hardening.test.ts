@@ -149,7 +149,10 @@ describe("PA-06 TakeoverSessionManager — exclusivity, suspension, reconnect & 
         viewport: { width: 1440, height: 960, deviceScaleFactor: 2 },
       });
       const capture = mock.cdpCalls.find(c => c.method === "Page.startScreencast");
-      expect(capture?.params).toMatchObject({ maxWidth: 800, maxHeight: 540 });
+      expect(capture?.params).toMatchObject({
+        maxWidth: TAKEOVER_BANDWIDTH_PRESETS.cellular.maxWidth,
+        maxHeight: TAKEOVER_BANDWIDTH_PRESETS.cellular.maxHeight,
+      });
       expect([started.width, started.height]).toEqual([1440, 960]);
       const unsub = manager.subscribe("work", frame => received.push(frame.base64), { emitLatest: true });
       mock.emitFrame("first", 1);
@@ -619,7 +622,7 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     await manager.stopAll();
   });
 
-  test("auto-adapts streaming bandwidth preset on high viewer RTT and respects manual override", async () => {
+  test("auto-adapts streaming bandwidth preset on high/low viewer RTT and respects manual override", async () => {
     const mock = createMockTakeoverPage();
     let nowMs = Date.now() + 10_000;
     const manager = new TakeoverSessionManager();
@@ -629,12 +632,21 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     });
     expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("balanced");
 
-    // High RTT (>650ms EWMA) over hysteresis window steps down balanced -> low -> cellular.
-    manager.reportViewerRtt("work", 800, nowMs);
+    // Fast link (<95ms EWMA) auto-promotes balanced -> high for crisp local/Tailscale/broadband rendering.
+    manager.reportViewerRtt("work", 18, nowMs);
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("high");
+
+    // High RTT (>450ms EWMA) over hysteresis windows steps down high -> balanced -> low -> cellular.
+    nowMs += 9_000;
+    manager.reportViewerRtt("work", 1500, nowMs);
+    expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("balanced");
+
+    nowMs += 9_000;
+    manager.reportViewerRtt("work", 1500, nowMs);
     expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("low");
 
     nowMs += 9_000;
-    manager.reportViewerRtt("work", 900, nowMs);
+    manager.reportViewerRtt("work", 1500, nowMs);
     expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("cellular");
 
     // Manual override locks preset against automatic downgrades.
@@ -643,6 +655,41 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     nowMs += 10_000;
     manager.reportViewerRtt("work", 950, nowMs);
     expect(manager.getSessionInfo("work")?.bandwidthProfile).toBe("high");
+
+    await manager.stopAll();
+  });
+
+  test("preserves HiDPI sharpness on opt-in resize and clears emulation on reset_viewport", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, {
+      operatorId: "mobile-operator",
+      mode: "control",
+    });
+    // Starting without an explicit viewport must not resize the remote browser.
+    expect(mock.cdpCalls.some((c) => c.method === "Emulation.setDeviceMetricsOverride")).toBe(false);
+
+    mock.cdpCalls.length = 0;
+    await manager.dispatchInput(
+      "work",
+      { type: "resize", width: 390, height: 844, deviceScaleFactor: 3, isMobile: true },
+      { operatorId: "mobile-operator", settleMs: 0 },
+    );
+    const startAfterResize = mock.cdpCalls.find((c) => c.method === "Page.startScreencast");
+    // Orientation-aware Super Retina cap: portrait swaps long/short edges of `balanced` (1080x1600).
+    expect(startAfterResize?.params?.maxWidth).toBe(1080);
+    expect(startAfterResize?.params?.maxHeight).toBe(1600);
+
+    mock.cdpCalls.length = 0;
+    await manager.dispatchInput(
+      "work",
+      { type: "reset_viewport" },
+      { operatorId: "mobile-operator", settleMs: 0 },
+    );
+    expect(mock.cdpCalls.some((c) => c.method === "Emulation.clearDeviceMetricsOverride")).toBe(true);
+    const startAfterReset = mock.cdpCalls.find((c) => c.method === "Page.startScreencast");
+    expect(startAfterReset?.params?.maxWidth).toBe(TAKEOVER_BANDWIDTH_PRESETS.balanced.maxWidth);
+    expect(startAfterReset?.params?.maxHeight).toBe(TAKEOVER_BANDWIDTH_PRESETS.balanced.maxHeight);
 
     await manager.stopAll();
   });
@@ -697,5 +744,100 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     expect(manager.getSessionGeneration("work")).not.toBe(gen1);
 
     await manager.stopAll();
+  });
+
+  test("sweepExpiredSessions fires onSessionExpired after idle timeout and Recovery.clearOrphanedPauses preserves pending writes", async () => {
+    const { SqliteStateStore } = await import("../../../src/core/store");
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "mac", name: "Mac", userDataDir: "/tmp/mac" });
+      store.createProfile({ id: "busy", name: "Busy", userDataDir: "/tmp/busy" });
+      store.recovery.pause("mac", "https://dashboard.everlance.com");
+      const pendingKey = store.recovery.begin("busy", "cli_1", "https://secure.chase.com", {
+        action: "submit",
+        targetSummary: "button",
+      });
+      store.recovery.pause("busy", "https://secure.chase.com");
+
+      const cleared = store.recovery.clearOrphanedPauses();
+      expect(cleared).toEqual(["mac"]);
+      expect(store.recovery.state("mac").paused).toBe(false);
+      // Interrupted write pause must NOT be auto-cleared.
+      expect(store.recovery.state("busy").paused).toBe(true);
+      expect(store.recovery.state("busy").pending).toBe(pendingKey);
+
+      const mock = createMockTakeoverPage();
+      const expired: string[] = [];
+      const manager = new TakeoverSessionManager({
+        onSessionExpired: ({ profileId }) => {
+          expired.push(profileId);
+          if (store.recovery.state(profileId).paused && store.recovery.state(profileId).pending === null) {
+            store.recovery.resume(profileId, null);
+          }
+        },
+      });
+      store.recovery.pause("mac", "https://dashboard.everlance.com");
+      await manager.start("mac", mock.page as never, { operatorId: "op-1", idleTimeoutMs: 1_000 });
+      // Age lastActivityAt past idleTimeoutMs and sweep actively without any caller polling.
+      const internal = manager as unknown as { sessions: Map<string, { lastActivityAt: number }> };
+      internal.sessions.get("mac")!.lastActivityAt = Date.now() - 2_000;
+      expect(manager.sweepExpiredSessions()).toEqual(["mac"]);
+      expect(expired).toEqual(["mac"]);
+      expect(store.recovery.state("mac").paused).toBe(false);
+      await manager.stopAll();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("restartProfileForClient(mode: 'recover') self-heals orphaned pauses while refusing active Take Over, pending writes, Protected, and global pause", async () => {
+    const { SqliteStateStore } = await import("../../../src/core/store");
+    const { PolicyEvaluator } = await import("../../../src/core/policy");
+    const { PlaywrightBrowserRuntime } = await import("../../../src/browser/runtime");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const fs = await import("node:fs");
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hoh-recover-test-"));
+    const store = new SqliteStateStore(":memory:");
+    try {
+      store.createProfile({ id: "mac", name: "Mac", userDataDir: path.join(homeDir, "profiles/mac") });
+      store.createProfile({ id: "prot", name: "Protected", userDataDir: path.join(homeDir, "profiles/prot"), isProtected: true });
+      const policy = new PolicyEvaluator(store);
+      const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, store });
+      try {
+        // 1. Orphaned pause (no active session, no pending write) self-heals cleanly.
+        store.recovery.pause("mac", "https://dashboard.everlance.com");
+        const healed = await runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" });
+        expect(healed.mode).toBe("recovered");
+        expect(healed.healed).toContain("orphaned_pause");
+        expect(store.recovery.state("mac").paused).toBe(false);
+
+        // 2. Pending interrupted write MUST NOT be cleared by self-recovery.
+        store.recovery.begin("mac", "cli_1", "https://secure.chase.com", { action: "submit" });
+        store.recovery.pause("mac", "https://secure.chase.com");
+        await expect(runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" })).rejects.toThrow(
+          /unresolved interrupted write/,
+        );
+        expect(store.recovery.state("mac").paused).toBe(true);
+        store.recovery.resume("mac", store.recovery.state("mac").pending);
+
+        // 3. Protected profile is refused.
+        await expect(runtime.restartProfileForClient("cli_1", "prot", { mode: "recover" })).rejects.toThrow(
+          /Protected/,
+        );
+
+        // 4. Global operator pause (NODES_PAUSED) is refused.
+        store.setPaused(true);
+        await expect(runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" })).rejects.toThrow(
+          /globally paused|currently paused/,
+        );
+        store.setPaused(false);
+      } finally {
+        await runtime.detachAll();
+      }
+    } finally {
+      store.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 });

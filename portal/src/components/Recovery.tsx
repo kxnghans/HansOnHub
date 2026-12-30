@@ -613,13 +613,20 @@ function isNarrowViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth <= 768;
 }
 
+function isDeviceFullscreenViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.innerWidth <= 768) return true;
+  // Open full screen by default on touch tablets (iPad portrait & landscape) as well as phones.
+  return (
+    window.innerWidth <= 1366 &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
+}
+
 function computeDesiredViewport(
   stageEl: HTMLElement | null,
-  forceDesktop: boolean,
 ): TakeoverViewportSpec {
-  if (forceDesktop) {
-    return { width: 1280, height: 800, deviceScaleFactor: 1.5, isMobile: false };
-  }
   if (typeof window === "undefined") {
     return { width: 1280, height: 800, deviceScaleFactor: 2, isMobile: false };
   }
@@ -630,9 +637,9 @@ function computeDesiredViewport(
       ? rect.height
       : (window.visualViewport?.height ?? window.innerHeight);
   const mobile = window.innerWidth <= 768;
-  const width = Math.min(1600, Math.max(360, Math.round(rawW)));
-  const height = Math.min(1400, Math.max(480, Math.round(rawH)));
-  const dpr = Math.min(2, Math.max(1, Math.round((window.devicePixelRatio || 1) * 10) / 10));
+  const width = Math.min(1920, Math.max(360, Math.round(rawW)));
+  const height = Math.min(1600, Math.max(480, Math.round(rawH)));
+  const dpr = Math.min(3, Math.max(1, Math.round((window.devicePixelRatio || 1) * 10) / 10));
   return { width, height, deviceScaleFactor: dpr, isMobile: mobile };
 }
 
@@ -744,11 +751,20 @@ export function Recovery({
   onStudioClose,
 }: Props) {
   const [open, setOpen] = useState(studioOnly);
-  const [fullscreen, setFullscreen] = useState(() => (studioOnly ? isNarrowViewport() : false));
-  const [desktopMode, setDesktopMode] = useState(false);
+  const [fullscreen, setFullscreen] = useState(() => (studioOnly ? isDeviceFullscreenViewport() : false));
+  // Fit the remote browser viewport to the active device screen in Control mode (iPhone, iPad, Desktop);
+  // Watch mode stays untouched, and operators can toggle back to the original desktop viewport anytime.
+  const [fitViewport, setFitViewport] = useState(true);
   const [magnified, setMagnified] = useState(false);
+  const [takeoverConflict, setTakeoverConflict] = useState(false);
   const [streamMode, setStreamMode] = useState<TakeoverMode>(initialMode ?? "control");
   const [switchingMode, setSwitchingMode] = useState(false);
+  const [stageTransitioning, setStageTransitioning] = useState(false);
+  useEffect(() => {
+    if (!stageTransitioning) return;
+    const timer = window.setTimeout(() => setStageTransitioning(false), 650);
+    return () => window.clearTimeout(timer);
+  }, [stageTransitioning]);
   const manualBandwidthRef = useRef<TakeoverBandwidthProfile | null>(null);
   const [bandwidthProfile, setBandwidthProfile] = useState<TakeoverBandwidthProfile>(() => {
     if (typeof navigator === "undefined") return "balanced";
@@ -788,6 +804,8 @@ export function Recovery({
   const [remoteRecovery, setRemoteRecovery] = useState<{ pending: string | null; origin?: string } | null>(null);
   const autoStartKeyRef = useRef<string | null>(null);
   const [viewerSessionId] = useState(createViewerSessionId);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
   const lockIdRef = useRef<string | undefined>(undefined);
   const streamModeRef = useRef<TakeoverMode>(initialMode ?? "control");
   const switchingRef = useRef(false);
@@ -810,7 +828,8 @@ export function Recovery({
   const resizeTimerRef = useRef<number | null>(null);
   const lastViewportRef = useRef<string>("");
   const resizeInFlightKeyRef = useRef<string>("");
-  const lastAckDesktopModeRef = useRef(false);
+  const lastAckFitViewportRef = useRef(false);
+  const precomputedViewportRef = useRef<TakeoverViewportSpec | null>(null);
   const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -943,9 +962,10 @@ export function Recovery({
       if (snap.lockId) lockIdRef.current = snap.lockId;
 
       if (snap.bandwidthProfile) setBandwidthProfile(snap.bandwidthProfile);
-      if (modeImage && modeImage !== "response") painter.push(modeImage);
-      else if (snap.base64 && (!streamWsActiveRef.current || modeImage === "response")) {
-        painter.push(`data:image/jpeg;base64,${snap.base64}`);
+      if (modeImage && modeImage !== "response") {
+        painter.push(modeImage, undefined, () => setStageTransitioning(false));
+      } else if (snap.base64 && (!streamWsActiveRef.current || modeImage === "response")) {
+        painter.push(`data:image/jpeg;base64,${snap.base64}`, undefined, () => setStageTransitioning(false));
       }
       setFrame(snap);
       setConnState("connected");
@@ -976,12 +996,14 @@ export function Recovery({
     lastFrameHashRef.current = undefined;
     lastViewportRef.current = "";
     resizeInFlightKeyRef.current = "";
-    lastAckDesktopModeRef.current = false;
+    lastAckFitViewportRef.current = false;
     const target = profileRef.current;
     const activeLockId = lockIdRef.current;
     profileRef.current = null;
     lockIdRef.current = undefined;
     setTakeover(false);
+    setTakeoverConflict(false);
+    setStageTransitioning(false);
     setBusy(false);
     setFrame(null);
     setConnState("idle");
@@ -994,7 +1016,17 @@ export function Recovery({
           sessionId: viewerSessionId,
         }),
       )
-      .then(() => {}, () => {});
+      .then(
+        () => {
+          refreshRef.current();
+          if (adapter.mode === "cloud" && typeof window !== "undefined") {
+            window.setTimeout(() => refreshRef.current(), 700);
+          }
+        },
+        () => {
+          refreshRef.current();
+        },
+      );
   }, [adapter, clearInputRefreshTimer, closeStreamSocket, resetSwitch]);
 
   const handleTerminalFailure = useCallback(
@@ -1035,14 +1067,15 @@ export function Recovery({
     lastFrameHashRef.current = undefined;
     lastViewportRef.current = "";
     resizeInFlightKeyRef.current = "";
-    lastAckDesktopModeRef.current = false;
+    lastAckFitViewportRef.current = false;
     lockIdRef.current = undefined;
     setDestination("");
     setRemoteRecovery(null);
     setOpen(studioOnly);
-    setFullscreen(studioOnly ? isNarrowViewport() : false);
-    setDesktopMode(false);
+    setFullscreen(studioOnly ? isDeviceFullscreenViewport() : false);
+    setFitViewport(true);
     setMagnified(false);
+    setTakeoverConflict(false);
     streamModeRef.current = initialMode ?? "control";
     setStreamMode(streamModeRef.current);
     setTouchKeyboardOpen(false);
@@ -1441,11 +1474,17 @@ export function Recovery({
         return;
       }
       if (decoded.imageBytes.byteLength) {
-        painter.push(new Blob([decoded.imageBytes], { type: "image/jpeg" }), () => {
-          if (closed) return;
-          lastFrameHashRef.current = undefined;
-          fallbackToHttp("Image decode failed");
-        });
+        painter.push(
+          new Blob([decoded.imageBytes], { type: "image/jpeg" }),
+          () => {
+            if (closed) return;
+            lastFrameHashRef.current = undefined;
+            fallbackToHttp("Image decode failed");
+          },
+          () => {
+            if (!closed) setStageTransitioning(false);
+          },
+        );
       }
       if (decoded.imageBytes.byteLength) lastFrameHashRef.current = nextSnap.frameHash;
       if (nextSnap.lockId) lockIdRef.current = nextSnap.lockId;
@@ -1475,13 +1514,82 @@ export function Recovery({
     };
   }, [open, takeover, streamTicketState, activeProfileId, adapter, painter]);
 
-  // Route remote viewport resize through inputQueueRef ONLY while in explicit "control" mode (HH-61).
-  // In "watch" mode, scale the agent's native desktop stream locally without mutating remote emulation.
+  // Precompute the viewer's device viewport as soon as Studio opens (even in Watch mode)
+  // so tapping Take Over sends the exact target screen size atomically in a single roundtrip.
+  useEffect(() => {
+    if (!open) {
+      precomputedViewportRef.current = null;
+      return;
+    }
+    const updateSpec = () => {
+      precomputedViewportRef.current = computeDesiredViewport(stageRef.current);
+    };
+    updateSpec();
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateSpec);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open, fullscreen]);
+
+  // Only resize the remote viewport when the operator explicitly opts into Fit-to-screen mode.
+  // By default, preserve the remote browser's native desktop layout in both Watch and Control modes.
   useEffect(() => {
     if (!open || !takeover || touchKeyboardOpen || streamMode !== "control" || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
+    if (!fitViewport) {
+      if (!lastAckFitViewportRef.current) return;
+      void inputQueueRef.current.enqueue(
+        async () => {
+          if (
+            takeoverSessionSeqRef.current !== sessionSeq ||
+            switchingRef.current ||
+            streamModeRef.current !== "control" ||
+            !adapter.takeover
+          ) {
+            return null;
+          }
+          const reqSeq = frameGateRef.current.next();
+          inputInFlightCountRef.current += 1;
+          setStageTransitioning(true);
+          try {
+            const res = await adapter.takeover(activeProfileId, "input", {
+              nodeId: activeNodeId,
+              ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+              sessionId: viewerSessionId,
+              event: { type: "reset_viewport" },
+            });
+            if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+            resizeInFlightKeyRef.current = "";
+            lastViewportRef.current = "";
+            lastAckFitViewportRef.current = false;
+            viewportRevRef.current += 1;
+            const ackViewportRev = viewportRevRef.current;
+            const snap = extractFrame(res);
+            if (snap) {
+              applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
+            } else {
+              lastFrameHashRef.current = undefined;
+              frameKickRef.current?.();
+            }
+            return snap;
+          } catch {
+            if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+            setStageTransitioning(false);
+            setFitViewport(true);
+            setError("Could not restore browser viewport.");
+            return null;
+          } finally {
+            inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
+          }
+        },
+        () => takeoverSessionSeqRef.current === sessionSeq,
+      );
+      return;
+    }
     const scheduleResize = () => {
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
+      const delayMs = lastViewportRef.current === "" ? 0 : 140;
       resizeTimerRef.current = window.setTimeout(() => {
         if (
           takeoverSessionSeqRef.current !== sessionSeq ||
@@ -1490,11 +1598,10 @@ export function Recovery({
         ) {
           return;
         }
-        const spec = computeDesiredViewport(stageRef.current, desktopMode);
+        const spec = computeDesiredViewport(stageRef.current);
         const key = `${spec.width}x${spec.height}:${spec.isMobile ? 1 : 0}`;
         if (lastViewportRef.current === key || resizeInFlightKeyRef.current === key) return;
         resizeInFlightKeyRef.current = key;
-        const attemptedDesktopMode = desktopMode;
         void inputQueueRef.current.enqueue(
           async () => {
             if (
@@ -1511,6 +1618,7 @@ export function Recovery({
             }
             const reqSeq = frameGateRef.current.next();
             inputInFlightCountRef.current += 1;
+            setStageTransitioning(true);
             try {
               const res = await adapter.takeover(activeProfileId, "input", {
                 nodeId: activeNodeId,
@@ -1527,7 +1635,7 @@ export function Recovery({
               if (takeoverSessionSeqRef.current !== sessionSeq) return null;
               resizeInFlightKeyRef.current = "";
               lastViewportRef.current = key;
-              lastAckDesktopModeRef.current = attemptedDesktopMode;
+              lastAckFitViewportRef.current = true;
               viewportRevRef.current += 1;
               const ackViewportRev = viewportRevRef.current;
               const snap = extractFrame(res);
@@ -1548,10 +1656,10 @@ export function Recovery({
               return snap;
             } catch {
               if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+              setStageTransitioning(false);
               resizeInFlightKeyRef.current = "";
-              // Leave lastViewportRef unchanged so future observer events or retries can re-apply it.
-              if (attemptedDesktopMode !== lastAckDesktopModeRef.current) {
-                setDesktopMode(lastAckDesktopModeRef.current);
+              if (!lastAckFitViewportRef.current) {
+                setFitViewport(false);
               }
               setError("Could not resize remote viewport.");
               return null;
@@ -1561,7 +1669,7 @@ export function Recovery({
           },
           () => takeoverSessionSeqRef.current === sessionSeq,
         );
-      }, 220);
+      }, delayMs);
     };
     scheduleResize();
     const el = stageRef.current;
@@ -1581,7 +1689,7 @@ export function Recovery({
     takeover,
     streamMode,
     touchKeyboardOpen,
-    desktopMode,
+    fitViewport,
     fullscreen,
     activeProfileId,
     activeNodeId,
@@ -1716,6 +1824,7 @@ export function Recovery({
     setBusy(true);
     setError("");
     setStatusNote("");
+    setTakeoverConflict(false);
     if (kind === "start") {
       setFrame(null);
       setConnState("connecting");
@@ -1724,8 +1833,8 @@ export function Recovery({
       await cleanupRef.current;
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const initialViewport =
-        kind === "start" && requestedMode === "control"
-          ? computeDesiredViewport(stageRef.current, desktopMode)
+        kind === "start" && requestedMode === "control" && fitViewport
+          ? computeDesiredViewport(stageRef.current)
           : undefined;
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
@@ -1737,6 +1846,7 @@ export function Recovery({
         ...(kind === "start"
           ? {
               mode: requestedMode,
+              ...(opts?.force ? { force: true } : {}),
               ...(manualBandwidthRef.current ? { bandwidthProfile: manualBandwidthRef.current } : {}),
             }
           : {}),
@@ -1766,7 +1876,10 @@ export function Recovery({
         if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
         if (initialViewport) {
           lastViewportRef.current = `${initialViewport.width}x${initialViewport.height}:${initialViewport.isMobile ? 1 : 0}`;
-          lastAckDesktopModeRef.current = desktopMode;
+          lastAckFitViewportRef.current = true;
+        } else {
+          lastViewportRef.current = "";
+          lastAckFitViewportRef.current = false;
         }
         if (res && !("base64" in res)) {
           setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
@@ -1811,13 +1924,22 @@ export function Recovery({
     } catch (e) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       if (kind === "start") profileRef.current = null;
+      const errCode =
+        e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : undefined;
+      const errStatus =
+        e && typeof e === "object" && "status" in e && typeof e.status === "number" ? e.status : undefined;
+      const errMsg = e instanceof Error && e.message ? e.message : "";
+      if (
+        kind === "start" &&
+        (errCode === "TAKEOVER_ACTIVE" ||
+          errStatus === 409 ||
+          /owns this stream|active takeover|another session holds/i.test(errMsg))
+      ) {
+        setTakeoverConflict(true);
+      }
       const failure = classifyTakeoverFailure(e);
       if (kind === "start") setConnState(failure === "transient" ? "idle" : failure);
-      setError(
-        e instanceof Error && e.message
-          ? e.message
-          : "Couldn't connect. Check that the device is online."
-      );
+      setError(errMsg || "Couldn't connect. Check that the device is online.");
     } finally {
       if (takeoverSessionSeqRef.current === sessionSeq) setBusy(false);
     }
@@ -1834,6 +1956,7 @@ export function Recovery({
     switchingFrame.current = null;
     viewportRevRef.current += 1;
     setSwitchingMode(true);
+    setStageTransitioning(true);
     setMagnified(false);
     showHud();
     touchDragRef.current = null;
@@ -1866,10 +1989,15 @@ export function Recovery({
     }
     try {
       const action = nextMode === "control" ? "take_control" : "release_control";
+      const precomputedViewport =
+        nextMode === "control" && fitViewport
+          ? (precomputedViewportRef.current ?? computeDesiredViewport(stageRef.current))
+          : undefined;
       const res = await adapter.takeover(p.id, action, {
         nodeId: p.nodeId,
         mode: nextMode,
         ...(nextMode === "watch" && !pending ? { force: true } : {}),
+        ...(precomputedViewport ? { viewport: precomputedViewport } : {}),
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
         sessionId: viewerSessionId,
       });
@@ -1880,6 +2008,11 @@ export function Recovery({
       if (confirmedMode === "watch") {
         lastViewportRef.current = "";
         resizeInFlightKeyRef.current = "";
+        lastAckFitViewportRef.current = false;
+      } else if (confirmedMode === "control" && precomputedViewport) {
+        lastViewportRef.current = `${precomputedViewport.width}x${precomputedViewport.height}:${precomputedViewport.isMobile ? 1 : 0}`;
+        resizeInFlightKeyRef.current = "";
+        lastAckFitViewportRef.current = true;
       }
       streamModeRef.current = confirmedMode;
       switchingRef.current = false;
@@ -1900,6 +2033,7 @@ export function Recovery({
       refresh();
     } catch (err) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      setStageTransitioning(false);
       setStatusNote("");
       setError(err instanceof Error && err.message ? err.message : "Could not switch stream mode.");
     } finally {
@@ -1947,7 +2081,7 @@ export function Recovery({
       autoStartKeyRef.current = key;
       streamModeRef.current = targetMode;
       setStreamMode(targetMode);
-      setFullscreen(isNarrowViewport());
+      setFullscreen(isDeviceFullscreenViewport());
       setOpen(true);
       if (studioOnly || targetMode === "watch" || handoffId) {
         void runActionRef.current("start", undefined, { mode: targetMode });
@@ -2934,13 +3068,13 @@ export function Recovery({
                       ) : (
                         <button
                           type="button"
-                          className={desktopMode ? "takeover-glass-circle takeover-desktop-only is-active" : "takeover-glass-circle takeover-desktop-only"}
-                          aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
-                          aria-pressed={desktopMode}
-                          title={desktopMode ? "Fit screen" : "Desktop view"}
-                          onClick={() => setDesktopMode((prev) => !prev)}
+                          className={!fitViewport ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                          aria-label={fitViewport ? "Restore original browser size" : "Fit browser to this screen"}
+                          aria-pressed={!fitViewport}
+                          title={fitViewport ? "Original size" : "Fit to screen"}
+                          onClick={() => setFitViewport((prev) => !prev)}
                         >
-                          <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
+                          <PortalIcon name={fitViewport ? "monitor" : "smartphone"} size={15} />
                         </button>
                       )}
                     </>
@@ -3009,8 +3143,8 @@ export function Recovery({
                   className={
                     takeover
                       ? isWatchMode
-                        ? `takeover-canvas-stage is-watching${magnified ? " is-magnified" : ""}`
-                        : `takeover-canvas-stage is-interactive${trackpadMode ? " is-trackpad" : ""}`
+                        ? `takeover-canvas-stage is-watching${magnified ? " is-magnified" : ""}${stageTransitioning ? " is-transitioning" : ""}`
+                        : `takeover-canvas-stage is-interactive${trackpadMode ? " is-trackpad" : ""}${stageTransitioning ? " is-transitioning" : ""}`
                       : "takeover-canvas-stage"
                   }
                   tabIndex={0}
@@ -3129,20 +3263,35 @@ export function Recovery({
                               : "Ready."}
                       </span>
                       {!busy && (error || connState === "expired" || connState === "disconnected" || (!takeover && canImmediateStart)) && (
-                        <button
-                          type="button"
-                          className="btn-secondary btn-sm takeover-retry-btn"
-                          disabled={
-                            !canTakeover ||
-                            (!isWatchMode && !studioOnly && (invalidSite || (!origin && !handoffId)))
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void runAction("start");
-                          }}
-                        >
-                          {error || connState === "expired" || connState === "disconnected" ? "Retry" : "Start"}
-                        </button>
+                        <div className="takeover-stage-actions">
+                          {takeoverConflict && (
+                            <button
+                              type="button"
+                              className="btn-primary btn-sm takeover-retry-btn"
+                              disabled={!canTakeover}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void runAction("start", undefined, { mode: "control", force: true });
+                              }}
+                            >
+                              Take over here
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm takeover-retry-btn"
+                            disabled={
+                              !canTakeover ||
+                              (!isWatchMode && !studioOnly && (invalidSite || (!origin && !handoffId)))
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void runAction("start");
+                            }}
+                          >
+                            {error || connState === "expired" || connState === "disconnected" ? "Retry" : "Start"}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -3478,7 +3627,7 @@ export function Recovery({
               disabled={isOffline}
               title={isOffline ? "Device is offline" : undefined}
               onClick={() => {
-                setFullscreen(isNarrowViewport());
+                setFullscreen(isDeviceFullscreenViewport());
                 setOpen(true);
                 if (!takeover && canTakeover && canImmediateStart) {
                   void runAction("start", origin);

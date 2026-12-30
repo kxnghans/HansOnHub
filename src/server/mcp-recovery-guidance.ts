@@ -315,7 +315,7 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
       ];
     case "PROFILE_PAUSED":
       return [
-        "Profile is paused for operator sign-in. Share portalUrl/takeoverUrl so the operator can finish and click Resume (or run hansonhub profile resume <profile>).",
+        "Profile is paused. If no operator Take Over is actively running, call restart_profile(profileId, mode: 'recover') once to self-heal a stale pause; otherwise share portalUrl/takeoverUrl so the operator can finish and click Resume.",
       ];
     case "NODES_PAUSED":
       return [

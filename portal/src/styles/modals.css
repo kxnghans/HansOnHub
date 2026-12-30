@@ -82,21 +82,6 @@
   gap: 15px;
 }
 
-.styled-select-shell {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.styled-select-shell .select-input {
-  appearance: none;
-  -webkit-appearance: none;
-  min-height: 44px;
-  height: 44px;
-  padding-right: 34px;
-  cursor: pointer;
-}
-
 .code-well {
   position: relative;
   display: flex;
@@ -622,7 +607,7 @@
 
 @media (max-width: 640px) {
   .portal-header-right {
-    gap: 6px;
+    gap: 4px;
   }
 
   .header-refresh-btn {
@@ -634,17 +619,17 @@
   }
 
   .portal-brand-cluster {
-    gap: 8px;
+    gap: 6px;
   }
 
   .hh-search-mobile-trigger {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 
   .icon-btn {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 
   .btn-primary,
@@ -652,6 +637,29 @@
   .btn-ghost {
     min-height: 44px;
   }
+}
+
+@media (max-width: 380px) {
+  .portal-header-right {
+    gap: 3px;
+  }
+
+  .portal-brand-cluster {
+    gap: 5px;
+  }
+
+  .portal-brand-name {
+    font-size: 14px;
+  }
+
+  .hh-search-mobile-trigger,
+  .portal-header-right .icon-btn {
+    width: 38px;
+    height: 38px;
+  }
+}
+
+@media (max-width: 640px) {
 
   .seg-pill-track.is-size-sm .seg-pill-btn {
     height: 32px;
@@ -1296,8 +1304,8 @@
   padding: var(--s-3) var(--impact-inline-padding) var(--impact-action-bottom);
   border-top: 1px solid var(--line);
   background: var(--glass-bg-dense);
-  backdrop-filter: blur(var(--glass-blur));
   -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
 }
 
 .impact-modal-actions button {

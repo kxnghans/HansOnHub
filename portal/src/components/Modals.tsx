@@ -41,7 +41,11 @@ export function PortalModal({
     returnFocusRef.current = document.activeElement as HTMLElement | null;
     dialog.current?.focus({ preventScroll: true });
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeRef.current();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeRef.current();
+        return;
+      }
       if (event.key !== "Tab" || !dialog.current) return;
       const items = Array.from(
         dialog.current.querySelectorAll<HTMLElement>(
@@ -58,9 +62,9 @@ export function PortalModal({
         first?.focus();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       returnFocusRef.current?.focus({ preventScroll: true });
     };
   }, [open]);

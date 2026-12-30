@@ -35,10 +35,10 @@ export const PTR_CONFIG: Readonly<PullToRefreshConfig> = {
   maxPullPx: 168,
   resistanceTau: 94,
   holdHeightPx: 152,
-  enterDurationMs: 260,
-  minRefreshMs: 560,
-  holdLockedMs: 360,
-  diamondFoldMs: 480,
+  enterDurationMs: 320,
+  minRefreshMs: 720,
+  holdLockedMs: 320,
+  diamondFoldMs: 620,
 };
 
 export interface ShardSpec {
@@ -59,33 +59,33 @@ export interface ShardSpec {
   foldScaleY: number;
 }
 
-// Share a hinge only when folded. During the break the ribs peel outward,
-// the bridges lift off the globe, and the long panels take the high track.
-function shard(x: -1 | 1, y: -1 | 1, part: "panel" | "rib" | "bridge"): ShardSpec {
-  const rib = part === "rib";
-  const bridge = part === "bridge";
-  const orbitX = x * (rib ? 304 : bridge ? 238 : 216);
-  const orbitY = y * (rib ? 166 : bridge ? 158 : 209);
-  return {
-    cx: 512 + x * 252, cy: 512 + y * 202,
-    ex: x * (rib ? 162 : bridge ? 76 : 108),
-    ey: y * (rib ? 34 : bridge ? 30 : 98),
-    erot: x * y * (rib ? -5 : bridge ? 3 : 9),
-    orbitAngle: Math.atan2(orbitY, orbitX),
-    orbitR: Math.hypot(orbitX, orbitY),
-    orbitTilt: x * y * (rib ? -9 : bridge ? 2 : 10),
-    stagger: rib ? 0.14 : bridge ? 0 : 0.08,
-    foldX: -x * 136, foldY: y * 24, foldRot: x * y * 36,
-    foldScaleX: 0.62, foldScaleY: 0.96,
-  };
-}
-
-// Indices follow HANSONHUB_SHARD_PATHS, including the two contrast bridges.
+/**
+ * Centroids, radial fracture vectors, elliptical 3D orbital tracks,
+ * inner-first micro-stagger offsets, and sleek vertical diamond-fold targets
+ * for the 10 modular HansOnHub Winged-H shards (matching the canonical
+ * 7-keyframe Diamond Emerge -> 3D Orbit -> Snap-Lock -> Diamond Spire choreography).
+ */
 export const PTR_SHARDS: ReadonlyArray<ShardSpec> = [
-  shard(-1, -1, "panel"), shard(1, -1, "panel"), shard(1, -1, "rib"),
-  shard(-1, 1, "panel"), shard(-1, 1, "rib"), shard(1, 1, "panel"),
-  shard(-1, -1, "rib"), shard(-1, -1, "bridge"),
-  shard(1, 1, "rib"), shard(1, 1, "bridge"),
+  // 0: Top-left outer teal wing — swings into the upper-left `/` diamond apex
+  { cx: 235, cy: 250, ex: -152, ey: -118, erot: -24, orbitAngle: -2.35, orbitR: 328, orbitTilt: -20, stagger: 0.10, foldX: 174, foldY: 14, foldRot: 36, foldScaleX: 0.46, foldScaleY: 0.96 },
+  // 1: Top-right main teal wing — mirrors top-left into the upper-right `\` diamond apex
+  { cx: 760, cy: 310, ex:  160, ey: -108, erot:  22, orbitAngle: -0.78, orbitR: 340, orbitTilt:  18, stagger: 0.08, foldX: -162, foldY: 4, foldRot: -36, foldScaleX: 0.48, foldScaleY: 0.96 },
+  // 2: Top-right outer teal rib — upper-right diamond waist facet `\`
+  { cx: 814, cy: 365, ex:  192, ey:  -32, erot:  16, orbitAngle: -0.18, orbitR: 368, orbitTilt:  26, stagger: 0.14, foldX: -136, foldY: -4, foldRot: -26, foldScaleX: 0.72, foldScaleY: 0.98 },
+  // 3: Bottom-left main teal wing — mirrors top-right into the lower-left `\` diamond apex
+  { cx: 255, cy: 715, ex: -160, ey:  112, erot: -22, orbitAngle:  2.36, orbitR: 340, orbitTilt: -18, stagger: 0.08, foldX: 162, foldY: -4, foldRot: -36, foldScaleX: 0.48, foldScaleY: 0.96 },
+  // 4: Bottom-left outer teal rib — lower-left diamond waist facet `\`
+  { cx: 210, cy: 660, ex: -192, ey:   36, erot: -16, orbitAngle:  2.96, orbitR: 368, orbitTilt: -26, stagger: 0.14, foldX: 136, foldY: 4, foldRot: -26, foldScaleX: 0.72, foldScaleY: 0.98 },
+  // 5: Bottom-right outer teal wing — mirrors top-left into the lower-right `/` diamond apex
+  { cx: 785, cy: 765, ex:  152, ey:  118, erot:  24, orbitAngle:  0.79, orbitR: 328, orbitTilt:  20, stagger: 0.10, foldX: -174, foldY: -14, foldRot: 36, foldScaleX: 0.46, foldScaleY: 0.96 },
+  // 6: Top-left outer contrast rib — upper-left silver diamond waist facet `/`
+  { cx: 210, cy: 365, ex: -124, ey:  -52, erot: -32, orbitAngle: -2.75, orbitR: 270, orbitTilt: -32, stagger: 0.03, foldX: 136, foldY: -4, foldRot: 26, foldScaleX: 0.72, foldScaleY: 0.98 },
+  // 7: Top-left inner contrast bridge — tucks cleanly along upper-left globe collar
+  { cx: 325, cy: 445, ex:  -84, ey:  -88, erot: -28, orbitAngle: -1.65, orbitR: 235, orbitTilt: -16, stagger: 0.00, foldX: 46, foldY: -18, foldRot: 26, foldScaleX: 0.54, foldScaleY: 0.88 },
+  // 8: Bottom-right outer contrast rib — lower-right silver diamond waist facet `/`
+  { cx: 814, cy: 660, ex:  124, ey:   52, erot:  32, orbitAngle:  0.39, orbitR: 270, orbitTilt:  32, stagger: 0.03, foldX: -136, foldY: 4, foldRot: 26, foldScaleX: 0.72, foldScaleY: 0.98 },
+  // 9: Bottom-right inner contrast bridge — tucks cleanly along lower-right globe collar
+  { cx: 695, cy: 580, ex:   84, ey:   88, erot:  28, orbitAngle:  1.49, orbitR: 235, orbitTilt:  16, stagger: 0.00, foldX: -46, foldY: 18, foldRot: 26, foldScaleX: 0.54, foldScaleY: 0.88 },
 ];
 
 export interface SpringState {
@@ -100,6 +100,8 @@ export interface ShardPose {
   scaleX: number;
   scaleY: number;
   opacity: number;
+  /** Signed orbital depth (-1 = far side behind globe, +1 = near side in front of globe). */
+  depthZ: number;
   svgTransform: string;
 }
 
@@ -185,7 +187,11 @@ export function stepDampedSpring(
   return { state: { value: nextVal, velocity: nextVel }, settled: false };
 }
 
-/** Orbit the separated pieces in order so they can snap back without crossing. */
+/**
+ * Computes an individual shard's SVG transform across locked Winged-H,
+ * radial pull fracture, true 3D elliptical perspective orbit (front/back depthZ),
+ * and articulated vertical diamond fold.
+ */
 export function computeShardPose(
   shard: ShardSpec,
   fracture: number,
@@ -197,42 +203,60 @@ export function computeShardPose(
   const f = clamp((fracture - shard.stagger * 0.35) / (1 - shard.stagger * 0.35), 0, 1.25);
 
   if (f <= 0.0005 && fold <= 0.0005) {
-    return { tx: 0, ty: 0, rotDeg: 0, scaleX: 1, scaleY: 1, opacity: 1, svgTransform: "" };
+    return { tx: 0, ty: 0, rotDeg: 0, scaleX: 1, scaleY: 1, opacity: 1, depthZ: 0, svgTransform: "" };
   }
 
-  const open = f * (1 - fold);
-  const orbit = clamp(orbitBlend, 0, 1);
-  const lift = Math.cos(orbitSpin - shard.orbitAngle);
-  const radius = shard.orbitR + lift * 12;
-  const dx = 512 - shard.cx;
-  const dy = 512 - shard.cy;
-  const x = open * lerp(shard.ex, dx + Math.cos(shard.orbitAngle) * radius, orbit)
-    + shard.foldX * fold - dx;
-  const y = open * lerp(shard.ey, dy + Math.sin(shard.orbitAngle) * radius, orbit)
-    + shard.foldY * fold - dy;
+  let tx = 0;
+  let ty = 0;
+  let rotDeg = 0;
+  let scaleX = 1;
+  let scaleY = 1;
+  let opacity = 1;
+  let depthZ = 0;
 
-  // Rotate after interpolation: a chord through the sphere would cut across
-  // the central tiles when the operator lets go half way through a turn.
-  const travel = open * orbit;
-  const turn = Math.sin(orbitSpin) * 0.68 * travel;
-  const cos = Math.cos(turn);
-  const sin = Math.sin(turn);
-  const tx = dx + x * cos - y * sin;
-  const ty = dy + x * sin + y * cos;
-  const rotDeg = turn * 180 / Math.PI + shard.foldRot * fold
-    + open * lerp(shard.erot, shard.orbitTilt + lift * 3, orbit);
-  const inset = open * lerp(0.16, 0.34, orbit);
-  const scaleX = lerp(1, shard.foldScaleX, fold) - inset;
-  const scaleY = lerp(1, shard.foldScaleY, fold) - inset;
-  const opacity = 1 - travel * (1 - lift) * 0.09;
+  if (f > 0.0005) {
+    const orbit = clamp(orbitBlend, 0, 1);
+    const radX = shard.ex * f;
+    const radY = shard.ey * f;
+    const radRot = shard.erot * f;
+
+    // True 3D elliptical perspective orbit around the central globe (ry = 0.54 * rx):
+    // near-side shards (depthZ > 0) scale up & brighten in front of the globe;
+    // far-side shards (depthZ < 0) recede & dim behind the globe.
+    const angle = shard.orbitAngle + orbitSpin;
+    const targetOx = 512 + Math.cos(angle) * shard.orbitR;
+    const targetOy = 512 + Math.sin(angle) * (shard.orbitR * 0.54);
+    const orbX = (targetOx - shard.cx) * f;
+    const orbY = (targetOy - shard.cy) * f;
+    depthZ = Math.sin(angle) * orbit;
+
+    scaleX = 1 + (Math.sin(angle) * 0.16 - 0.05) * orbit * f;
+    scaleY = 1 + (Math.sin(angle) * 0.12 - 0.03) * orbit * f;
+    tx = lerp(radX, orbX, orbit);
+    ty = lerp(radY, orbY, orbit);
+    rotDeg = lerp(radRot, shard.orbitTilt * Math.cos(angle) * f, orbit);
+    opacity = lerp(1, 0.58 + (Math.sin(angle) + 1) * 0.21, orbit * f);
+  }
+
+  if (fold > 0.0005) {
+    // The pose already supplies quintic progress. Easing twice causes a sudden flip.
+    tx = lerp(tx, shard.foldX, fold);
+    ty = lerp(ty, shard.foldY, fold);
+    rotDeg = lerp(rotDeg, shard.foldRot, fold);
+    scaleX = lerp(scaleX, shard.foldScaleX, fold);
+    scaleY = lerp(scaleY, shard.foldScaleY, fold);
+    opacity = lerp(opacity, 1, fold);
+    depthZ *= 1 - fold;
+  }
 
   const svgTransform =
-    `translate(${(shard.cx + tx).toFixed(1)} ${(shard.cy + ty).toFixed(1)}) ` +
-    `rotate(${rotDeg.toFixed(2)}) ` +
+    `translate(${tx.toFixed(1)} ${ty.toFixed(1)}) ` +
+    `rotate(${rotDeg.toFixed(1)} ${shard.cx} ${shard.cy}) ` +
+    `translate(${shard.cx} ${shard.cy}) ` +
     `scale(${scaleX.toFixed(3)} ${scaleY.toFixed(3)}) ` +
     `translate(${-shard.cx} ${-shard.cy})`;
 
-  return { tx, ty, rotDeg, scaleX, scaleY, opacity, svgTransform };
+  return { tx, ty, rotDeg, scaleX, scaleY, opacity, depthZ, svgTransform };
 }
 
 /** Keep the stage and filament in phase after a short silhouette hold. */

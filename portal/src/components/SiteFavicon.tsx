@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { PortalMode } from "../types";
 import { KnownSiteIcon, PortalIcon, resolveKnownSiteIcon } from "./Icons";
 
@@ -62,25 +62,31 @@ export function extractFaviconHost(originOrHost: string): string | null {
 /**
  * Global privacy-preserving site favicon:
  * - Renders bundled local brand marks immediately (0ms, zero network requests) in BOTH Local and Cloud modes.
- * - For all other public domains in Cloud mode, loads via first-party `/api/favicon?host=` proxy (preserves strict CSP).
+ * - For all other public domains (in both Cloud Portal and Local Guest Console), loads via first-party
+ *   `/api/favicon?host=` proxy (preserves strict `img-src 'self'` CSP and strips caller credentials).
  * - Falls back cleanly to a monochrome globe (or nothing when `fallback="none"`) for internal/local hosts or load failures.
  */
 export const SiteFavicon = memo(function SiteFavicon({
   originOrHost,
-  mode = "cloud",
   size = 16,
   className = "icon-bay",
   fallback = "globe",
 }: SiteFaviconProps) {
   const normalizedHost = extractFaviconHost(originOrHost);
   const bundledIcon = normalizedHost ? resolveKnownSiteIcon(normalizedHost) : null;
-  const lookupHost = !bundledIcon && mode === "cloud" ? normalizedHost : null;
+  const lookupHost = !bundledIcon ? normalizedHost : null;
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     setFailed(false);
-    setLoaded(false);
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
   }, [lookupHost]);
 
   if (bundledIcon) {
@@ -99,6 +105,7 @@ export const SiteFavicon = memo(function SiteFavicon({
       {fallback === "globe" && (!showImg || !loaded) && <PortalIcon name="globe" size={size} />}
       {showImg && lookupHost && (
         <img
+          ref={imgRef}
           src={`/api/favicon?host=${encodeURIComponent(lookupHost)}`}
           alt=""
           width={size}

@@ -47,18 +47,18 @@ test("session actions respect device identity, viewer access, and revocation", (
   const render = (offline = false, mode = "cloud") => act(async () => root.render(
     h(LiveSessions, { snapshot, adapter: { mode, takeover: async () => ({}) }, offline, refresh() {} },
       h(PageRefreshContext.Provider, { value: { refreshing: snapshot.status.paused, onRefresh: () => calls++ } },
-        h(PageHeading, { title: "Workspace" }), h(WatchLive, { profile: { ...work } }))),
+        h(PageHeading, { title: "Workspace" }), h(SessionIcons), h(WatchLive, { profile: { ...work } }))),
   ));
   const buttons = () => win.document.querySelectorAll("button.session-icon");
   await render();
   expect(Array.from(buttons(), b => b.title)).toEqual([
     "Watch Work live · Chrome on Mac", "Watch Work live · Chrome on Laptop",
-    "Work · Take Over in progress · Chrome on Mac",
+    "Work · Reopen Take Over · Chrome on Mac",
   ]);
-  expect(buttons()[2]?.getAttribute("aria-disabled")).toBe("true");
+  expect(buttons()[2]?.getAttribute("aria-disabled")).toBeNull();
+  expect(buttons()[2]?.getAttribute("aria-haspopup")).toBe("dialog");
+  expect(buttons()[2]?.classList.contains("is-controlled")).toBe(true);
   expect(buttons()[2]?.querySelector(".session-site")).toBeNull();
-  await act(async () => buttons()[2]!.click());
-  expect(win.document.querySelector(".toast-bar, [role=dialog]")).toBeNull();
   snapshot.profiles[0] = { ...work, watchHost: "mail.yahoo.com", headless: true };
   snapshot.profiles[1] = { ...work, nodeId: "two", headless: false, watchHost: "private.local" };
   await render();
@@ -75,7 +75,10 @@ test("session actions respect device identity, viewer access, and revocation", (
   expect(buttons()[0]?.querySelector(".session-site img")).toBeNull();
   snapshot.profiles[0] = { ...work, watchHost: "news.ycombinator.com" };
   await render(false, "local");
-  expect(win.document.querySelector(".session-site")).toBeNull();
+  expect(buttons()[0]?.querySelector(".session-site img")?.getAttribute("src")).toBe(
+    "/api/favicon?host=news.ycombinator.com",
+  );
+  expect(buttons()[1]?.querySelector(".session-site")).toBeNull();
   await render();
   expect(buttons()[0]?.querySelector(".session-site img")).not.toBeNull();
   expect(win.document.querySelector(".btn-watch-live")?.textContent).toContain("Watch live");
@@ -318,8 +321,8 @@ test("Account opens the selected remote vault and mounts the import guide only w
     toggle.click();
     await import("../../portal/src/components/VaultRemoteSetup");
   });
-  await waitForDom(() => Boolean(doc.querySelector("#vault-detail-bitwarden details")?.textContent?.includes("Unlock Bitwarden on a paired device")));
-  expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden on a paired device");
+  await waitForDom(() => Boolean(doc.querySelector("#vault-detail-bitwarden details")?.textContent?.includes("Unlock Bitwarden remotely")));
+  expect(doc.querySelector("#vault-detail-bitwarden details")?.textContent).toContain("Unlock Bitwarden remotely");
   expect(doc.querySelector("#vault-detail-infisical details")).toBeNull();
   await act(async () => toggle.click());
   expect(doc.querySelector("#vault-detail-bitwarden details")).toBeNull();

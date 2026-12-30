@@ -801,7 +801,14 @@ export async function executeHeuristicSignIn(params: {
         }
         return true;
       };
-      const users = Array.from(document.querySelectorAll(uSel)).filter(isVisible).filter(el => !el.matches(pSel));
+      const isTextEntryInput = (el: Element): el is HTMLInputElement =>
+        el instanceof HTMLInputElement &&
+        !el.readOnly &&
+        /^(?:text|email|tel|search|url|)$/i.test(el.type);
+      const users = Array.from(document.querySelectorAll(uSel))
+        .filter(isVisible)
+        .filter(isTextEntryInput)
+        .filter(el => !el.matches(pSel));
       const passwords = Array.from(document.querySelectorAll(pSel)).filter(isVisible);
       const uEl = users[0], pEl = passwords[0];
       if (users.length > 1 || passwords.length > 1 || (uEl && pEl && uEl.form !== pEl.form)) return "ambiguous";

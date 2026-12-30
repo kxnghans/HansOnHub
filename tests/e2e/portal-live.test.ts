@@ -57,7 +57,8 @@ test("Portal watches a repaint without input and refreshes without shifting the 
         expect(await list.isVisible()).toBe(true);
         expect(await panel.evaluate(el => {
           const box = (selector: string) => el.querySelector(selector)!.getBoundingClientRect();
-          return box(".notif-header").bottom <= box(".session-icons").top &&
+          return box(".notif-count").top < box(".notif-toggle strong").bottom &&
+            box(".notif-header").bottom <= box(".session-icons").top &&
             box(".session-icons").bottom <= box(".disclosure-body").top;
         })).toBe(true);
         await toggle.tap();
@@ -125,6 +126,15 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       await viewer.waitForFunction(() => document.activeElement !== document.querySelector(".takeover-kbd-proxy"));
       expect(await viewer.locator(".is-hud-tucked").count()).toBe(0);
       await evidence("control-mobile-dark");
+      await viewer.setViewportSize({ width: 320, height: 740 });
+      const dock = viewer.locator(".is-control-dock");
+      expect(await dock.evaluate(el => {
+        const buttons = Array.from(el.querySelectorAll("button")).map(btn => btn.getBoundingClientRect());
+        return el.scrollWidth <= el.clientWidth && buttons.every(b =>
+          b.left >= 0 && b.right <= window.innerWidth && b.top < buttons[0]!.bottom);
+      })).toBe(true);
+      await evidence("control-320");
+      await viewer.setViewportSize({ width: 390, height: 844 });
       await viewer.getByRole("button", { name: "Hand back control to agent" }).tap();
       await viewer.locator(".takeover-canvas-stage.is-watching").waitFor();
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");

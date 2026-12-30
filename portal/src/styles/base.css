@@ -417,18 +417,28 @@ summary:focus-visible {
   z-index: 15;
   gap: var(--s-2) var(--s-4);
   background: var(--bg);
-  padding-block: 8px;
+  padding-block: 8px 10px;
   margin-inline: -4px;
   padding-inline: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
   animation: none;
 }
 
 .page-head-actions {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   margin-left: auto;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  .page-head-actions {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
 }
 
 .page-head-copy {
@@ -1060,6 +1070,37 @@ summary:focus-visible {
   overflow: hidden;
 }
 
+/* Keep sticky page-head active sessions compact, left-aligned, and never dislodged or tall */
+.page-head-actions .session-icons.is-carousel {
+  flex-direction: row;
+  align-items: center;
+  width: auto;
+  max-width: 100%;
+  gap: 8px;
+  padding: 3px 10px 3px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+}
+
+.page-head-actions .session-icons.is-carousel .session-icons-list {
+  width: auto;
+  padding: 2px 0;
+  gap: 4px;
+}
+
+.page-head-actions .session-icons.is-carousel .session-icon {
+  width: 34px;
+  height: 34px;
+}
+
+@media (max-width: 640px) {
+  .page-head-actions .session-icons.is-carousel {
+    flex: 1 1 auto;
+    min-width: 0;
+    justify-content: space-between;
+  }
+}
+
 .session-icons-label {
   display: inline-flex;
   align-items: center;
@@ -1145,34 +1186,123 @@ summary:focus-visible {
   color: var(--warm);
 }
 
+/* Crisp orbital glow aligned 1:1 with the 24px globe SVG's outer rim (r=10 -> inset 2px),
+   layered behind the top-right site favicon badge, with pooled Dispatch-style random sparks. */
 .session-live-aura {
   position: absolute;
-  inset: 3px;
+  inset: 1.5px;
+  z-index: 1;
   border-radius: 50%;
   pointer-events: none;
-  background: radial-gradient(
-    circle,
-    color-mix(in srgb, var(--good) 28%, transparent) 0%,
-    color-mix(in srgb, var(--accent) 14%, transparent) 46%,
-    transparent 74%
-  );
-  opacity: 0.78;
+  border: 1.5px solid color-mix(in srgb, var(--good) 42%, transparent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--good) 22%, transparent);
 }
 
-@keyframes sessionAuraBreath {
-  0%, 100% {
-    transform: scale(0.94);
-    opacity: 0.56;
+.session-live-aura::before {
+  content: "";
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 50%;
+  padding: 1.75px;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 225deg,
+    color-mix(in srgb, var(--good) 70%, transparent) 285deg,
+    var(--accent) 340deg,
+    transparent 360deg
+  );
+  -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+}
+
+.session-live-sparks {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.session-spark {
+  --spark-tone: var(--accent);
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.session-spark[data-tone="good"] {
+  --spark-tone: var(--good);
+}
+
+.session-spark[data-tone="ink"] {
+  --spark-tone: var(--ink);
+}
+
+.session-spark[data-kind="bolt"] {
+  width: 5px;
+  height: 8px;
+  margin: -4px 0 0 -2.5px;
+  background: var(--spark-tone);
+  clip-path: polygon(58% 0%, 100% 0%, 56% 42%, 94% 46%, 22% 100%, 48% 54%, 8% 50%);
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--spark-tone) 78%, transparent));
+}
+
+.session-spark[data-kind="star"] {
+  width: 6px;
+  height: 6px;
+  margin: -3px 0 0 -3px;
+  background: var(--spark-tone);
+  clip-path: polygon(50% 0%, 63% 37%, 100% 50%, 63% 63%, 50% 100%, 37% 63%, 0% 50%, 37% 37%);
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--spark-tone) 72%, transparent));
+}
+
+.session-spark[data-kind="ember"] {
+  width: 2.5px;
+  height: 2.5px;
+  margin: -1.25px 0 0 -1.25px;
+  border-radius: 999px;
+  background: var(--spark-tone);
+  box-shadow: 0 0 5px color-mix(in srgb, var(--spark-tone) 72%, transparent);
+}
+
+@keyframes sessionOrbitCycle {
+  0% {
+    transform: rotate(0deg);
+    opacity: 0;
   }
-  50% {
-    transform: scale(1.08);
+  8% {
+    opacity: 0.95;
+  }
+  44% {
+    transform: rotate(360deg);
     opacity: 0.92;
+  }
+  52% {
+    transform: rotate(390deg);
+    opacity: 0;
+  }
+  100% {
+    transform: rotate(390deg);
+    opacity: 0;
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .session-live-aura {
-    animation: sessionAuraBreath 3.4s ease-in-out infinite;
+  .session-live-aura::before {
+    animation: sessionOrbitCycle 5.2s var(--ease-silk) infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-live-sparks {
+    display: none;
   }
 }
 
@@ -1182,32 +1312,42 @@ summary:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
 }
 
 .session-site {
   position: absolute;
-  top: -4px;
-  right: -5px;
-  display: grid;
-  place-items: center;
-  width: 17px;
-  height: 17px;
+  top: -5px;
+  right: -6px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
   border-radius: 5px;
-  background: var(--surface-elevated);
-  box-shadow:
-    0 1px 4px color-mix(in srgb, var(--bg) 55%, transparent),
-    0 0 0 1px var(--line-strong);
+  background: var(--icon-bay-bg);
+  border: 1px solid var(--icon-bay-border);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--bg) 38%, transparent);
+  overflow: hidden;
+}
+
+.session-site .site-favicon-img,
+.session-site .site-favicon-svg {
+  width: 12px;
+  height: 12px;
+  border-radius: 2.5px;
+  object-fit: contain;
 }
 
 .session-site:has(.is-loading) { visibility: hidden; }
 
 .session-glint {
   position: absolute;
-  inset: 4px;
-  z-index: 1;
+  inset: 1.5px;
+  z-index: 2;
   border: 1.5px solid transparent;
   border-top-color: var(--accent);
   border-radius: 50%;

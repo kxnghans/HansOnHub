@@ -8,7 +8,10 @@ import type {
   ChallengeResponsePayload,
   PortalApproval,
   PortalLiveChallenge,
+  PortalAuditCounts,
   PortalAuditEvent,
+  PortalAuditPageOptions,
+  PortalAuditPageResult,
   PortalBlockedOrigin,
   PortalClient,
   PortalHubControls,
@@ -142,6 +145,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           ...(input.force ? { force: true } : {}),
           ...(input.lockId ? { lockId: input.lockId } : {}),
           ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.viewport ? { viewport: input.viewport } : {}),
         }),
       });
     }
@@ -273,6 +277,40 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async triggerNodeUpdate() {
+    return localFetch<import("../types").PortalNodeUpdateResult>("/api/daemon/update", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  public async getInfisicalScope() {
+    return localFetch<import("../types").PortalInfisicalScopeMetadata>("/api/vaults/infisical-scope");
+  }
+
+  public async discoverInfisicalProjects(input: {
+    apiUrl?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }) {
+    return localFetch<{ projects: import("../types").PortalInfisicalDiscoveredProject[] }>(
+      "/api/vaults/infisical-discover",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  public async startInfisicalCliLogin(input?: { apiUrl?: string }) {
+    return localFetch<{ started: true; authUrl?: string }>("/api/vaults/infisical-cli-login", {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    });
+  }
+
   public async configureInfisicalCli(input: {
     projectId: string;
     environment: string;
@@ -393,6 +431,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       settingProposals?: PortalSettingProposal[];
       blockedOrigins?: PortalBlockedOrigin[];
       auditLogs?: PortalAuditEvent[];
+      auditCounts?: PortalAuditCounts;
       vaultPluginProposals?: import("../types").PortalVaultPluginProposal[];
     };
 
@@ -407,6 +446,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
     let settingProposalsRes!: { proposals: PortalSettingProposal[] };
     let blockedRes!: { blockedOrigins: PortalBlockedOrigin[] };
     let auditRes!: { auditLogs: PortalAuditEvent[] };
+    let auditCountsRes: PortalAuditCounts | undefined;
     let vaultPluginProposalsRes!: { proposals: import("../types").PortalVaultPluginProposal[] };
 
     let loadedAggregate = false;
@@ -437,6 +477,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
             settingProposalsRes = { proposals: bundle.settingProposals ?? [] };
             blockedRes = { blockedOrigins: bundle.blockedOrigins ?? [] };
             auditRes = { auditLogs: bundle.auditLogs ?? [] };
+            auditCountsRes = bundle.auditCounts;
             vaultPluginProposalsRes = { proposals: bundle.vaultPluginProposals ?? [] };
             loadedAggregate = true;
           }
@@ -651,6 +692,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         nodeId: b.nodeId ?? "local-node",
       })),
       audit,
+      ...(auditCountsRes ? { auditCounts: auditCountsRes } : {}),
     };
   }
 
@@ -915,6 +957,35 @@ export class LocalDaemonAdapter implements PortalAdapter {
       method: "PATCH",
       body: JSON.stringify({ keepAwake }),
     });
+  }
+
+  public async loadAuditPage(options: PortalAuditPageOptions = {}): Promise<PortalAuditPageResult> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
+    const params = new URLSearchParams();
+    params.set("limit", String(safeLimit));
+    if (options.cursor?.ts) {
+      params.set("beforeTs", options.cursor.ts);
+      if (options.cursor.id) {
+        params.set("beforeId", options.cursor.id);
+      }
+    }
+    if (options.filter && options.filter !== "all") {
+      params.set("decision", options.filter);
+    }
+    const res = await localFetch<{
+      auditLogs?: PortalAuditEvent[];
+      nextCursor?: { ts: string; id: string } | null;
+      hasMore?: boolean;
+    }>(`/api/privacy/audit?${params.toString()}`, {
+      method: "GET",
+      signal: options.signal,
+    });
+    const entries = (res.auditLogs ?? []).map((event) => ({ ...event, nodeId: "local-node" }));
+    return {
+      entries,
+      nextCursor: res.nextCursor ?? null,
+      hasMore: Boolean(res.hasMore),
+    };
   }
 
   public async exportPrivacyData(): Promise<unknown> {

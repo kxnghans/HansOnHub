@@ -124,6 +124,23 @@ export class Recovery {
   }
 
   /**
+   * Clear orphaned operator-takeover pauses (`paused = 1` with `pending IS NULL`) when no live
+   * session can survive (e.g. daemon restart). Never clears pending interrupted-write rows.
+   */
+  clearOrphanedPauses(): string[] {
+    const rows = this.db
+      .query<{ profile: string }, []>(
+        "SELECT profile FROM recovery WHERE paused=1 AND pending IS NULL",
+      )
+      .all();
+    if (rows.length === 0) return [];
+    this.db.run(
+      "UPDATE recovery SET paused=0,origin=NULL,owner=NULL,paused_at=NULL WHERE paused=1 AND pending IS NULL",
+    );
+    return rows.map((row) => row.profile);
+  }
+
+  /**
    * Record an in-flight write for advisory UNKNOWN_OUTCOME tracking.
    * Respects explicit operator `paused` state, but does not permanently latch a profile
    * after an interrupted write once the agent chooses to proceed after inspecting live state.
