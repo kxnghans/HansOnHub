@@ -339,6 +339,11 @@ export function Recovery({
       window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = null;
     }
+    if (tapRippleTimerRef.current !== null) {
+      window.clearTimeout(tapRippleTimerRef.current);
+      tapRippleTimerRef.current = null;
+    }
+    setTapRipple(null);
     takeoverSessionSeqRef.current += 1;
     resetSwitch();
     takeoverActiveRef.current = false;
@@ -409,6 +414,11 @@ export function Recovery({
   useEffect(() => {
     closeStreamSocket();
     clearInputRefreshTimer();
+    if (tapRippleTimerRef.current !== null) {
+      window.clearTimeout(tapRippleTimerRef.current);
+      tapRippleTimerRef.current = null;
+    }
+    setTapRipple(null);
     takeoverSessionSeqRef.current += 1;
     resetSwitch();
     takeoverActiveRef.current = false;

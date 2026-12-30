@@ -484,7 +484,7 @@ summary:focus-visible {
 /* Cards & Surfaces (Monochrome Hardware Finish) */
 
 .panel-card {
-  background: var(--surface);
+  background-color: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   padding: 20px;
@@ -496,6 +496,10 @@ summary:focus-visible {
   transition:
     border-color var(--dur-fast) var(--ease-out),
     background-color var(--dur-fast) var(--ease-out);
+}
+
+.panel-card.hoh-hero-grid {
+  border-color: var(--line-strong);
 }
 
 .card-title {
