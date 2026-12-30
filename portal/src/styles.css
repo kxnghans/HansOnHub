@@ -3,7 +3,13 @@
 @import "./styles/base.css" layer(components);
 @import "./styles/controls.css" layer(components);
 @import "./styles/modals.css" layer(components);
-@import "./styles/workspace.css" layer(components);
+@import "./styles/workspace-core.css" layer(components);
+@import "./styles/workspace-launch-sandbox.css" layer(components);
+@import "./styles/workspace-parity-surfaces.css" layer(components);
+@import "./styles/workspace-vault-account.css" layer(components);
+@import "./styles/workspace-takeover.css" layer(components);
+@import "./styles/workspace-motion-devices.css" layer(components);
+@import "./styles/workspace-takeover-keyboard.css" layer(components);
 @import "./styles/pull-to-refresh.css" layer(components);
 @import "./styles/layout.css" layer(components);
 @import "./styles/prompts.css" layer(components);
