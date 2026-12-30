@@ -38,17 +38,28 @@ export function authAdvisory(reason: ReadPageAuthAdvisory["signal_reason"], stat
   };
 }
 
+const AUTHENTICATED_ACCOUNT_SUBDOMAIN_PATH_PATTERN =
+  /^\/(?:dashboard|settings|profile|billing|workspace|home|projects|collections)(?:\/|$)/i;
+
 export function isSignInRoute(url: string): boolean {
   const parsed = new URL(url);
   if (/(?:^|\/)(?:login|log-in|signin|sign-in)[_-]?success(?:\/|$)/i.test(parsed.pathname)) {
     return false;
   }
   const hashPath = parsed.hash.replace(/^#!?/, "").split("?")[0] ?? "";
-  return (
+  if (
     LOGIN_PATH_PATTERN.test(parsed.pathname) ||
-    (hashPath.length > 0 && LOGIN_PATH_PATTERN.test(hashPath)) ||
-    AUTH_SUBDOMAIN_PATTERN.test(parsed.hostname)
-  );
+    (hashPath.length > 0 && LOGIN_PATH_PATTERN.test(hashPath))
+  ) {
+    return true;
+  }
+  if (
+    /^accounts\./i.test(parsed.hostname) &&
+    AUTHENTICATED_ACCOUNT_SUBDOMAIN_PATH_PATTERN.test(parsed.pathname)
+  ) {
+    return false;
+  }
+  return AUTH_SUBDOMAIN_PATTERN.test(parsed.hostname);
 }
 
 /** Advisory only: a real same-origin redirect from an account-only path to a logged-out landing page. */

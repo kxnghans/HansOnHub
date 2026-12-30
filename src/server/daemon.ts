@@ -1,3 +1,5 @@
+import { parseVaultRequest } from "../browser/takeover-vault";
+import { TakeoverFrameWindow } from "@hansonhub/contracts/relay-protocol";
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
 import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
 import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
@@ -25,6 +27,7 @@ import {
   type CloudCoordinatorStatus,
 } from "../cloud/index.ts";
 import {
+  HansonError,
   SafeIdentifierSchema,
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
@@ -166,9 +169,7 @@ function removeDaemonState(homeDir: string, instanceId: string): void {
 
 interface LocalTakeoverWsData {
   profileId: string;
-  inFlight: boolean;
-  pendingPacket: Uint8Array | null;
-  lastSentAt: number;
+  frames: TakeoverFrameWindow;
   unsub: (() => void) | null;
 }
 
@@ -445,28 +446,15 @@ export class DaemonServer implements IDaemonServer {
             ws.close(1011, "Streaming unavailable");
             return;
           }
-          const sendOrQueue = (packet: Uint8Array) => {
-            if (ws.data.inFlight) {
-              ws.data.pendingPacket = packet;
-              return;
-            }
-            ws.data.inFlight = true;
-            ws.data.lastSentAt = Date.now();
-            try {
-              ws.sendBinary(packet);
-            } catch {
-              ws.data.inFlight = false;
-            }
-          };
           try {
             ws.data.unsub = browserExt.subscribeTakeoverFrames(
               profileId,
               (snap) => {
-                sendOrQueue(snapshotToStreamPacket(snap));
+                ws.data.frames.push(snapshotToStreamPacket(snap).buffer, Date.now(), bytes => ws.sendBinary(bytes));
               },
               {
                 onClose: () => {
-                  ws.data.pendingPacket = null;
+                  ws.data.frames.clear();
                   try {
                     ws.close(1000, "Session ended");
                   } catch {
@@ -499,25 +487,11 @@ export class DaemonServer implements IDaemonServer {
             ws.close(1000, "Session ended");
             return;
           }
-          if (ws.data.lastSentAt > 0) {
-            const rttMs = Math.max(0, Date.now() - ws.data.lastSentAt);
-            browserExt.reportTakeoverViewerRtt?.(ws.data.profileId, rttMs);
-          }
-          ws.data.inFlight = false;
-          const next = ws.data.pendingPacket;
-          ws.data.pendingPacket = null;
-          if (next) {
-            ws.data.inFlight = true;
-            ws.data.lastSentAt = Date.now();
-            try {
-              ws.sendBinary(next);
-            } catch {
-              ws.data.inFlight = false;
-            }
-          }
+          const rttMs = ws.data.frames.ack(Date.now(), bytes => ws.sendBinary(bytes));
+          if (rttMs !== undefined) browserExt.reportTakeoverViewerRtt?.(ws.data.profileId, rttMs);
         },
         close: (ws) => {
-          ws.data.pendingPacket = null;
+          ws.data.frames.clear();
           ws.data.unsub?.();
           ws.data.unsub = null;
         },
@@ -1097,6 +1071,21 @@ export class DaemonServer implements IDaemonServer {
                   },
                 };
               }
+              if (action === "list_vault_accounts" || action === "reveal_vault_secret" ||
+                  (action === "autofill" && payload && ("accountId" in payload || "fillMode" in payload))) {
+                const selection = parseVaultRequest(action, payload ?? {});
+                if (!this.browser.takeoverVault) throw new HansonError("BROWSER_UNAVAILABLE", "Vault unavailable.");
+                const dispatch = async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return expiredResponse(gateCheck);
+                  const data = await this.browser.takeoverVault!(profileId, selection);
+                  this.store.appendAudit({ profileId, action: "relay.profile." + action, decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data };
+                };
+                return action === "autofill"
+                  ? await this.lifecycleGate.runForProfile(profileId, dispatch)
+                  : await dispatch();
+              }
               if (action === "autofill") {
                 if (!this.browser.autofill) {
                   return { status: 400, ok: false, error: { code: "FORBIDDEN", message: "Local sign-in unavailable" } };
@@ -1567,9 +1556,7 @@ export class DaemonServer implements IDaemonServer {
       const upgraded = server.upgrade(request, {
         data: {
           profileId: decoded.data,
-          inFlight: false,
-          pendingPacket: null,
-          lastSentAt: 0,
+          frames: new TakeoverFrameWindow(),
           unsub: null,
         },
       });

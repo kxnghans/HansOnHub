@@ -1,6 +1,10 @@
+import { encodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
+import { CompactEncrypt, importJWK } from "jose";
+import { Recovery, createSerialInputQueue, keyboardShift } from "../../portal/src/components/Recovery";
+import { createPreviewPainter } from "../../portal/src/components/preview-painter";
 import { expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, createElement as h } from "../../portal/node_modules/react";
+import { act, createElement as h, Profiler } from "../../portal/node_modules/react";
 import { createRoot } from "../../portal/node_modules/react-dom/client";
 import { LiveSessions, SessionIcons, WatchLive } from "../../portal/src/components/LiveSessions";
 import { AddSitePolicy } from "../../portal/src/components/AddSitePolicy";
@@ -332,3 +336,506 @@ test("Account opens the selected remote vault and mounts the import guide only w
   expect(doc.querySelector('[role="dialog"]')).toBeNull();
   expect(doc.activeElement).toBe(trigger);
 }));
+
+function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "control", input = async () => ({})) {
+  const frame = {
+    profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
+    url: "https://example.com/", origin: "https://example.com", title: "Example", mode,
+    openPages: [0, 1].map(index => ({ index, active: !index, title: "Tab", origin: "https://example.com" })),
+  };
+  return act(async () => {
+    root.render(h(Recovery, {
+      studioOnly: true, initialMode: mode, focus: "work", clients: [], nodes: [], policies: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
+      adapter: { mode: "cloud", takeover: async (_, action, options) => {
+        if (action === "input") return input(options.event, frame);
+        return { frame };
+      } },
+      refresh() {},
+    }));
+  });
+}
+
+test("mobile keyboard focuses inside both gestures, handles soft edits and ignores a late tap after dismissal", () =>
+  withPortal(async (win, root) => {
+    win.happyDOM.setInnerWidth(390);
+    const events = [];
+    let resolveClick;
+    await renderPreview(root, "control", async (event, frame) => {
+      events.push(event);
+      if (event.type === "click") return new Promise(resolve => {
+        resolveClick = editable => resolve({ frame: { ...frame, activeInput: { editable, inputType: "email" } } });
+      });
+      return {};
+    });
+    const proxy = win.document.querySelector("input.takeover-kbd-proxy")!;
+    const keyboard = win.document.querySelector('[aria-label="Show keyboard"]')!;
+    const stage = win.document.querySelector(".takeover-canvas-stage")!;
+    const focused = () => win.document.activeElement === proxy;
+    const tucked = () => !!win.document.querySelector(".is-hud-tucked");
+    await act(async () => {
+      keyboard.click();
+      expect(focused()).toBe(true);
+    });
+    expect(keyboard.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      keyboard.click();
+      expect(focused()).toBe(false);
+    });
+    await act(async () => {
+      stage.click();
+      expect(focused()).toBe(true); // before the adapter promise even starts
+    });
+    await act(async () => resolveClick(true));
+    expect(proxy.getAttribute("inputmode")).toBe("email");
+    expect(tucked()).toBe(false);
+    await act(async () => {
+      proxy.value = "に";
+      proxy.dispatchEvent(new win.InputEvent("input", { bubbles: true, isComposing: true }));
+      proxy.value = "日本";
+      proxy.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      proxy.value = "";
+      proxy.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      proxy.dispatchEvent(new win.KeyboardEvent("keydown", { bubbles: true, key: "Enter", cancelable: true }));
+    });
+    expect(events.map(e => e.text ?? e.key ?? e.type)).toEqual(["click", "日本", "Backspace", "Enter"]);
+    await act(async () => stage.click());
+    await act(async () => keyboard.click());
+    await act(async () => resolveClick(true));
+    expect(focused()).toBe(false);
+    await act(async () => stage.click());
+    await act(async () => {
+      proxy.value = "discard";
+      proxy.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "insertReplacementText" }));
+      resolveClick(false);
+    });
+    expect(events.some(event => event.text === "discard")).toBe(false);
+    expect(focused()).toBe(false);
+    expect(tucked()).toBe(true);
+    await act(async () => win.document.querySelector(".takeover-hud-reveal")!.click());
+    expect(tucked()).toBe(false);
+  }));
+
+test("Watch taps toggle controls, settle timer resets on activity and the tab menu pins the HUD", () =>
+  withPortal(async (win, root) => {
+    const timers = new Map();
+    const start = win.setTimeout.bind(win);
+    const clear = win.clearTimeout.bind(win);
+    win.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 2700) return start(fn, ms, ...args);
+      const id = Symbol();
+      timers.set(id, fn);
+      return id;
+    };
+    win.clearTimeout = id => { if (!timers.delete(id)) clear(id); };
+    await renderPreview(root, "watch");
+    const stage = win.document.querySelector(".takeover-canvas-stage")!;
+    const tucked = () => !!win.document.querySelector(".is-hud-tucked");
+    expect(tucked()).toBe(false);
+    await act(async () => stage.click());
+    expect(tucked()).toBe(true);
+    const first = [...timers.keys()][0];
+    await act(async () => { stage.dispatchEvent(new win.WheelEvent("wheel", { bubbles: true })); });
+    expect(timers.has(first)).toBe(false);
+    expect(timers.size).toBe(1);
+    await act(async () => [...timers.values()][0]());
+    expect(tucked()).toBe(false);
+    await act(async () => stage.click());
+    await act(async () => stage.click());
+    expect(tucked()).toBe(false);
+    expect(timers.size).toBe(0);
+    await act(async () => win.document.querySelector(".takeover-pill-main")!.click());
+    expect(win.document.querySelector(".takeover-pages-popover")).toBeTruthy();
+    await act(async () => { stage.dispatchEvent(new win.WheelEvent("wheel", { bubbles: true })); });
+    expect(tucked()).toBe(false);
+    expect(timers.size).toBe(0);
+    expect(win.document.querySelector(".takeover-kbd-proxy")!.disabled).toBe(true);
+  }));
+
+test("motion coalesces only between ordered inputs and resets with the viewer", async () => {
+  const queue = createSerialInputQueue();
+  const events = [];
+  const move = x => queue.enqueueMotion({ type: "move", x, y: 1 }, async e => events.push(e.x), () => true);
+  move(1);
+  move(2);
+  void queue.enqueue(async () => events.push("click"));
+  move(3);
+  move(4);
+  for (const deltaY of [3, 7]) {
+    queue.enqueueMotion({ type: "scroll", x: 0, y: 0, deltaX: 0, deltaY }, async e => events.push(e.deltaY), () => true);
+  }
+  await queue.enqueue(async () => {});
+  move(5);
+  queue.reset();
+  await queue.enqueue(async () => {});
+  expect(events).toEqual([2, "click", 4, 10]);
+});
+
+test("preview painter keeps only the newest waiting JPEG, closes bitmaps and discards detached paints", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+  const painted = [], closed = [], decoded = [];
+  let finish;
+  Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async source => {
+    decoded.push(source);
+    return new Promise(resolve => {
+      finish = () => resolve({ width: 42, height: 23, source, close: () => closed.push(source) });
+    });
+  } });
+  try {
+    const painter = createPreviewPainter();
+    const canvas = { getContext: () => ({ drawImage: image => painted.push(image.source) }) };
+    painter.attach(canvas);
+    const frames = [new Blob(["a"]), new Blob(["b"]), new Blob(["c"])];
+    for (const frame of frames) painter.push(frame);
+    expect(decoded).toHaveLength(1);
+    finish();
+    await Bun.sleep(0);
+    expect(decoded[1]).toBe(frames[2]);
+    painter.attach(null);
+    finish();
+    await Bun.sleep(0);
+    expect(painted).toEqual([frames[0]]);
+    expect(closed).toEqual([frames[0], frames[2]]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "createImageBitmap", original);
+    else Reflect.deleteProperty(globalThis, "createImageBitmap");
+  }
+});
+
+test("binary push acknowledges immediately without React commits for new pixels and pauses hidden viewers", () =>
+  withPortal(async (win, root) => {
+    const acks: string[] = [];
+    let commits = 0;
+    class MockViewer {
+      static OPEN = 1;
+      static instance: MockViewer;
+      readyState = 1;
+      constructor() { MockViewer.instance = this; }
+      send(raw: string) { acks.push(JSON.parse(raw).type); }
+      close() { this.readyState = 3; }
+      onmessage?: (evt: { data: ArrayBuffer }) => void;
+    }
+    const originalWs = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+    const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+    Object.defineProperty(globalThis, "WebSocket", { value: MockViewer, configurable: true });
+    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async () =>
+      ({ width: 100, height: 80, close() {} }) });
+    const push = (seq: number, origin = "https://example.com") => MockViewer.instance.onmessage!({
+      data: encodeTakeoverStreamPacket({
+        type: "takeover_frame_push", profileId: "work", width: 100, height: 80, origin, mode: "watch",
+        timestamp: String(seq), frameHash: String(seq), frameRevision: seq,
+      }, new Uint8Array([seq])).buffer,
+    });
+    try {
+      await act(async () => root.render(h(Profiler, { id: "preview", onRender: () => { commits++; } },
+        h(Recovery, {
+          studioOnly: true, initialMode: "watch", focus: "work", clients: [], nodes: [], policies: [],
+          profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
+          adapter: { mode: "cloud", takeover: async () => ({ streamTicket: "one", streamPath: "/stream" }),
+            resolveTakeoverStreamUrl: () => "wss://example.com/stream" },
+          refresh() {},
+        }))));
+      await act(async () => {
+        push(1);
+        expect(acks).toEqual(["ack"]);
+      });
+      const first = commits;
+      await act(async () => { push(2); push(3); });
+      expect(acks).toHaveLength(3);
+      expect(commits).toBe(first);
+      Object.defineProperty(win.document, "hidden", { value: true, configurable: true });
+      await act(async () => push(4));
+      expect(acks).toHaveLength(3);
+      Object.defineProperty(win.document, "hidden", { value: false, configurable: true });
+      win.document.dispatchEvent(new win.Event("visibilitychange"));
+      expect(acks).toHaveLength(4);
+      await act(async () => push(5, "https://other.example"));
+      expect(commits).toBeGreaterThan(first);
+      expect(win.document.querySelector(".takeover-pill-host")?.textContent).toBe("other.example");
+    } finally {
+      for (const [name, descriptor] of [["WebSocket", originalWs], ["createImageBitmap", originalBitmap]] as const) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    }
+  }));
+
+test("smart keyboard pan accounts for letterboxing, clamps and resets", () => {
+  const stage = { width: 400, height: 800 };
+  const frame = { ...stage, activeInput: { editable: true, rect: { x: 0.1, width: 0.6, y: 0.8, height: 0.05 } } };
+  expect(keyboardShift(frame, stage, 420)).toBe(320);
+  expect(keyboardShift(frame, stage, null)).toBe(0);
+  expect(keyboardShift({ ...frame, activeInput: { editable: false } }, stage, 420)).toBe(0);
+  expect(keyboardShift({ ...frame, width: 1600 }, stage, 420)).toBe(110);
+  frame.activeInput.rect.y = 0.1;
+  expect(keyboardShift(frame, stage, 420)).toBe(0);
+  frame.activeInput.rect.y = 0.95;
+  expect(keyboardShift(frame, stage, 420)).toBe(428);
+});
+
+test("Take Over picker, ephemeral reveal expiry, local fill, and keyboard accessory", () =>
+  withPortal(async (win, root) => {
+    win.happyDOM.setInnerWidth(390);
+    const doc = win.document;
+    const viewport = Object.assign(new win.EventTarget(), { height: 844, offsetTop: 0 });
+    Object.defineProperty(win, "visualViewport", { value: viewport });
+    const button = (label: string) => doc.querySelector(`button[aria-label="${label}"]`)!;
+    const timers = new Map();
+    const start = win.setTimeout.bind(win);
+    const clear = win.clearTimeout.bind(win);
+    win.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 15000) return start(fn, ms, ...args);
+      const id = Symbol();
+      timers.set(id, fn);
+      return id;
+    };
+    win.clearTimeout = id => { if (!timers.delete(id)) clear(id); };
+    const frame = {
+      profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
+      url: "https://accounts.google.com/signin", origin: "https://accounts.google.com",
+      title: "Example", mode: "control", lockId: "active-lock", hasVaultEntry: false,
+    };
+    const accounts = [
+      { id: "first", provider: "bitwarden", username: "user@example.org", hasTotp: false },
+      { id: "second", provider: "1password", username: "second@example.org", hasTotp: true },
+    ];
+    const calls = [];
+    const preview = "inline-private-preview";
+    const adapter = { mode: "cloud", takeover: async (_, action, options) => {
+      calls.push({ action, ...options });
+      if (action === "list_vault_accounts") return { accounts };
+      if (action === "reveal_vault_secret") {
+        const key = await importJWK(options.publicKeyJwk, "RSA-OAEP-256");
+        return { sealed: await new CompactEncrypt(new TextEncoder().encode(JSON.stringify({ password: preview })))
+          .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM" }).encrypt(key) };
+      }
+      return { frame };
+    } };
+    await act(async () => root.render(h(Recovery, {
+      studioOnly: true, initialMode: "control", focus: "work", clients: [], nodes: [], policies: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }], adapter, refresh() {},
+    })));
+    const click = async (label: string) => act(async () => button(label).click());
+    await click("Open vaults");
+    expect(doc.querySelector(".takeover-vault-sheet header strong")?.textContent).toBe("accounts.google.com");
+    expect(doc.querySelectorAll(".takeover-vault-provider svg")).toHaveLength(2);
+    expect(doc.querySelectorAll(".takeover-vault-row")).toHaveLength(2);
+    expect(button("Fill 2FA code for user@example.org")).toBeNull();
+    expect(calls.some(c => c.action === "autofill")).toBe(false);
+    const show = async () => {
+      await click("Show password for second@example.org");
+      await act(async () => {
+        for (let i = 0; i < 200 && !timers.size; i++) await Bun.sleep(10);
+      });
+      expect(doc.querySelector(".takeover-password-well code")?.textContent).toBe(preview);
+    };
+    await show();
+    const key = calls.find(c => c.action === "reveal_vault_secret").publicKeyJwk;
+    expect(key.d).toBeUndefined();
+    expect(key.alg).toBe("RSA-OAEP-256");
+    expect(timers.size).toBe(1);
+    const oldNode = doc.querySelector("code");
+    await act(async () => [...timers.values()][0]());
+    expect(oldNode.textContent).toBe("");
+    expect(doc.querySelector(".takeover-password-well")).toBeNull();
+    await show();
+    expect(calls.filter(c => c.action === "reveal_vault_secret").at(-1).publicKeyJwk.n).not.toBe(key.n);
+    await click("Hide password for second@example.org");
+    expect(doc.body.textContent).not.toContain(preview);
+    await show();
+    await act(async () => win.dispatchEvent(new win.Event("pagehide")));
+    expect(doc.body.textContent).not.toContain(preview);
+    await show();
+    await click("Close vaults");
+    expect(timers.size).toBe(0);
+    expect(doc.body.textContent).not.toContain(preview);
+    await click("Open vaults");
+    await click("Fill second@example.org");
+    expect(calls.find(c => c.action === "autofill")).toMatchObject({ accountId: "second", fillMode: "login" });
+    await click("Show keyboard");
+    const bar = doc.querySelector(".takeover-accessory")!;
+    expect(bar.textContent).toContain("Vaults");
+    expect(bar.textContent).toContain("2");
+    expect(button("Copy").textContent).toBe("");
+    expect(button("Paste").textContent).toBe("");
+    expect(button("Fill 2FA code").textContent).toBe("");
+    expect(doc.querySelector(".is-keyboard-open")).toBeTruthy();
+    await click("Fill 2FA code");
+    expect(calls.filter(c => c.action === "autofill").at(-1)).toMatchObject({ accountId: "second", fillMode: "totp" });
+    await click("Show keyboard");
+    const done = doc.querySelector(".takeover-accessory-done")!;
+    expect(done.textContent).toBe("Done");
+    expect(done.querySelector("svg")).toBeNull();
+    await act(async () => done.click());
+    expect(doc.activeElement).not.toBe(doc.querySelector(".takeover-kbd-proxy"));
+    expect(doc.querySelector(".takeover-accessory")).toBeNull();
+    await click("Show keyboard");
+    const stage = doc.querySelector(".takeover-canvas-stage")!;
+    const overlay = doc.querySelector(".takeover-overlay")!;
+    await act(async () => {
+      viewport.height = 410;
+      viewport.offsetTop = 29;
+      viewport.dispatchEvent(new win.Event("resize"));
+      viewport.dispatchEvent(new win.Event("scroll"));
+    });
+    expect(overlay.style.getPropertyValue("--takeover-top")).toBe("29px");
+    expect(overlay.style.getPropertyValue("--takeover-vvh")).toBe("410px");
+    await act(async () => {
+      viewport.height = 844;
+      viewport.offsetTop = 0;
+      viewport.dispatchEvent(new win.Event("resize"));
+    });
+    expect(doc.querySelector(".takeover-accessory")).toBeNull();
+    expect(doc.activeElement).not.toBe(stage.querySelector("input"));
+    for (const call of calls.filter(c => ["autofill", "list_vault_accounts", "reveal_vault_secret"].includes(c.action))) {
+      expect(call).toMatchObject({ lockId: "active-lock", sessionId: calls[0].sessionId, origin: frame.origin });
+    }
+    expect(JSON.stringify(calls)).not.toContain(preview);
+  }));
+
+test("Take Over Vault Sheet search header transforms, filters secrets, and exits cleanly", () =>
+  withPortal(async (win, root) => {
+    win.happyDOM.setInnerWidth(390);
+    const doc = win.document;
+    const button = (label: string) => doc.querySelector(`button[aria-label="${label}"]`)!;
+    const frame = {
+      profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
+      url: "https://accounts.pixieset.com/login", origin: "https://accounts.pixieset.com",
+      title: "Pixieset", mode: "control", lockId: "active-lock", hasVaultEntry: false,
+    };
+    const searchItems = [
+      { id: "inf-api-key", provider: "infisical", username: null, label: "STRIPE_LIVE_SECRET_KEY", kind: "secret", scope: "search", hasTotp: false },
+      { id: "bw-pix", provider: "bitwarden", username: "studio@example.com", label: "Pixieset", kind: "login", host: "pixieset.com", scope: "search", hasTotp: true },
+    ];
+    const calls: Array<Record<string, unknown>> = [];
+    const adapter = {
+      mode: "cloud",
+      takeover: async (_p: string, action: string, options: Record<string, unknown>) => {
+        calls.push({ action, ...options });
+        if (action === "list_vault_accounts") {
+          if (options.query !== undefined) {
+            const q = String(options.query).toLowerCase();
+            return { accounts: searchItems.filter(item => `${item.label} ${item.username ?? ""}`.toLowerCase().includes(q)) };
+          }
+          return { accounts: [] };
+        }
+        return { frame };
+      },
+    };
+    await act(async () => root.render(h(Recovery, {
+      studioOnly: true, initialMode: "control", focus: "work", clients: [], nodes: [], policies: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }], adapter, refresh() {},
+    })));
+    const click = async (label: string) => act(async () => button(label).click());
+    await click("Open vaults");
+    expect(doc.querySelector(".takeover-vault-sheet header strong")?.textContent).toBe("accounts.pixieset.com");
+    await click("Search vaults");
+    const searchInput = doc.querySelector<HTMLInputElement>(".takeover-vault-search-input")!;
+    expect(searchInput).toBeTruthy();
+    expect(doc.querySelector(".takeover-vault-sheet header strong")).toBeNull();
+    await act(async () => { await Bun.sleep(20); });
+    expect(doc.querySelectorAll(".takeover-vault-row")).toHaveLength(2);
+    // Client-side fuzzy filtering over the fetched catalog handles typos with ZERO extra wire calls.
+    const searchCallsBeforeTyping = calls.filter(c => c.action === "list_vault_accounts" && c.query !== undefined).length;
+    expect(searchCallsBeforeTyping).toBe(1);
+    const setVal = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setVal.call(searchInput, "strpie");
+      searchInput.dispatchEvent(new win.Event("input", { bubbles: true }));
+    });
+    expect(doc.querySelectorAll(".takeover-vault-row")).toHaveLength(1);
+    expect(calls.filter(c => c.action === "list_vault_accounts" && c.query !== undefined)).toHaveLength(1);
+    await click("Fill STRIPE_LIVE_SECRET_KEY");
+    expect(calls.find(c => c.action === "autofill")).toMatchObject({
+      accountId: "inf-api-key",
+      fillMode: "secret",
+      scope: "search",
+    });
+    await click("Open vaults");
+    await click("Search vaults");
+    await click("Exit vault search");
+    expect(doc.querySelector(".takeover-vault-search-input")).toBeNull();
+    expect(doc.querySelector(".takeover-vault-sheet header strong")?.textContent).toBe("accounts.pixieset.com");
+  }));
+
+test("Control dock adapts to input/selection/login context, barrier pill dismisses, and search retries after transient error", () =>
+  withPortal(async (win, root) => {
+    win.happyDOM.setInnerWidth(390);
+    const doc = win.document;
+    const btn = (label: string) => doc.querySelector(`button[aria-label="${label}"]`);
+    let searchAttempts = 0;
+    let currentFrame: Record<string, unknown> = {
+      profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
+      url: "https://dashboard.example.com/overview", origin: "https://dashboard.example.com",
+      title: "Dashboard", mode: "control", lockId: "active-lock", hasVaultEntry: false,
+      activeInput: { editable: false, hasSelection: false, hasLoginForm: false },
+      barrier: {
+        barrierKind: "passkey", title: "Passkey / WebAuthn prompt detected",
+        message: "Verbose message", remoteCompletable: false, guidance: ["Try password"],
+      },
+    };
+    const adapter = {
+      mode: "cloud",
+      takeover: async (_p: string, action: string, options: Record<string, unknown>) => {
+        if (action === "list_vault_accounts" && options.query !== undefined) {
+          searchAttempts += 1;
+          if (searchAttempts === 1) throw new Error("transient network error");
+          return { accounts: [{ id: "k1", provider: "infisical", username: null, label: "API_KEY", kind: "secret", scope: "search", hasTotp: false }] };
+        }
+        if (action === "list_vault_accounts") return { accounts: [] };
+        return { frame: currentFrame };
+      },
+    };
+    const render = () => act(async () => root.render(h(Recovery, {
+      studioOnly: true, initialMode: "control", focus: "work", clients: [], nodes: [], policies: [],
+      profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }], adapter, refresh() {},
+    })));
+    await render();
+
+    // Regular browsing page: no focused input, no selection, no login form -> hide Copy, Paste, Keyboard, Vaults.
+    expect(btn("Copy from remote browser")).toBeNull();
+    expect(btn("Paste to remote browser")).toBeNull();
+    expect(btn("Show keyboard")).toBeNull();
+    expect(btn("Open vaults")).toBeNull();
+    expect(btn("Direct touch mode")).toBeTruthy();
+
+    // Barrier renders as a concise dismissible pill (no verbose paragraph) and dismisses cleanly.
+    const pill = doc.querySelector(".takeover-barrier-pill")!;
+    expect(pill).toBeTruthy();
+    expect(pill.textContent).toContain("Passkey prompt");
+    expect(pill.textContent).not.toContain("Verbose message");
+    await act(async () => (pill.querySelector("button") as HTMLButtonElement).click());
+    expect(doc.querySelector(".takeover-barrier-pill")).toBeNull();
+
+    // Selecting text reveals Copy only.
+    currentFrame = {
+      ...currentFrame,
+      activeInput: { editable: false, hasSelection: true, hasLoginForm: false },
+    };
+    await act(async () => (doc.querySelector(".takeover-canvas-stage") as HTMLElement).click());
+    expect(btn("Copy from remote browser")).toBeTruthy();
+    expect(btn("Paste to remote browser")).toBeNull();
+    expect(btn("Open vaults")).toBeNull();
+
+    // Focusing an editable input reveals Paste, Keyboard, and Vaults; transient search failure retries on re-open.
+    currentFrame = {
+      ...currentFrame,
+      activeInput: { editable: true, inputType: "text", hasSelection: false, hasLoginForm: true },
+    };
+    await act(async () => (doc.querySelector(".takeover-canvas-stage") as HTMLElement).click());
+    expect(btn("Copy from remote browser")).toBeNull();
+    expect(btn("Paste to remote browser")).toBeTruthy();
+    expect(btn("Show keyboard") ?? btn("Hide keyboard")).toBeTruthy();
+    expect(btn("Open vaults")).toBeTruthy();
+
+    await act(async () => (btn("Open vaults") as HTMLButtonElement).click());
+    await act(async () => (btn("Search vaults") as HTMLButtonElement).click());
+    await act(async () => { await Bun.sleep(20); });
+    expect(searchAttempts).toBe(1);
+    expect(doc.querySelector(".takeover-vault-sheet p")?.textContent).toContain("unavailable");
+    await act(async () => (btn("Exit vault search") as HTMLButtonElement).click());
+    await act(async () => (btn("Search vaults") as HTMLButtonElement).click());
+    await act(async () => { await Bun.sleep(20); });
+    expect(searchAttempts).toBe(2);
+    expect(doc.querySelectorAll(".takeover-vault-row")).toHaveLength(1);
+  }));

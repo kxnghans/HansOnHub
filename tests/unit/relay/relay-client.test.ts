@@ -166,6 +166,38 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     }
   });
 
+  test("takeover RTT reports never resubscribe or replay a static frame", async () => {
+    const relaySecret = "relay_secret_viewer_feedback_123";
+    const harness = startMockRelayServer(relaySecret);
+    activeServers.push(harness.server);
+    let subscriptions = 0;
+    let stops = 0;
+    const samples: number[] = [];
+    const client = new NodeRelayClient({
+      config: { relayUrl: harness.origin, nodeId: "work", relaySecret },
+      dispatchLocalMcp: async () => new Response(),
+      subscribeTakeoverStream: () => {
+        subscriptions++;
+        return () => { stops++; };
+      },
+      onTakeoverViewerRtt: (_, ms) => { samples.push(ms); },
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    const ws = harness.getActiveSocket()!;
+    const send = (active: boolean, rttMs?: number) =>
+      ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active, rttMs }));
+    send(true);
+    send(true, 100);
+    send(true, 250);
+    send(false);
+    await waitUntil(() => stops > 0);
+    expect(samples).toEqual([100, 250]);
+    expect(subscriptions).toBe(1);
+    expect(stops).toBe(1);
+  });
+
   test("authenticates with X-HansonHub-Relay-Secret and roundtrips POST, DELETE, 401, and 200 MCP traffic", async () => {
     const relaySecret = "relay_secret_integration_test_998877";
     const harness = startMockRelayServer(relaySecret);

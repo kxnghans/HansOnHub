@@ -14,6 +14,12 @@ import {
   MAX_CONFIGURABLE_STAGING_FILE_BYTES,
   type CapturedDownload,
 } from "./staging";
+import {
+  attachWorkerTargetGuards,
+  createWorkerBridgeToken,
+  installAgentWorkerInitScript,
+  type WorkerTargetGuardHandle,
+} from "./worker-guard";
 
 const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
 const DEFAULT_MAX_HIDDEN_TRACKERS = 100;
@@ -440,40 +446,6 @@ function safeRoutePage(route: Route): Page | null {
  */
 function isBlankUrl(url: string): boolean {
   return url === "" || url === "about:blank";
-}
-
-/**
- * Init script installed on every agent page and allowed popup. Runs before page scripts across
- * initial loads, redirects, cross-origin iframes, and `about:blank` iframes to lock out
- * Worker, SharedWorker, and ServiceWorker registration (whose scopes sit outside page WS guards)
- * with non-configurable, non-writable descriptors so page JS cannot restore them.
- */
-async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
-  await targetPage.addInitScript(() => {
-    // Expose Worker/SharedWorker as non-writable, non-configurable `undefined` so feature-detection
-    // (`if (window.Worker)`) falls back cleanly to main-thread JS (e.g. Apple idmsa SRP login) while
-    // `new Worker(...)` still throws and page JS cannot restore either constructor.
-    for (const ctor of ["Worker", "SharedWorker"] as const) {
-      if (ctor in globalThis) {
-        Object.defineProperty(globalThis, ctor, {
-          value: undefined,
-          writable: false,
-          configurable: false,
-        });
-      }
-    }
-    const swProto = globalThis.ServiceWorkerContainer?.prototype;
-    if (swProto) {
-      Object.defineProperty(swProto, "register", {
-        value: () =>
-          Promise.reject(
-            new DOMException("Service Worker registration blocked by HansOnHub policy", "SecurityError")
-          ),
-        writable: false,
-        configurable: false,
-      });
-    }
-  });
 }
 
 /**
@@ -1023,6 +995,9 @@ export class PagePolicyInterceptor {
     cancelDownload(download);
   };
 
+  private workerGuardHandle: WorkerTargetGuardHandle | null = null;
+  private readonly popupWorkerGuards = new Map<CDPSession, WorkerTargetGuardHandle>();
+
   constructor(params: {
     profileId: string;
     clientId: string;
@@ -1290,11 +1265,17 @@ export class PagePolicyInterceptor {
     await session.send("Page.enable").catch(() => {});
     await session.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
 
-    // Bypass Service Workers already registered by operator browsing so they cannot answer
-    // agent-tab fetches, and lock out new Worker/SharedWorker/ServiceWorker creation across
-    // redirects, cross-origin iframes, and about:blank iframes (fails closed if attach fails).
-    await session.send("Network.setBypassServiceWorker", { bypass: true });
-    await installWorkerBlockInitScript(this.page);
+    // Keep dedicated `Worker` functional (with CDP target policy + intrinsic-hardened WS guard)
+    // while keeping context-wide `SharedWorker` and `ServiceWorker` isolated from agent tabs.
+    const pageWorkerToken = createWorkerBridgeToken();
+    await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+    await installAgentWorkerInitScript(this.page, pageWorkerToken);
+    this.workerGuardHandle = await attachWorkerTargetGuards({
+      session,
+      ownerPage: this.page,
+      token: pageWorkerToken,
+      evaluateRequest: (url, type, parentUrl) => this.evaluateRequest(url, type, parentUrl),
+    });
 
     // Cancel browser downloads fail-closed unless an authorized `capture_download` window is armed.
     this.page.on("download", this.handleDownload);
@@ -1447,7 +1428,11 @@ export class PagePolicyInterceptor {
       };
       const closed = () => {
         release();
-        void popupSession.detach().catch(() => {});
+        const guard = this.popupWorkerGuards.get(popupSession);
+        this.popupWorkerGuards.delete(popupSession);
+        void Promise.resolve(guard?.cleanup()).catch(() => {}).finally(() => {
+          void popupSession.detach().catch(() => {});
+        });
         if (registeredId) this.onPopupClosed?.(registeredId, popup);
       };
       this.popupSessions.set(popupSession, release);
@@ -1490,8 +1475,16 @@ export class PagePolicyInterceptor {
 
       await popupSession.send("Page.enable").catch(() => {});
       await popupSession.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
-      await popupSession.send("Network.setBypassServiceWorker", { bypass: true });
-      await installWorkerBlockInitScript(popup);
+      const popupWorkerToken = createWorkerBridgeToken();
+      await popupSession.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+      await installAgentWorkerInitScript(popup, popupWorkerToken);
+      const popupWorkerGuard = await attachWorkerTargetGuards({
+        session: popupSession,
+        ownerPage: popup,
+        token: popupWorkerToken,
+        evaluateRequest: (url, type, parentUrl) => this.evaluateRequest(url, type, parentUrl),
+      });
+      this.popupWorkerGuards.set(popupSession, popupWorkerGuard);
 
       await popup.routeWebSocket("**/*", (ws) => {
         const check = this.evaluateRequest(ws.url(), "websocket");
@@ -1570,6 +1563,12 @@ export class PagePolicyInterceptor {
       this.closeListener = null;
     }
 
+    const workerGuard = this.workerGuardHandle;
+    this.workerGuardHandle = null;
+    if (workerGuard) {
+      await workerGuard.cleanup().catch(() => {});
+    }
+
     const session = this.cdpSession;
     this.cdpSession = null;
 
@@ -1582,6 +1581,11 @@ export class PagePolicyInterceptor {
     await Promise.all(
       popups.map(async ([popupSession, release]) => {
         release();
+        const guard = this.popupWorkerGuards.get(popupSession);
+        this.popupWorkerGuards.delete(popupSession);
+        if (guard) {
+          await guard.cleanup().catch(() => {});
+        }
         await popupSession.send("Fetch.disable").catch(() => {});
         await popupSession.detach().catch(() => {});
       })
