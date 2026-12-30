@@ -1,5 +1,10 @@
 import type { Database } from "bun:sqlite";
-import type { AppendAuditParams } from "../../contracts/interfaces";
+import type {
+  AppendAuditParams,
+  AuditCounts,
+  AuditPageOptions,
+  AuditPageResult,
+} from "../../contracts/interfaces";
 import type {
   AuditLogRecord,
   BlockedOriginSummary,
@@ -105,12 +110,91 @@ export class AuditAndRecoveryRepository {
       .query<AuditLogRow, [number]>(
         `SELECT id, ts, client_id, profile_id, action, origin, decision, reason_code
          FROM audit_logs
-         ORDER BY ts DESC, rowid DESC
+         ORDER BY ts DESC, id DESC
          LIMIT ?`
       )
       .all(boundedLimit);
 
     return rows.map(mapAuditRow);
+  }
+
+  /**
+   * Keyset-paginated audit query backed by `idx_audit_logs_ts_id (ts DESC, id DESC)`.
+   * Uses row-value comparison `(ts, id) < (?, ?)` and `LIMIT N + 1` so pagination stays
+   * O(log N + pageSize) with zero OFFSET scanning and zero COUNT(*) full scans.
+   */
+  listAuditPage(options: AuditPageOptions = {}): AuditPageResult {
+    const rawLimit = options.limit ?? 50;
+    const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const boundedLimit = Math.max(1, Math.min(500, Math.floor(safeLimit)));
+
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.decision === "allowed") {
+      clauses.push("decision = 'allow'");
+    } else if (options.decision === "pending") {
+      clauses.push("decision = 'pending_approval'");
+    } else if (options.decision === "blocked") {
+      clauses.push("decision IN ('deny', 'error')");
+    }
+
+    if (options.beforeTs && options.beforeId) {
+      clauses.push("(ts, id) < (?, ?)");
+      params.push(options.beforeTs, options.beforeId);
+    } else if (options.beforeTs) {
+      clauses.push("ts < ?");
+      params.push(options.beforeTs);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(boundedLimit + 1);
+
+    const rows = this.db
+      .query<AuditLogRow, Array<string | number>>(
+        `SELECT id, ts, client_id, profile_id, action, origin, decision, reason_code
+         FROM audit_logs
+         ${whereSql}
+         ORDER BY ts DESC, id DESC
+         LIMIT ?`
+      )
+      .all(...params);
+
+    const hasMore = rows.length > boundedLimit;
+    const pageRows = hasMore ? rows.slice(0, boundedLimit) : rows;
+    const auditLogs = pageRows.map(mapAuditRow);
+    const tail = auditLogs.length > 0 ? auditLogs[auditLogs.length - 1] : undefined;
+
+    return {
+      auditLogs,
+      nextCursor: hasMore && tail ? { ts: tail.ts, id: tail.id } : null,
+      hasMore,
+    };
+  }
+
+  /**
+   * Fast single-pass count per decision bucket over the bounded local `audit_logs` table
+   * (<= 10,000 rows, < 2ms) so Portal displays exact totals up to 999 and compact totals above.
+   */
+  countAuditByDecision(): AuditCounts {
+    const rows = this.db
+      .query<{ decision: string; count: number }, []>(
+        `SELECT decision, COUNT(*) AS count FROM audit_logs GROUP BY decision`
+      )
+      .all();
+
+    let allowed = 0;
+    let pending = 0;
+    let blocked = 0;
+    let all = 0;
+    for (const row of rows) {
+      const n = Number(row.count) || 0;
+      all += n;
+      if (row.decision === "allow") allowed += n;
+      else if (row.decision === "pending_approval") pending += n;
+      else if (row.decision === "deny" || row.decision === "error") blocked += n;
+    }
+    return { all, allowed, pending, blocked };
   }
 
   exportPrivacyData(homeDir: string): PrivacyExport {

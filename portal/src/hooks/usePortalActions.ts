@@ -26,6 +26,7 @@ import {
 
 export interface ToastState {
   message: string;
+  notificationIds?: readonly string[];
   tone: "info" | "good" | "danger";
 }
 

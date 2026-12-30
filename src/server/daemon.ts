@@ -6,6 +6,7 @@ import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
 import { allowedVaultPluginScope, decideVaultPluginProposal, listVaultPluginProposals } from "../browser/vault-plugin-proposals";
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
 import { logDaemonEvent, rotateDaemonLogIfNeeded } from "./daemon-log";
+import { checkForUpdates } from "../cli/update.ts";
 import { VaultSetupEnrollment } from "./vault-setup";
 import { resolveControls } from "../contracts/controls";
 import { sweepAllExpiredStagingProfiles } from "../browser/staging";
@@ -68,7 +69,7 @@ import {
   serveDashboardStatic,
 } from "./http.ts";
 import { createMcpHttpHandler, isRelayCatalogListenRequest, type McpHttpHandler } from "./mcp-http.ts";
-import { IdleAutoUpdater } from "./idle-updater.ts";
+import { IdleAutoUpdater, daemonUpdateGuidance } from "./idle-updater.ts";
 import {
   ProfileLifecycleGate,
   checkTakeoverDispatchFreshness,
@@ -217,6 +218,7 @@ export class DaemonServer implements IDaemonServer {
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
+  private loginLifetime = new AbortController();
   private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
@@ -389,6 +391,18 @@ export class DaemonServer implements IDaemonServer {
       await this.browser.cleanupStaleLocks?.();
     } catch {
       logDaemonEvent(this.homeDir, { level: "warn", event: "daemon.recovered", reasonCode: "LOCK_INSPECTION_FAILED" });
+    }
+    try {
+      const clearedPauses = this.store.recovery?.clearOrphanedPauses() ?? [];
+      if (clearedPauses.length > 0) {
+        logDaemonEvent(this.homeDir, {
+          level: "info",
+          event: "daemon.recovered",
+          reasonCode: "ORPHANED_PAUSES_CLEARED",
+        });
+      }
+    } catch {
+      // Non-fatal; interrupted-write recovery remains intact.
     }
 
     this.browser.onActivity = (active) => {
@@ -728,10 +742,21 @@ export class DaemonServer implements IDaemonServer {
               const vaultPluginProposals = listVaultPluginProposals(this.homeDir,
                 scope => allowedVaultPluginScope(this.store, this.policy, scope));
               // Live operator metadata travels with the existing authenticated poll, never in stored history.
-              const watchHosts = this.store.listProfiles().flatMap(profile => {
-                const live = this.browser.getWatchStatus?.(profile.id);
-                return live ? [{ profileId: profile.id, ...live }] : [];
-              });
+              // Refresh bounded 15s-cached detached CDP tab status so Cloud Portal favicons populate on boot.
+              const profiles = this.store.listProfiles();
+              const watchHosts = (
+                await Promise.all(
+                  profiles.map(async (profile) => {
+                    try {
+                      await this.browser.getProfileRuntimeStatus(profile.id);
+                    } catch {
+                      // Best-effort passive liveness probe only.
+                    }
+                    const live = this.browser.getWatchStatus?.(profile.id);
+                    return live ? { profileId: profile.id, ...live } : null;
+                  }),
+                )
+              ).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
               const controls = this.store.controls?.read().controls;
               const vaults = this.vaultHealth?.snapshot() ?? [];
               const vaultStates = liveVaultStates(vaults, controls?.vaults);
@@ -755,6 +780,13 @@ export class DaemonServer implements IDaemonServer {
                 } catch { /* Do not expose adapter details or the reason a scope was revoked. */ }
               }
               return { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault request unavailable." } };
+            }
+            if (action === "daemon_update") {
+              if (frame.profileId !== "daemon-update" || this.store.getSettings().paused) {
+                return { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Daemon update unavailable while paused." } };
+              }
+              const result = await this.triggerDaemonUpdate("relay");
+              return { status: 200, ok: true, data: result };
             }
             if (action === "challenge_respond") {
               const challengeId = typeof payload?.challengeId === "string" ? payload.challengeId.trim() : "";
@@ -893,6 +925,7 @@ export class DaemonServer implements IDaemonServer {
                   const activeMode = this.browser.getTakeoverStreamMode?.(profileId) ?? requestedMode;
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
                   this.eventBus.publish("takeover");
+                  this.cloudSyncCoordinator?.nudgeSync();
                   return {
                     status: 200,
                     ok: true,
@@ -948,6 +981,7 @@ export class DaemonServer implements IDaemonServer {
                   const switched = await this.browser.setTakeoverMode!(profileId, targetMode, {
                     ...ownershipOpts,
                     ...(input.data.bandwidthProfile ? { bandwidthProfile: input.data.bandwidthProfile } : {}),
+                    ...(input.data.viewport ? { viewport: input.data.viewport } : {}),
                   });
                   this.store.appendAudit({
                     profileId,
@@ -1112,6 +1146,8 @@ export class DaemonServer implements IDaemonServer {
                     force: input.data.force === true,
                   });
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
+                  this.eventBus.publish("takeover");
+                  this.cloudSyncCoordinator?.nudgeSync();
                   return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
                 });
               }
@@ -1119,15 +1155,24 @@ export class DaemonServer implements IDaemonServer {
                 const stopped = await this.lifecycleGate.runForProfile(profileId, async () => {
                   const gateCheck = checkFresh();
                   if (gateCheck) return gateCheck;
-                  if (hasOwnershipOpts) {
-                    await this.browser.stopTakeoverStream?.(profileId, ownershipOpts);
-                  } else {
-                    await this.browser.stopTakeoverStream?.(profileId);
-                  }
+                  await this.browser.stopTakeoverStream?.(profileId, {
+                    ...(hasOwnershipOpts ? ownershipOpts : {}),
+                    releasePause: true,
+                  });
                   return null;
                 });
                 if (stopped) return expiredResponse(stopped);
-                return { status: 200, ok: true, data: { ok: true, profileId } };
+                this.eventBus.publish("takeover");
+                this.cloudSyncCoordinator?.nudgeSync();
+                return {
+                  status: 200,
+                  ok: true,
+                  data: {
+                    ok: true,
+                    profileId,
+                    paused: this.store.recovery?.state(profileId).paused ?? false,
+                  },
+                };
               }
               return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
             } catch (err) {
@@ -1242,7 +1287,9 @@ export class DaemonServer implements IDaemonServer {
       this.cloudSyncCoordinator?.nudgeSync();
     });
 
+    if (this.loginLifetime.signal.aborted) this.loginLifetime = new AbortController();
     this.adminHandler = createAdminApiHandler({
+      loginSignal: this.loginLifetime.signal,
       homeDir: this.homeDir,
       version: this.version,
       instanceId: this.instanceId,
@@ -1262,6 +1309,7 @@ export class DaemonServer implements IDaemonServer {
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getRuntimeWarning: () => runtimeWarning(this.health.sample(this.store)),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
+      triggerDaemonUpdate: () => this.triggerDaemonUpdate("local"),
       lifecycleGate: this.lifecycleGate,
       eventBus: this.eventBus,
       issueTakeoverStreamTicket: (profileId) => this.issueTakeoverStreamTicket(profileId),
@@ -1384,6 +1432,7 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        this.loginLifetime.abort();
         this.vaultHealth?.stop();
         this.vaultHealth = undefined;
         if (this.pruneTimer !== null) {
@@ -1680,5 +1729,25 @@ export class DaemonServer implements IDaemonServer {
       { error: { code: "VALIDATION_ERROR", message: "Not found" } },
       404
     );
+  }
+
+  public async triggerDaemonUpdate(source: "local" | "relay" = "local"): Promise<{
+    ok: boolean;
+    status: string;
+    currentVersion: string;
+    latestVersion: string | null;
+    installSource: string;
+    updateCommand: string;
+    message: string;
+    restarting: boolean;
+  }> {
+    const check = await (this.checkForUpdatesImpl?.() ?? checkForUpdates({ currentVersion: this.version }));
+    const result = daemonUpdateGuidance(check);
+    this.store.appendAudit({
+      action: source === "relay" ? "relay.daemon.update" : "admin.daemon.update",
+      decision: result.ok ? "allow" : "deny",
+      reasonCode: result.status.toUpperCase(),
+    });
+    return result;
   }
 }

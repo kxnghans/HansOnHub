@@ -31,8 +31,11 @@ export function isRelayCatalogListenRequest(request: Request): boolean {
     Boolean(request.headers.get(RELAY_OAUTH_CLIENT_ID_HEADER)) &&
     /^[A-Za-z0-9_-]{1,128}$/.test(request.headers.get(MCP_SESSION_HEADER)?.trim() ?? "") &&
     RELAY_CATALOG_PROTOCOLS.has(request.headers.get("mcp-protocol-version") ?? "2025-03-26") &&
-    request.headers.get("accept")?.split(",").some((value) => value.trim() === "text/event-stream") === true &&
-    !request.headers.has("last-event-id");
+    request.headers
+      .get("accept")
+      ?.split(",")
+      .some((value) => value.split(";")[0]?.trim().toLowerCase() === "text/event-stream") === true &&
+    !(request.headers.get("last-event-id")?.trim());
 }
 
 interface BoundMcpSession {

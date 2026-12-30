@@ -768,3 +768,45 @@ export function resolvePortalFocus(snapshot: PortalSnapshot, focusId: string): W
   const profileKey = resolveOwningProfileKey(snapshot.profiles, item.nodeId, item.profileId);
   return profileKey ? { tab: "pending", profileKey, focusId } : null;
 }
+
+const COMPACT_COUNT_TIERS: ReadonlyArray<{ unit: number; suffix: string }> = [
+  { unit: 1_000_000_000_000, suffix: "T" },
+  { unit: 1_000_000_000, suffix: "B" },
+  { unit: 1_000_000, suffix: "M" },
+  { unit: 1_000, suffix: "k" },
+];
+
+/**
+ * Format an activity/item count with:
+ * - Exact integers up to 999 (`0`, `42`, `350`, `999`)
+ * - Compact `k` / `M` / `B` / `T` above 999 with at most 3 digits and at most 1 decimal place
+ *   (`1k`, `1k+`, `1.1k`, `1.1k+`, `10k+`, `10.2k+`, `99.9k+`, `100k`, `200k+`, `1M`, `1.1M+`)
+ * - Never rounds up past the true count; appends `+` whenever truncated or `hasMore` is true.
+ */
+export function formatCompactCount(rawCount: number, hasMore = false): string {
+  const count = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+  if (count < 1_000) {
+    return `${count}${hasMore ? "+" : ""}`;
+  }
+
+  for (const { unit, suffix } of COMPACT_COUNT_TIERS) {
+    if (count < unit) continue;
+    const scaled = count / unit;
+    if (scaled < 100) {
+      // 1-2 whole digits: allow up to 1 decimal place (3 digits max: X.X or XX.X).
+      const step = unit / 10;
+      const tenthsInt = Math.floor(count / step);
+      const exactRepresented = tenthsInt * step;
+      const numStr =
+        tenthsInt % 10 === 0 ? String(tenthsInt / 10) : (tenthsInt / 10).toFixed(1);
+      const truncated = count > exactRepresented || hasMore;
+      return `${numStr}${suffix}${truncated ? "+" : ""}`;
+    }
+    // 3 whole digits (100..999): 0 decimal places to stay within 3 digits max.
+    const whole = Math.floor(count / unit);
+    const truncated = count > whole * unit || hasMore;
+    return `${whole}${suffix}${truncated ? "+" : ""}`;
+  }
+
+  return `${count}${hasMore ? "+" : ""}`;
+}

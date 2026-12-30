@@ -135,6 +135,33 @@ export interface AppendAuditParams {
   reasonCode: string;
 }
 
+export type AuditDecisionFilter = "all" | "allowed" | "pending" | "blocked";
+
+export interface AuditCursor {
+  ts: string;
+  id: string;
+}
+
+export interface AuditPageOptions {
+  limit?: number;
+  beforeTs?: string;
+  beforeId?: string;
+  decision?: AuditDecisionFilter;
+}
+
+export interface AuditPageResult {
+  auditLogs: AuditLogRecord[];
+  nextCursor: AuditCursor | null;
+  hasMore: boolean;
+}
+
+export interface AuditCounts {
+  all: number;
+  allowed: number;
+  pending: number;
+  blocked: number;
+}
+
 /**
  * Persistence contract implemented by src/core/store.ts over bun:sqlite.
  * Keeps browser session cookies out of SQLite; stores only local control metadata.
@@ -206,6 +233,8 @@ export interface IStateStore {
   appendAudit(params: AppendAuditParams): AuditLogRecord;
   runtimeCounts?(): { watchdogRestartsLastHour: number; cdpTimeoutsLast15m: number; lastRestart: string | null };
   listAudit(limit?: number): AuditLogRecord[];
+  listAuditPage?(options?: AuditPageOptions): AuditPageResult;
+  countAuditByDecision?(): AuditCounts;
   getSettings(): NodeSettings;
   setAgentControls?(enabled: boolean, expiresAt: string | null): NodeSettings;
   setHeadlessMode?(enabled: boolean): NodeSettings;
@@ -383,6 +412,7 @@ export interface IBrowserRuntime {
       sessionId?: string;
       force?: boolean;
       bandwidthProfile?: TakeoverBandwidthProfile;
+      viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
     }
   ): Promise<{
     profileId: string;
@@ -412,7 +442,13 @@ export interface IBrowserRuntime {
   ): Promise<TakeoverFrameSnapshot | null | void>;
   stopTakeoverStream?(
     profileId: string,
-    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
+    options?: {
+      lockId?: string;
+      sessionId?: string;
+      operatorId?: string;
+      force?: boolean;
+      releasePause?: boolean;
+    }
   ): Promise<void>;
   hasActiveTakeover?(): boolean;
   hasActiveBackgroundWork?(): boolean;
@@ -509,17 +545,18 @@ export interface IBrowserRuntime {
     activeTabId: string | null;
     unowned?: boolean;
   }>;
-  /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
+  /** Policy-guarded profile browser restart, visibility switch, or non-destructive self-heal (`mode: "recover"`). */
   restartProfileForClient?(
     clientId: string,
     profileId: string,
-    options?: { mode?: "headed" | "headless" | "restart" | "stop" }
+    options?: { mode?: "headed" | "headless" | "restart" | "stop" | "recover" }
   ): Promise<{
     profileId: string;
-    mode: "headed" | "headless" | "stopped";
+    mode: "headed" | "headless" | "stopped" | "recovered";
     headless: boolean | null;
     restarted: boolean;
     message: string;
+    healed?: string[];
     flushCompleted?: boolean;
     restoredTabCount?: number;
     skippedTabCount?: number;

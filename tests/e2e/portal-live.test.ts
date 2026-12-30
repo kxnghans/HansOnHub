@@ -57,7 +57,8 @@ test("Portal watches a repaint without input and refreshes without shifting the 
         expect(await list.isVisible()).toBe(true);
         expect(await panel.evaluate(el => {
           const box = (selector: string) => el.querySelector(selector)!.getBoundingClientRect();
-          return box(".notif-header").bottom <= box(".session-icons").top &&
+          return box(".notif-count").top < box(".notif-toggle strong").bottom &&
+            box(".notif-header").bottom <= box(".session-icons").top &&
             box(".session-icons").bottom <= box(".disclosure-body").top;
         })).toBe(true);
         await toggle.tap();
@@ -125,18 +126,46 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       await viewer.waitForFunction(() => document.activeElement !== document.querySelector(".takeover-kbd-proxy"));
       expect(await viewer.locator(".is-hud-tucked").count()).toBe(0);
       await evidence("control-mobile-dark");
+      await viewer.setViewportSize({ width: 320, height: 740 });
+      const dock = viewer.locator(".is-control-dock");
+      await viewer.evaluate(() => new Promise<void>(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      expect(await dock.evaluate(el => {
+        const buttons = Array.from(el.querySelectorAll("button"));
+        return buttons.length >= 4 && el.scrollWidth <= el.clientWidth && buttons.every(btn => {
+          const b = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+          return b.left >= 0 && b.right <= window.innerWidth && b.top < buttons[0]!.getBoundingClientRect().bottom &&
+            b.width > 0 && b.height > 0 && Number(getComputedStyle(btn).opacity) > 0 &&
+            (btn.disabled || btn.contains(hit));
+        });
+      })).toBe(true);
+      await evidence("control-320");
+      await viewer.setViewportSize({ width: 390, height: 844 });
       await viewer.getByRole("button", { name: "Hand back control to agent" }).tap();
       await viewer.locator(".takeover-canvas-stage.is-watching").waitFor();
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");
+      // An independent pause must survive closing a passive viewer.
+      hub.runtime.store.recovery!.pause(profile.id);
       await viewer.getByRole("button", { name: "Close remote studio" }).tap();
       await viewer.locator(".takeover-overlay").waitFor({ state: "hidden" });
       expect(target.isClosed()).toBe(false);
       expect(await target.locator("main").textContent()).toBe("Report reviewed");
+      const watchDeadline = Date.now() + 3000;
+      while (hub.runtime.browser.getTakeoverStreamMode(profile.id) && Date.now() < watchDeadline) {
+        await viewer.waitForTimeout(50);
+      }
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
+      expect(hub.runtime.store.recovery!.state(profile.id).paused).toBe(true);
+      const takeoverNotice = viewer.getByText("Sign-in takeover needed on Studio");
+      await takeoverNotice.waitFor();
+      hub.runtime.store.recovery!.resume(profile.id, null);
 
       const stage = viewer.locator(".ptr-stage");
       await viewer.locator(".page-refresh-btn").tap();
       await viewer.locator(".ptr-stage.is-refreshing").waitFor();
       await viewer.waitForFunction(() => (document.querySelector(".ptr-stage")?.clientHeight ?? 0) >= 150);
+      await takeoverNotice.waitFor({ state: "hidden", timeout: 2000 });
       await evidence("orbit-mobile-dark");
       await viewer.locator(".ptr-stage.is-diamond-fold").waitFor();
       await viewer.waitForTimeout(307);
@@ -173,13 +202,42 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       for (const [route, title] of Object.entries(headings)) {
         await viewer.goto(base + "#/" + route);
         await viewer.getByRole("heading", { name: title, exact: true }).waitFor();
-        await viewer.locator(".session-icon").first().waitFor();
+        // Session buttons live under Workspace notifications, not in the shared header.
+        if (route === "workspace") await icon.waitFor();
         await viewer.locator(".page-refresh-btn").click();
         await viewer.locator(".ptr-stage.is-reduced.is-active").waitFor();
         await viewer.waitForFunction(() => !document.querySelector(".ptr-stage.is-active"));
         expect(await viewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await evidence(route + "-desktop-light");
       }
+      // Render real pending alerts on a narrow screen and verify the lane label fits.
+      const { client } = hub.runtime.store.createClient("Mobile test");
+      hub.runtime.store.createApproval({
+        clientId: client.id, profileId: profile.id, origin: "https://example.org",
+        actionType: "submit", targetHash: "test", targetSummary: "Review submission",
+      });
+      await viewer.setViewportSize({ width: 320, height: 740 });
+      await viewer.reload();
+      await viewer.locator(".header-alert-pill").waitFor();
+      expect(await viewer.locator(".portal-brand-pill").evaluate(pill => {
+        const alert = document.querySelector(".header-alert-pill")!;
+        return pill.getBoundingClientRect().right <= alert.getBoundingClientRect().left &&
+          pill.scrollWidth <= pill.clientWidth;
+      })).toBe(true);
+      await evidence("pending-320");
+
+      await icon.tap();
+      await viewer.getByRole("button", { name: "Take over browser control" }).tap();
+      await control.waitFor();
+      await viewer.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("control");
+      await viewer.reload();
+      const deadline = Date.now() + 3000;
+      while (hub.runtime.browser.getTakeoverStreamMode(profile.id) && Date.now() < deadline) {
+        await viewer.waitForTimeout(50);
+      }
+      expect(hub.runtime.store.recovery?.state(profile.id).paused).toBe(false);
+      expect(target.isClosed()).toBe(false);
       expect(errors).toEqual([]);
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
     } finally {

@@ -1,5 +1,6 @@
 import {
   checkForUpdates,
+  RELEASE_VERIFY_PUBLIC_KEY_PEM,
   detectInstallSource,
   getUpgradeCommandForSource,
   type InstallSource,
@@ -171,4 +172,27 @@ export class IdleAutoUpdater {
     }
     return this.getStatus();
   }
+}
+
+/** Portal actions report device-specific next steps. Only the stopped-daemon CLI can replace a binary. */
+export function daemonUpdateGuidance(check: UpdateCheckResult) {
+  const { currentVersion, latestVersion } = check;
+  const installSource = check.installSource ?? detectInstallSource();
+  const base = { currentVersion, latestVersion, installSource, restarting: false, updateCommand: "" };
+  if (check.status === "offline") {
+    return { ...base, ok: false, status: "offline", message: "Could not check for updates. Try again when online." };
+  }
+  if (!check.updateAvailable) {
+    return { ...base, ok: true, status: "up_to_date", message: "This device is up to date." };
+  }
+  const standalone = installSource === "standalone";
+  if (standalone && !RELEASE_VERIFY_PUBLIC_KEY_PEM.trim()) {
+    return { ...base, ok: false, status: "verification_unavailable",
+      message: "This standalone build has no release verification key. Install a trusted signed release on the device." };
+  }
+  const updateCommand = getUpgradeCommandForSource(installSource, currentVersion);
+  return { ...base, ok: true, status: "managed_externally", updateCommand,
+    message: standalone
+      ? "Finish active sessions, run hansonhub stop, then run " + updateCommand + " and restart the daemon."
+      : "Run on this device" + (installSource === "source" ? " from the project folder" : "") + ": " + updateCommand };
 }

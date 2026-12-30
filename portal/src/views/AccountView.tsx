@@ -1,9 +1,10 @@
 import { providerActions } from "@hansonhub/contracts/provider-issues";
 import { StatusDot } from "../components/StatusDot";
 import { OtherPortalLink } from "../components/OtherPortalLink";
-import { Button, Card, Input } from "@hansonhub/ui";
+import { Button, Card, Input, Select } from "@hansonhub/ui";
 import { PageHeading } from "../components/PageHeading";
 import { BitwardenSetup } from "../components/BitwardenSetup";
+import { VaultConnectOptions } from "../components/VaultConnectOptions";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
@@ -214,6 +215,26 @@ function paymentStatusBadge(
   return { label: "Needs setup", tone: "is-warn" };
 }
 
+function formatCustomVaultName(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return "Custom Vault";
+  if (clean.includes(" ")) return clean;
+  return clean
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (lower === "aws") return "AWS";
+      if (lower === "gcp") return "GCP";
+      if (lower === "cli") return "CLI";
+      if (lower === "mcp") return "MCP";
+      if (lower === "api") return "API";
+      if (lower === "hashicorp") return "HashiCorp";
+      return part[0]!.toUpperCase() + part.slice(1);
+    })
+    .join(" ");
+}
+
 function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[] {
   if (!saved || saved.length === 0) return [...DEFAULT_VAULTS];
   const byId = new Map(saved.map((entry) => [entry.id, entry]));
@@ -278,6 +299,7 @@ export function AccountView({
   const [savingPayments, setSavingPayments] = useState(false);
   const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
   const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
+  const [addCustomVaultOpen, setAddCustomVaultOpen] = useState(false);
   const [openVault, setOpenVault] = useState<string | null>(() => {
     if (mode !== "local") return null;
     const setup = new URLSearchParams(window.location.search).get("vaultSetup");
@@ -979,20 +1001,50 @@ export function AccountView({
                   </p>}
                   <div className="vault-custom-form vault-copy">
                     {mode === "cloud" ? <>
-                      {nodes.map(node => <small key={node.id}>{node.name} · {deviceVault(node, vault.id).badge}</small>)}
+                      {nodes.length > 0 && (
+                        <div className="vault-device-list" role="list" aria-label={`${vault.name} status by device`}>
+                          {nodes.map((node) => {
+                            const dv = deviceVault(node, vault.id);
+                            return (
+                              <div key={node.id} className="vault-device-row" role="listitem">
+                                <span className="vault-device-identity">
+                                  <OsIdentityIcon platform={node.platform} size={14} decorative />
+                                  <strong>{node.name}</strong>
+                                </span>
+                                <StatusDot active={dv.connected} label={dv.badge} exception={dv.exception} />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                       {!nodes.length ? <small>Pair the browser device below.</small>
                         : state === "offline" ? <small>Check again when the device is online.</small>
                         : state === "disabled" ? <small>Enable access in the device’s Guest Console.</small>
                         : bitwarden || vault.id === "infisical" ? <>
-                          {!connected && <small>Open <strong>Guest Console → Vaults</strong> on the browser device.
-                            {bitwarden ? " Sign in there first. You can unlock a signed-in CLI here."
-                              : state === "project" ? " Choose your project, environment and folder."
-                              : " Use your CLI session there or set up Direct API here."}</small>}
-                          {openVault === vault.id && onlineDevices.length > 0 &&
-                            <VaultRemoteSetup key={JSON.stringify([vaultDevice, vault.id])} clients={activeClients}
-                              adapter={adapter} devices={onlineDevices} profiles={profiles} onComplete={refresh}
-                              initiallyOpen={!connected && state !== "project" && state !== "missing" && state !== "signed_out"}
-                              targetProvider={bitwarden ? "bitwarden" : "infisical"} targetNode={vaultProvider === vault.id ? vaultDevice : undefined} />}
+                          {!connected && (
+                            <small>
+                              {bitwarden
+                                ? "Sign in locally on the device first, or unlock a signed-in session remotely below."
+                                : state === "project"
+                                  ? "Choose your project, environment, and folder on the device."
+                                  : state === "locked"
+                                    ? "Your local Infisical CLI session expired. Switch to Universal Auth so it stays unlocked, or re-run infisical login on the device."
+                                    : "Connect locally or send a one-time E2EE Direct API setup to an online device."}
+                            </small>
+                          )}
+                          {openVault === vault.id && onlineDevices.length > 0 && (
+                            <VaultRemoteSetup
+                              key={JSON.stringify([vaultDevice, vault.id])}
+                              clients={activeClients}
+                              adapter={adapter}
+                              devices={onlineDevices}
+                              profiles={profiles}
+                              onComplete={refresh}
+                              initiallyOpen={false}
+                              targetProvider={bitwarden ? "bitwarden" : "infisical"}
+                              targetNode={vaultProvider === vault.id ? vaultDevice : undefined}
+                            />
+                          )}
                         </> : !connected && <small>Review {vault.name} in the browser device’s Guest Console → Vaults.</small>}
                     </> : !deviceVerified ? <small>Reconnect the local daemon to manage vaults.</small>
                       : !vault.enabled ? <small>Enable access to use this vault on this device.</small>
@@ -1001,20 +1053,42 @@ export function AccountView({
                         openVault === vault.id && <BitwardenSetup key={state}
                           provider={detectedEntry} connect={input => adapter.connectBitwarden!(input)} refresh={refresh} />
                       ) : <small>Open the Guest Console on localhost to sign in or unlock Bitwarden.</small>
-                      : vault.id === "infisical" ? <small>{state === "project" ? "Choose the project, environment and folder for this device."
-                        : detectedEntry?.configured ? detectedEntry.setupHint || "Check the saved connection, then verify again."
-                        : <>Run <code>infisical login</code> on this device or choose Direct API.</>}</small>
+                      : vault.id === "infisical" ? (
+                        adapter.configureInfisicalApi ? null : (
+                          <small>{state === "project" ? "Choose the project, environment and folder for this device."
+                            : detectedEntry?.configured ? detectedEntry.setupHint || "Check the saved connection, then verify again."
+                            : <>Run <code>infisical login</code> on this device or choose Direct API.</>}</small>
+                        )
+                      )
                       : vault.id === "keepassxc" && detectedEntry?.configured ? <small>KeePassXC checks its database locally when a bound sign-in runs.</small>
                       : <small>{detectedEntry?.setupHint || `Unlock ${vault.name} on this device, then select Verify now.`}</small>}
                     {connected && <small>{status.paused ? "MCP is paused. Resume the device to use this vault."
                       : "MCP access depends on the client, profile and site. Check access before signing in."}</small>}
                     {mode === "local" && peerNodes.length > 0 && (
-                      <>
-                        {localNode && <small>{localNode.name} (this device) · {badge}</small>}
-                        {peerNodes.map((peer) => (
-                          <small key={peer.id}>{peer.name} · {deviceVault(peer, vault.id).badge}</small>
-                        ))}
-                      </>
+                      <div className="vault-device-list" role="list" aria-label={`${vault.name} status by device`}>
+                        {localNode && (
+                          <div className="vault-device-row" role="listitem">
+                            <span className="vault-device-identity">
+                              <OsIdentityIcon platform={localNode.platform} size={14} decorative />
+                              <strong>{localNode.name}</strong>
+                              <span className="muted-tag">this device</span>
+                            </span>
+                            <StatusDot active={connected} label={badge} exception={exception} />
+                          </div>
+                        )}
+                        {peerNodes.map((peer) => {
+                          const dv = deviceVault(peer, vault.id);
+                          return (
+                            <div key={peer.id} className="vault-device-row" role="listitem">
+                              <span className="vault-device-identity">
+                                <OsIdentityIcon platform={peer.platform} size={14} decorative />
+                                <strong>{peer.name}</strong>
+                              </span>
+                              <StatusDot active={dv.connected} label={dv.badge} exception={dv.exception} />
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                     <div className="row-actions vault-detail-actions">
                       {connected && !status.paused && (
@@ -1097,11 +1171,22 @@ export function AccountView({
                         </div>
                       </div>
                     )}
+                    {openVault === vault.id &&
+                      (vault.id === "bitwarden" ||
+                        vault.id === "1password" ||
+                        vault.id === "keepassxc" ||
+                        (vault.id === "infisical" && (mode === "cloud" || !adapter.configureInfisicalApi))) && (
+                        <VaultConnectOptions providerId={vault.id} mode={mode} onCopy={onCopy} />
+                      )}
                     {mode === "local" && deviceVerified && vault.enabled && openVault === vault.id && vault.id === "infisical" && adapter.configureInfisicalApi && (
                       <InfisicalApiForm
                         configure={(input) => adapter.configureInfisicalApi!(input)}
                         initiallyOpen={!detectedEntry?.configured}
                         configureCli={adapter.configureInfisicalCli}
+                        getScope={adapter.getInfisicalScope}
+                        discoverProjects={adapter.discoverInfisicalProjects}
+                        startCliLogin={adapter.startInfisicalCliLogin}
+                        onCopy={onCopy}
                         onConfigured={() => {
                           void verifyVault();
                           loadVaultKeys(true);
@@ -1123,83 +1208,152 @@ export function AccountView({
           })}
         </div>
         {mode === "local" && <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes.filter((n) => !n.isPeer)} profiles={profiles} />}
-        <details
-          className="vault-custom-disclosure"
-          onToggle={(e) => {
-            if (e.currentTarget.open) loadVaultKeys(true);
-          }}
-        >
-          <summary className="link-action">
-            {customDetectedVaults.length ? `Custom vaults (${customDetectedVaults.length})` : "Set up a custom vault"}
-            <PortalIcon name="chevronDown" className="disclosure-caret" />
-          </summary>
-          {customPaymentHealth && (
+        <div className="vault-custom-section">
+          <div className="vault-custom-head">
+            <div className="disclosure-title-inline">
+              <strong>Custom vaults</strong>
+              {customDetectedVaults.length > 0 && (
+                <span className="badge is-muted tabular-nums">{customDetectedVaults.length}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              aria-expanded={addCustomVaultOpen}
+              onClick={() => {
+                const next = !addCustomVaultOpen;
+                setAddCustomVaultOpen(next);
+                if (next) loadVaultKeys(true);
+              }}
+            >
+              <PortalIcon name={addCustomVaultOpen ? "close" : "plus"} size={13} />
+              <span>{addCustomVaultOpen ? "Close" : "Add custom vault"}</span>
+            </button>
+          </div>
+
+          {customDetectedVaults.length === 0 && !addCustomVaultOpen ? (
+            <div className="empty-policy-well">
+              <div className="empty-policy-copy">
+                <PortalIcon name="key" size={14} className="empty-policy-icon" />
+                <span>No custom vaults yet — connect any local CLI or MCP secret manager.</span>
+              </div>
+            </div>
+          ) : customDetectedVaults.length > 0 ? (
+            <div className="vault-list" role="list" aria-label="Custom vaults">
+              {customDetectedVaults.map((cv) => {
+                const cvState = customState(cv);
+                const ownerDevices = nodes.filter((node) =>
+                  (node.vaults ?? []).some((entry) => entry.id === cv.id)
+                );
+                const hasCustomCardSupport = Boolean(
+                  customPaymentHealth &&
+                    (customPaymentHealth.configured || customPaymentHealth.state === "ready")
+                );
+                const capabilities: readonly VaultCapability[] = hasCustomCardSupport
+                  ? ["passwords", "secrets", "payments"]
+                  : ["passwords", "secrets"];
+                return (
+                  <div key={cv.id} className="vault-row" role="listitem">
+                    <div className="vault-identity">
+                      <span className="icon-bay" aria-hidden="true">
+                        <PortalIcon name="key" size={15} />
+                      </span>
+                      <div className="vault-copy">
+                        <div className="vault-title-line">
+                          <strong>{formatCustomVaultName(cv.label || cv.id)}</strong>
+                          <VaultCapabilityIcons capabilities={capabilities} />
+                        </div>
+                        {ownerDevices.length > 0 ? (
+                          <div className="vault-custom-devices">
+                            {ownerDevices.map((node) => (
+                              <span key={node.id} className="policy-profile-device">
+                                <OsIdentityIcon platform={node.platform} size={12} decorative />
+                                <span>{node.name}</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <small>Local credential broker · {cv.id}</small>
+                        )}
+                      </div>
+                    </div>
+                    <StatusDot active={cvState.connected} label={cvState.badge} exception={cvState.exception} />
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {customPaymentHealth && (customPaymentHealth.configured || customPaymentHealth.state === "ready") && (
             <div className="vault-sub-row">
-              <div className="vault-copy"><strong>Custom card fills</strong></div>
-              <StatusDot active={customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified"}
-                label={customPaymentHealth.state === "locked" ? "Locked"
-                  : customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified" ? "Ready" : "Not verified"}
-                exception={customPaymentHealth.state === "locked"} />
+              <div className="vault-copy">
+                <strong>Custom card fills</strong>
+                <small>Follows Payments control (Block / Ask / Allow) · never clicks Pay</small>
+              </div>
+              <div className="vault-actions">
+                <StatusDot
+                  active={customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified"}
+                  label={
+                    customPaymentHealth.state === "locked"
+                      ? "Locked"
+                      : customPaymentHealth.state === "ready" && customPaymentHealth.verification === "verified"
+                        ? "Ready"
+                        : "Not verified"
+                  }
+                  exception={customPaymentHealth.state === "locked"}
+                />
+              </div>
             </div>
           )}
+
           {mode === "local" && localNodeId && payments.filter((entry) => entry.custom).map((entry) => (
             <div key={entry.id} className="vault-sub-row">
               <div className="vault-copy">
-                <strong>{entry.name}</strong>
+                <strong>{formatCustomVaultName(entry.name)}</strong>
                 <small>{entry.subtitle}</small>
               </div>
-              <button
-                type="button"
-                className="btn-secondary btn-sm"
-                aria-label={`${entry.enabled ? "Disable" : "Enable"} ${entry.name} card fills`}
-                disabled={busy || savingPayments}
-                onClick={() => void changePaymentAccess(entry.id, !entry.enabled)}
-              >
-                {entry.enabled ? "Disable" : "Enable"}
-              </button>
+              <div className="vault-actions">
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  aria-label={`${entry.enabled ? "Disable" : "Enable"} ${entry.name} card fills`}
+                  disabled={busy || savingPayments}
+                  onClick={() => void changePaymentAccess(entry.id, !entry.enabled)}
+                >
+                  {entry.enabled ? "Disable" : "Enable"}
+                </button>
+              </div>
             </div>
           ))}
-          {customDetectedVaults.length > 0 && (
-            <div className="vault-list" role="list">
-              {customDetectedVaults.map((cv) => (
-                <div key={cv.id} className="vault-row" role="listitem">
-                  <div className="vault-identity">
-                    <span className="icon-bay" aria-hidden="true"><PortalIcon name="terminal" size={14} /></span>
-                    <div className="vault-copy">
-                      <strong>{cv.label}</strong>
-                      <small>Local credential broker</small>
-                    </div>
+
+          {addCustomVaultOpen && (
+            <div className="vault-detail-panel">
+              <div className="vault-custom-form vault-copy">
+                {vaultKeys.length > 0 && (
+                  <div className="vault-keys-list">
+                    <p className="field-label">Scoped vault key names (values never leave host)</p>
+                    {vaultKeys.map((item) => (
+                      <div key={`${item.vault}:${item.key}`} className="line-row readonly-well">
+                        <code className="mono-truncate">
+                          {item.key}
+                          {item.folder ? ` (${item.folder})` : ""}
+                        </code>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          onClick={() => onCopy(item.key, `Vault key ${item.key}`)}
+                        >
+                          <PortalIcon name="copy" size={14} /> Copy key
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                  <StatusDot active={customState(cv).connected} label={customState(cv).badge} exception={customState(cv).exception} />
-                </div>
-              ))}
+                )}
+                <VaultConnectOptions providerId="custom" mode={mode} onCopy={onCopy} />
+              </div>
             </div>
           )}
-          {vaultKeys.length > 0 && (
-            <div className="vault-keys-list">
-              <p className="field-label">Scoped vault key names (values never leave host)</p>
-              {vaultKeys.map((item) => (
-                <div key={`${item.vault}:${item.key}`} className="line-row readonly-well">
-                  <code className="mono-truncate">
-                    {item.key}
-                    {item.folder ? ` (${item.folder})` : ""}
-                  </code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => onCopy(item.key, `Vault key ${item.key}`)}
-                  >
-                    <PortalIcon name="copy" size={14} /> Copy key
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          <p className="card-sub">
-            Install a CLI or local MCP adapter on the browser device. Your agent can propose an installed adapter for approval in Notifications.
-            Keep credentials on the device.
-          </p>
-        </details>
+        </div>
       </section>
 
       <section className="panel-card" id="devices" tabIndex={-1}>
@@ -1286,7 +1440,7 @@ export function AccountView({
               </label>
               <label className="field-group">
                 <span className="field-label">Connection</span>
-                <select
+                <Select
                   className="select-input"
                   value={peerTransport}
                   onChange={(e) => setPeerTransport(e.target.value as "tailscale" | "tunnel" | "lan")}
@@ -1294,7 +1448,7 @@ export function AccountView({
                   <option value="tailscale">Tailscale</option>
                   <option value="tunnel">Custom tunnel</option>
                   <option value="lan">Local / LAN</option>
-                </select>
+                </Select>
               </label>
             </div>
             <label className="field-group">

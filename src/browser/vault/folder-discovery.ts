@@ -1028,6 +1028,8 @@ export async function listResolvedVaultBindingsAsync(
   return [...direct, ...extra];
 }
 
+const inFlightVaultAccountLookups = new Map<string, Promise<VaultAccountDescriptor[]>>();
+
 export async function listVaultAccountsAsync(
   home: string,
   profile: string,
@@ -1035,46 +1037,68 @@ export async function listVaultAccountsAsync(
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   query?: string,
 ): Promise<VaultAccountDescriptor[]> {
-  const bound = listVaultAccounts(home, profile, origin, vaultControls);
-  const [bwLogins, bwUnbound, opResult, folderBindings, customListed] = await Promise.all([
-    listBitwardenLoginBindings(home, origin, vaultControls),
-    listBitwardenUnboundBindings(home, origin, vaultControls, defaultBitwardenListRunner, query),
-    listOnePasswordBindings(home, origin, vaultControls),
-    loadScopedVaultFolderBindings(home, origin, vaultControls),
-    listCustomCliDescriptors(home, origin, vaultControls),
-  ]);
-  const explicitLoginKeys = new Set(
-    bound
-      .filter((item) => item.kind === "login")
-      .map((item) => `${item.origin}\0${(item.username ?? "").toLowerCase()}`),
-  );
-  const matchedBwItemIds = new Set(bwLogins.map((b) => b.secretKey));
-  const seenHandles = new Set(bound.map((item) => item.account_handle));
-  const extra: VaultAccountDescriptor[] = [];
-
-  for (const item of [...bwLogins, ...opResult.boundLogins].map((b) => b.descriptor)) {
-    const loginKey = `${item.origin}\0${(item.username ?? "").toLowerCase()}`;
-    if ((item.username && explicitLoginKeys.has(loginKey)) || seenHandles.has(item.account_handle)) continue;
-    seenHandles.add(item.account_handle);
-    extra.push(item);
+  const controlsKey = vaultControls
+    ? [...vaultControls]
+        .map((entry) => `${entry.id.toLowerCase()}=${entry.enabled ? "1" : "0"}`)
+        .sort()
+        .join(",")
+    : "";
+  const dedupeKey = `${home}\0${profile.toLowerCase()}\0${origin}\0${query ?? ""}\0${controlsKey}`;
+  const existing = inFlightVaultAccountLookups.get(dedupeKey);
+  if (existing) {
+    return existing.then((items) => items.map((item) => ({ ...item })));
   }
+  const task = (async (): Promise<VaultAccountDescriptor[]> => {
+    const bound = listVaultAccounts(home, profile, origin, vaultControls);
+    const [bwLogins, bwUnbound, opResult, folderBindings, customListed] = await Promise.all([
+      listBitwardenLoginBindings(home, origin, vaultControls),
+      listBitwardenUnboundBindings(home, origin, vaultControls, defaultBitwardenListRunner, query),
+      listOnePasswordBindings(home, origin, vaultControls),
+      loadScopedVaultFolderBindings(home, origin, vaultControls),
+      listCustomCliDescriptors(home, origin, vaultControls),
+    ]);
+    const explicitLoginKeys = new Set(
+      bound
+        .filter((item) => item.kind === "login")
+        .map((item) => `${item.origin}\0${(item.username ?? "").toLowerCase()}`),
+    );
+    const matchedBwItemIds = new Set(bwLogins.map((b) => b.secretKey));
+    const seenHandles = new Set(bound.map((item) => item.account_handle));
+    const extra: VaultAccountDescriptor[] = [];
 
-  const dedupedBwUnbound = bwUnbound
-    .filter((b) => !matchedBwItemIds.has(b.secretKey))
-    .map((b) => b.descriptor);
-
-  for (const item of [
-    ...folderBindings.map((b) => b.descriptor),
-    ...dedupedBwUnbound,
-    ...opResult.unboundItems.map((b) => b.descriptor),
-    ...customListed,
-  ]) {
-    if (!seenHandles.has(item.account_handle)) {
+    for (const item of [...bwLogins, ...opResult.boundLogins].map((b) => b.descriptor)) {
+      const loginKey = `${item.origin}\0${(item.username ?? "").toLowerCase()}`;
+      if ((item.username && explicitLoginKeys.has(loginKey)) || seenHandles.has(item.account_handle)) continue;
       seenHandles.add(item.account_handle);
       extra.push(item);
     }
+
+    const dedupedBwUnbound = bwUnbound
+      .filter((b) => !matchedBwItemIds.has(b.secretKey))
+      .map((b) => b.descriptor);
+
+    for (const item of [
+      ...folderBindings.map((b) => b.descriptor),
+      ...dedupedBwUnbound,
+      ...opResult.unboundItems.map((b) => b.descriptor),
+      ...customListed,
+    ]) {
+      if (!seenHandles.has(item.account_handle)) {
+        seenHandles.add(item.account_handle);
+        extra.push(item);
+      }
+    }
+    return [...bound, ...extra];
+  })();
+  inFlightVaultAccountLookups.set(dedupeKey, task);
+  try {
+    const items = await task;
+    return items.map((item) => ({ ...item }));
+  } finally {
+    if (inFlightVaultAccountLookups.get(dedupeKey) === task) {
+      inFlightVaultAccountLookups.delete(dedupeKey);
+    }
   }
-  return [...bound, ...extra];
 }
 
 /**

@@ -18,8 +18,10 @@ export const OTP_INPUT_SELECTOR =
   'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"],input[inputmode="numeric"][maxlength="8"],input[name*="code" i][maxlength="6"],input[aria-label*="verification code" i],input[aria-label*="security code" i],input.form-security-code-input,input[aria-label*="Digit" i]';
 
 /** Centralized declarative username/identifier input selector shared across auth inspection and blind sign-in. */
+const NON_TEXT_INPUT_EXCLUSIONS =
+  ':not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="file"]):not([type="image"]):not([type="password"])';
 export const AUTH_USERNAME_INPUT_SELECTOR =
-  '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]';
+  `#account_name_text_field,input[name="accountName" i]${NON_TEXT_INPUT_EXCLUSIONS},input[autocomplete~="username" i]${NON_TEXT_INPUT_EXCLUSIONS},input[type="email"],input[name*="email" i]${NON_TEXT_INPUT_EXCLUSIONS},input[name*="user" i]${NON_TEXT_INPUT_EXCLUSIONS}`;
 
 /** Centralized declarative password input selector shared across auth inspection and blind sign-in. */
 export const AUTH_PASSWORD_INPUT_SELECTOR =

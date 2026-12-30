@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { IdleAutoUpdater } from "../../../src/server/idle-updater.ts";
+import { daemonUpdateGuidance, IdleAutoUpdater } from "../../../src/server/idle-updater.ts";
 
 describe("IdleAutoUpdater (PA-11 notify-only)", () => {
   test("never auto-installs even when autoInstall and isAutoInstallEnabled are true", async () => {
@@ -128,4 +128,23 @@ describe("IdleAutoUpdater (PA-11 notify-only)", () => {
     expect(source).not.toContain("spawn(");
     expect(source).not.toContain("defaultInstallLatest");
   });
+});
+
+test("Portal update guidance never reports a replacement or restart from a running daemon", () => {
+  const check = {
+    currentVersion: "0.1.0-beta.21", latestVersion: "0.1.0-beta.22", updateAvailable: true,
+    status: "update_available" as const, source: "github" as const, releaseUrl: null, error: null,
+    upgradeCommands: [],
+  };
+  for (const installSource of ["npm", "homebrew", "source"] as const) {
+    const result = daemonUpdateGuidance({ ...check, installSource });
+    expect(result).toMatchObject({ ok: true, status: "managed_externally", restarting: false });
+    expect(result.updateCommand.length).toBeGreaterThan(0);
+    expect(result.message).toContain(result.updateCommand);
+  }
+  expect(daemonUpdateGuidance({ ...check, installSource: "standalone" })).toMatchObject({
+    ok: false, status: "verification_unavailable", restarting: false, updateCommand: "",
+  });
+  expect(daemonUpdateGuidance({ ...check, status: "offline" }).ok).toBe(false);
+  expect(daemonUpdateGuidance({ ...check, status: "up_to_date", updateAvailable: false }).status).toBe("up_to_date");
 });

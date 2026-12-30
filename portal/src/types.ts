@@ -408,6 +408,33 @@ export interface PortalAuditEvent {
   clientId?: string | null;
 }
 
+export type PortalAuditFilter = "all" | "allowed" | "pending" | "blocked";
+
+export interface PortalAuditCursor {
+  ts: string;
+  id: string;
+}
+
+export interface PortalAuditPageOptions {
+  limit?: number;
+  cursor?: PortalAuditCursor | null;
+  filter?: PortalAuditFilter;
+  signal?: AbortSignal;
+}
+
+export interface PortalAuditPageResult {
+  entries: PortalAuditEvent[];
+  nextCursor: PortalAuditCursor | null;
+  hasMore: boolean;
+}
+
+export interface PortalAuditCounts {
+  all: number;
+  allowed?: number;
+  pending?: number;
+  blocked?: number;
+}
+
 export interface PortalAuthState {
   requiresSignIn: boolean;
   email: string | null;
@@ -452,6 +479,7 @@ export interface PortalSnapshot {
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
   audit: PortalAuditEvent[];
+  auditCounts?: PortalAuditCounts;
 }
 
 export interface ControlState {controls:Controls; revision:number; applied?:number}
@@ -571,6 +599,7 @@ export type TakeoverInputEvent =
   | { type: "clipboard_read" }
   | { type: "key"; key: string; code?: string; modifiers?: number }
   | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean }
+  | { type: "reset_viewport" }
   | { type: "switch_page"; pageIndex: number }
   | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
 
@@ -725,6 +754,15 @@ export interface PortalAdapter {
     username?: string;
     label?: string;
   }): Promise<{ bound: true; created: boolean }>;
+  getInfisicalScope?(): Promise<PortalInfisicalScopeMetadata>;
+  discoverInfisicalProjects?(input: {
+    apiUrl?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }): Promise<{ projects: PortalInfisicalDiscoveredProject[] }>;
+  startInfisicalCliLogin?(input?: { apiUrl?: string }): Promise<{ started: true; authUrl?: string }>;
   configureInfisicalCli?(input: {
     projectId: string;
     environment: string;
@@ -742,6 +780,9 @@ export interface PortalAdapter {
   }): Promise<{ configured: true; authMode: "token" | "universal_auth"; folder: string }>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
+  loadAuditPage?(options?: PortalAuditPageOptions): Promise<PortalAuditPageResult>;
+  countAuditFilter?(filter: PortalAuditFilter): Promise<number | null>;
+  triggerNodeUpdate?(nodeId?: string): Promise<PortalNodeUpdateResult>;
   listPresets(): Promise<readonly CompanionPreset[]>;
   applyPreset(input: PresetSelection): Promise<void>;
   setPaused(paused: boolean): Promise<void>;
@@ -820,6 +861,33 @@ export interface PortalAdapter {
     reason?: string;
     pauseDays?: number;
   }): Promise<PortalSubscriptionInfo>;
+}
+
+export interface PortalNodeUpdateResult {
+  ok: boolean;
+  status: string;
+  currentVersion?: string;
+  latestVersion?: string | null;
+  installSource?: string;
+  updateCommand?: string;
+  message: string;
+  restarting?: boolean;
+}
+
+export interface PortalInfisicalScopeMetadata {
+  configured: boolean;
+  apiUrl: string;
+  projectId: string;
+  environment: string;
+  folder: string;
+  authMode: "universal_auth" | "token" | "cli";
+  cliInstalled: boolean;
+}
+
+export interface PortalInfisicalDiscoveredProject {
+  id: string;
+  name: string;
+  environments: Array<{ slug: string; name: string }>;
 }
 
 export interface ReviewedSite {

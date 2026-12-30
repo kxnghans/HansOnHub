@@ -1402,7 +1402,7 @@ export class NodeRelayDO {
           { Allow: "POST, DELETE" }
         );
       }
-      if (this.catalogWaiters >= Math.min(2, limits.maxInFlight)) {
+      if (this.catalogWaiters >= Math.min(4, limits.maxInFlight)) {
         return jsonSecurityResponse(
           { error: { code: "RELAY_BUSY", message: "Catalog listener capacity reached" } },
           429,

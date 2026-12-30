@@ -393,7 +393,9 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
         res.end(`<!doctype html><html><head><title>Native Fallback Test</title></head><body>
           <a id="blob-2mb" download="blob-2mb.bin">Blob 2MB</a>
           <a id="blob-8mb" download="blob-8mb.bin">Blob 8MB</a>
-          <label><input id="agree" type="checkbox" style="position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden">Test checkbox</label>
+          <label><input id="agree" type="checkbox" style="position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden">Test checkbox <a href="#terms">Terms</a></label>
+          <button id="del" type="button" onclick="this.remove()"><span>Delete item</span></button>
+          <button id="deleted" type="button">Deleted items</button>
           <a id="main-data" download="main-note.txt" >Main Data</a>
           <button id="trigger-iframe" type="button">Trigger Iframe Data Download</button>
           <iframe id="xframe" src="${iframeOrigin}/frame"></iframe>
@@ -468,6 +470,24 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
           expect(result.executed).toBe(true);
           expect(await tab.page.locator("#agree").isChecked()).toBe(type === "check");
         }
+        expect(tab.page.url()).not.toContain("#terms");
+        await expect(runtime.interact(client.id, "native", { type: "click", selector: "#del span" }))
+          .rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+        expect((await runtime.interact(client.id, "native", { type: "click", selector: "#deleted" })).executed).toBe(true);
+        const deleteButton = tab.page.locator("#del");
+        await deleteButton.focus();
+        await expect(runtime.interact(client.id, "native", { type: "press", selector: "", key: "Enter" }))
+          .rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+        const box = (await deleteButton.boundingBox())!;
+        await expect(runtime.interact(client.id, "native", { type: "click", selector: "", x: Math.floor(box.x + 2), y: Math.floor(box.y + 2) }))
+          .rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+        expect(await deleteButton.count()).toBe(1);
+        const current = store.controls.read();
+        store.controls.save(current.revision, {
+          ...current.controls, hub: { ...current.controls.hub, submitAndDelete: true },
+        });
+        expect((await runtime.interact(client.id, "native", { type: "click", selector: "#del" })).executed).toBe(true);
+        expect(await deleteButton.count()).toBe(0);
         const { cdpSession } = tab.interceptor as unknown as {
           cdpSession: { removeAllListeners(event: string): void };
         };

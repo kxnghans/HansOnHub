@@ -100,6 +100,7 @@
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-silk: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-glide: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-morph: cubic-bezier(0.42, 0, 0.18, 1);
   --ease-spring: cubic-bezier(0.22, 1.06, 0.36, 1);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);

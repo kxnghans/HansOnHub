@@ -19,6 +19,9 @@ import {
   bindScopedInfisicalKey,
   configureInfisicalApiProvider,
   configureInfisicalCliScope,
+  discoverInfisicalProjects,
+  readInfisicalScopeMetadata,
+  startInfisicalCliBrowserLogin,
   ensureVaultProviderConfig,
   inspectPaymentHealth,
   inspectVaultHealth,
@@ -43,6 +46,7 @@ import {
   upsertLocalPeerNode,
 } from "../core/config-store";
 import { invalidatePeerProbeCache, PEER_PROBE_HEADER, probeLocalPeerNodes } from "./peer-probe";
+import { handleLocalFaviconRequest } from "./favicon-proxy";
 import {
   ApplyCompanionPresetInputSchema,
   ApprovalStatusSchema,
@@ -141,6 +145,7 @@ export interface AdminApiOptions {
   instanceId?: string;
   getHost: () => string;
   getPort: () => number;
+  loginSignal?: AbortSignal;
   getStartedAt: () => string;
   getAdminToken: () => string;
   /** In-memory per-daemon secret carried by the dashboard cookie instead of the persistent admin token. */
@@ -157,6 +162,16 @@ export interface AdminApiOptions {
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getRuntimeWarning?: () => string | undefined;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
+  triggerDaemonUpdate?: () => Promise<{
+    ok: boolean;
+    status: string;
+    currentVersion: string;
+    latestVersion: string | null;
+    installSource: string;
+    updateCommand: string;
+    message: string;
+    restarting: boolean;
+  }>;
   lifecycleGate?: ProfileLifecycleGate;
   eventBus?: LocalNotificationEventBus;
   issueTakeoverStreamTicket?: (profileId: string) => { streamTicket: string; streamPath: string };
@@ -299,6 +314,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     getCloudSyncStatus,
     getKeepAwakeStatus,
     getUpdateStatus,
+    triggerDaemonUpdate,
     lifecycleGate: providedLifecycleGate,
     eventBus,
     onKeepAwakeChange,
@@ -485,6 +501,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         );
       }
 
+      // --- First-party anonymized site favicon proxy (Local Guest Console) ---
+      if (pathname === "/api/favicon" && (method === "GET" || method === "HEAD")) {
+        return handleLocalFaviconRequest(request, url);
+      }
+
       // --- Live Local Notifications SSE Push ---
       if (pathname === "/api/events" && method === "GET") {
         if (!eventBus) {
@@ -643,6 +664,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           settingProposals: store.listSettingChangeRequests?.() ?? [],
           blockedOrigins: browser.listBlockedOrigins?.({ includeTrackers: true }) ?? [],
           auditLogs: store.listAudit(100),
+          ...(typeof store.countAuditByDecision === "function"
+            ? { auditCounts: store.countAuditByDecision() }
+            : {}),
           vaultPluginProposals: listVaultPluginProposals(homeDir,
             (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope)),
         });
@@ -965,6 +989,15 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
                 lockId: z.string().min(1).max(128).optional(),
                 sessionId: z.string().min(1).max(128).optional(),
                 bandwidthProfile: z.enum(["high", "balanced", "low", "cellular"]).optional(),
+                viewport: z
+                  .object({
+                    width: z.number().int().min(320).max(1920),
+                    height: z.number().int().min(400).max(1600),
+                    deviceScaleFactor: z.number().finite().min(1).max(3).optional(),
+                    isMobile: z.boolean().optional(),
+                  })
+                  .strict()
+                  .optional(),
               })
               .strict(),
             await readJsonBody(request),
@@ -975,6 +1008,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
               ...(parsed.lockId ? { lockId: parsed.lockId } : {}),
               ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
               ...(parsed.bandwidthProfile ? { bandwidthProfile: parsed.bandwidthProfile } : {}),
+              ...(parsed.viewport ? { viewport: parsed.viewport } : {}),
             }),
           );
           store.appendAudit({
@@ -1074,12 +1108,17 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             stopInput.sessionId !== undefined ||
             stopInput.force !== undefined;
           await lifecycleGate.runForProfile(profileId, async () =>
-            hasStopOpts
-              ? browser.stopTakeoverStream?.(profileId, stopInput)
-              : browser.stopTakeoverStream?.(profileId),
+            browser.stopTakeoverStream?.(profileId, {
+              ...(hasStopOpts ? stopInput : {}),
+              releasePause: true,
+            }),
           );
           notifyChange("takeover");
-          return jsonResponse({ ok: true, profileId });
+          return jsonResponse({
+            ok: true,
+            profileId,
+            paused: store.recovery?.state(profileId).paused ?? false,
+          });
         }
       }
 
@@ -1903,6 +1942,48 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse(result, result.created ? 201 : 200);
       }
 
+      if (pathname === "/api/vaults/infisical-scope" && method === "GET") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical scope metadata is only available from the local dashboard.");
+        }
+        return jsonResponse(readInfisicalScopeMetadata(homeDir), 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-discover" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical project discovery must run from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          apiUrl: z.string().url().max(256).optional(),
+          authMode: z.enum(["token", "universal_auth"]),
+          token: z.string().max(4096).optional(),
+          clientId: z.string().max(512).optional(),
+          clientSecret: z.string().max(4096).optional(),
+        }).strict(), await readJsonBody(request));
+        const discovered = await discoverInfisicalProjects(input);
+        return jsonResponse(discovered, 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-cli-login" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical CLI sign-in must be started from the local dashboard.");
+        }
+        const rawBody = await readJsonBody(request).catch(() => ({}));
+        const input = parseInput(z.object({
+          apiUrl: z.string().url().max(256).optional(),
+        }).strict(), rawBody ?? {});
+        const result = await startInfisicalCliBrowserLogin({ ...input, signal: options.loginSignal });
+        store.appendAudit({
+          action: "admin.vault.infisical_cli.login_start",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, 200);
+      }
+
       if (pathname === "/api/vaults/infisical-cli" && method === "POST") {
         if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
             !isAllowedLoopbackHostHeader(url.host)) {
@@ -2041,8 +2122,12 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       // --- Data & Privacy ---
       if (pathname === "/api/privacy/audit" && method === "GET") {
+        const beforeTsRaw = url.searchParams.get("beforeTs")?.trim() ?? "";
+        const beforeIdRaw = url.searchParams.get("beforeId")?.trim() ?? "";
+        const decisionRaw = url.searchParams.get("decision")?.trim().toLowerCase() ?? "";
         const limitRaw = url.searchParams.get("limit");
-        let limit = 100;
+
+        let limit = beforeTsRaw ? 50 : 100;
         if (limitRaw !== null && limitRaw.trim().length > 0) {
           const parsedLimit = Number(limitRaw);
           if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
@@ -2050,7 +2135,52 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           }
           limit = parsedLimit;
         }
-        return jsonResponse({ auditLogs: store.listAudit(limit) });
+
+        if (beforeIdRaw && !beforeTsRaw) {
+          throw new HansonError("VALIDATION_ERROR", "beforeId requires beforeTs");
+        }
+        if (beforeTsRaw) {
+          if (beforeTsRaw.length > 64 || !Number.isFinite(Date.parse(beforeTsRaw))) {
+            throw new HansonError("VALIDATION_ERROR", "beforeTs must be a valid ISO timestamp");
+          }
+        }
+        if (beforeIdRaw && beforeIdRaw.length > 128) {
+          throw new HansonError("VALIDATION_ERROR", "beforeId is too long");
+        }
+
+        let decision: "all" | "allowed" | "pending" | "blocked" | undefined;
+        if (decisionRaw) {
+          if (
+            decisionRaw !== "all" &&
+            decisionRaw !== "allowed" &&
+            decisionRaw !== "pending" &&
+            decisionRaw !== "blocked"
+          ) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              "decision must be one of all, allowed, pending, or blocked"
+            );
+          }
+          decision = decisionRaw;
+        }
+
+        if (typeof store.listAuditPage === "function") {
+          return jsonResponse(
+            store.listAuditPage({
+              limit,
+              ...(beforeTsRaw ? { beforeTs: beforeTsRaw } : {}),
+              ...(beforeIdRaw ? { beforeId: beforeIdRaw } : {}),
+              ...(decision ? { decision } : {}),
+            })
+          );
+        }
+
+        const auditLogs = store.listAudit(limit);
+        return jsonResponse({
+          auditLogs,
+          nextCursor: null,
+          hasMore: false,
+        });
       }
 
       if (pathname === "/api/privacy/settings" && method === "GET") {
@@ -2309,6 +2439,28 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
         notifyChange("setting_proposal");
         return jsonResponse({ proposal });
+      }
+
+      // --- Explicit Operator Daemon Update (Local Guest Dashboard only) ---
+      if (pathname === "/api/daemon/update" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Daemon updates must be triggered from the local dashboard.");
+        }
+        if (!triggerDaemonUpdate) {
+          return jsonResponse({
+            ok: false,
+            status: "unsupported",
+            currentVersion: version,
+            latestVersion: null,
+            installSource: "unknown",
+            updateCommand: "hansonhub update",
+            message: "Run hansonhub update in your terminal to upgrade.",
+            restarting: false,
+          });
+        }
+        const result = await triggerDaemonUpdate();
+        return jsonResponse(result);
       }
 
       // --- Graceful Daemon Stop (preserves detached Chromium sessions by default) ---

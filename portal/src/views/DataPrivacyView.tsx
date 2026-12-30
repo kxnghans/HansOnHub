@@ -120,7 +120,7 @@ export function DataPrivacyView({
     { label: "Browser Profiles", value: snapshot.profiles.length, art: "profiles" },
     { label: "Site Policies", value: snapshot.policies.filter((p) => !p.revokedAt).length, art: "policies" },
     { label: "Clients", value: activeClientCount, art: "cascade" },
-    { label: "Audit Rows", value: snapshot.audit.length, art: "audit" },
+    { label: "Audit Rows", value: snapshot.auditCounts?.all ?? snapshot.audit.length, art: "audit" },
   ];
 
   const handleConfirmPurge = async () => {

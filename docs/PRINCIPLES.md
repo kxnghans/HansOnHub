@@ -35,11 +35,12 @@ HansOnHub is **node-first**. Your browser profiles, cookies, and local vault int
 - Hosted relays route MCP tool calls, never raw credentials.
 - Local password managers and secret vaults (1Password, Bitwarden, Infisical CLI or Direct API, KeePassXC, and custom bridges) execute strictly on the host machine—both domain-bound logins and user-identified non-domain-bound keys/notes/cards are injected locally without raw values ever entering an LLM prompt or cloud database.
 
-## 5. Recover automatically; interrupt only when a human is needed
-When a session expires, the node should resolve it quietly before bothering the operator:
+## 5. Self-heal automatically; interrupt only when a human is needed
+The product should just work. Outside of explicit operator permissions (`Block`, `Ask`, `Protected`, global `NODES_PAUSED`) and real safety boundaries, operational friction must self-heal automatically—never forcing the operator back to their computer to clean up stale locks or pauses:
 
-1. **Zero-tap local autofill:** If the host has a mapped local vault entry for the site, authenticate locally and resume the task automatically.
-2. **Interactive remote takeover:** Only escalate to the user when human presence is genuinely required—such as 2FA, CAPTCHAs, or an unmapped sign-in—and provide a live interactive view so it can be resolved from anywhere.
+1. **Self-healing daemon & MCP unblocking:** Idle-expired or closed remote Take Over sessions (with no unresolved interrupted write), orphaned startup pauses, stale Chromium lockfiles, wedged CDP targets, expired handoffs, and transient sign-in circuit-breaker state must clear automatically or be directly recoverable by the MCP agent through permission-governed self-healing tools (`restart_profile(mode: "recover")`, `clear_takeover_handoff`, `manage_tabs`, live vault re-probing)—while strictly respecting every explicit Hub Control, active human Take Over session, and interrupted-write (`pending !== null`) recovery guard.
+2. **Zero-tap local autofill:** If the host has a mapped local vault entry for the site and Hub Controls allow it, authenticate locally and resume the task automatically.
+3. **Interactive remote takeover:** Escalate to the operator only when human presence or an explicit permission decision is genuinely required—such as 2FA, CAPTCHAs, passkeys, unmapped sign-ins, or high-stakes approvals—and provide a live interactive view so it can be resolved from anywhere.
 
 ## 6. Stay invisible until visibility is required
 Background execution (`--headless=new`) should be the quiet default, not a rigid trap. Under `Auto` visibility, a profile runs headlessly for routine work, steps up to a visible window only when a site demands a real browser surface to clear sign-in or anti-bot checks, and returns cleanly to the background once idle.

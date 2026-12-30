@@ -59,7 +59,7 @@ describe("Portal policy notifications", () => {
     expect(positive).toContain("active");
   });
 
-  test("SiteFavicon uses first-party /api/favicon in cloud mode and falls back to globe for local or internal hosts", () => {
+  test("SiteFavicon uses first-party /api/favicon for unbundled public domains in both modes and falls back to globe for internal hosts", () => {
     expect(extractFaviconHost("https://mail.yahoo.com/d/folders/1")).toBe("mail.yahoo.com");
     expect(extractFaviconHost("*.google.com")).toBe("google.com");
     expect(extractFaviconHost("http://localhost:4321")).toBeNull();
@@ -73,8 +73,13 @@ describe("Portal policy notifications", () => {
     const localHtml = renderToStaticMarkup(
       createElement(SiteFavicon, { originOrHost: "https://mail.yahoo.com", mode: "local" })
     );
-    expect(localHtml).not.toContain("/api/favicon");
-    expect(localHtml).toContain("<svg");
+    expect(localHtml).toContain("/api/favicon?host=mail.yahoo.com");
+
+    const internalHtml = renderToStaticMarkup(
+      createElement(SiteFavicon, { originOrHost: "http://127.0.0.1:4321", mode: "local" })
+    );
+    expect(internalHtml).not.toContain("/api/favicon");
+    expect(internalHtml).toContain("<svg");
 
     const stripeLocalHtml = renderToStaticMarkup(
       createElement(SiteFavicon, { originOrHost: "https://dashboard.stripe.com", mode: "local" })
@@ -483,7 +488,8 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("Billing attention needed");
     expect(html).toContain("Manage billing");
     expect(html).toContain("System &amp; devices");
-    expect(html).toContain("HansOnHub v0.1.0-beta.22 available");
+    expect(html).toContain("v0.1.0-beta.21 → beta.22");
+    expect(html).toContain(">How to update<");
     expect(html).toContain("Startup at login off · Asus ZenBook (Beta)");
   });
 });

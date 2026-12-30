@@ -15,6 +15,8 @@ const quarter = [
 
 interface MarkMotion {
   shards: { current: Array<SVGGElement | null> };
+  backShards?: Ref<SVGGElement>;
+  frontShards?: Ref<SVGGElement>;
   globe: Ref<SVGGElement>;
   left?: Ref<SVGPathElement>;
   right?: Ref<SVGPathElement>;
@@ -103,33 +105,35 @@ export function BrandMark({ size = 28, motion }: { size?: number; motion?: MarkM
         </mask>
       </defs>
 
-      {HANSONHUB_SHARD_PATHS.map((shard, index) => (
-        <g
-          key={index}
-          className={motion && "ptr-shard"}
-          ref={
-            motion
-              ? (el) => {
-                  motion.shards.current[index] = el;
-                }
-              : undefined
-          }
-        >
-          <path
-            d={shard.d}
-            transform="translate(3 4)"
-            fill={shard.kind === "teal" ? `url(#${tealBevelId})` : `url(#${contrastBevelId})`}
-          />
-          <path
-            d={shard.d}
-            fill={shard.kind === "teal" ? `url(#${tealGradId})` : `url(#${contrastGradId})`}
-            stroke={shard.kind === "teal" ? `url(#${rimTealId})` : `url(#${rimContrastId})`}
-            strokeWidth="3"
-            strokeLinejoin="round"
-          />
-          <path d={shard.d} fill={`url(#${sheenId})`} />
-        </g>
-      ))}
+      <g ref={motion?.backShards}>
+        {HANSONHUB_SHARD_PATHS.map((shard, index) => (
+          <g
+            key={index}
+            className={motion && "ptr-shard"}
+            ref={
+              motion
+                ? (el) => {
+                    motion.shards.current[index] = el;
+                  }
+                : undefined
+            }
+          >
+            <path
+              d={shard.d}
+              transform="translate(3 4)"
+              fill={shard.kind === "teal" ? `url(#${tealBevelId})` : `url(#${contrastBevelId})`}
+            />
+            <path
+              d={shard.d}
+              fill={shard.kind === "teal" ? `url(#${tealGradId})` : `url(#${contrastGradId})`}
+              stroke={shard.kind === "teal" ? `url(#${rimTealId})` : `url(#${rimContrastId})`}
+              strokeWidth="3"
+              strokeLinejoin="round"
+            />
+            <path d={shard.d} fill={`url(#${sheenId})`} />
+          </g>
+        ))}
+      </g>
 
       <g ref={motion?.globe} className={motion && "ptr-globe-wrap"}>
         <circle cx="512" cy="512" r="102" fill="var(--hh-mark-globe-core)" opacity="var(--hh-mark-core-opacity)" />
@@ -147,6 +151,7 @@ export function BrandMark({ size = 28, motion }: { size?: number; motion?: MarkM
           <circle cx="512" cy="512" r="116" stroke={`url(#${rimTealId})`} strokeWidth="4" />
         </g>
       </g>
+      {motion && <g ref={motion.frontShards} className="ptr-shards-front" />}
     </svg>
   );
 }

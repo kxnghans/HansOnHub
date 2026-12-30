@@ -38,6 +38,7 @@ import {
   PAYMENT_IFRAME_HINT_PATTERN,
   PAYMENT_IFRAME_HINT_SOURCE,
   PAYMENT_SUBMIT_PATTERN,
+  DELETE_ACTION_PATTERN,
   clampInt,
   detectSensitiveActionCategory,
   normalizeUploadStagingPaths,
@@ -204,7 +205,8 @@ async function applyCheckState(
       if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
         // Playwright considers a clipped 1px input visible, but its center cannot receive a click.
         const rect = el.getBoundingClientRect();
-        const labelIndex = rect.width <= 1 || rect.height <= 1 || getComputedStyle(el).pointerEvents === "none"
+        const clipped = rect.width <= 1 || rect.height <= 1 || getComputedStyle(el).pointerEvents === "none";
+        const labelIndex = clipped
           ? Array.from(el.labels ?? []).findIndex(label => {
               const style = getComputedStyle(label);
               return label.control === el && label.getClientRects().length > 0 &&
@@ -214,7 +216,7 @@ async function applyCheckState(
             })
           : -1;
         return { native: true, checked: el.checked, labelIndex, disabled: el.matches(":disabled"),
-          keyboard: rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible" && !el.closest("[inert]") };
+          keyboard: clipped && rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible" && !el.closest("[inert]") };
       }
       const role = (el.getAttribute("role") || "").toLowerCase();
       if (role === "checkbox" || role === "radio" || role === "switch") {
@@ -225,7 +227,8 @@ async function applyCheckState(
     .catch(() => ({ native: true, checked: false }));
 
   if (kind.native) {
-    if ("labelIndex" in kind && typeof kind.labelIndex === "number" && kind.labelIndex >= 0) {
+    // A label link makes pointer activation unsafe, but Space still targets the input itself.
+    if ("labelIndex" in kind && typeof kind.labelIndex === "number" && (kind.keyboard || kind.labelIndex >= 0)) {
       if (kind.checked === desiredChecked) return;
       if (kind.disabled) throw new HansonError("ELEMENT_NOT_INTERACTABLE", "The labeled input is disabled");
       if (kind.keyboard) {
@@ -339,6 +342,10 @@ function isEnterSubmitKey(rawKey: string): boolean {
   return base === "enter" || base === "numpadenter";
 }
 
+function isActivationKey(key: string): boolean {
+  return isEnterSubmitKey(key) || /(?:^|\+)(?:Space| )$/i.test(key);
+}
+
 function resolveBlindSecretPasteGate(
   policy: IPolicyEvaluator,
   clientId: string,
@@ -405,7 +412,7 @@ async function inspectInPageCopyOrActive(
   mode: "copy" | "check_active",
   maxChars: number,
   targetHandle?: TargetHandle,
-): Promise<{ text: string; blockedSecret: boolean; isPaymentFrame: boolean; label: string; implicitSubmit: boolean }> {
+): Promise<{ text: string; blockedSecret: boolean; isPaymentFrame: boolean; label: string; activationLabel?: string; implicitSubmit: boolean }> {
   return page.evaluate(
     ({ elArg, mode: m, maxChars: limit, paymentHintSrc }) => {
       const PAYMENT_AC = new Set([
@@ -540,7 +547,10 @@ async function inspectInPageCopyOrActive(
       );
 
       if (m === "check_active") {
-        return { text: "", blockedSecret: false, isPaymentFrame: false, label, implicitSubmit };
+        const activationLabel = active?.matches('button, a, [role="button"], [role="menuitem"], input[type="button"]')
+          ? (active.getAttribute("aria-label") || (active.tagName === "INPUT" ? active.getAttribute("value") : active.textContent) ||
+            active.getAttribute("title") || "").trim().slice(0, 120) : "";
+        return { text: "", blockedSecret: false, isPaymentFrame: false, label, implicitSubmit, activationLabel };
       }
 
       // Strictly in-page DOM selection or non-secret input value — NEVER reads host OS clipboard.
@@ -1757,7 +1767,8 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       throw buildSecretTargetError(false, pageOrigin, "press");
     }
     const implicitSubmit =
-      isEnterSubmitKey(rawKey) && (activeInfo.implicitSubmit || PAYMENT_SUBMIT_PATTERN.test(activeInfo.label));
+      (isEnterSubmitKey(rawKey) && (activeInfo.implicitSubmit || PAYMENT_SUBMIT_PATTERN.test(activeInfo.label))) ||
+      (isActivationKey(rawKey) && DELETE_ACTION_PATTERN.test(activeInfo.activationLabel ?? ""));
     const sensitiveCategory = detectSensitiveActionCategory("press", activeInfo.label);
     await beforeDispatch?.(targetPage);
     const { reasonCode } = enforceInteractionPolicy({
@@ -2016,7 +2027,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       const sensitiveCategory = detectSensitiveActionCategory(action.type, hit.label);
       const shouldEscalateSubmit =
         (action.type === "click" || action.type === "double_click") &&
-        (hit.implicitSubmit || hit.paymentSubmit);
+        (hit.implicitSubmit || hit.paymentSubmit || DELETE_ACTION_PATTERN.test(hit.activationLabel ?? ""));
       await beforeDispatch?.(targetPage);
       const { reasonCode } = enforceInteractionPolicy({
         policy,
@@ -2351,9 +2362,17 @@ async function authorizeAndDispatch(params: {
     }
   }
 
-  const rawTarget = await handle.evaluate(el => [el.id, el.getAttribute("name"), el.getAttribute("aria-label"),
-    el.tagName === "BUTTON" ? el.textContent?.slice(0,100) : ""].join(" ")).catch(() => "");
-  const target = typeof rawTarget === "string" ? rawTarget : "";
+  const rawTarget = await handle.evaluate(el => {
+    const control = el.closest('button, a, [role="button"], [role="menuitem"], input[type="button"]');
+    const label = control?.getAttribute("aria-label") || (control?.tagName === "INPUT"
+      ? control.getAttribute("value") : control?.textContent) || control?.getAttribute("title");
+    return {
+      target: [el.id, el.getAttribute("name"), el.getAttribute("aria-label"),
+        el.tagName === "BUTTON" ? el.textContent?.slice(0, 100) : ""].join(" "),
+      activationLabel: label?.trim().slice(0, 120) ?? "",
+    };
+  }).catch(() => null);
+  const target = rawTarget?.target ?? "";
   const destination=action.type==="capture_download" && action.destination && homeDir
     ? resolveDestination(homeDir,action.destination,profileId,clientId,currentOrigin) : undefined;
   if (destination) effectiveAction={...effectiveAction,destinationBinding:JSON.stringify(destination)};
@@ -2362,8 +2381,11 @@ async function authorizeAndDispatch(params: {
   // counts as an implicit submit.
   const isEnterPress =
     action.type === "press" && isEnterSubmitKey(action.key ?? action.value ?? "Enter");
+  const isClick = action.type === "click" || action.type === "double_click";
   const implicitSubmit =
-    (action.type === "click" || action.type === "double_click" || isEnterPress) &&
+    ((isClick || (action.type === "press" && isActivationKey(action.key ?? action.value ?? "Enter"))) &&
+      DELETE_ACTION_PATTERN.test(rawTarget?.activationLabel ?? "")) ||
+    (isClick || isEnterPress) &&
     (PAYMENT_SUBMIT_PATTERN.test(target) ||
       (await handle
         .evaluate((el, enterPress) => {

@@ -198,6 +198,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private autoStepDownTimer: ReturnType<typeof setInterval> | null = null;
   private onPendingRequestCreated?: () => void;
   private readonly takeoverPages = new Map<string, Page>();
+  // Cached local loopback CDP `/json/list` metadata for running detached profiles so active-session
+  // favicons and tab counts appear immediately on daemon boot without waiting for a first tap or attach.
+  private readonly detachedWatchCache = new Map<
+    string,
+    { host?: string; headless: boolean; tabCount: number; cdpPort: number; checkedAt: number }
+  >();
+  private readonly detachedWatchInFlight = new Set<string>();
   private readonly borrowedTakeoverPages = new WeakSet<Page>();
   private readonly takeoverTargets = new TakeoverTargets<{ tab: OwnedClientTab; page: Page; url: string; dismissed?: boolean }>();
   private readonly profileRestarts = new Map<string, Promise<void>>();
@@ -229,7 +236,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (previous && this.borrowedTakeoverPages.has(previous)) this.borrowedTakeoverPages.add(page);
         this.takeoverPages.set(profileId, page);
       },
-      onSessionExpired: ({ profileId, idleTimeoutMs }) => {
+      onSessionExpired: ({ profileId, mode }) => {
         this.store?.appendAudit({
           profileId,
           action: "takeover.session.expired",
@@ -237,7 +244,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           reasonCode: "IDLE_TIMEOUT",
           origin: this.store?.recovery?.state(profileId).origin ?? null,
         });
-        void idleTimeoutMs;
+        this.releaseStaleRemoteTakeoverPause(profileId, mode, true);
+      },
+      onSessionClosed: (profileId, mode) => {
+        this.releaseStaleRemoteTakeoverPause(profileId, mode, false);
       },
     });
     this.store?.controls?.subscribe(()=>cancelDownloads(owner=>owner.homeDir===this.homeDir &&
@@ -267,6 +277,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.keepAlive.start();
     const stepDownCheckMs = Math.min(60_000, Math.max(1_000, Math.floor(this.autoStepDownIdleMs / 2)));
     this.autoStepDownTimer = setInterval(() => {
+      this.takeoverSessions.sweepExpiredSessions();
       if (this.autoEscalatedProfiles.size > 0) {
         void this.sweepAutoStepDown().catch(() => {});
       }
@@ -696,15 +707,87 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public getWatchStatus(id: string) {
     const profile = this.store?.getProfile(id);
     if (!profile || profile.unmanaged || profile.isProtected || this.store?.getPaused()) return;
+    const inControl = this.getTakeoverStreamMode(id) === "control";
     const handle = this.launcher.getAttachedHandle(id);
-    if (!handle) return;
-    const page = this.getTakeoverStreamMode(id) === "control" ? null : this.tabs.getMostRecentActivePage(id);
-    const origin = page && page.context() === handle.context ? this.policy.normalizeOrigin(page.url()) : null;
-    return {
-      headless: handle.state.headless,
-      tabCount: handle.context.pages().length,
-      host: origin ? new URL(origin).hostname : undefined,
-    };
+    if (handle) {
+      this.detachedWatchCache.delete(id);
+      const agentPage = inControl ? null : this.tabs.getMostRecentActivePage(id);
+      const livePages = handle.context.pages().filter((p) => !p.isClosed());
+      const page =
+        inControl
+          ? null
+          : (agentPage && agentPage.context() === handle.context ? agentPage : null) ??
+            livePages.find((p) => /^https?:/.test(p.url()));
+      const origin = page ? this.policy.normalizeOrigin(page.url()) : null;
+      return {
+        headless: handle.state.headless,
+        tabCount: livePages.length,
+        host: origin ? new URL(origin).hostname : undefined,
+      };
+    }
+    const cached = this.detachedWatchCache.get(id);
+    if (cached && Date.now() - cached.checkedAt < 60_000) {
+      return {
+        headless: cached.headless,
+        tabCount: cached.tabCount,
+        ...(inControl ? {} : cached.host ? { host: cached.host } : {}),
+      };
+    }
+    return undefined;
+  }
+
+  private async refreshDetachedWatchStatus(
+    profileId: string,
+    cdpPort: number,
+    headless: boolean,
+  ): Promise<void> {
+    if (!Number.isInteger(cdpPort) || cdpPort <= 0) return;
+    const profile = this.store?.getProfile(profileId);
+    if (!profile || profile.unmanaged || profile.isProtected || this.store?.getPaused()) {
+      this.detachedWatchCache.delete(profileId);
+      return;
+    }
+    const existing = this.detachedWatchCache.get(profileId);
+    if (existing && existing.cdpPort === cdpPort && Date.now() - existing.checkedAt < 15_000) {
+      return;
+    }
+    if (this.detachedWatchInFlight.has(profileId)) return;
+    this.detachedWatchInFlight.add(profileId);
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 450);
+      timer.unref?.();
+      try {
+        const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const targets = (await res.json()) as Array<{ type?: unknown; url?: unknown }>;
+        if (!Array.isArray(targets)) return;
+        const pages = targets.filter((t) => t && t.type === "page" && typeof t.url === "string");
+        let host: string | undefined;
+        for (const t of pages) {
+          const origin = this.policy.normalizeOrigin(t.url as string);
+          if (origin) {
+            host = new URL(origin).hostname;
+            break;
+          }
+        }
+        this.detachedWatchCache.set(profileId, {
+          headless,
+          tabCount: pages.length,
+          ...(host ? { host } : {}),
+          cdpPort,
+          checkedAt: Date.now(),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Loopback probe is best-effort; never block status checks.
+    } finally {
+      this.detachedWatchInFlight.delete(profileId);
+    }
   }
 
   public getAttachedBrowserKind(id: string) {
@@ -804,6 +887,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       sessionId?: string;
       force?: boolean;
       bandwidthProfile?: TakeoverBandwidthProfile;
+      viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
     },
   ): Promise<TakeoverModeSwitchResult & { paused: boolean; frame: TakeoverFrameSnapshot | null }> {
     this.assertTakeoverAllowed(id);
@@ -833,7 +917,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (work.length > 0) {
         await Promise.allSettled(work.map(([, task]) => task));
       }
-    } else if (mode === "watch") {
+    } else if (mode === "watch" && this.takeoverSessions.getMode(id) === "control") {
       if (recovery && recovery.state(id).paused && recovery.state(id).pending === null) {
         recovery.resume(id, null);
       }
@@ -846,8 +930,24 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         lockId: switched.lockId,
       });
     }
+    let resizedFrame: TakeoverFrameSnapshot | null = null;
+    if (mode === "control" && options?.viewport) {
+      resizedFrame = await this.takeoverSessions
+        .dispatchInput(
+          id,
+          {
+            type: "resize",
+            width: options.viewport.width,
+            height: options.viewport.height,
+            deviceScaleFactor: options.viewport.deviceScaleFactor ?? 2,
+            isMobile: Boolean(options.viewport.isMobile),
+          },
+          { ...options, lockId: switched.lockId, settleMs: 0 },
+        )
+        .catch(() => null);
+    }
     this.onPendingRequestCreated?.();
-    const latest = await this.takeoverSessions.getLatestFrame(id).catch(() => null);
+    const latest = resizedFrame ?? (await this.takeoverSessions.getLatestFrame(id).catch(() => null));
     const frame = latest && !("unchanged" in latest) ? latest : null;
     return {
       ...switched,
@@ -940,22 +1040,82 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.takeoverSessions.dispatchInput(id, event, options);
   }
 
+  /**
+   * Release a pure sign-in/takeover pause (`pending === null`) after a remote takeover session
+   * expires or its tab closes, cleaning up any dedicated login tab without touching interrupted writes.
+   */
+  private releaseStaleRemoteTakeoverPause(profileId: string, mode: TakeoverMode, closeDedicatedPage: boolean): void {
+    // During expiration, asking the session manager for the active page re-enters expireIfIdle.
+    const page = this.takeoverPages.get(profileId);
+    if (mode === "watch") {
+      if (page && this.borrowedTakeoverPages.has(page)) this.takeoverPages.delete(profileId);
+      this.onPendingRequestCreated?.();
+      return;
+    }
+    this.dismissTakeoverTargets(page);
+    this.takeoverPages.delete(profileId);
+    if (closeDedicatedPage && page && !this.borrowedTakeoverPages.has(page) && !page.isClosed()) {
+      if (page.context().pages().some((other) => other !== page && !other.isClosed())) {
+        void page.close().catch(() => {});
+      } else {
+        void page.goto("about:blank").catch(() => {});
+      }
+    }
+    const recovery = this.store?.recovery;
+    if (recovery) {
+      const state = recovery.state(profileId);
+      if (state.paused && state.pending === null) {
+        try {
+          recovery.resume(profileId, null);
+        } catch {
+          // Concurrent resume already cleared the pause.
+        }
+      }
+    }
+    this.onPendingRequestCreated?.();
+  }
+
   public async stopTakeoverStream(
     id: string,
-    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean },
+    options?: {
+      lockId?: string;
+      sessionId?: string;
+      operatorId?: string;
+      force?: boolean;
+      releasePause?: boolean;
+    },
   ): Promise<void> {
+    const endedMode = this.takeoverSessions.getMode(id);
+    if (!endedMode && options?.releasePause) return;
     await this.takeoverSessions.stop(id, {
       ...options,
       enforceOwnership: true,
     });
+    if (this.takeoverSessions.isActive(id)) return;
     const page = this.getDedicatedTakeoverPage(id);
+    this.dismissTakeoverTargets(page);
     this.takeoverPages.delete(id);
-    if (!page || this.borrowedTakeoverPages.has(page)) return;
-    // Never close Chromium's last window, but do not leave the login screen exposed.
-    if (page.context().pages().some(other => other !== page && !other.isClosed())) {
-      await page.close().catch(() => {});
-    } else {
-      await page.goto("about:blank").catch(() => {});
+    if (page && !this.borrowedTakeoverPages.has(page)) {
+      // Never close Chromium's last window, but do not leave the login screen exposed.
+      if (page.context().pages().some(other => other !== page && !other.isClosed())) {
+        await page.close().catch(() => {});
+      } else {
+        await page.goto("about:blank").catch(() => {});
+      }
+    }
+    if (options?.releasePause === true && endedMode === "control" && !this.takeoverSessions.isActive(id)) {
+      const recovery = this.store?.recovery;
+      if (recovery) {
+        const state = recovery.state(id);
+        if (state.paused && state.pending === null) {
+          try {
+            recovery.resume(id, null);
+          } catch {
+            // Concurrent resume already cleared the pause.
+          }
+        }
+      }
+      this.onPendingRequestCreated?.();
     }
   }
 
@@ -1942,8 +2102,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const safeId = assertSafeProfileId(profileId);
     const baseStatus = await this.launcher.getProfileRuntimeStatus(safeId);
     if (baseStatus.running) {
+      if (!baseStatus.attached && baseStatus.runtime?.cdpPort) {
+        await this.refreshDetachedWatchStatus(
+          safeId,
+          baseStatus.runtime.cdpPort,
+          baseStatus.runtime.headless,
+        );
+      }
       return baseStatus;
     }
+    this.detachedWatchCache.delete(safeId);
 
     const storedProfile = this.store?.getProfile(safeId);
     if (!this.isExternalAttachOnlyProfile(storedProfile)) {
@@ -2055,6 +2223,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.authChallenges.revokeByProfile(safeId);
     this.takeoverPages.delete(safeId);
     await this.takeoverSessions.stop(safeId);
+    const recovery = this.store?.recovery;
+    if (recovery) {
+      const recoveryState = recovery.state(safeId);
+      if (recoveryState.paused && recoveryState.pending === null) {
+        try {
+          recovery.resume(safeId, null);
+        } catch {
+          // Concurrent resume already cleared the pause.
+        }
+      }
+    }
     if (options?.preserveDurableTabs) {
       await this.tabs.releaseProfileInMemory(safeId);
     } else {
@@ -2080,6 +2259,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.keepAlive.clearProfile(safeId);
     this.takeoverPages.delete(safeId);
     await this.takeoverSessions.stop(safeId);
+    const recovery = this.store?.recovery;
+    if (recovery) {
+      const recoveryState = recovery.state(safeId);
+      if (recoveryState.paused && recoveryState.pending === null) {
+        try {
+          recovery.resume(safeId, null);
+        } catch {
+          // Concurrent resume already cleared the pause.
+        }
+      }
+    }
     await this.tabs.releaseProfile(safeId);
     await this.launcher.detachProfile(safeId);
   }
@@ -3589,9 +3779,130 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async restartProfileForClient(
     clientId: string,
     profileId: string,
-    options?: { mode?: "headed" | "headless" | "restart" | "stop" }
-  ) {
-    return runtimeRestartProfileForClient(this.headlessFallbackHost(), clientId, profileId, options);
+    options?: { mode?: "headed" | "headless" | "restart" | "stop" | "recover" }
+  ): Promise<{
+    profileId: string;
+    mode: "headed" | "headless" | "stopped" | "recovered";
+    headless: boolean | null;
+    restarted: boolean;
+    message: string;
+    healed?: string[];
+    flushCompleted?: boolean;
+    restoredTabCount?: number;
+    skippedTabCount?: number;
+    failedTabCount?: number;
+    tabIdMap?: Record<string, string>;
+  }> {
+    if (options?.mode === "recover") {
+      return this.recoverProfileForClient(clientId, profileId);
+    }
+    const forwardOptions = options?.mode ? { mode: options.mode } : undefined;
+    return runtimeRestartProfileForClient(this.headlessFallbackHost(), clientId, profileId, forwardOptions);
+  }
+
+  /**
+   * Permission-respecting self-healing for non-permission operational residue (Principle #5):
+   * sweeps expired takeover sessions, clears provably orphaned pauses (`pending === null` with no
+   * active Control session or live takeover tab), clears stale profile locks, and resets transient
+   * sign-in circuit breakers—never bypassing global `NODES_PAUSED`, `Protected`, active human
+   * Control sessions, or unresolved interrupted writes (`pending !== null`).
+   */
+  private async recoverProfileForClient(
+    clientId: string,
+    profileId: string,
+  ): Promise<{
+    profileId: string;
+    mode: "recovered";
+    headless: boolean | null;
+    restarted: false;
+    message: string;
+    healed: string[];
+  }> {
+    const safeId = assertSafeProfileId(profileId);
+    if (this.store?.getPaused()) {
+      throw new HansonError(
+        "PROFILE_PAUSED",
+        "All HansOnHub nodes are currently paused by the operator.",
+        { reasonCode: "NODES_PAUSED", profileId: safeId },
+      );
+    }
+    const profile = this.store?.getProfile(safeId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile "${safeId}" not found.`);
+    }
+    if (profile.isProtected) {
+      throw new HansonError("FORBIDDEN", `Profile "${safeId}" is Protected and cannot be self-recovered by an agent.`);
+    }
+
+    const healed: string[] = [];
+    // 1. Actively expire any idle-timed-out remote takeover sessions first.
+    const expired = this.takeoverSessions.sweepExpiredSessions();
+    if (expired.includes(safeId)) {
+      healed.push("expired_takeover_session");
+    }
+
+    // 2. Refuse to interfere with an active human Control session or an unresolved interrupted write.
+    const activeMode = this.takeoverSessions.getMode(safeId);
+    const liveTakeoverPage = this.getDedicatedTakeoverPage(safeId);
+    const recovery = this.store?.recovery;
+    const state = recovery?.state(safeId);
+    if (activeMode === "control" || (liveTakeoverPage && !liveTakeoverPage.isClosed())) {
+      throw new HansonError(
+        "PROFILE_PAUSED",
+        `Profile "${safeId}" has an active operator Take Over session in progress. Wait for the operator to finish.`,
+        { reasonCode: "TAKEOVER_ACTIVE", profileId: safeId },
+      );
+    }
+    if (state?.pending !== null && state?.pending !== undefined) {
+      throw new HansonError(
+        "UNKNOWN_OUTCOME",
+        `Profile "${safeId}" has an unresolved interrupted write pending operator reconciliation.`,
+        { reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM", profileId: safeId, paused: true },
+      );
+    }
+
+    // 3. Clear provably orphaned pause (`paused === true`, `pending === null`, no active takeover).
+    if (recovery && state?.paused && state.pending === null) {
+      try {
+        recovery.resume(safeId, null);
+        healed.push("orphaned_pause");
+        this.store?.appendAudit({
+          clientId,
+          profileId: safeId,
+          action: "mcp.profile.recover_pause",
+          origin: null,
+          decision: "allow",
+          reasonCode: "ORPHANED_PAUSE_CLEARED",
+        });
+        this.onPendingRequestCreated?.();
+      } catch {
+        // Already resumed concurrently.
+      }
+    }
+
+    // 4. Clean stale Chromium profile locks (never touches running browsers) and reset transient sign-in breaker.
+    try {
+      const cleaned = await this.cleanupStaleLocks();
+      if (cleaned.cleanedProfileIds.includes(safeId)) {
+        healed.push("stale_browser_lock");
+      }
+    } catch {
+      // Best-effort lock hygiene.
+    }
+    if (this.signInBreaker.reset(safeId)) healed.push("sign_in_breaker");
+
+    const status = await this.getProfileRuntimeStatus(safeId);
+    return {
+      profileId: safeId,
+      mode: "recovered",
+      headless: status.runtime?.headless ?? null,
+      restarted: false,
+      healed,
+      message:
+        healed.length > 0
+          ? `Recovered profile "${safeId}" (${healed.join(", ")}). Ready for normal tool calls.`
+          : `Profile "${safeId}" is already healthy.`,
+    };
   }
 
   private async isHeadlessBlock(tab: OwnedClientTab, blocked: boolean): Promise<boolean> {
