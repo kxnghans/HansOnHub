@@ -143,6 +143,9 @@ test("Portal update guidance never reports a replacement or restart from a runni
     expect(result.message).toContain(result.updateCommand);
   }
   expect(daemonUpdateGuidance({ ...check, installSource: "standalone" })).toMatchObject({
+    ok: true, status: "managed_externally", restarting: false, updateCommand: "hansonhub update",
+  });
+  expect(daemonUpdateGuidance({ ...check, installSource: "standalone" }, { publicKeyPem: "" })).toMatchObject({
     ok: false, status: "verification_unavailable", restarting: false, updateCommand: "",
   });
   expect(daemonUpdateGuidance({ ...check, status: "offline" }).ok).toBe(false);

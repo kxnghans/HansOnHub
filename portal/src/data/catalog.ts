@@ -7,7 +7,7 @@ import type { CloudEnvKey } from "../types";
 import { getFallbackRuntimeConfig } from "../utils/runtime-config";
 
 export function loginCommand(env: CloudEnvKey, npx = false) {
-  const cli = npx ? "npx @hansonhub/cli@beta" : "hansonhub";
+  const cli = npx ? (env === "qa" ? "npx @hansonhub/cli@beta" : "npx @hansonhub/cli") : "hansonhub";
   const target = env === "qa" ? ` --console-url ${getFallbackRuntimeConfig(env).portalOrigin}` : "";
   return `${cli} login${target}`;
 }

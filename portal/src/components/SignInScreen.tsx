@@ -46,6 +46,7 @@ export interface SignInCardContentProps extends SignInFormProps {
   subtitle: string;
   footnote?: string;
   primaryEmailSubmit?: boolean;
+  headingAs?: "h1" | "h2";
 }
 
 export type SignInScreenProps = SignInFormProps;
@@ -69,7 +70,9 @@ export function SignInCardContent({
   subtitle,
   footnote = "Website sign-ins are separate and happen on your device.",
   primaryEmailSubmit = false,
+  headingAs = "h2",
 }: SignInCardContentProps) {
+  const Heading = headingAs;
   const showEnvSwitcher =
     Boolean(onSwitchEnv) &&
     typeof window !== "undefined" &&
@@ -80,7 +83,7 @@ export function SignInCardContent({
   return (
     <>
       <div className="signin-brand-row">
-        <h2 className="signin-title">{title}</h2>
+        <Heading className="signin-title">{title}</Heading>
         <p className="card-sub">{subtitle}</p>
       </div>
 
@@ -225,6 +228,7 @@ export function SignInScreen(props: SignInScreenProps) {
           {...props}
           title="Sign in to HansOnHub"
           subtitle="Open your Control Portal."
+          headingAs="h1"
         />
 
         <div className="divider-label">

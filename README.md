@@ -32,13 +32,13 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Quick start
 
-1. **Start Hub on the browser host.** For the npm beta, install Node.js 18+, Bun 1.2+, and Chromium, Chrome, Brave, or Edge. The launcher uses Bun if a native package is unavailable. Run:
+1. **Start Hub on the browser host.** Install Node.js 18+, Bun 1.2+, and Chromium, Chrome, Brave, or Edge. The npm launcher uses Bun when a native platform binary is unavailable. Run:
 
    ```bash
-   npx @hansonhub/cli@beta init --auto
+   npx @hansonhub/cli init --auto
    ```
 
-   The CLI sets up a default profile and local client and prints the local Control Portal link and client snippets. Prebuilt binaries run without Bun. Guest Mode needs no HansOnHub account, hosted Relay, or control-plane sync. Installation, browsing, and operator-enabled services can use the network.
+   For the Beta lane, use `npx @hansonhub/cli@beta init --auto`. The CLI sets up a default profile and local client, then prints the local Control Portal link and client snippets. Prebuilt release binaries run without Bun. Guest Mode needs no HansOnHub account, hosted Relay, or control-plane sync.
 
 2. **Connect your MCP client.** Choose a transport supported by your client.
 
@@ -77,6 +77,6 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Status and license
 
-The latest published release tag is [`v0.1.0-beta.18`](https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0-beta.18) (check `package.json` for the current source version). Verify npm dist-tags, signing and physical-device acceptance separately using the [release handoff](docs/launch-release-handoff.md).
+The current stable release is [`v0.1.0`](https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0) (`@hansonhub/cli@latest`; Beta builds ship on `@hansonhub/cli@beta`). Verify npm dist-tags, Ed25519 manifest signatures, and physical-device acceptance with the [release handoff](docs/launch-release-handoff.md).
 
 The open-source core (`src/`, `packages/`, `portal/`, `relay/`, `guides/`, `docs/`) is licensed under the [MIT License](LICENSE). The hosted website (`https://hansonhub.dev`), Edge Worker billing handlers, and Supabase migrations live in private `kxnghans/hansonhub-cloud`.

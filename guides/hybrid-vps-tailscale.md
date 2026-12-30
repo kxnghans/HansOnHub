@@ -32,7 +32,7 @@ sudo apt-get update && sudo apt-get install -y xvfb chromium
 Initialize HansOnHub and enable auto-launch on your profile:
 
 ```bash
-npx @hansonhub/cli@beta init --auto
+npx @hansonhub/cli init --auto
 ```
 
 To sign in to sites interactively the first time, forward the VPS display over SSH (`ssh -X`) or use a temporary VNC tunnel over Tailscale, sign in once in the HansOnHub Chromium profile, and close the VNC session. Cookies stay on disk inside `HANSONHUB_HOME/profiles/`.

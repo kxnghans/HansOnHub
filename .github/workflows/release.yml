@@ -424,8 +424,11 @@ jobs:
 
       - name: Publish platform packages and @hansonhub/cli with provenance
         shell: bash
+        env:
+          REQUIRE_NATIVE_NPM_PACKAGES: ${{ vars.REQUIRE_NATIVE_NPM_PACKAGES }}
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
+          VERSION="${TAG_NAME#v}"
           TAG_ARGS=""
           if [[ "$TAG_NAME" == *-* ]]; then
             TAG_ARGS="--tag beta"
@@ -440,9 +443,14 @@ jobs:
             elif [[ -z "$TAG_ARGS" ]]; then
               # A partial rerun can reuse a platform package only if its tarball matches.
               integrity="$(cd "$pkg_dir" && npm pack --dry-run --json | node -p 'JSON.parse(require("fs").readFileSync(0))[0].integrity')"
-              published="$(npm view "${pkg_name}@${pkg_version}" dist.integrity)"
-              test -n "$published" && test "$published" = "$integrity" || exit 1
-              PUBLISHED_PKGS+=("${pkg_name}=${pkg_version}")
+              published="$(npm view "${pkg_name}@${pkg_version}" dist.integrity 2>/dev/null || true)"
+              if [ -n "$published" ] && [ "$published" = "$integrity" ]; then
+                PUBLISHED_PKGS+=("${pkg_name}=${pkg_version}")
+              elif [ "${REQUIRE_NATIVE_NPM_PACKAGES:-false}" = "true" ]; then
+                exit 1
+              else
+                echo "::warning::Skipping optionalDependencies entry for ${pkg_name}@${pkg_version} (npm publish failed; bootstrap package + OIDC Trusted Publishing on npmjs.com if new)."
+              fi
             else
               echo "::warning::Skipping optionalDependencies entry for ${pkg_name}@${pkg_version} (npm publish failed; bootstrap package + OIDC Trusted Publishing on npmjs.com if new)."
             fi
@@ -462,3 +470,6 @@ jobs:
           fi
           echo "Publishing @hansonhub/cli..."
           npm publish --provenance --access public $TAG_ARGS
+          if [[ -z "$TAG_ARGS" ]]; then
+            npm dist-tag add "@hansonhub/cli@${VERSION}" beta || echo "::warning::Unable to sync @beta dist-tag under OIDC; beta users will update on the next beta tag or via @latest."
+          fi

@@ -11,7 +11,7 @@ export function PortalFooter({ version }: { version: string }) {
             href={
               label === "GitHub"
                 ? "https://github.com/kxnghans/HansOnHub"
-                : "https://hansonhub.dev/" + (label === "Privacy" ? "privacy" : "#" + label.toLowerCase())
+                : `https://hansonhub.dev/${label.toLowerCase()}`
             }
           >
             {label}
