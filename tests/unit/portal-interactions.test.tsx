@@ -713,7 +713,9 @@ test("Take Over picker, ephemeral reveal expiry, local fill, and keyboard access
     await click("Hide password for second@example.org");
     expect(doc.body.textContent).not.toContain(preview);
     await show();
-    await act(async () => win.dispatchEvent(new win.Event("pagehide")));
+    // Returning from the back-forward cache keeps control but must clear secrets.
+    await act(async () => win.dispatchEvent(Object.assign(new win.Event("pagehide"), { persisted: true })));
+    expect(calls.some(c => c.action === "stop")).toBe(false);
     expect(doc.body.textContent).not.toContain(preview);
     await show();
     await click("Close vaults");
