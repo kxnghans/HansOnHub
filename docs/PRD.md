@@ -2,7 +2,7 @@
 
 ## Build and product maturity
 
-The `0.1.0-beta.18` source package and pinned Portal artifact identify the self-hosted beta build. npm distribution, signing, and physical acceptance have separate [release gates](launch-release-handoff.md). The hosted Control Portal manages paired nodes and HansOn Relay connects to browsers on those nodes. HansOn Cloud and HansOn Teams remain waitlist offerings. Billing test-mode evidence and live onboarding have separate acceptance criteria.
+The `0.1.0` source package and pinned Portal artifact identify the Stable release build (`@beta` tracks pre-release builds on `beta.hansonhub.dev`). npm distribution, signing, and physical acceptance have separate [release gates](launch-release-handoff.md). The hosted Control Portal manages paired nodes and HansOn Relay connects to browsers on those nodes. HansOn Cloud and HansOn Teams remain waitlist offerings. Billing test-mode evidence and live onboarding have separate acceptance criteria.
 
 ## Users and problem
 
@@ -23,7 +23,7 @@ Four boundaries keep the product focused and trustworthy:
 
 ## Core experience
 
-- Move from a source checkout, binary, or published npm package (`npx @hansonhub/cli@beta init --auto`) to an approved MCP read with no HansOnHub account (target: under 1 minute, not yet benchmarked), including the copyable "Let Your Agent Set It Up" prompt on `hansonhub.dev`.
+- Move from a source checkout, binary, or published npm package (`npx @hansonhub/cli init --auto`) to an approved MCP read with no HansOnHub account (target: under 1 minute, not yet benchmarked), including the copyable "Let Your Agent Set It Up" prompt on `hansonhub.dev`.
 - Keep the MCP surface razor-thin and tiered (always-on Core tools, per-profile allowlisted Files via `read_staged_file` / file interactions, and per-client allowlisted Advanced via `node_diagnostics` and `request_policy_change`) to protect agent prompt caching and context economy; put setup, configuration (`hansonhub config` with OS Keychain), token rotation (`hansonhub token rotate`), global pause (`hansonhub pause`), profile attach and cookie clearing (`hansonhub profile attach`, `hansonhub profile clear-cookies`), background supervision (`hansonhub service install`), 1-command browser pairing (`hansonhub login`), headless pairing (`hansonhub pair`), 1-command Custom tunnels (`hansonhub up --tunnel tailscale | cloudflared | ngrok` or `--public-url`), update checks (`hansonhub update`), and `hansonhub doctor --fix` triage in the `hansonhub` CLI and Control Portal.
 - Ship zero CLI telemetry at v1 launch for maximum developer trust (deferring opt-out PostHog until funnel data is needed), paired with live **Data & Privacy** inspection, JSON export, and 1-click wipe.
 - Provide one universal per-user MCP OAuth 2.1 + PKCE endpoint (`https://relay.hansonhub.dev/mcp`, advertising `https://hansonhub.dev/portal/oauth` with rotating `refresh_token` grants) so any OAuth-capable MCP client (Claude Code, T3 Code, Cursor, Codex, Executor, or custom clients) connects through a single URL and operator consent with 1-click revocation.
@@ -106,7 +106,7 @@ Modeled launch economics: build, dogfood, and launch publicly for **$0/mo fixed 
 ### Licensing boundary
 
 - **MIT (`kxnghans/HansOnHub`, public repository)**: Local/VPS daemon, CLI (`@hansonhub/cli`), MCP tools, shared Control Portal source (`portal/`), canonical agent skill, user guides, and zero-retention relay Worker (`relay/`).
-- **Commercial / closed-source (`kxnghans/hansonhub-cloud`, private repository)**: Marketing site (`hansonhub.dev`, Astro 5 SSG on Cloudflare Workers Static Assets), hosted multi-tenant Control Portal (`/portal/`), Supabase control-plane schema (`0001` through `0030`), Stripe billing and `/api/t` telemetry endpoints, and planned **HansOn Cloud** and **HansOn Teams** services.
+- **Commercial / closed-source (`kxnghans/hansonhub-cloud`, private repository)**: Marketing site (`hansonhub.dev`, Astro 5 SSG on Cloudflare Workers Static Assets), hosted multi-tenant Control Portal (`/portal/`), Supabase control-plane schema (`0001` through `0039`), Stripe billing and `/api/t` telemetry endpoints, and planned **HansOn Cloud** and **HansOn Teams** services.
 - **Enforcement philosophy**: Architectural separation via hosted infrastructure and commercial Team terms. Never police indie or hobbyist teams self-hosting the MIT core.
 
 ### Product family and relay quotas

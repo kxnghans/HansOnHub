@@ -14,10 +14,14 @@ const DEFAULT_GITHUB_RELEASES_DOWNLOAD_BASE =
 
 /**
  * Pinned Ed25519 release signing public key (SPKI PEM).
- * Set this to the production offline release key corresponding to `RELEASE_SIGNING_PRIVATE_KEY_PEM`
- * before cutting signed stable releases. Verification fails closed when empty or invalid.
+ * Corresponds to `RELEASE_SIGNING_PRIVATE_KEY_PEM` in GitHub Actions release signing.
+ * Verification fails closed when empty or invalid.
  */
-export const RELEASE_VERIFY_PUBLIC_KEY_PEM = "";
+export const RELEASE_VERIFY_PUBLIC_KEY_PEM = [
+  "-----BEGIN PUBLIC KEY-----",
+  "MCowBQYDK2VwAyEALuk8galolwNqhkv3Ktcm3Ur3PZ0AZla2vMuEY4of6q4=",
+  "-----END PUBLIC KEY-----",
+].join("\n");
 
 function isBeta(prerelease?: string | null) {
   return /^beta(?:\.|$)/.test(prerelease ?? "");

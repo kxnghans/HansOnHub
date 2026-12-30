@@ -1,8 +1,8 @@
 # Keep HansOnHub running in the background
 
-Use the normal setup command from the npm package on your desktop:
-`npx @hansonhub/cli@beta init --auto`. Use `--no-service` to start locally
-without adding a login service; it does not remove an existing registration. A plain `npx @hansonhub/cli@beta` prints help
+Use the standard setup command on your desktop:
+`npx @hansonhub/cli init --auto` (or `@hansonhub/cli@beta` on the Beta lane). Pass `--no-service` to start locally
+without adding a login service; it does not remove an existing registration. A plain `npx @hansonhub/cli` prints help
 and does not change startup settings.
 
 HansOnHub installs for the current user, not as an administrator or system
