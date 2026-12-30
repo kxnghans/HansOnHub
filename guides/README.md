@@ -2,7 +2,7 @@
 
 This guide covers setting up your local device, connecting AI clients, configuring policies and password vaults, and keeping sessions private. For a quick overview, see the [README](../README.md).
 
-Commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli@beta`). You can also prefix commands with `npx @hansonhub/cli@beta ...`, run `bun run cli -- ...` from a source checkout, or run `.\dist\hansonhub.exe ...` from a compiled Windows binary (`bun run build:exe`).
+Commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli`). You can also prefix commands with `npx @hansonhub/cli ...` (`@hansonhub/cli@beta` for Beta), run `bun run cli -- ...` from source, or run `.\dist\hansonhub.exe ...` from a compiled Windows binary (`bun run build:exe`).
 
 ## Local setup (Guest Mode)
 

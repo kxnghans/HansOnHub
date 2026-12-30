@@ -2,13 +2,13 @@
 
 Check the environment on your Portal account card first. [Stable](https://hansonhub.dev/portal/) and [Beta](https://beta.hansonhub.dev/portal/) have separate device and client lists, even with the same email. An offline device stays paired. Start HansOnHub on that device to reconnect it.
 
-On a new browser host, copy the command from **Account & Devices → Devices** and follow the prompts to start the daemon. Pairing again replaces the host’s existing connection. The default command below pairs with Stable, even when you install the beta CLI.
+On a new browser host, copy the command from **Account & Devices → Devices** and follow the prompts to start the daemon. Pairing again replaces the host’s existing connection.
 
 ```bash
-npx @hansonhub/cli@beta login
+npx @hansonhub/cli login
 ```
 
-For Beta, use `npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev` and connect your client to `https://beta-relay.hansonhub.dev/mcp`.
+For Beta, run `npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev` and connect your client to `https://beta-relay.hansonhub.dev/mcp`.
 
 Pairing uses an RFC 8628 device code (use `hansonhub pair` for headless setup). The node stores a revocable pairing token in the OS credential store and rotates it near expiration. The daemon opens an outbound Relay WebSocket and syncs limited status, policy, and approval metadata.
 
@@ -46,6 +46,6 @@ The Cursor installer link encodes only the public relay URL. Installing config a
 2. Select a non-protected browser profile and verify a harmless read on a test site.
 3. In the [Control Portal](https://hansonhub.dev/portal/) under **Account & Devices > Clients**, revoke the test client and confirm its next tool call is denied without reconnecting.
 
-Clients that cache MCP tool lists may require a refresh or reconnect after capability changes. The beta.18 Relay implementation enables stateful `notifications/tools/list_changed` by default for eligible sessions. Verify catalog refresh and revocation with your actual client, version, and environment. Use a manual refresh or reconnect when the client lacks push support.
+Clients that cache MCP tool lists may need a refresh or reconnect after capability changes. HansOn Relay sends `notifications/tools/list_changed` for eligible sessions; refresh or reconnect manually when a client lacks push support.
 
 [Back to User Guide](README.md)

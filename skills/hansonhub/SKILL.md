@@ -32,7 +32,7 @@ Check `connection` in `list_profiles` or `read_daemon_logs`. Match the paired re
 
 ### 1. Setup or Repair (only if MCP tools are absent or unhealthy)
 
-- **Local zero-account setup (Guest Mode):** `npx @hansonhub/cli@beta init --auto` (starts `127.0.0.1:4321`, wires local MCP clients, prints Control Portal link). Use `hansonhub up` for print-only startup, `hansonhub config set nodeName <name>` to name the machine, and `hansonhub peer list|add|remove` to monitor off-the-grid Tailscale, tunnel, or LAN peer devices without a cloud account.
+- **Local zero-account setup (Guest Mode):** `npx @hansonhub/cli init --auto` (starts `127.0.0.1:4321`, wires local MCP clients, prints Control Portal link; use `@hansonhub/cli@beta` on the Beta lane). Use `hansonhub up` for print-only startup, `hansonhub config set nodeName <name>` to name the machine, and `hansonhub peer list|add|remove` to monitor off-the-grid Tailscale, tunnel, or LAN peer devices without a cloud account.
 - **Remote access:** `hansonhub login` for zero-retention relay (`https://relay.hansonhub.dev/mcp`), or `hansonhub up --tunnel tailscale|cloudflared|ngrok` for a private BYO tunnel.
 - **Diagnostics:** `hansonhub doctor --fix` checks browser discovery, clears stale locks, probes `/health`, and repairs MCP config.
 

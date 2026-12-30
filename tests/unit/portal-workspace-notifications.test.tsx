@@ -319,6 +319,7 @@ describe("Portal policy notifications", () => {
     expect(empty).toContain('href="https://hansonhub.dev/portal/"');
     expect(empty).toContain("login --console-url https://beta.hansonhub.dev");
     expect(loginCommand("qa", true)).toBe("npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev");
+    expect(loginCommand("prod", true)).toBe("npx @hansonhub/cli login");
     expect(loginCommand("prod")).toBe("hansonhub login");
     const paired = renderToStaticMarkup(createElement(WorkspaceView, {
       ...workspace.props, nodes: [{ id: "node-a", name: "Desktop", status: "offline", transport: "relay", platform: "darwin", daemonVersion: "1", lastSeenAt: null }], profiles: [],

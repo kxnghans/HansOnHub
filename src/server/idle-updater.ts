@@ -175,7 +175,10 @@ export class IdleAutoUpdater {
 }
 
 /** Portal actions report device-specific next steps. Only the stopped-daemon CLI can replace a binary. */
-export function daemonUpdateGuidance(check: UpdateCheckResult) {
+export function daemonUpdateGuidance(
+  check: UpdateCheckResult,
+  options: { publicKeyPem?: string } = {}
+) {
   const { currentVersion, latestVersion } = check;
   const installSource = check.installSource ?? detectInstallSource();
   const base = { currentVersion, latestVersion, installSource, restarting: false, updateCommand: "" };
@@ -186,7 +189,8 @@ export function daemonUpdateGuidance(check: UpdateCheckResult) {
     return { ...base, ok: true, status: "up_to_date", message: "This device is up to date." };
   }
   const standalone = installSource === "standalone";
-  if (standalone && !RELEASE_VERIFY_PUBLIC_KEY_PEM.trim()) {
+  const publicKeyPem = (options.publicKeyPem ?? RELEASE_VERIFY_PUBLIC_KEY_PEM).trim();
+  if (standalone && !publicKeyPem) {
     return { ...base, ok: false, status: "verification_unavailable",
       message: "This standalone build has no release verification key. Install a trusted signed release on the device." };
   }
