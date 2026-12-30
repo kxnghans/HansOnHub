@@ -315,7 +315,36 @@ function isOnePasswordItemJsonSource(source: RuntimeCredentialProvider): boolean
   );
 }
 
-export async function readCredential(source: RuntimeCredentialProvider, key: string): Promise<string | undefined> {
+/** A discovered 1Password item ID is only a candidate for --otp. Check field types locally
+ * before advertising it. Never request a code or return any field values to the picker. */
+export async function hasLoginTotp(sources: readonly CredentialProvider[], key?: string): Promise<boolean> {
+  if (!key) return false;
+  const source = sources[0];
+  if (!source || source.kind !== "cli" || !isOnePasswordItemJsonSource(source)) return true;
+  if (process.env.DEBUG || process.env.PWDEBUG) return false;
+  try {
+    const { stdout } = await promisify(execFile)(source.executable, buildCliReadArgs(source, key), {
+      env: buildVaultSubprocessEnv(source), timeout: 4_000, maxBuffer: 262_144, windowsHide: true, shell: false,
+    });
+    const item = JSON.parse(stdout) as { fields?: { type?: string }[] };
+    return Array.isArray(item.fields) && item.fields.some(field => field?.type === "OTP");
+  } catch {
+    return false;
+  }
+}
+
+/** KeePassXC's flat listing only contains entry paths. Probe the username for visible hits only. */
+export async function keepassSearchUsername(source: CredentialProvider, key: string) {
+  if (source.kind !== "cli" || detectPresetForSource(source) !== "keepassxc") return null;
+  const index = source.args.indexOf("-a");
+  if (index < 0 || source.args[index + 1]?.toLowerCase() !== "password") return null;
+  const args = [...source.args];
+  args[index + 1] = "UserName";
+  const username = await readCredential({ ...source, args }, key);
+  return username?.trim().slice(0, 160) || null;
+}
+
+export async function readCredential(source: RuntimeCredentialProvider, key: string, operatorSecret = false): Promise<string | undefined> {
   if (process.env.DEBUG || process.env.PWDEBUG) return;
   try {
     if (source.kind === "infisical-api") {
@@ -329,7 +358,11 @@ export async function readCredential(source: RuntimeCredentialProvider, key: str
     if (isOnePasswordItemJsonSource(source)) {
       return extractOnePasswordItemJsonCredential(stdout);
     }
-    return decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
+    const value = stdout.replace(/\r?\n$/, "");
+    // Secure notes can contain newlines. Keep normal login and autonomous readers single-line.
+    if (operatorSecret && !source.checks.length && !source.valuePath.length && value.length <= 8192 &&
+        !value.includes("\0") && value.length > 0) return value;
+    return decodeCredential(source, value, key);
   } catch {
     // Subprocess errors can contain stdout, stderr and tool results.
     return undefined;
@@ -349,6 +382,14 @@ export async function readCredentialFromProviders(
     if (value !== undefined) {
       return value;
     }
+  }
+  return undefined;
+}
+
+export async function readTakeoverSecret(sources: readonly CredentialProvider[], key: string) {
+  for (const source of sources) {
+    const value = await readCredential(source, key, true);
+    if (value) return value;
   }
   return undefined;
 }

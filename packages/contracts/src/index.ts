@@ -11,4 +11,5 @@ export * from "./site-policy";
 export * from "./controls";
 export * from "./agent-secrets";
 export * from "./vault-setup";
+export * from "./vault-search";
 export * from "./mcp-guidance";

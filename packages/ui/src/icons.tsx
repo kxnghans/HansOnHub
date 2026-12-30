@@ -43,6 +43,7 @@ export type IconName =
   | "vault"
   | "smartphone"
   | "eye"
+  | "eyeOff"
   | "externalLink"
   | "expand"
   | "minimize"
@@ -784,6 +785,8 @@ function Glyph({
       return <svg {...common}><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="12" cy="12" r="3" /><path d="M12 9v-2M12 17v-2M9 12H7M17 12h-2" /></svg>;
     case "smartphone":
       return <svg {...common}><rect x="6" y="2" width="12" height="20" rx="2.5" /><path d="M11 18h2" /></svg>;
+    case "eyeOff":
+      return <svg {...common}><path d="m3 3 18 18M9.5 6.3A11 11 0 0 1 12 6c6.5 0 10 6 10 6a17 17 0 0 1-3.1 3.6M6 7.8A16 16 0 0 0 2 12s3.5 6 10 6c1.5 0 2.8-.3 4-.8M10.2 10.2a2.5 2.5 0 0 0 3.6 3.6" /></svg>;
     case "eye":
       return <svg {...common}><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" /><circle cx="12" cy="12" r="2.5" /></svg>;
     case "externalLink":

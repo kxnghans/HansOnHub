@@ -326,7 +326,7 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(decodeTakeoverStreamPacket(packet, 4)).toBeNull();
   });
 
-  test("NodeRelayDO viewer WS Hibernation: single-use ticket, zero-copy fanout, 1-slot backpressure, RTT ACK, and clean unsubscribe", async () => {
+  test("NodeRelayDO viewer WS Hibernation: single-use ticket, zero-copy fanout, bounded backpressure, RTT ACK, and clean unsubscribe", async () => {
     const allSockets: Array<{ ws: ReturnType<typeof createMockWebSocketPair>["serverSocket"]; tags: string[] }> = [];
     const pairs: Array<ReturnType<typeof createMockWebSocketPair>> = [];
     let nowMs = 10_000;
@@ -444,6 +444,25 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
 
     const rttMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
     expect(rttMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, rttMs: 2100 });
+
+    // An idle RTT earns a second slot for the next burst. Both slots
+    // remain bounded and only the newest unsent frame survives congestion.
+    nowMs += 100;
+    const ack = () => relayDo.webSocketMessage(viewerPair.serverSocket, '{"type":"ack"}');
+    ack();
+    nowMs += 200;
+    for (const id of [4, 5, 6, 7]) relayDo.webSocketMessage(daemonPair.serverSocket, makeFrame(id));
+    const delivered = () => viewerPair.sentToClient.map(
+      bytes => decodeTakeoverStreamPacket(bytes as ArrayBuffer)!.header.seq,
+    );
+    expect(delivered()).toEqual([1, 3, 4, 5]);
+    nowMs += 100;
+    ack();
+    ack();
+    expect(delivered()).toEqual([1, 3, 4, 5, 7]);
+    ack();
+    ack();
+    expect(delivered()).toHaveLength(5);
 
     // 5. Closing viewer WS notifies daemon to stop pushing frames.
     viewerPair.serverSocket.readyState = 3;

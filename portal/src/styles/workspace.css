@@ -3544,6 +3544,7 @@ body:has(.modal-backdrop) {
 
 .takeover-overlay.is-fullscreen {
   padding: 0;
+  top: var(--takeover-top, 0px);
   height: var(--takeover-vvh, 100dvh);
   bottom: auto;
   background: var(--bg);
@@ -3605,10 +3606,10 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 40px;
-  min-height: 40px;
-  width: 40px;
-  height: 40px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
   background: color-mix(in srgb, var(--surface-elevated) 44%, transparent);
@@ -3655,7 +3656,7 @@ body:has(.modal-backdrop) {
   gap: 5px;
   min-width: 0;
   max-width: min(400px, calc(100vw - 112px));
-  height: 38px;
+  height: 46px;
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
@@ -3717,8 +3718,8 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
@@ -3743,7 +3744,7 @@ body:has(.modal-backdrop) {
 
 .takeover-tab-chip.is-more {
   width: auto;
-  min-width: 28px;
+  min-width: 44px;
   padding: 0 7px;
   font-size: 11px;
   font-weight: 600;
@@ -3791,7 +3792,7 @@ body:has(.modal-backdrop) {
   align-items: center;
   gap: 9px;
   width: 100%;
-  min-height: 40px;
+  min-height: 44px;
   padding: 6px 10px;
   border-radius: 11px;
   border: 1px solid transparent;
@@ -3873,8 +3874,8 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 38px;
-  height: 38px;
+  min-height: 44px;
+  height: 44px;
   padding: 0 11px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
@@ -4041,43 +4042,59 @@ body:has(.modal-backdrop) {
   cursor: default;
 }
 
-.takeover-barrier-card {
+.takeover-barrier-pill {
   position: absolute;
-  top: 68px;
+  top: 66px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 4;
-  width: min(440px, calc(100% - 24px));
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--surface-elevated) 94%, transparent);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  box-shadow: var(--shadow-md);
-  color: var(--ink);
-  font-size: 12.5px;
-}
-
-.takeover-barrier-head {
+  max-width: calc(100% - 24px);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  color: var(--warm);
-}
-
-.takeover-barrier-card p {
-  margin: 0;
-  color: var(--ink-muted);
-  line-height: 1.4;
-}
-
-.takeover-barrier-card small {
+  gap: 7px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 82%, transparent);
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  box-shadow: var(--shadow-md);
   color: var(--ink);
   font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.takeover-barrier-pill > svg {
+  color: var(--warm);
+  flex-shrink: 0;
+}
+
+.takeover-barrier-pill > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.takeover-barrier-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--ink-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.takeover-barrier-close:hover {
+  background: color-mix(in srgb, var(--ink) 18%, transparent);
+  color: var(--ink);
 }
 
 .takeover-action-ticker {
@@ -4135,7 +4152,8 @@ body:has(.modal-backdrop) {
   white-space: nowrap;
 }
 
-.takeover-canvas-stage img {
+.takeover-canvas-stage canvas {
+  min-width: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -4163,7 +4181,7 @@ body:has(.modal-backdrop) {
   overscroll-behavior: contain;
 }
 
-.takeover-canvas-stage.is-magnified img {
+.takeover-canvas-stage.is-magnified canvas {
   flex: none;
   width: auto;
   min-width: 100%;
@@ -4230,10 +4248,10 @@ body:has(.modal-backdrop) {
   padding: 5px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent);
-  background: color-mix(in srgb, var(--surface-elevated) 44%, transparent);
-  backdrop-filter: blur(28px) saturate(190%);
-  -webkit-backdrop-filter: blur(28px) saturate(190%);
-  box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 18%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 78%, transparent);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
 }
 
 .takeover-dock-divider {
@@ -4248,10 +4266,10 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 36px;
-  min-height: 36px;
-  width: 36px;
-  height: 36px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
@@ -4290,10 +4308,10 @@ body:has(.modal-backdrop) {
 .takeover-input-toggle {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(2, 30px);
+  grid-template-columns: repeat(2, 44px);
   align-items: center;
   padding: 2px;
-  height: 34px;
+  height: 50px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
   background: color-mix(in srgb, var(--bg) 34%, transparent);
@@ -4305,8 +4323,8 @@ body:has(.modal-backdrop) {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 30px;
-  height: 28px;
+  width: 44px;
+  height: 44px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ink) 22%, transparent);
   background: color-mix(in srgb, var(--surface-elevated) 78%, transparent);
@@ -4319,7 +4337,7 @@ body:has(.modal-backdrop) {
 }
 
 .takeover-input-toggle.is-trackpad .takeover-input-thumb {
-  transform: translate3d(30px, 0, 0);
+  transform: translate3d(44px, 0, 0);
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
   background: color-mix(in srgb, var(--accent) 26%, color-mix(in srgb, var(--surface-elevated) 68%, transparent));
 }
@@ -4330,8 +4348,8 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 28px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -4387,7 +4405,7 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 36px;
+  min-height: 44px;
   padding: 0 12px;
   border-radius: 999px;
   border: 0;
@@ -4409,8 +4427,8 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border-radius: 999px;
   border: 0;
@@ -4510,8 +4528,8 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 44px;
+  height: 44px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -4533,20 +4551,79 @@ body:has(.modal-backdrop) {
   background: color-mix(in srgb, var(--surface-elevated) 56%, transparent);
 }
 
-/* Focusable zero-footprint 16px touch keyboard proxy (prevents iOS Safari auto-zoom). */
+/* Keep an actual, in-viewport text control for gesture-bound iOS focus. */
 .takeover-kbd-proxy {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 1px;
-  height: 1px;
-  opacity: 0.001;
+  position: absolute;
+  left: 50%;
+  top: 40%;
+  width: 48px;
+  height: 44px;
   border: 0;
   padding: 0;
   margin: 0;
-  resize: none;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  -webkit-text-fill-color: transparent;
+  outline: none;
+  box-shadow: none;
   pointer-events: none;
   font-size: 16px;
+}
+
+.takeover-floating-top,
+.takeover-floating-bottom {
+  transition: transform var(--dur-med) var(--ease-silk), opacity var(--dur-med) var(--ease-silk);
+}
+
+.is-hud-tucked .takeover-floating-top {
+  transform: translate3d(0, -100%, 0);
+}
+
+.is-hud-tucked .takeover-floating-bottom {
+  transform: translate3d(0, 100%, 0);
+}
+
+.is-hud-tucked :is(.takeover-floating-top, .takeover-floating-bottom),
+.is-hud-tucked .takeover-canvas-stage .takeover-stage-hint {
+  opacity: 0;
+}
+
+.is-hud-tucked :is(.takeover-floating-top, .takeover-floating-bottom) * {
+  pointer-events: none;
+}
+
+.takeover-hud-reveal {
+  position: absolute;
+  z-index: 5;
+  bottom: env(safe-area-inset-bottom, 0px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 56px;
+  height: 44px;
+  display: grid;
+  place-items: end center;
+  padding: 0 0 9px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.takeover-hud-reveal::after {
+  content: "";
+  width: 32px;
+  height: 4px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink) 54%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 68%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .takeover-floating-top,
+  .takeover-floating-bottom,
+  .takeover-stage-hint {
+    transition: none;
+  }
 }
 
 @media (max-width: 768px) {
@@ -4575,18 +4652,41 @@ body:has(.modal-backdrop) {
     justify-content: flex-end;
   }
 
+  .takeover-overlay {
+    top: var(--takeover-top, 0px);
+    height: var(--takeover-vvh, 100dvh);
+    bottom: auto;
+  }
+
   .takeover-dock-pill {
-    max-width: calc(100vw - 20px);
-    flex-wrap: nowrap;
+    max-width: calc(100vw - 12px);
+    flex-wrap: wrap;
     justify-content: center;
     border-radius: 999px;
   }
 
   .takeover-dock-primary {
-    min-height: 40px;
-    height: 40px;
     padding: 0 14px;
     font-size: 12.5px;
+  }
+}
+
+@media (max-width: 480px) {
+  .takeover-dock-pill.is-control-dock {
+    gap: 0;
+    padding: 3px;
+    border-radius: 26px;
+  }
+
+  .takeover-dock-divider,
+  .is-control-dock .takeover-dock-primary span,
+  .takeover-tab-chips,
+  .takeover-pill-divider {
+    display: none;
+  }
+
+  .is-control-dock .takeover-dock-primary {
+    padding: 0;
   }
 }
 
@@ -4890,3 +4990,238 @@ fieldset.workspace-guard:not(.disclosure-body) {
     flex-wrap: wrap;
   }
 }
+
+/* Keep the remote layout at its pre-keyboard scale. The shell tracks the visual viewport. */
+.takeover-overlay.is-keyboard-open {
+  top: var(--takeover-top, 0px);
+  height: var(--takeover-vvh, 100dvh);
+  bottom: auto;
+  padding: 0;
+}
+.is-keyboard-open .takeover-shell { width: 100%; height: 100%; border: 0; border-radius: 0; }
+.is-keyboard-open .takeover-canvas-stage { flex: 0 0 var(--takeover-stage-height, 100%); }
+.takeover-canvas-stage canvas {
+  transform: translateY(var(--takeover-pan, 0px));
+  transition: transform 240ms var(--ease-silk);
+}
+.takeover-virtual-cursor {
+  translate: 0 var(--takeover-pan, 0px);
+  transition: translate 240ms var(--ease-silk);
+}
+@media (prefers-reduced-motion: reduce) {
+  .takeover-canvas-stage canvas, .takeover-virtual-cursor { transition: none; }
+}
+.is-keyboard-open :is(.takeover-floating-top, .takeover-dock-pill, .takeover-stage-hint),
+.is-vault-open :is(.takeover-floating-top, .takeover-floating-bottom, .takeover-stage-hint) {
+  display: none;
+}
+.is-keyboard-open .takeover-floating-bottom { bottom: var(--takeover-accessory-height); background: none; }
+.takeover-accessory, .takeover-vault-sheet {
+  background: var(--glass-bg-dense);
+  color: var(--ink);
+  box-shadow: var(--specular-inset);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  font-size: 14px;
+}
+.takeover-accessory {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 8;
+  height: var(--takeover-accessory-height);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  padding-inline: max(6px, env(safe-area-inset-left)) max(6px, env(safe-area-inset-right));
+  border-top: 1px solid var(--line-strong);
+}
+:is(.takeover-accessory, .takeover-vault-sheet) button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  gap: 7px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 550;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+:is(.takeover-accessory, .takeover-vault-sheet) button:is(:hover, :focus-visible) { background: var(--icon-bay-bg); }
+:is(.takeover-accessory, .takeover-vault-sheet) button:focus-visible { outline: 1px solid var(--ink-muted); outline-offset: -2px; }
+.takeover-accessory .takeover-accessory-done { margin-left: auto; font-weight: 650; }
+.takeover-vault-count {
+  display: inline-grid;
+  place-items: center;
+  padding: 1px 5px;
+  min-width: 18px;
+  line-height: 16px;
+  border-radius: 7px;
+  background: var(--icon-bay-bg);
+  border: 1px solid var(--icon-bay-border);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+}
+.takeover-vault-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 10px 10px max(10px, env(safe-area-inset-bottom));
+  background: color-mix(in srgb, var(--well-bg) 38%, transparent);
+}
+.takeover-vault-sheet {
+  width: min(420px, 100%);
+  display: flex;
+  flex-direction: column;
+  max-height: 86%;
+  border: 1px solid var(--line-strong);
+  border-radius: 22px;
+  padding: 4px 8px 8px;
+  overflow: hidden;
+}
+.takeover-vault-sheet header, .takeover-vault-row, .takeover-password-well {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.takeover-vault-sheet header { padding: 2px 0 6px 10px; color: var(--ink-muted); }
+.takeover-vault-sheet header:not(.takeover-vault-search-header)::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.takeover-vault-sheet header.takeover-vault-search-header {
+  gap: 8px;
+  margin: 4px 2px 8px;
+  padding: 0 4px 0 12px;
+  min-height: 44px;
+  border-radius: 14px;
+  background: var(--inner-row-bg);
+  border: 1px solid var(--line);
+  transition: border-color var(--dur-fast) var(--ease-silk), box-shadow var(--dur-fast) var(--ease-silk);
+}
+.takeover-vault-sheet header.takeover-vault-search-header:focus-within {
+  border-color: color-mix(in srgb, var(--ink) 24%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.takeover-vault-sheet .takeover-vault-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+  outline: none;
+  box-shadow: none;
+}
+.takeover-vault-sheet .takeover-vault-search-input:focus,
+.takeover-vault-sheet .takeover-vault-search-input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.takeover-vault-search-input::placeholder { color: var(--status-idle); }
+.takeover-vault-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.takeover-vault-sheet header strong {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  color: var(--ink);
+}
+.takeover-vault-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  text-align: left;
+}
+.takeover-vault-name {
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+.takeover-vault-sub {
+  width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--status-idle);
+}
+.takeover-vault-sheet p { margin: 12px 10px 18px; color: var(--ink-muted); }
+.takeover-vault-list { display: grid; gap: 6px; overflow-y: auto; overscroll-behavior: contain; }
+.takeover-vault-item { min-width: 0; border-radius: 15px; background: var(--inner-row-bg); border: 1px solid var(--line); }
+.takeover-vault-row { position: relative; gap: 0; padding: 4px 8px 4px 2px; color: var(--status-idle); }
+.takeover-vault-row button { color: var(--ink-muted); }
+.takeover-vault-row .takeover-vault-login { min-width: 0; flex: 1; gap: 9px; padding-right: 4px; }
+.takeover-vault-login::after { content: ""; position: absolute; inset: 0; border-radius: 15px; }
+.takeover-vault-row button:not(.takeover-vault-login) { position: relative; min-width: 36px; padding: 0 4px; }
+.takeover-vault-row > svg { pointer-events: none; }
+.takeover-vault-provider {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid var(--icon-bay-border);
+  background: var(--icon-bay-bg);
+}
+.takeover-password-well {
+  position: relative;
+  overflow: hidden;
+  margin: 0 6px 6px;
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 4px 5px 4px 10px;
+  min-height: 50px;
+}
+.takeover-password-well code {
+  flex: 1;
+  min-width: 0;
+  max-height: 7em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.45 var(--font-mono);
+  color: var(--ink);
+}
+.takeover-password-well .takeover-vault-fill,
+.takeover-password-well .takeover-vault-fill:is(:hover, :focus-visible) {
+  background: var(--accent);
+  color: var(--accent-ink);
+  min-width: 58px;
+  font-weight: 650;
+  border-radius: 9px;
+}
+.takeover-vault-countdown {
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: var(--ink-muted);
+  transform-origin: left;
+  animation: takeover-deplete linear forwards;
+}
+@keyframes takeover-deplete { to { transform: scaleX(0); } }

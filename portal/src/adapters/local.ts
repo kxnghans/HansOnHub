@@ -175,10 +175,15 @@ export class LocalDaemonAdapter implements PortalAdapter {
         }),
       });
     }
-    if (action === "autofill") {
-      return localFetch(base + "/autofill", {
+    if (action === "autofill" || action === "list_vault_accounts" || action === "reveal_vault_secret") {
+      return localFetch(base + (action === "autofill" ? "/autofill" : "/takeover/" + action), {
         method: "POST",
-        body: JSON.stringify({ origin: input.origin }),
+        body: JSON.stringify({
+          origin: input.origin, sessionId: input.sessionId, lockId: input.lockId,
+          accountId: input.accountId, fillMode: input.fillMode, publicKeyJwk: input.publicKeyJwk,
+          ...(input.query !== undefined ? { query: input.query } : {}),
+          ...(input.scope ? { scope: input.scope } : {}),
+        }),
       });
     }
     return localFetch(base + "/resume", {

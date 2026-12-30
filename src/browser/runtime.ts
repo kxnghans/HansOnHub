@@ -102,6 +102,8 @@ import {
   type TakeoverStreamOptions,
   type TakeoverUnchangedFrame,
 } from "./takeover-session";
+import { runTakeoverVault, type TakeoverVaultRequest } from "./takeover-vault";
+import { validateTakeoverOrigin } from "../server/takeover-guard";
 import { TakeoverTargets } from "./takeover-targets";
 import { TabHumanActivityTracker } from "./human-activity";
 import { ClientTabManager, type OwnedClientTab } from "./tab-manager";
@@ -1497,7 +1499,21 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
+  public async takeoverVault(id: string, request: TakeoverVaultRequest) {
+    const authorize = () => {
+      this.assertTakeoverAllowed(id);
+      const page = this.takeoverSessions.requireVaultPage(id, request);
+      validateTakeoverOrigin(this.store!, id, page.url(), "autofill");
+      return page;
+    };
+    return runTakeoverVault(this.homeDir, id, request, authorize, this.store?.controls?.read().controls.vaults);
+  }
+
   public async autofill(id: string, origin: string) {
+    this.assertTakeoverAllowed(id);
+    if (this.takeoverSessions.isActive(id)) {
+      throw new HansonError("FORBIDDEN", "Select a login in the active Take Over session.");
+    }
     if (!this.store?.recovery?.state(id).paused || this.store.getPaused()) {
       throw new HansonError("FORBIDDEN", "Profile must be paused for operator takeover before autofill.");
     }

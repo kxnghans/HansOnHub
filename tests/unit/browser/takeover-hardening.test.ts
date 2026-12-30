@@ -139,6 +139,41 @@ describe("PA-06 TakeoverSessionManager — exclusivity, suspension, reconnect & 
     await manager.stopAll();
   });
 
+  test("keeps the final paced repaint, dedupes idle frames and avoids rapid-input screenshots on live streams", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    const received: string[] = [];
+    try {
+      const started = await manager.start("work", mock.page as never, {
+        bandwidthProfile: "cellular", minFrameIntervalMs: 25,
+        viewport: { width: 1440, height: 960, deviceScaleFactor: 2 },
+      });
+      const capture = mock.cdpCalls.find(c => c.method === "Page.startScreencast");
+      expect(capture?.params).toMatchObject({ maxWidth: 800, maxHeight: 540 });
+      expect([started.width, started.height]).toEqual([1440, 960]);
+      const unsub = manager.subscribe("work", frame => received.push(frame.base64), { emitLatest: true });
+      mock.emitFrame("first", 1);
+      mock.emitFrame("obsolete", 2);
+      await manager.dispatchInput("work", { type: "move", x: 1, y: 2, buttons: 0 });
+      mock.emitFrame("last", 3);
+      expect(received).toEqual([started.base64, "first"]);
+      await Bun.sleep(60);
+      expect(received).toEqual([started.base64, "first", "last"]);
+      await manager.dispatchInput("work", { type: "type", text: "x" });
+      await manager.dispatchInput("work", { type: "scroll", x: 1, y: 2, deltaX: 0, deltaY: 45 });
+      mock.emitFrame("last", 4);
+      mock.emitFrame("last", 5);
+      await Bun.sleep(60);
+      expect(received).toHaveLength(3);
+      expect(mock.cdpCalls.filter(c => c.method === "Page.captureScreenshot")).toHaveLength(1);
+      unsub();
+      const fallback = await manager.dispatchInput("work", { type: "type", text: "y" }, { settleMs: 0 });
+      expect(fallback?.base64).toBe("frame-2");
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
   test("throttles screencast listener fanout on mobile presets while immediately ACKing every CDP frame", async () => {
     const mock = createMockTakeoverPage();
     const manager = new TakeoverSessionManager();
@@ -186,6 +221,10 @@ describe("PA-06 hardware key & OS-native barrier classification", () => {
     expect(classifyTakeoverBarrier({ text: "Sign in with a passkey" })?.barrierKind).toBe("passkey");
     expect(classifyTakeoverBarrier({ text: "Select a certificate to authenticate" })?.barrierKind).toBe("os_native_dialog");
     expect(classifyTakeoverBarrier({ text: "Enter your email and password" })).toBeNull();
+    // Conditional WebAuthn mediation on an editable email/username input (e.g. Google Sign-In) is not a blocking barrier.
+    expect(
+      classifyTakeoverBarrier({ text: "Sign in", hasWebAuthnInput: true, hasEditableCredentialInput: true }),
+    ).toBeNull();
 
     const mock = createMockTakeoverPage({ hasWebAuthnInput: true, bodyText: "Continue" });
     const detected = await detectTakeoverBarrier(mock.page as never);

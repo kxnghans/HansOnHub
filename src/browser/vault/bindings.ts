@@ -174,6 +174,8 @@ export function mappedAccount(
 
 export interface ResolvedVaultBinding {
   descriptor: VaultAccountDescriptor;
+  /** Hostnames only, for operator search. Never used for origin authorization. */
+  searchHosts?: string[];
   /** Content-derived fingerprint binding operator consent to this exact credential definition. */
   fingerprint?: string;
   /** True when the operator must explicitly confirm destination in 1 tap before filling (even under Allow). */
@@ -410,10 +412,26 @@ export function loadOriginBoundEntries(
   // All origin-bound credential lookups require HTTPS destinations.
   if (!canonicalOrigin.startsWith("https://")) return [];
 
-  const idpOrigins = resolveIdpOriginsForOrigin(canonicalOrigin);
+  return configuredEntries(home, profile, canonicalOrigin, vaultControls);
+}
+
+/** Only the authenticated Take Over picker may enumerate this profile across origins. */
+export function listTakeoverConfiguredEntries(
+  home: string, profile: string, vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): ResolvedVaultBinding[] {
+  return configuredEntries(home, profile, null, vaultControls);
+}
+
+function configuredEntries(
+  home: string, profile: string, canonicalOrigin: string | null,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): ResolvedVaultBinding[] {
+  const idpOrigins = canonicalOrigin ? resolveIdpOriginsForOrigin(canonicalOrigin) : [];
   const results: ResolvedVaultBinding[] = [];
   const seenHandles = new Set<string>();
   const duplicateHandles = new Set<string>();
+  const handleKeyFor = (kind: string, origin: string, handle: string) =>
+    canonicalOrigin ? `${kind}:${handle}` : `${kind}:${origin}:${handle}`;
   const explicitGoogleUserKeys = new Set<string>();
   try {
     const raw = readFileSync(path.join(home, "credential-providers.json"), "utf8");
@@ -603,7 +621,7 @@ export function loadOriginBoundEntries(
         if (localLoginKeys.has(dedupeKey) || seenSyncedLoginKeys.has(dedupeKey)) continue;
         seenSyncedLoginKeys.add(dedupeKey);
       }
-      const isDirectMatch = entryOrigin === canonicalOrigin;
+      const isDirectMatch = !canonicalOrigin || entryOrigin === canonicalOrigin;
       const isIdpMatch = !isDirectMatch && idpOrigins.includes(entryOrigin);
       if (!isDirectMatch && !isIdpMatch) continue;
 
@@ -635,7 +653,7 @@ export function loadOriginBoundEntries(
           entry.environment,
           entry.folder,
         ]);
-      const handleKey = `login:${handle}`;
+      const handleKey = handleKeyFor("login", entryOrigin, handle);
       if (seenHandles.has(handleKey)) {
         duplicateHandles.add(handleKey);
         continue;
@@ -717,7 +735,7 @@ export function loadOriginBoundEntries(
       } catch {
         continue;
       }
-      if (entryOrigin !== canonicalOrigin) continue;
+      if (canonicalOrigin && entryOrigin !== canonicalOrigin) continue;
       const secretDedupeKey = `${entryOrigin}\0${entry.secretKey}`;
       if (entry.profile === "*" && exactProfileSecretKeys.has(secretDedupeKey)) continue;
       if (isSyncedEntry) {
@@ -747,14 +765,14 @@ export function loadOriginBoundEntries(
       secretDisplayIdx += 1;
       const handle =
         entry.handle ??
-        computeStableHandle("secret", primaryName, canonicalOrigin, [
+        computeStableHandle("secret", primaryName, entryOrigin, [
           entry.secretKey,
           entry.selector,
           entry.projectId,
           entry.environment,
           entry.folder,
         ]);
-      const handleKey = `secret:${handle}`;
+      const handleKey = handleKeyFor("secret", entryOrigin, handle);
       if (seenHandles.has(handleKey)) {
         duplicateHandles.add(handleKey);
         continue;
@@ -763,7 +781,7 @@ export function loadOriginBoundEntries(
 
       const fingerprint = computeBindingFingerprint([
         "secret",
-        canonicalOrigin,
+        entryOrigin,
         primaryName,
         handle,
         entry.secretKey,
@@ -778,9 +796,9 @@ export function loadOriginBoundEntries(
       const descriptor: VaultAccountDescriptor = {
         account_handle: handle,
         vault: primaryName,
-        label: entry.label ?? `Secret #${secretDisplayIdx} (${primaryName})`,
+        label: entry.label ?? (canonicalOrigin ? `Secret #${secretDisplayIdx} (${primaryName})` : entry.secretKey),
         username: null,
-        origin: canonicalOrigin,
+        origin: entryOrigin,
         kind: "secret",
         ...(entry.requiresConfirmation ? { requires_confirmation: true } : {}),
       };
@@ -788,7 +806,7 @@ export function loadOriginBoundEntries(
         descriptor,
         fingerprint,
         kind: "secret",
-        origin: canonicalOrigin,
+        origin: entryOrigin,
         username: null,
         secretKey: entry.secretKey,
         selector: entry.selector,
@@ -802,7 +820,7 @@ export function loadOriginBoundEntries(
 
   // Drop any ambiguous duplicate handles fail-closed.
   return duplicateHandles.size > 0
-    ? results.filter((item) => !duplicateHandles.has(`${item.kind}:${item.descriptor.account_handle}`))
+    ? results.filter((item) => !duplicateHandles.has(handleKeyFor(item.kind, item.origin, item.descriptor.account_handle)))
     : results;
 }
 

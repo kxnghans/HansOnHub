@@ -782,6 +782,9 @@ export class NodeRelayClient {
           // Isolate adaptive quality errors.
         }
       }
+      // ACK telemetry is not a new viewer. Re-subscribing here replays the
+      // cached JPEG and restarts the quiet watchdog on every RTT report.
+      if (frame.active && frame.rttMs !== undefined) return;
       if (!frame.active) {
         const unsub = this.takeoverStreamUnsubs.get(frame.profileId);
         if (unsub) {

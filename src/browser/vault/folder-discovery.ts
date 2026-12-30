@@ -15,8 +15,9 @@ import {
   detectPresetForSource,
   isInfisicalProvider,
   SAFE_VAULT_KEY_NAME,
+  resolveEnabledSourcesForEntry,
   type CredentialProvider,
-  type infisicalScopeSchema,
+  infisicalScopeSchema,
   type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
 import { listScopedInfisicalApiKeys } from "./readers";
@@ -25,6 +26,7 @@ import {
   computeStableHandle,
   GOOGLE_IDP_ORIGIN,
   listResolvedVaultBindings,
+  listTakeoverConfiguredEntries,
   listVaultAccounts,
   resolveIdpOriginsForOrigin,
   resolveVaultBindingByHandle,
@@ -344,6 +346,7 @@ export async function listBitwardenLoginBindings(
   originInput: string,
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   runBw: BitwardenListRunner = defaultBitwardenListRunner,
+  exactOnly = false,
 ): Promise<ResolvedVaultBinding[]> {
   let canonicalOrigin: string;
   try {
@@ -373,7 +376,7 @@ export async function listBitwardenLoginBindings(
   );
   if (bwEntries.length === 0) return [];
 
-  const queryOrigins = [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
+  const queryOrigins = exactOnly ? [canonicalOrigin] : [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
   const results: ResolvedVaultBinding[] = [];
   const seenItemKeys = new Set<string>();
 
@@ -415,7 +418,7 @@ export async function listBitwardenLoginBindings(
         const itemId = typeof item.id === "string" ? item.id.trim() : "";
         if (!BITWARDEN_ITEM_UUID_PATTERN.test(itemId)) continue;
         const matchTier = matchBitwardenItemOrigin(item, queryOrigin);
-        if (!matchTier) continue;
+        if (!matchTier || (exactOnly && matchTier !== "exact")) continue;
 
         const loginObj = item.login as Record<string, unknown>;
         const username = sanitizeDescriptorText(loginObj.username, 160);
@@ -479,6 +482,18 @@ export async function listBitwardenLoginBindings(
   return results;
 }
 
+function searchHosts(entries: unknown, field: "uri" | "href"): string[] {
+  const hosts = new Set<string>();
+  if (Array.isArray(entries)) {
+    for (const entry of entries) {
+      const raw = entry?.[field];
+      const origin = typeof raw === "string" && parseBitwardenHttpsOrigin(raw);
+      if (origin) hosts.add(new URL(origin).hostname);
+    }
+  }
+  return [...hosts];
+}
+
 /**
  * Discover non-domain-bound Bitwarden items (Type 1 Logins regardless of URI + Type 2 Secure Notes)
  * as `scope: "vault_folder"` descriptors so users can select any Bitwarden item by name even when
@@ -491,7 +506,7 @@ export async function listBitwardenUnboundBindings(
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   runBw: BitwardenListRunner = defaultBitwardenListRunner,
   query?: string,
-  options?: { includeUriLogins?: boolean },
+  options?: { includeUriLogins?: boolean; takeoverSearch?: boolean },
 ): Promise<ResolvedVaultBinding[]> {
   let canonicalOrigin: string;
   try {
@@ -545,7 +560,7 @@ export async function listBitwardenUnboundBindings(
     }
 
     for (const row of rows) {
-      if (results.length >= maxItems) break;
+      if (!options?.takeoverSearch && results.length >= maxItems) break;
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const item = row as Record<string, unknown>;
       if (item.deletedDate) continue;
@@ -598,12 +613,13 @@ export async function listBitwardenUnboundBindings(
           descriptor: {
             account_handle: handle,
             vault: providerName,
-            label: label.slice(0, 120),
+            label: options?.takeoverSearch ? safeName || username || "Login" : label.slice(0, 120),
             username,
             origin: canonicalOrigin,
             kind: "login",
             scope: "vault_folder",
           },
+          ...(options?.takeoverSearch ? { searchHosts: searchHosts(uris, "uri") } : {}),
           fingerprint,
           kind: "login",
           origin: canonicalOrigin,
@@ -639,7 +655,7 @@ export async function listBitwardenUnboundBindings(
           descriptor: {
             account_handle: handle,
             vault: providerName,
-            label: label.slice(0, 120),
+            label: options?.takeoverSearch ? safeName || "Secure Note" : label.slice(0, 120),
             username: null,
             origin: canonicalOrigin,
             kind: "secret",
@@ -694,6 +710,8 @@ export async function listOnePasswordBindings(
   originInput: string,
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   runOp: BitwardenListRunner = defaultBitwardenListRunner,
+  exactOnly = false,
+  takeoverSearch = false,
 ): Promise<{ boundLogins: ResolvedVaultBinding[]; unboundItems: ResolvedVaultBinding[] }> {
   let canonicalOrigin: string;
   try {
@@ -723,7 +741,7 @@ export async function listOnePasswordBindings(
   );
   if (opEntries.length === 0) return { boundLogins: [], unboundItems: [] };
 
-  const queryOrigins = [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
+  const queryOrigins = exactOnly ? [canonicalOrigin] : [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
   const boundExact: ResolvedVaultBinding[] = [];
   const boundSameSite: ResolvedVaultBinding[] = [];
   const unboundItems: ResolvedVaultBinding[] = [];
@@ -740,7 +758,7 @@ export async function listOnePasswordBindings(
     try {
       const stdout = await runOp(rawSource, ["item", "list", "--format=json"]);
       const parsed = JSON.parse(stdout) as unknown;
-      if (Array.isArray(parsed)) rows = parsed.slice(0, MAX_BITWARDEN_DISCOVERED_ITEMS);
+      if (Array.isArray(parsed)) rows = takeoverSearch ? parsed : parsed.slice(0, MAX_BITWARDEN_DISCOVERED_ITEMS);
     } catch {
       continue;
     }
@@ -771,7 +789,7 @@ export async function listOnePasswordBindings(
 
       let matchedOrigin: string | null = null;
       let matchTier: "exact" | "same_site" | null = null;
-      if (category === "LOGIN") {
+      if (!takeoverSearch && category === "LOGIN") {
         for (const qOrigin of queryOrigins) {
           const tier = matchOnePasswordItemOrigin(item, qOrigin);
           if (tier === "exact") {
@@ -779,7 +797,7 @@ export async function listOnePasswordBindings(
             matchTier = "exact";
             break;
           }
-          if (tier === "same_site" && !matchedOrigin) {
+          if (!exactOnly && tier === "same_site" && !matchedOrigin) {
             matchedOrigin = qOrigin;
             matchTier = "same_site";
           }
@@ -820,7 +838,7 @@ export async function listOnePasswordBindings(
         };
         if (matchTier === "exact") boundExact.push(binding);
         else boundSameSite.push(binding);
-      } else {
+      } else if (!exactOnly) {
         const itemKind: "login" | "secret" = category === "LOGIN" ? "login" : "secret";
         const handle = computeStableHandle(itemKind, providerName, "vault_folder", [
           "1password_unbound",
@@ -847,12 +865,13 @@ export async function listOnePasswordBindings(
           descriptor: {
             account_handle: handle,
             vault: providerName,
-            label: label.slice(0, 120),
+            label: takeoverSearch ? safeTitle : label.slice(0, 120),
             username: inferredUsername,
             origin: canonicalOrigin,
             kind: itemKind,
             scope: "vault_folder",
           },
+          ...(takeoverSearch ? { searchHosts: searchHosts(item.urls, "href") } : {}),
           fingerprint,
           kind: itemKind,
           origin: canonicalOrigin,
@@ -871,29 +890,137 @@ export async function listOnePasswordBindings(
   };
 }
 
+const listForTakeover: BitwardenListRunner = async (source, args) => {
+  const { stdout } = await promisify(execFile)(source.executable, [...args], {
+    env: buildVaultSubprocessEnv(source), timeout: 6_000, maxBuffer: 16 * 1024 * 1024,
+    shell: false, windowsHide: true,
+  });
+  return stdout;
+};
+
+// Unlike agent listArgs, an operator's picker can also consume unbound descriptors.
+// The bridge's handle is its literal read key. It is never sent to the Portal.
+const takeoverCliDescriptor = customListDescriptorSchema.extend({
+  account_handle: z.string().min(1).max(128).regex(/^[^-\s\0][^\r\n\0]*$/),
+  origin: customListDescriptorSchema.shape.origin.nullish(),
+});
+
+async function listTakeoverProvider(
+  providerName: string, source: RuntimeCredentialProvider, home: string, origin: string,
+): Promise<ResolvedVaultBinding[]> {
+  const entry = (key: string, label: string, kind: "login" | "secret" = "secret",
+    username: string | null = null, hosts: string[] = []): ResolvedVaultBinding => ({
+    descriptor: {
+      account_handle: computeStableHandle(kind, providerName, "takeover", [key]),
+      vault: providerName, label: sanitizeDescriptorText(label, 120), username, origin, kind,
+    },
+    searchHosts: hosts, kind, username, origin, secretKey: key, sources: [source],
+  });
+  if (source.kind === "infisical-api") {
+    const keys = await listScopedInfisicalApiKeys(home, source);
+    return keys.map(key => entry(key, key));
+  }
+  if (source.kind !== "cli") return [];
+  if (isInfisicalProvider(providerName, source)) {
+    const flag = (name: string) => {
+      const index = source.args.indexOf(name);
+      return index < 0 ? source.args.find(arg => arg.startsWith(name + "="))?.slice(name.length + 1)
+        : source.args[index + 1];
+    };
+    const scope = infisicalScopeSchema.safeParse({
+      projectId: flag("--projectId"), environment: flag("--env"), folder: flag("--path"),
+    });
+    if (!scope.success) return [];
+    const keys = await listScopedInfisicalFolderKeys(source, scope.data);
+    return keys.filter(key => !key.startsWith("-")).map(key => entry(key, key));
+  }
+  if (source.listArgs?.length) {
+    if (!source.args.includes("$key")) return [];
+    const args = source.listArgs.map(arg => arg === "$origin" ? origin : arg);
+    const rows: unknown = JSON.parse(await listForTakeover(source, args));
+    if (!Array.isArray(rows)) return [];
+    const items: ResolvedVaultBinding[] = [];
+    for (const row of rows) {
+      const parsed = takeoverCliDescriptor.safeParse(row);
+      if (!parsed.success) continue;
+      const { account_handle, label, kind, username, origin: boundOrigin } = parsed.data;
+      const hosts = boundOrigin ? searchHosts([{ href: boundOrigin }], "href") : [];
+      if (boundOrigin && !hosts.length) continue;
+      items.push(entry(account_handle, label, kind,
+        kind === "login" ? sanitizeDescriptorText(username, 160) || null : null, hosts));
+    }
+    return items;
+  }
+  if (detectPresetForSource(source) === "keepassxc") {
+    const db = source.args.find(arg => /\.kdbx$/i.test(arg));
+    if (!db || !source.args.includes("$key")) return [];
+    const keyIndex = source.args.findIndex(arg => arg === "-k" || arg === "--key-file");
+    const unlock = keyIndex < 0 ? [] : source.args.slice(keyIndex, keyIndex + 2);
+    if (source.args.includes("--no-password")) unlock.push("--no-password");
+    const paths = await listForTakeover(source, ["ls", "-R", "-f", "--quiet", ...unlock, db]);
+    return paths.split(/\r?\n/).filter(key => key && !key.endsWith("/") && !key.startsWith("-") &&
+      !key.includes("\0") && key.length <= 512 && key !== "[empty]")
+      .map(key => entry(key, key));
+  }
+  return [];
+}
+
+/** Operator only. Never feed these candidates into sign_in or insert_secret. */
+export async function listTakeoverSearchBindings(
+  home: string, profile: string, origin: string, controls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): Promise<ResolvedVaultBinding[]> {
+  if (!origin.startsWith("https://") || process.env.DEBUG || process.env.PWDEBUG) return [];
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
+  } catch { return []; }
+  const disabled = new Set(controls?.filter(v => !v.enabled).map(v => v.id.toLowerCase()));
+  const effectiveControls = [...(controls ?? [])];
+  if (disabled.has("infisical")) {
+    for (const [id, source] of Object.entries(data.providers)) {
+      if (isInfisicalProvider(id, source)) effectiveControls.push({ id, enabled: false });
+    }
+  }
+  const configured = listTakeoverConfiguredEntries(home, profile, effectiveControls);
+  for (const item of configured) item.searchHosts = [new URL(item.origin).hostname];
+  const [bw, op, others] = await Promise.all([
+    listBitwardenUnboundBindings(home, origin, effectiveControls, listForTakeover, undefined,
+      { includeUriLogins: true, takeoverSearch: true }),
+    listOnePasswordBindings(home, origin, effectiveControls, listForTakeover, false, true),
+    Promise.all(Object.keys(data.providers).map(async id => {
+      const { sources } = resolveEnabledSourcesForEntry(data, [id], effectiveControls, {}, home);
+      if (!sources[0]) return [];
+      return listTakeoverProvider(id, sources[0], home, origin).catch(() => []);
+    })),
+  ]);
+  return [...configured, ...bw, ...op.unboundItems, ...others.flat()];
+}
+
 export async function listResolvedVaultBindingsAsync(
   home: string,
   profile: string,
   origin: string,
   kind: "login" | "secret",
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  exactOnly = false,
 ): Promise<ResolvedVaultBinding[]> {
-  const direct = listResolvedVaultBindings(home, profile, origin, kind, vaultControls);
+  const direct = listResolvedVaultBindings(home, profile, origin, kind, vaultControls)
+    .filter(item => !exactOnly || (item.origin === origin && !item.descriptor.scope));
   if (kind === "secret") return direct;
   const [bwDiscovered, opDiscovered] = await Promise.all([
-    listBitwardenLoginBindings(home, origin, vaultControls),
-    listOnePasswordBindings(home, origin, vaultControls),
+    listBitwardenLoginBindings(home, origin, vaultControls, undefined, exactOnly),
+    listOnePasswordBindings(home, origin, vaultControls, undefined, exactOnly),
   ]);
   const discovered = [...bwDiscovered, ...opDiscovered.boundLogins];
   if (discovered.length === 0) return direct;
-  // Explicit local/synced bindings take precedence over auto-discovered entries for the same (origin, username).
-  const explicitKeys = new Set(
-    direct.map((item) => `${item.origin}\0${(item.username ?? "").toLowerCase()}`),
-  );
+  // The picker keeps distinct provider accounts even if they share an email.
+  const loginKey = (item: ResolvedVaultBinding) =>
+    `${item.origin}\0${(item.username ?? "").toLowerCase()}\0${exactOnly ? item.descriptor.vault : ""}`;
+  const explicitKeys = new Set(direct.map(loginKey));
   const seenHandles = new Set(direct.map((item) => item.descriptor.account_handle));
   const extra: ResolvedVaultBinding[] = [];
   for (const item of discovered) {
-    const key = `${item.origin}\0${(item.username ?? "").toLowerCase()}`;
+    const key = loginKey(item);
     if ((item.username && explicitKeys.has(key)) || seenHandles.has(item.descriptor.account_handle)) continue;
     seenHandles.add(item.descriptor.account_handle);
     extra.push(item);
