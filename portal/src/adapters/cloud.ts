@@ -806,8 +806,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             }
           : undefined;
       }
-    } else if (action === "autofill") {
-      payload = input.origin ? { origin: input.origin } : {};
+    } else if (action === "autofill" || action === "list_vault_accounts" || action === "reveal_vault_secret") {
+      payload = {
+        origin: input.origin, sessionId: input.sessionId, lockId: input.lockId,
+        accountId: input.accountId, fillMode: input.fillMode, publicKeyJwk: input.publicKeyJwk,
+        ...(input.query !== undefined ? { query: input.query } : {}),
+        ...(input.scope ? { scope: input.scope } : {}),
+      };
     } else if (action === "resume") {
       payload = {
         pending: input.pending ?? null,

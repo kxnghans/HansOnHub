@@ -187,6 +187,8 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "release_control",
   "set_bandwidth",
   "autofill",
+  "list_vault_accounts",
+  "reveal_vault_secret",
   "resume",
   "stop",
   "review_screenshot",
@@ -891,6 +893,52 @@ export async function decodeBinaryRelayFrame(
 }
 
 /**
+ * One latest-only mailbox per viewer. An idle link can spend one unused RTT on
+ * the next burst, or overlap a late ACK. Never double the sustained send rate
+ * on a congested link. All state is ephemeral, including across DO hibernation.
+ */
+export class TakeoverFrameWindow {
+  private readonly sent: number[] = [];
+  private pending: ArrayBuffer | null = null;
+  private rtt = Infinity;
+  private lastAck = 0;
+  private burst = false;
+
+  push(packet: ArrayBuffer, now: number, send: (packet: ArrayBuffer) => void): void {
+    if (!this.sent.length) {
+      this.burst = now - this.lastAck >= this.rtt;
+    } else if (this.sent.length >= 2 || (!this.burst && now - this.sent[0]! < this.rtt)) {
+      this.pending = packet;
+      return;
+    } else {
+      this.burst = false;
+    }
+    this.pending = null;
+    try {
+      send(packet);
+      this.sent.push(now);
+    } catch {
+      // Socket teardown owns cleanup.
+    }
+  }
+
+  ack(now: number, send: (packet: ArrayBuffer) => void): number | undefined {
+    const sentAt = this.sent.shift();
+    if (sentAt === undefined) return;
+    this.lastAck = now;
+    const sample = Math.max(0, now - sentAt);
+    this.rtt = Math.max(1, sample);
+    if (this.pending) this.push(this.pending, now, send);
+    return sample;
+  }
+
+  clear(): void {
+    this.pending = null;
+    this.sent.length = 0;
+  }
+}
+
+/**
  * Synchronously encode an uncompressed binary takeover push frame (`HH\x01\x00<u32BE headerLen><headerJson><rawImageBytes>`).
  * JPEG/WebP images are already compressed, so skipping deflate achieves zero-copy pass-through in the Relay DO and sub-millisecond framing.
  */
@@ -932,9 +980,9 @@ export function decodeTakeoverStreamPacket(
   try {
     const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + headerLen)));
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    const imageSlice = bytes.subarray(8 + headerLen);
-    const imageBytes = new Uint8Array(imageSlice.byteLength);
-    imageBytes.set(imageSlice);
+    const imageBytes = raw instanceof ArrayBuffer
+      ? new Uint8Array(raw, 8 + headerLen)
+      : new Uint8Array(bytes.subarray(8 + headerLen));
     return {
       header: parsed as Record<string, unknown>,
       imageBytes,

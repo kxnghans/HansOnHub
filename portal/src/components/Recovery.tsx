@@ -16,6 +16,8 @@ import type {
   TakeoverOpenPageSummary,
   TakeoverViewportSpec,
 } from "../types";
+import { TakeoverVault } from "./TakeoverVault";
+import { createPreviewPainter } from "./preview-painter";
 import { PortalIcon } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
 import { SiteFavicon } from "./SiteFavicon";
@@ -114,6 +116,21 @@ function agentActionsEqual(
   if (a === b) return true;
   if (!a || !b) return false;
   return a.type === b.type && a.label === b.label && a.ts === b.ts && a.tabUrl === b.tabUrl;
+}
+
+// Pixels, timestamps and revision numbers change independently of the HUD.
+function sameActiveInput(a: TakeoverFrameSnapshot["activeInput"], b: TakeoverFrameSnapshot["activeInput"]) {
+  return a === b || (!!a && !!b && a.editable === b.editable && a.inputType === b.inputType &&
+    a.rect?.x === b.rect?.x && a.rect?.y === b.rect?.y &&
+    a.rect?.width === b.rect?.width && a.rect?.height === b.rect?.height);
+}
+
+function samePreviewMetadata(a: TakeoverFrameSnapshot | null, b: TakeoverFrameSnapshot): boolean {
+  return !!a && a.width === b.width && a.height === b.height && a.url === b.url &&
+    a.origin === b.origin && a.hasVaultEntry === b.hasVaultEntry && a.mode === b.mode &&
+    a.bandwidthProfile === b.bandwidthProfile && agentActionsEqual(a.agentAction, b.agentAction) &&
+    openPagesEqual(a.openPages, b.openPages) && a.barrier?.barrierKind === b.barrier?.barrierKind &&
+    a.barrier?.message === b.barrier?.message && a.lockId === b.lockId && sameActiveInput(a.activeInput, b.activeInput);
 }
 
 function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
@@ -226,7 +243,7 @@ export function extractClipboardReadResult(res: TakeoverCallResult): { copiedTex
 }
 
 export interface UnchangedFrameMetadata {
-  activeInput?: { editable: boolean; inputType?: string } | null;
+  activeInput?: TakeoverFrameSnapshot["activeInput"];
   url?: string;
   origin?: string | null;
   title?: string;
@@ -344,12 +361,7 @@ export function mergeUnchangedFrameMetadata(
   const nextAgentAction = meta.agentAction !== undefined ? meta.agentAction : prev.agentAction;
   const nextOpenPages = meta.openPages !== undefined ? meta.openPages : prev.openPages;
   const nextBarrier = meta.barrier !== undefined ? meta.barrier : prev.barrier;
-  const activeInputSame =
-    nextActiveInput === prev.activeInput ||
-    (nextActiveInput != null &&
-      prev.activeInput != null &&
-      nextActiveInput.editable === prev.activeInput.editable &&
-      nextActiveInput.inputType === prev.activeInput.inputType);
+  const activeInputSame = sameActiveInput(nextActiveInput, prev.activeInput);
   if (
     nextWidth === prev.width &&
     nextHeight === prev.height &&
@@ -417,7 +429,7 @@ export function splitPasteIntoInputEvents(raw: string): TakeoverInputEvent[] {
   return events;
 }
 
-/** Return true for non-character navigation/editing keys handled by the proxy textarea directly. */
+/** Return true for non-character navigation/editing keys handled by the proxy input directly. */
 export function shouldForwardProxyKey(key: string): boolean {
   return (
     key === "Backspace" ||
@@ -453,12 +465,38 @@ export function createFrameRevisionGate() {
   };
 }
 
+type Motion = Extract<TakeoverInputEvent, { type: "move" | "scroll" }>;
+
 /** Per-session FIFO promise queue so rapid typing and multiline pastes execute strictly in order (HH-58). */
 export function createSerialInputQueue() {
   let tail: Promise<unknown> = Promise.resolve();
   let generation = 0;
+  let motion: Motion | null = null;
   return {
+    // Merge only adjacent, unsent motion. Click, drag, resize, typing and
+    // clipboard operations are ordering barriers, including atomic batches.
+    enqueueMotion(event: Motion, dispatch: (event: Motion) => Promise<unknown>, isActive: () => boolean) {
+      if (motion?.type === "move" && event.type === "move" && motion.buttons === event.buttons) {
+        Object.assign(motion, event);
+        return;
+      }
+      if (motion?.type === "scroll" && event.type === "scroll" &&
+          Math.abs(motion.deltaX + event.deltaX) <= 10_000 && Math.abs(motion.deltaY + event.deltaY) <= 10_000) {
+        motion.deltaX += event.deltaX;
+        motion.deltaY += event.deltaY;
+        motion.x = event.x;
+        motion.y = event.y;
+        return;
+      }
+      const queued = { ...event };
+      void this.enqueue(async () => {
+        if (motion === queued) motion = null;
+        if (isActive()) await dispatch(queued);
+      });
+      motion = queued;
+    },
     enqueue<T>(fn: () => Promise<T>, isActive?: () => boolean): Promise<T | null> {
+      motion = null;
       const gen = generation;
       const run = tail
         .catch(() => {})
@@ -470,6 +508,7 @@ export function createSerialInputQueue() {
       return run;
     },
     reset(): void {
+      motion = null;
       generation += 1;
       tail = Promise.resolve();
     },
@@ -605,6 +644,27 @@ function mapPointerToRemoteCoords(
   };
 }
 
+const ACCESSORY_HEIGHT = 48;
+
+/** Project normalized field bounds into the letterboxed, unshifted preview. */
+export function keyboardShift(
+  frame: Pick<TakeoverFrameSnapshot, "width" | "height" | "activeInput"> | null,
+  stage: { width: number; height: number } | null,
+  visibleHeight: number | null,
+) {
+  const rect = frame?.activeInput?.rect;
+  if (!stage || !frame?.activeInput?.editable || !rect || !visibleHeight || !rect.height ||
+      !Number.isFinite(rect.y + rect.height) || frame.width <= 0 || frame.height <= 0) return 0;
+  const height = Math.min(stage.height, stage.width * frame.height / frame.width);
+  const top = (stage.height - height) / 2 + height * rect.y;
+  const covered = top + height * rect.height + 12 - (visibleHeight - ACCESSORY_HEIGHT);
+  return Math.round(Math.max(0, Math.min(covered, top - 8, stage.height - visibleHeight + ACCESSORY_HEIGHT)));
+}
+
+function previewRect(stage: HTMLElement) {
+  return (stage.querySelector("canvas") ?? stage).getBoundingClientRect();
+}
+
 function mapRemoteToStagePx(
   stageWidth: number,
   stageHeight: number,
@@ -629,7 +689,7 @@ function mapRemoteToStagePx(
   };
 }
 
-function inputModeForRemoteType(inputType?: string): React.HTMLAttributes<HTMLTextAreaElement>["inputMode"] {
+function inputModeForRemoteType(inputType?: string): React.HTMLAttributes<HTMLInputElement>["inputMode"] {
   switch (inputType) {
     case "email":
       return "email";
@@ -679,9 +739,10 @@ export function Recovery({
     return "balanced";
   });
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
+  const [vaultScope, setVaultScope] = useState<string | null>(null);
   const [trackpadMode, setTrackpadMode] = useState(false);
   const [pagesExpanded, setPagesExpanded] = useState(false);
-  const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const cursorRef = useRef<HTMLDivElement>(null);
   const [cursorDragging, setCursorDragging] = useState(false);
   const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
   const [remoteInputType, setRemoteInputType] = useState<string | undefined>(undefined);
@@ -720,7 +781,7 @@ export function Recovery({
   const frameKickRef = useRef<(() => void) | null>(null);
   const streamWsRef = useRef<WebSocket | null>(null);
   const streamWsActiveRef = useRef(false);
-  const streamObjectUrlRef = useRef<string | null>(null);
+  const [painter] = useState(createPreviewPainter);
   const [streamTicketState, setStreamTicketState] = useState<{ ticket: string; path: string; seq: number } | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
@@ -732,9 +793,13 @@ export function Recovery({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const triggerElementRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const kbdProxyRef = useRef<HTMLTextAreaElement | null>(null);
+  const kbdProxyRef = useRef<HTMLInputElement | null>(null);
   const pasteFallbackRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
+  const keyboardTarget = useRef<Promise<boolean> | null>(null);
+  const keyboardViewport = useRef<{ height: number; reduced: boolean } | null>(null);
+  const [hudTucked, setHudTucked] = useState(false);
+  const revealTimer = useRef<number | null>(null);
   const cardSwipeRef = useRef<{ startX: number; startY: number; locked: "h" | "v" | null } | null>(null);
   const touchDragRef = useRef<{
     startX: number;
@@ -784,7 +849,7 @@ export function Recovery({
   });
 
   useEffect(() => {
-    if (!open || !takeover || !trackpadMode) return;
+    if (!open || !takeover || (!trackpadMode && !touchKeyboardOpen)) return;
     const el = stageRef.current;
     if (!el) return;
     const sync = () => {
@@ -798,7 +863,7 @@ export function Recovery({
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [open, takeover, trackpadMode, fullscreen]);
+  }, [open, takeover, trackpadMode, touchKeyboardOpen, fullscreen]);
 
   const p =
     profiles.find((item) => item.id === focus) ??
@@ -823,12 +888,9 @@ export function Recovery({
         // Ignore already-closed WebSocket.
       }
     }
-    if (streamObjectUrlRef.current) {
-      URL.revokeObjectURL(streamObjectUrlRef.current);
-      streamObjectUrlRef.current = null;
-    }
+    painter.reset();
     setStreamTicketState(null);
-  }, []);
+  }, [painter]);
 
   const clearInputRefreshTimer = useCallback(() => {
     if (inputRefreshTimerRef.current !== null) {
@@ -857,11 +919,14 @@ export function Recovery({
       if (snap.lockId) lockIdRef.current = snap.lockId;
       if (snap.mode) setStreamMode(snap.mode);
       if (snap.bandwidthProfile) setBandwidthProfile(snap.bandwidthProfile);
+      if (snap.base64 && !streamWsActiveRef.current) {
+        painter.push(`data:image/jpeg;base64,${snap.base64}`);
+      }
       setFrame(snap);
       setConnState("connected");
       return true;
     },
-    []
+    [painter]
   );
 
   const dispatchStop = useCallback(() => {
@@ -969,7 +1034,13 @@ export function Recovery({
     document.body.style.overflow = "hidden";
     const updateVisualHeight = () => {
       const vv = window.visualViewport;
-      setVisualHeight(vv ? Math.round(vv.height) : window.innerHeight);
+      overlayRef.current?.style.setProperty("--takeover-top", `${Math.round(vv?.offsetTop ?? 0)}px`);
+      const height = vv ? Math.round(vv.height) : window.innerHeight;
+      setVisualHeight(height);
+      // Android Back can dismiss the keyboard without firing blur on the proxy.
+      const keyboard = keyboardViewport.current;
+      if (keyboard && height < keyboard.height - 100) keyboard.reduced = true;
+      if (keyboard?.reduced && height >= keyboard.height - 24) kbdProxyRef.current?.blur();
     };
     updateVisualHeight();
     const vv = window.visualViewport;
@@ -979,7 +1050,7 @@ export function Recovery({
 
     const focusRaf = window.requestAnimationFrame(() => {
       const overlay = overlayRef.current;
-      if (!overlay) return;
+      if (!overlay || document.activeElement === kbdProxyRef.current || overlay.querySelector(".takeover-vault-sheet")) return;
       if (stageRef.current) {
         stageRef.current.focus({ preventScroll: true });
         return;
@@ -991,6 +1062,11 @@ export function Recovery({
     const onModalKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (event.defaultPrevented || event.isComposing || composingRef.current || event.keyCode === 229) {
+          return;
+        }
+        if (overlayRef.current?.querySelector(".takeover-vault-sheet")) {
+          event.preventDefault();
+          setVaultScope(null);
           return;
         }
         const active = document.activeElement as HTMLElement | null;
@@ -1015,7 +1091,7 @@ export function Recovery({
         return;
       }
       if (event.key !== "Tab" || !overlayRef.current) return;
-      const focusables = getFocusableElements(overlayRef.current);
+      const focusables = getFocusableElements(overlayRef.current.querySelector<HTMLElement>(".takeover-vault-sheet") ?? overlayRef.current);
       if (focusables.length === 0) {
         event.preventDefault();
         overlayRef.current.focus({ preventScroll: true });
@@ -1079,7 +1155,7 @@ export function Recovery({
 
     const scheduleNext = (delayOverride?: number) => {
       clearTimer();
-      if (cancelled || document.hidden || takeoverSessionSeqRef.current !== sessionSeq) return;
+      if (cancelled || streamWsActiveRef.current || document.hidden || takeoverSessionSeqRef.current !== sessionSeq) return;
       timer = window.setTimeout(() => {
         timer = null;
         void poll();
@@ -1095,7 +1171,7 @@ export function Recovery({
         document.hidden ||
         !adapter.takeover
       ) {
-        if (!cancelled && !document.hidden) scheduleNext(streamWsActiveRef.current ? 1200 : 300);
+        if (!cancelled && !document.hidden && !streamWsActiveRef.current) scheduleNext(300);
         return;
       }
       inFlight = true;
@@ -1106,7 +1182,7 @@ export function Recovery({
           ? { nodeId: activeNodeId, ifNoneMatch: lastFrameHashRef.current }
           : { nodeId: activeNodeId };
         const res = await adapter.takeover(activeProfileId, "frame", frameInput);
-        if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
+        if (cancelled || streamWsActiveRef.current || takeoverSessionSeqRef.current !== sessionSeq) return;
         consecutiveFailures = 0;
         if (viewportRevRef.current !== viewportRev) {
           scheduleNext(200);
@@ -1204,7 +1280,7 @@ export function Recovery({
     let closed = false;
     let firstFrameSeen = false;
     let firstFrameTimer: number | null = null;
-    let livenessTimer: number | null = null;
+    let lastMetadata: TakeoverFrameSnapshot | null = null;
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl);
@@ -1219,14 +1295,11 @@ export function Recovery({
         window.clearTimeout(firstFrameTimer);
         firstFrameTimer = null;
       }
-      if (livenessTimer !== null) {
-        window.clearTimeout(livenessTimer);
-        livenessTimer = null;
-      }
     };
 
     const fallbackToHttp = (reason: string) => {
       if (closed) return;
+      closed = true;
       clearTimers();
       streamWsActiveRef.current = false;
       if (streamWsRef.current === ws) streamWsRef.current = null;
@@ -1240,25 +1313,23 @@ export function Recovery({
       }
     };
 
-    const armLivenessTimer = () => {
-      if (livenessTimer !== null) window.clearTimeout(livenessTimer);
-      livenessTimer = window.setTimeout(() => {
-        if (!closed && takeoverSessionSeqRef.current === seq) {
-          // Probe once via HTTP polling without tearing down a quiet static page unnecessarily;
-          // if the session is still alive, WS continues receiving repaints.
-          frameKickRef.current?.();
-        }
-      }, 12_000);
-    };
-
-    const sendAck = (rev?: number) => {
+    let deferredAcks = 0;
+    const acknowledge = () => {
       if (closed || ws.readyState !== WebSocket.OPEN) return;
       try {
-        ws.send(JSON.stringify({ type: "ack", ...(rev !== undefined ? { rev } : {}), ts: Date.now() }));
+        ws.send('{"type":"ack"}');
       } catch {
-        // Ignore send errors on closing socket.
+        fallbackToHttp("ACK failed");
       }
     };
+    const resumeViewer = () => {
+      if (document.hidden) return;
+      while (deferredAcks > 0) {
+        deferredAcks--;
+        acknowledge();
+      }
+    };
+    document.addEventListener("visibilitychange", resumeViewer);
 
     ws.onopen = () => {
       if (closed || takeoverSessionSeqRef.current !== seq) {
@@ -1274,7 +1345,7 @@ export function Recovery({
     };
 
     ws.onmessage = (evt) => {
-      if (closed || takeoverSessionSeqRef.current !== seq) return;
+      if (closed || streamWsRef.current !== ws || takeoverSessionSeqRef.current !== seq) return;
       if (!(evt.data instanceof ArrayBuffer)) {
         fallbackToHttp("Unexpected frame type");
         return;
@@ -1292,22 +1363,23 @@ export function Recovery({
         }
         streamWsActiveRef.current = true;
       }
-      armLivenessTimer();
       const hdr = decoded.header;
-      const mimeType = hdr.mimeType === "image/jpeg" ? "image/jpeg" : "image/jpeg";
-      const nextUrl =
-        decoded.imageBytes.byteLength > 0
-          ? URL.createObjectURL(new Blob([decoded.imageBytes], { type: mimeType }))
-          : undefined;
-      const prevUrl = streamObjectUrlRef.current;
-      if (nextUrl) {
-        streamObjectUrlRef.current = nextUrl;
+      // A visible viewer can acknowledge immediately. Withhold credits
+      // while backgrounded so a hidden tab doesn't consume a live stream.
+      if (document.hidden) deferredAcks++;
+      else acknowledge();
+      if (closed) return;
+      if (decoded.imageBytes.byteLength) {
+        painter.push(new Blob([decoded.imageBytes], { type: "image/jpeg" }), () => {
+          if (closed) return;
+          lastFrameHashRef.current = undefined;
+          fallbackToHttp("Image decode failed");
+        });
       }
       const nextSnap: TakeoverFrameSnapshot = {
         profileId: typeof hdr.profileId === "string" ? hdr.profileId : activeProfileId,
-        mimeType,
+        mimeType: "image/jpeg",
         base64: "",
-        ...(nextUrl ? { objectUrl: nextUrl } : {}),
         width: typeof hdr.width === "number" ? hdr.width : 1280,
         height: typeof hdr.height === "number" ? hdr.height : 800,
         url: typeof hdr.url === "string" ? hdr.url : "",
@@ -1329,43 +1401,26 @@ export function Recovery({
         ...(typeof hdr.lockExpiresAt === "string" ? { lockExpiresAt: hdr.lockExpiresAt } : {}),
         ...(hdr.agentAction !== undefined ? { agentAction: hdr.agentAction as TakeoverAgentAction | null } : {}),
         ...(hdr.barrier !== undefined ? { barrier: hdr.barrier as TakeoverBarrierClassification | null } : {}),
-        ...(hdr.activeInput !== undefined ? { activeInput: hdr.activeInput as { editable: boolean; inputType?: string } | null } : {}),
+        ...(hdr.activeInput !== undefined ? { activeInput: hdr.activeInput as TakeoverFrameSnapshot["activeInput"] } : {}),
         ...(Array.isArray(hdr.openPages) ? { openPages: hdr.openPages as TakeoverOpenPageSummary[] } : {}),
       };
-      if (nextSnap.frameHash) lastFrameHashRef.current = nextSnap.frameHash;
+      if (decoded.imageBytes.byteLength) lastFrameHashRef.current = nextSnap.frameHash;
       if (nextSnap.lockId) lockIdRef.current = nextSnap.lockId;
+      if (samePreviewMetadata(lastMetadata, nextSnap)) return;
+      lastMetadata = nextSnap;
       if (nextSnap.mode) setStreamMode(nextSnap.mode);
       if (nextSnap.bandwidthProfile) setBandwidthProfile(nextSnap.bandwidthProfile);
-      setFrame((prev) =>
-        nextUrl
-          ? nextSnap
-          : prev
-            ? { ...prev, ...nextSnap, base64: prev.base64, ...(prev.objectUrl ? { objectUrl: prev.objectUrl } : {}) }
-            : nextSnap,
-      );
+      setFrame(previous => nextSnap.activeInput === undefined && previous?.url === nextSnap.url
+        ? { ...nextSnap, activeInput: previous.activeInput } : nextSnap);
       setConnState("connected");
-      if (prevUrl && nextUrl && prevUrl !== nextUrl) {
-        // Defer revocation slightly so the browser finishes painting the new frame cleanly.
-        window.setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
-      }
-      // Send 1-slot backpressure ACK immediately after frame decode/paint scheduling.
-      window.requestAnimationFrame(() => sendAck(nextSnap.frameRevision));
     };
 
-    const handleDrop = () => {
-      if (closed) return;
-      clearTimers();
-      streamWsActiveRef.current = false;
-      if (streamWsRef.current === ws) streamWsRef.current = null;
-      // Silently resume adaptive HTTP polling if WS drops while session is still active.
-      if (takeoverSessionSeqRef.current === seq) {
-        frameKickRef.current?.();
-      }
-    };
+    const handleDrop = () => fallbackToHttp("Stream closed");
     ws.onerror = handleDrop;
     ws.onclose = handleDrop;
 
     return () => {
+      document.removeEventListener("visibilitychange", resumeViewer);
       closed = true;
       clearTimers();
       streamWsActiveRef.current = false;
@@ -1376,12 +1431,12 @@ export function Recovery({
         // Ignore already-closed WebSocket.
       }
     };
-  }, [open, takeover, streamTicketState, activeProfileId, adapter]);
+  }, [open, takeover, streamTicketState, activeProfileId, adapter, painter]);
 
   // Route remote viewport resize through inputQueueRef ONLY while in explicit "control" mode (HH-61).
   // In "watch" mode, scale the agent's native desktop stream locally without mutating remote emulation.
   useEffect(() => {
-    if (!open || !takeover || streamMode !== "control" || !activeProfileId || !adapter.takeover) return;
+    if (!open || !takeover || touchKeyboardOpen || streamMode !== "control" || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
     const scheduleResize = () => {
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
@@ -1483,6 +1538,7 @@ export function Recovery({
     open,
     takeover,
     streamMode,
+    touchKeyboardOpen,
     desktopMode,
     fullscreen,
     activeProfileId,
@@ -1566,7 +1622,6 @@ export function Recovery({
     setCursorDragging(false);
     setTrackpadMode(false);
     setPagesExpanded(false);
-    setCursorPos(null);
     cursorPosRef.current = null;
     if (hadActiveDrag && dragPos && profileRef.current && adapter.takeover) {
       const target = profileRef.current;
@@ -1595,7 +1650,13 @@ export function Recovery({
   const runAction = async (
     kind: "start" | "autofill" | "resume",
     explicitOrigin?: string,
-    opts?: { force?: boolean; mode?: TakeoverMode },
+    opts?: {
+      force?: boolean;
+      mode?: TakeoverMode;
+      accountId?: string;
+      fillMode?: "login" | "totp" | "secret";
+      scope?: "origin" | "search";
+    },
   ) => {
     if (!p || !adapter.takeover || busy) return;
     const effectiveOrigin = explicitOrigin ?? origin;
@@ -1626,6 +1687,9 @@ export function Recovery({
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
         origin: kind === "start" && (handoffId || requestedMode === "watch") ? undefined : effectiveOrigin,
+        ...(kind === "autofill"
+          ? { accountId: opts?.accountId, fillMode: opts?.fillMode, ...(opts?.scope ? { scope: opts.scope } : {}) }
+          : {}),
         ...(kind === "start" && handoffId ? { handoffId } : {}),
         ...(kind === "start"
           ? {
@@ -1836,7 +1900,34 @@ export function Recovery({
     };
   }, [autoStart, studioOnly, activeProfileKey, canTakeover, handoffId, initialMode]);
 
+  const showHud = useCallback(() => {
+    if (revealTimer.current !== null) window.clearTimeout(revealTimer.current);
+    revealTimer.current = null;
+    setHudTucked(false);
+  }, []);
+  const vaultOrigin = frame?.origin?.startsWith("https://") && URL.canParse(frame.origin) ? frame.origin : "";
+  const vaultKey = open && takeover && streamMode === "control" && connState === "connected" && vaultOrigin
+    ? JSON.stringify([activeProfileKey, viewerSessionId, lockIdRef.current, vaultOrigin]) : "";
+  const vaultOpen = !!vaultKey && vaultScope === vaultKey;
+  useEffect(() => { setVaultScope(null); }, [vaultKey]);
+  const hudPinned = vaultOpen || !open || !takeover || busy || switchingMode || pagesExpanded ||
+    pasteFallbackOpen || !!error || !!frame?.barrier;
+  useEffect(() => {
+    showHud();
+    return () => {
+      if (revealTimer.current !== null) window.clearTimeout(revealTimer.current);
+    };
+  }, [hudPinned, streamMode, activeProfileKey, showHud]);
+
   if (!p) return null;
+
+  const hudHidden = hudTucked && !hudPinned && !touchKeyboardOpen;
+  const tuckHud = () => {
+    if (hudPinned) return;
+    if (revealTimer.current !== null) window.clearTimeout(revealTimer.current);
+    else setHudTucked(true);
+    revealTimer.current = window.setTimeout(showHud, 2700);
+  };
 
   const dispatchSingleInput = async (
     event: TakeoverInputEvent,
@@ -1855,10 +1946,14 @@ export function Recovery({
       });
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
       const snap = extractFrame(res);
-      if (snap) {
+      if (streamWsActiveRef.current && snap?.activeInput !== undefined) {
+        setFrame(prev => prev && prev.origin === snap.origin && !sameActiveInput(prev.activeInput, snap.activeInput)
+          ? { ...prev, activeInput: snap.activeInput } : prev);
+      }
+      if (snap && !streamWsActiveRef.current && event.type !== "clipboard_read") {
         applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
       }
-      if (event.type !== "clipboard_read") {
+      if (event.type !== "clipboard_read" && !streamWsActiveRef.current) {
         clearInputRefreshTimer();
         inputRefreshTimerRef.current = window.setTimeout(() => {
           if (
@@ -1906,6 +2001,11 @@ export function Recovery({
   const sendInput = (event: TakeoverInputEvent): Promise<TakeoverFrameSnapshot | null> => {
     if (!p || !adapter.takeover || !takeover) return Promise.resolve(null);
     const sessionSeq = takeoverSessionSeqRef.current;
+    if (event.type === "move" || event.type === "scroll") {
+      inputQueueRef.current.enqueueMotion(event, next => dispatchSingleInput(next, sessionSeq),
+        () => takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control");
+      return Promise.resolve(null);
+    }
     return inputQueueRef.current
       .enqueue(
         () => dispatchSingleInput(event, sessionSeq),
@@ -1982,14 +2082,17 @@ export function Recovery({
     setError("Clipboard unavailable.");
   };
 
-  const sendInputBatch = (events: readonly TakeoverInputEvent[]): Promise<boolean> => {
+  const sendProxyBatch = (events: readonly TakeoverInputEvent[]): Promise<boolean> => {
     if (!p || !adapter.takeover || !takeover || events.length === 0) return Promise.resolve(false);
     const sessionSeq = takeoverSessionSeqRef.current;
+    // Keystrokes during a pending tap must never reach the previous field
+    // if the remote click failed or did not focus an editor.
+    const target = keyboardTarget.current;
     return enqueueAtomicInputBatch(
       inputQueueRef.current,
       events,
-      (event) => dispatchSingleInput(event, sessionSeq),
-      () => takeoverSessionSeqRef.current === sessionSeq,
+      async event => target && !(await target) ? null : dispatchSingleInput(event, sessionSeq),
+      () => takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control",
     );
   };
 
@@ -2026,7 +2129,6 @@ export function Recovery({
         }
       : { x: Math.round(fw / 2), y: Math.round(fh / 2) };
     cursorPosRef.current = initial;
-    setCursorPos(initial);
     const rect = stageRef.current?.getBoundingClientRect();
     if (rect && rect.width > 0 && rect.height > 0) {
       setStageSize({ width: rect.width, height: rect.height });
@@ -2036,32 +2138,38 @@ export function Recovery({
     void sendInput({ type: "move", x: initial.x, y: initial.y, buttons: 0 });
   };
 
-  const syncEditableKeyboard = (snap: TakeoverFrameSnapshot | null, coarseTouch: boolean) => {
-    if (!coarseTouch) return;
-    const activeInput = snap?.activeInput;
-    if (activeInput?.editable) {
-      setRemoteInputType(activeInput.inputType);
-      setTouchKeyboardOpen(true);
-      window.setTimeout(() => {
-        kbdProxyRef.current?.focus({ preventScroll: true });
-      }, 0);
-    } else if (activeInput && !activeInput.editable && touchKeyboardOpen) {
-      setTouchKeyboardOpen(false);
-      kbdProxyRef.current?.blur();
-    }
+  // iOS only grants keyboard activation during the gesture. Focus before
+  // sending the click, then use its result solely to refine or dismiss focus.
+  const tapRemote = (x: number, y: number, clickCount: number, touch: boolean) => {
+    const proxy = touch ? kbdProxyRef.current : null;
+    proxy?.focus({ preventScroll: true });
+    const click = sendInput({ type: "click", x, y, button: "left", clickCount });
+    if (!proxy) return;
+    const target = click.then(snap => {
+      if (keyboardTarget.current !== target || document.activeElement !== proxy) return false;
+      if (!snap?.activeInput?.editable) {
+        proxy.blur();
+        return false;
+      }
+      showHud();
+      setRemoteInputType(snap.activeInput.inputType);
+      return true;
+    });
+    keyboardTarget.current = target;
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (pagesExpanded) setPagesExpanded(false);
     if (!takeover) return;
     if (isWatchMode) {
-      setStatusNote("Watching live · tap Take over to interact");
+      if (hudHidden) showHud();
+      else tuckHud();
       return;
     }
     if (trackpadMode || Date.now() < suppressClickUntilRef.current) {
       return;
     }
-    const rect = e.currentTarget.getBoundingClientRect();
+    const rect = previewRect(e.currentTarget);
     const { x, y } = mapPointerToRemoteCoords(
       rect,
       frame?.width ?? 1280,
@@ -2075,14 +2183,14 @@ export function Recovery({
     if (!coarseTouch) {
       e.currentTarget.focus({ preventScroll: true });
     }
-    void sendInput({ type: "click", x, y, button: "left", clickCount: e.detail > 1 ? 2 : 1 }).then((snap) => {
-      syncEditableKeyboard(snap, coarseTouch);
-    });
+    tuckHud();
+    tapRemote(x, y, e.detail > 1 ? 2 : 1, coarseTouch);
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (pagesExpanded) setPagesExpanded(false);
     if (!takeover || isWatchMode) return;
+    tuckHud();
     if (trackpadMode) {
       const tp = trackpadRef.current;
       const fw = frame?.width ?? 1280;
@@ -2090,7 +2198,6 @@ export function Recovery({
       if (!cursorPosRef.current) {
         const center = { x: Math.round(fw / 2), y: Math.round(fh / 2) };
         cursorPosRef.current = center;
-        setCursorPos(center);
       }
       if (e.touches.length === 2) {
         releaseTrackpadDrag();
@@ -2153,6 +2260,7 @@ export function Recovery({
 
   const handleViewportTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!takeover || isWatchMode) return;
+    tuckHud();
     if (trackpadMode) {
       const tp = trackpadRef.current;
       const fw = frame?.width ?? 1280;
@@ -2198,7 +2306,7 @@ export function Recovery({
           tp.moved = true;
         }
         if (tp.moved || tp.dragActive) {
-          const rect = e.currentTarget.getBoundingClientRect();
+          const rect = previewRect(e.currentTarget);
           const { scale } = mapRemoteToStagePx(rect.width, rect.height, fw, fh, 0, 0);
           const gain = 1.35 / Math.max(0.2, scale);
           const next = {
@@ -2206,7 +2314,10 @@ export function Recovery({
             y: Math.max(0, Math.min(fh, Math.round(cursorPosRef.current.y + dy * gain))),
           };
           cursorPosRef.current = next;
-          setCursorPos(next);
+          if (cursorRef.current) {
+            const px = mapRemoteToStagePx(rect.width, rect.height, fw, fh, next.x, next.y);
+            cursorRef.current.style.transform = `translate3d(${px.left}px, ${px.top}px, 0)`;
+          }
           const now = Date.now();
           if (now - tp.lastMoveSentAt >= 48) {
             tp.lastMoveSentAt = now;
@@ -2232,6 +2343,8 @@ export function Recovery({
   };
 
   const handleViewportTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!takeover || isWatchMode) return;
+    tuckHud();
     if (trackpadMode) {
       if (e.touches.length > 0) return;
       e.preventDefault();
@@ -2271,13 +2384,7 @@ export function Recovery({
             Math.hypot(cur.x - tp.lastTapPos.x, cur.y - tp.lastTapPos.y) <= 24;
           tp.lastTapTs = isDouble ? 0 : now;
           tp.lastTapPos = isDouble ? null : cur;
-          void sendInput({
-            type: "click",
-            x: cur.x,
-            y: cur.y,
-            button: "left",
-            clickCount: isDouble ? 2 : 1,
-          }).then((snap) => syncEditableKeyboard(snap, true));
+          tapRemote(cur.x, cur.y, isDouble ? 2 : 1, true);
         } else {
           // Flush final cursor position on lift so hover state stays exact.
           void sendInput({ type: "move", x: cur.x, y: cur.y, buttons: 0 });
@@ -2288,9 +2395,10 @@ export function Recovery({
     }
     const drag = touchDragRef.current;
     touchDragRef.current = null;
-    if (!takeover || !drag || !drag.moved) return;
+    if (!drag || !drag.moved) return;
+    suppressClickUntilRef.current = Date.now() + 450;
     e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
+    const rect = previewRect(e.currentTarget);
     const { x, y } = mapPointerToRemoteCoords(
       rect,
       frame?.width ?? 1280,
@@ -2311,31 +2419,33 @@ export function Recovery({
   };
 
   const toggleTouchKeyboard = () => {
-    const next = !touchKeyboardOpen;
-    setTouchKeyboardOpen(next);
-    if (next) {
-      window.setTimeout(() => {
-        kbdProxyRef.current?.focus({ preventScroll: true });
-      }, 0);
-    } else {
-      kbdProxyRef.current?.blur();
-    }
+    const proxy = kbdProxyRef.current;
+    if (!proxy) return;
+    keyboardTarget.current = null;
+    if (document.activeElement === proxy) proxy.blur();
+    else proxy.focus({ preventScroll: true });
   };
 
-  const flushProxyText = (raw: string) => {
-    if (!raw || !takeover) return;
-    if (kbdProxyRef.current) kbdProxyRef.current.value = "";
-    const events = splitPasteIntoInputEvents(raw);
-    if (events.length === 0) return;
-    void sendInputBatch(events);
+  // Give soft keyboards a character to delete even between commits. Never
+  // retain remote field contents or keep committed text in React state.
+  const resetProxy = (input: HTMLInputElement) => {
+    input.value = "\u200b";
+    input.setSelectionRange(1, 1);
   };
 
-  const handleKbdProxyKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Always stop propagation from the proxy textarea so parent viewport never dispatches keys twice (HH-58).
+  const flushProxyText = (input: HTMLInputElement) => {
+    if (!takeover || isWatchMode) return;
+    const raw = input.value.replace(/^\u200b/, "");
+    resetProxy(input);
+    if (raw) void sendProxyBatch(splitPasteIntoInputEvents(raw));
+  };
+
+  const handleKbdProxyKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    // Always stop propagation from the proxy input so parent viewport never dispatches keys twice (HH-58).
     e.stopPropagation();
     const isImeEvent =
       composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229;
-    if (!takeover || isImeEvent) return;
+    if (!takeover || isWatchMode || isImeEvent) return;
     if (e.key === "Escape") {
       e.preventDefault();
       closeBtnRef.current?.focus({ preventScroll: true });
@@ -2345,14 +2455,15 @@ export function Recovery({
       e.preventDefault();
       const modifiers =
         (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-      void sendInput({ type: "key", key: e.key, code: e.code || undefined, modifiers });
+      void sendProxyBatch([{ type: "key", key: e.key, code: e.code || undefined, modifiers }]);
     }
   };
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    tuckHud();
     if (!takeover || isWatchMode) return;
     const { x, y } = mapPointerToRemoteCoords(
-      e.currentTarget.getBoundingClientRect(),
+      previewRect(e.currentTarget),
       frame?.width ?? 1280,
       frame?.height ?? 800,
       e.clientX,
@@ -2377,6 +2488,7 @@ export function Recovery({
       closeBtnRef.current?.focus({ preventScroll: true });
       return;
     }
+    tuckHud();
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
       const lower = e.key.toLowerCase();
       if (lower === "v") {
@@ -2405,7 +2517,6 @@ export function Recovery({
     });
   };
 
-  const frameDataUrl = frame ? (frame.objectUrl || `data:${frame.mimeType};base64,${frame.base64}`) : null;
   const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
   const activeAgentAction = frame?.agentAction ?? null;
   const activeBarrier = frame?.barrier ?? null;
@@ -2488,14 +2599,25 @@ export function Recovery({
     "takeover-overlay",
     fullscreen ? "is-fullscreen" : "",
     isWatchMode ? "is-watch-mode" : "",
+    hudHidden ? "is-hud-tucked" : "",
+    touchKeyboardOpen ? "is-keyboard-open" : "",
+    vaultOpen ? "is-vault-open" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
-  const overlayStyle =
-    fullscreen && visualHeight
-      ? ({ ["--takeover-vvh" as string]: `${visualHeight}px` } as React.CSSProperties)
-      : undefined;
+  const shift = touchKeyboardOpen ? keyboardShift(frame, stageSize, visualHeight) : 0;
+  const overlayStyle = {
+    "--takeover-vvh": visualHeight ? `${visualHeight}px` : undefined,
+    "--takeover-accessory-height": `${ACCESSORY_HEIGHT}px`,
+    "--takeover-pan": `-${shift}px`,
+  } as React.CSSProperties;
+  const showVault = () => {
+    if (!vaultKey) return;
+    setPagesExpanded(false);
+    setVaultScope(vaultKey);
+    kbdProxyRef.current?.blur();
+  };
 
   const openPages = frame?.openPages ?? [];
   const otherPages = openPages.filter((pg) => !pg.active);
@@ -2534,6 +2656,7 @@ export function Recovery({
     void sendInput({ type: "switch_page", pageIndex: pg.index });
   };
 
+  const cursorPos = cursorPosRef.current;
   const virtualCursorPx =
     trackpadMode && takeover && !isWatchMode && cursorPos && stageSize
       ? mapRemoteToStagePx(
@@ -2563,7 +2686,10 @@ export function Recovery({
           >
             <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
               {/* Single-row floating glassmorphic top HUD with inline favicon tab/popup switcher */}
-              <div className="takeover-floating-top">
+              {hudHidden && (
+                <button type="button" className="takeover-hud-reveal" aria-label="Show browser controls" onClick={showHud} />
+              )}
+              <div className="takeover-floating-top" onFocusCapture={showHud} onPointerDownCapture={showHud}>
                 <button
                   ref={closeBtnRef}
                   type="button"
@@ -2825,6 +2951,7 @@ export function Recovery({
                         : "Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
                   }
                   onClick={handleViewportClick}
+                  onScroll={isWatchMode ? tuckHud : undefined}
                   onTouchStart={handleViewportTouchStart}
                   onTouchMove={handleViewportTouchMove}
                   onTouchEnd={handleViewportTouchEnd}
@@ -2834,6 +2961,7 @@ export function Recovery({
                 >
                   {virtualCursorPx && (
                     <div
+                      ref={cursorRef}
                       className={cursorDragging ? "takeover-virtual-cursor is-dragging" : "takeover-virtual-cursor"}
                       style={{ transform: `translate3d(${virtualCursorPx.left}px, ${virtualCursorPx.top}px, 0)` }}
                       aria-hidden="true"
@@ -2859,45 +2987,58 @@ export function Recovery({
                       )}
                     </div>
                   )}
-                  <textarea
+                  <input
                     ref={kbdProxyRef}
+                    type="text"
                     className="takeover-kbd-proxy"
                     aria-label="Remote browser touch keyboard input"
+                    disabled={!takeover || isWatchMode}
                     inputMode={inputModeForRemoteType(remoteInputType)}
+                    autoComplete="off"
                     autoCapitalize="none"
-                    autoCorrect="off"
+                    autoCorrect={remoteInputType === "search" ? "on" : "off"}
                     spellCheck={false}
                     tabIndex={-1}
-                    onFocus={() => setTouchKeyboardOpen(true)}
-                    onBlur={() => setTouchKeyboardOpen(false)}
-                    onCompositionStart={() => {
-                      composingRef.current = true;
+                    onFocus={e => {
+                      resetProxy(e.currentTarget);
+                      // Keep the pre-keyboard canvas scale and avoid remote resize/reflow during OS animation.
+                      keyboardViewport.current = { height: visualHeight ?? window.innerHeight, reduced: false };
+                      const stage = stageRef.current?.getBoundingClientRect();
+                      if (stage?.height) overlayRef.current?.style.setProperty("--takeover-stage-height", `${stage.height}px`);
+                      setTouchKeyboardOpen(true);
                     }}
-                    onCompositionEnd={(e) => {
+                    onBlur={e => {
+                      keyboardViewport.current = null;
+                      keyboardTarget.current = null;
                       composingRef.current = false;
-                      flushProxyText(e.currentTarget.value);
+                      e.currentTarget.value = "";
+                      setTouchKeyboardOpen(false);
+                      setRemoteInputType(undefined);
                     }}
-                    onChange={(e) => {
-                      if (!composingRef.current) {
-                        flushProxyText(e.currentTarget.value);
+                    onCompositionStart={() => { composingRef.current = true; }}
+                    onCompositionEnd={e => {
+                      composingRef.current = false;
+                      flushProxyText(e.currentTarget);
+                    }}
+                    onInput={e => {
+                      const input = e.nativeEvent as InputEvent;
+                      if (composingRef.current || input.isComposing) return;
+                      if (input.inputType === "deleteContentBackward" || input.inputType === "insertLineBreak") {
+                        resetProxy(e.currentTarget);
+                        void sendProxyBatch([{ type: "key", key: input.inputType === "insertLineBreak" ? "Enter" : "Backspace" }]);
+                      } else {
+                        flushProxyText(e.currentTarget);
                       }
                     }}
-                    onPaste={(e) => {
-                      const pasted = e.clipboardData?.getData("text");
-                      if (pasted) {
-                        e.preventDefault();
-                        flushProxyText(pasted);
-                      }
+                    onPaste={e => {
+                      e.preventDefault();
+                      const pasted = e.clipboardData.getData("text");
+                      if (pasted) void sendProxyBatch(splitPasteIntoInputEvents(pasted));
                     }}
                     onKeyDown={handleKbdProxyKeyDown}
                   />
-                  {frameDataUrl && connState !== "expired" && connState !== "disconnected" ? (
-                    <img
-                      src={frameDataUrl}
-                      alt={`Remote browser view for ${displayHost}`}
-                      decoding="async"
-                      draggable={false}
-                    />
+                  {frame && connState !== "expired" && connState !== "disconnected" ? (
+                    <canvas ref={painter.attach} role="img" aria-label={`Remote browser view for ${displayHost}`} />
                   ) : (
                     <div className="takeover-stage-placeholder">
                       <PortalIcon name="monitor" size={26} />
@@ -2933,7 +3074,7 @@ export function Recovery({
               )}
 
               {/* Floating glass bottom dock + live agent action ticker */}
-              <div className="takeover-floating-bottom">
+              <div className="takeover-floating-bottom" onFocusCapture={showHud} onPointerDownCapture={showHud}>
                 {takeover && activeAgentAction && (
                   <div className="takeover-action-ticker" role="status" aria-live="polite">
                     <span className="takeover-ticker-pulse" aria-hidden="true" />
@@ -3063,6 +3204,7 @@ export function Recovery({
                       aria-pressed={touchKeyboardOpen}
                       title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
                       disabled={busy || !takeover || !canTakeover}
+                      onMouseDown={e => e.preventDefault()}
                       onClick={toggleTouchKeyboard}
                     >
                       <PortalIcon name="keyboard" size={15} />
@@ -3096,14 +3238,14 @@ export function Recovery({
                         <PortalIcon name="mousePointer" size={14} />
                       </button>
                     </div>
-                    {origin && frame?.hasVaultEntry !== false && (
+                    {vaultKey && (
                       <button
                         type="button"
                         className="takeover-dock-icon-btn"
-                        aria-label="Autofill saved login from local vault"
-                        title="Autofill saved login from vault"
+                        aria-label="Open vaults"
+                        title="Vaults"
                         disabled={busy || !takeover || !canTakeover}
-                        onClick={() => void runAction("autofill")}
+                        onClick={showVault}
                       >
                         <PortalIcon name="key" size={15} />
                       </button>
@@ -3150,6 +3292,17 @@ export function Recovery({
                   </div>
                 )}
               </div>
+              {takeover && !isWatchMode && (vaultOpen || touchKeyboardOpen) && (
+                <TakeoverVault key={vaultKey} adapter={adapter} profileId={p.id} nodeId={p.nodeId}
+                  origin={vaultOrigin} sessionId={viewerSessionId} lockId={lockIdRef.current}
+                  keyboardTarget={keyboardTarget.current} sheetOpen={vaultOpen} onOpen={showVault} onClose={() => setVaultScope(null)}
+                  onCopy={handleQuickCopy} onPaste={handleQuickPaste} onDone={() => kbdProxyRef.current?.blur()}
+                  onFill={(accountId, fillMode, scope) => {
+                    setVaultScope(null);
+                    kbdProxyRef.current?.blur();
+                    void runAction("autofill", vaultOrigin, { accountId, fillMode, ...(scope ? { scope } : {}) });
+                  }} />
+              )}
             </div>
           </div>,
           document.body,

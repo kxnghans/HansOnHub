@@ -218,6 +218,7 @@ export interface TakeoverViewportOverride {
 
 export interface TakeoverActiveInputInfo {
   editable: boolean;
+  rect?: { x: number; y: number; width: number; height: number };
   inputType?: string;
 }
 
@@ -327,6 +328,39 @@ export interface TakeoverFrameQueryOptions {
   lastFrameHash?: string;
 }
 
+// Only probe editability and keyboard layout. Never read the field value.
+async function inspectActiveInput(page: Page): Promise<TakeoverActiveInputInfo | null> {
+  if (typeof page.evaluate !== "function") return null;
+  return page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el || !(el instanceof HTMLElement)) return { editable: false };
+    const editable = (inputType: string) => {
+      const box = el.getBoundingClientRect?.();
+      if (!box || !innerWidth || !innerHeight) return { editable: true, inputType };
+      const clamp = (fraction: number) => Math.max(0, Math.min(1, fraction));
+      const x = clamp(box.left / innerWidth);
+      const y = clamp(box.top / innerHeight);
+      return { editable: true, inputType, rect: {
+        x, y, width: clamp(box.right / innerWidth) - x, height: clamp(box.bottom / innerHeight) - y,
+      } };
+    };
+    if (el.isContentEditable) return editable("text");
+    if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) {
+      return editable("text");
+    }
+    if (el instanceof HTMLInputElement && !el.disabled && !el.readOnly) {
+      const t = (el.type || "text").toLowerCase();
+      const nonText = new Set([
+        "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden",
+      ]);
+      if (!nonText.has(t)) {
+        return editable(t);
+      }
+    }
+    return { editable: false };
+  }).catch(() => null);
+}
+
 function hashFrameData(base64: string): string {
   return createHash("sha256").update(base64).digest("hex").slice(0, 32);
 }
@@ -374,6 +408,8 @@ interface ActiveTakeoverSession {
   everyNthFrame: number;
   minFrameIntervalMs: number;
   lastFanoutAt: number;
+  pendingPaint: ScreencastFramePayload | null;
+  paintTimer: ReturnType<typeof setTimeout> | null;
   hasVaultEntry: boolean;
   idleTimeoutMs: number;
   lastActivityAt: number;
@@ -874,6 +910,18 @@ export class TakeoverSessionManager {
     this.assertSessionOwnership(session, options, "acquire takeover", true);
   }
 
+  /** Vault access always requires both owner tokens. No force or legacy lock-only fallback. */
+  public requireVaultPage(profileId: string, owner: { sessionId: string; lockId: string }): Page {
+    const session = this.expireIfIdle(profileId) ? undefined : this.sessions.get(profileId);
+    if (!session || session.mode !== "control" || session.pageSwitchInFlight || session.page.isClosed() ||
+        !session.ownerSessionId || !owner.sessionId || !owner.lockId ||
+        !tokensEqual(session.ownerSessionId, owner.sessionId) || !tokensEqual(session.lockId, owner.lockId)) {
+      throw new HansonError("FORBIDDEN", "Active Take Over control required.");
+    }
+    session.lastActivityAt = Date.now();
+    return session.page;
+  }
+
   /** Pre-check ownership on an existing stream before mutating recovery state. */
   public assertOwnership(
     profileId: string,
@@ -895,6 +943,12 @@ export class TakeoverSessionManager {
       );
     }
     this.assertSessionOwnership(session, options, actionLabel, session.mode === "control");
+  }
+
+  private clearPendingPaint(session: ActiveTakeoverSession): void {
+    if (session.paintTimer) clearTimeout(session.paintTimer);
+    session.paintTimer = null;
+    session.pendingPaint = null;
   }
 
   private clearScreencastIdleTimer(session: ActiveTakeoverSession): void {
@@ -937,6 +991,7 @@ export class TakeoverSessionManager {
       return false;
     }
     this.clearScreencastIdleTimer(session);
+    this.clearPendingPaint(session);
     session.screencastPaused = true;
     session.latestFrame = null;
     void session.cdp.send("Page.stopScreencast").catch(() => {});
@@ -950,13 +1005,7 @@ export class TakeoverSessionManager {
       return;
     }
     try {
-      await session.cdp.send("Page.startScreencast", {
-        format: "jpeg",
-        quality: session.quality,
-        maxWidth: session.maxWidth,
-        maxHeight: session.maxHeight,
-        everyNthFrame: session.everyNthFrame,
-      });
+      await session.cdp.send("Page.startScreencast", this.screencastOptions(session));
       if (this.sessions.get(session.profileId) === session && !session.page.isClosed()) {
         session.screencastPaused = false;
         this.scheduleScreencastIdlePause(session);
@@ -1071,6 +1120,7 @@ export class TakeoverSessionManager {
       return false;
     }
     session.pageSwitchInFlight = true;
+    this.clearPendingPaint(session);
     session.pageSwitchVersion += 1;
     try {
       const prevPage = session.page;
@@ -1129,13 +1179,7 @@ export class TakeoverSessionManager {
           .catch(() => {});
       }
       await nextCdp
-        .send("Page.startScreencast", {
-          format: "jpeg",
-          quality: session.quality,
-          maxWidth: session.maxWidth,
-          maxHeight: session.maxHeight,
-          everyNthFrame: session.everyNthFrame,
-        })
+        .send("Page.startScreencast", this.screencastOptions(session))
         .catch(() => {
           session.screencastPaused = true;
         });
@@ -1227,13 +1271,7 @@ export class TakeoverSessionManager {
           }
           await boundCdp.send("Page.stopScreencast").catch(() => {});
           await boundCdp
-            .send("Page.startScreencast", {
-              format: "jpeg",
-              quality: session.quality,
-              maxWidth: session.maxWidth,
-              maxHeight: session.maxHeight,
-              everyNthFrame: session.everyNthFrame,
-            })
+            .send("Page.startScreencast", this.screencastOptions(session))
             .catch(() => {});
         })();
       }
@@ -1468,6 +1506,7 @@ export class TakeoverSessionManager {
           if (
             this.sessions.get(session.profileId) !== session ||
             session.streamSubscribers <= 0 ||
+            snap !== session.latestFrame ||
             !snap.frameHash ||
             snap.frameHash === prevHash
           ) {
@@ -1533,33 +1572,37 @@ export class TakeoverSessionManager {
     session.lastClientAccessAt = Date.now();
     session.bandwidthProfile = profile;
     session.quality = preset.quality;
-    if (!session.viewportOverridden || !session.overrideWidth || !session.overrideHeight) {
-      session.maxWidth = preset.maxWidth;
-      session.maxHeight = preset.maxHeight;
-    }
+    session.maxWidth = preset.maxWidth;
+    session.maxHeight = preset.maxHeight;
     session.everyNthFrame = preset.everyNthFrame;
     session.minFrameIntervalMs = preset.minFrameIntervalMs;
 
     session.screencastPaused = true;
     this.clearScreencastIdleTimer(session);
     await session.cdp.send("Page.stopScreencast").catch(() => {});
-    await session.cdp.send("Page.startScreencast", {
-      format: "jpeg",
-      quality: session.quality,
-      maxWidth: session.maxWidth,
-      maxHeight: session.maxHeight,
-      everyNthFrame: session.everyNthFrame,
-    });
+    await session.cdp.send("Page.startScreencast", this.screencastOptions(session));
     session.screencastPaused = false;
     this.scheduleScreencastIdlePause(session);
     return { ...preset };
   }
 
+  private screencastOptions(session: ActiveTakeoverSession) {
+    this.clearPendingPaint(session);
+    // Preserve logical pointer coordinates while bounding encoded pixels even
+    // on high-DPR phones and after a bandwidth change or viewport resize.
+    return {
+      format: "jpeg" as const,
+      quality: session.quality,
+      maxWidth: Math.min(session.maxWidth, session.overrideWidth ?? Infinity),
+      maxHeight: Math.min(session.maxHeight, session.overrideHeight ?? Infinity),
+      everyNthFrame: session.everyNthFrame,
+    };
+  }
+
   private attachScreencastListener(session: ActiveTakeoverSession): void {
     const boundCdp = session.cdp;
     const boundPageSwitchVersion = session.pageSwitchVersion;
-    boundCdp.on("Page.screencastFrame", (payload: ScreencastFramePayload) => {
-      void boundCdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
+    const deliver = (payload: ScreencastFramePayload) => {
       if (
         this.sessions.get(session.profileId) !== session ||
         session.cdp !== boundCdp ||
@@ -1572,14 +1615,23 @@ export class TakeoverSessionManager {
       if (this.pauseScreencastIfIdle(session, now)) {
         return;
       }
-      // Skip SHA-256 hashing & fanout work when throttled and a fresh frame is already cached.
-      if (
-        session.minFrameIntervalMs > 0 &&
-        session.latestFrame !== null &&
-        now - session.lastFanoutAt < session.minFrameIntervalMs
-      ) {
+      // Keep only the trailing repaint within a preset interval. Dropping
+      // it entirely left quiet pages stale until the next watchdog probe.
+      const remaining = session.minFrameIntervalMs - (now - session.lastFanoutAt);
+      if (remaining > 0 && session.latestFrame) {
+        if (!session.listeners.size) return;
+        session.pendingPaint = payload;
+        if (!session.paintTimer) {
+          session.paintTimer = setTimeout(() => {
+            const pending = session.pendingPaint;
+            this.clearPendingPaint(session);
+            if (pending) deliver(pending);
+          }, remaining);
+          session.paintTimer.unref?.();
+        }
         return;
       }
+      this.clearPendingPaint(session);
       const url = session.page.url();
       if (url !== session.lastKnownUrl) {
         session.lastKnownUrl = url;
@@ -1622,6 +1674,7 @@ export class TakeoverSessionManager {
         lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
         bandwidthProfile: session.bandwidthProfile,
         barrier: session.lastBarrier,
+        ...(prevSnap?.url === url ? { activeInput: prevSnap.activeInput } : {}),
         ...(session.lastOpenPages ? { openPages: session.lastOpenPages } : {}),
       };
       session.latestFrame = snapshot;
@@ -1648,6 +1701,10 @@ export class TakeoverSessionManager {
           // Isolate frame observer errors from the CDP stream.
         }
       }
+    };
+    boundCdp.on("Page.screencastFrame", (payload: ScreencastFramePayload) => {
+      void boundCdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
+      deliver(payload);
     });
   }
 
@@ -1713,6 +1770,8 @@ export class TakeoverSessionManager {
       everyNthFrame: tuning.everyNthFrame,
       minFrameIntervalMs: tuning.minFrameIntervalMs,
       lastFanoutAt: 0,
+      pendingPaint: null,
+      paintTimer: null,
       hasVaultEntry,
       idleTimeoutMs,
       lastActivityAt: now,
@@ -1803,18 +1862,10 @@ export class TakeoverSessionManager {
             session.overrideHeight = vh;
             session.overrideDpr = dpr;
             session.overrideMobile = mobile;
-            session.maxWidth = vw;
-            session.maxHeight = vh;
           })
           .catch(() => {});
       }
-      await cdp.send("Page.startScreencast", {
-        format: "jpeg",
-        quality: session.quality,
-        maxWidth: session.maxWidth,
-        maxHeight: session.maxHeight,
-        everyNthFrame: session.everyNthFrame,
-      });
+      await cdp.send("Page.startScreencast", this.screencastOptions(session));
       this.scheduleScreencastIdlePause(session);
       session.lastBarrier = await detectTakeoverBarrier(page);
       session.lastBarrierCheckedAt = Date.now();
@@ -1871,13 +1922,7 @@ export class TakeoverSessionManager {
     } else {
       // Best-effort screencast restart ensures frames resume after transient transport drop.
       try {
-        await session.cdp.send("Page.startScreencast", {
-          format: "jpeg",
-          quality: session.quality,
-          maxWidth: session.maxWidth,
-          maxHeight: session.maxHeight,
-          everyNthFrame: session.everyNthFrame,
-        });
+        await session.cdp.send("Page.startScreencast", this.screencastOptions(session));
         session.screencastPaused = false;
         this.scheduleScreencastIdlePause(session);
       } catch {
@@ -1886,13 +1931,7 @@ export class TakeoverSessionManager {
         const freshCdp = await session.page.context().newCDPSession(session.page);
         session.cdp = freshCdp;
         this.attachScreencastListener(session);
-        await freshCdp.send("Page.startScreencast", {
-          format: "jpeg",
-          quality: session.quality,
-          maxWidth: session.maxWidth,
-          maxHeight: session.maxHeight,
-          everyNthFrame: session.everyNthFrame,
-        });
+        await freshCdp.send("Page.startScreencast", this.screencastOptions(session));
         session.screencastPaused = false;
         this.scheduleScreencastIdlePause(session);
       }
@@ -2288,6 +2327,7 @@ export class TakeoverSessionManager {
       session.lastClientAccessAt = Date.now();
     }
     const { cdp } = session;
+    const preInputFrame = session.latestFrame;
     const preInputUrl = session.page.url();
 
     switch (event.type) {
@@ -2446,8 +2486,6 @@ export class TakeoverSessionManager {
         session.overrideHeight = vh;
         session.overrideDpr = dpr;
         session.overrideMobile = mobile;
-        session.maxWidth = vw;
-        session.maxHeight = vh;
         session.screencastPaused = true;
         this.clearScreencastIdleTimer(session);
         await cdp.send("Page.stopScreencast").catch(() => {});
@@ -2455,13 +2493,7 @@ export class TakeoverSessionManager {
           return session.latestFrame;
         }
         try {
-          await cdp.send("Page.startScreencast", {
-            format: "jpeg",
-            quality: session.quality,
-            maxWidth: vw,
-            maxHeight: vh,
-            everyNthFrame: session.everyNthFrame,
-          });
+          await cdp.send("Page.startScreencast", this.screencastOptions(session));
           if (
             session.viewportVersion === version &&
             this.sessions.get(session.profileId) === session &&
@@ -2492,8 +2524,9 @@ export class TakeoverSessionManager {
       }
     }
 
-    // Invalidate any pre-input cached frame so subsequent polls never show stale state.
-    session.latestFrame = null;
+    // Leave the live cache intact for motion. Invalidating it on every move
+    // bypasses both preset pacing and idle dedupe.
+    if (!session.streamSubscribers) session.latestFrame = null;
     session.lastActivityAt = Date.now();
 
     if (event.type === "move" || event.type === "mouse_down") {
@@ -2504,8 +2537,10 @@ export class TakeoverSessionManager {
       event.type === "key" ||
       event.type === "scroll" ||
       event.type === "mouse_up";
-    const settleMs =
-      options?.settleMs ?? (isRapidInput ? DEFAULT_FAST_INPUT_SETTLE_MS : DEFAULT_INPUT_SETTLE_MS);
+    const streaming = session.streamSubscribers > 0 && !session.screencastPaused;
+    const needsSettle = !streaming || (!isRapidInput && event.type !== "click");
+    const fallbackDelay = isRapidInput ? DEFAULT_FAST_INPUT_SETTLE_MS : DEFAULT_INPUT_SETTLE_MS;
+    const settleMs = options?.settleMs ?? (needsSettle ? fallbackDelay : 0);
     if (settleMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, settleMs));
     }
@@ -2521,9 +2556,21 @@ export class TakeoverSessionManager {
       session.lastBarrier = await detectTakeoverBarrier(session.page);
       session.lastBarrierCheckedAt = Date.now();
     }
+    // A live viewer already receives the compositor repaint. Avoid serializing
+    // every key/scroll behind another screenshot and a duplicate HTTP JPEG.
+    if (streaming && isRapidInput && !urlChanged && session.streamSubscribers && session.latestFrame) return null;
+    // A live click still needs a fresh focus probe, even when a pre-click
+    // watchdog screenshot is in flight. Reuse the already pushed repaint.
+    if (streaming && event.type === "click" && session.latestFrame &&
+        (session.latestFrame !== preInputFrame || session.captureInFlight) && !urlChanged) {
+      const activeInput = await inspectActiveInput(session.page);
+      if (session.cdp !== cdp || this.sessions.get(profileId) !== session || !session.latestFrame) return null;
+      session.latestFrame = { ...session.latestFrame, activeInput };
+      return { ...session.latestFrame, base64: "", barrier: session.lastBarrier };
+    }
     // If CDP screencast already delivered a fresh post-input frame during settle, return it directly
     // instead of blocking on a redundant full-frame Page.captureScreenshot call.
-    const arrivedFrame = session.latestFrame as TakeoverFrameSnapshot | null;
+    const arrivedFrame = session.latestFrame;
     if (arrivedFrame && isRapidInput && !urlChanged) {
       return {
         ...arrivedFrame,
@@ -2617,6 +2664,7 @@ export class TakeoverSessionManager {
     this.sessions.delete(profileId);
     this.clearScreencastIdleTimer(session);
     this.clearStreamQuietWatchdog(session);
+    this.clearPendingPaint(session);
     await this.releasePressedMouseButton(session);
     session.page.off?.("close", session.onClose);
     session.page.off?.("popup", session.onPopup);
@@ -2693,6 +2741,7 @@ export class TakeoverSessionManager {
     const boundPageSwitchVersion = session.pageSwitchVersion;
     // Retry brief Chromium compositor paint races on freshly opened tabs (notably macOS).
     const priorFrame = session.latestFrame;
+    const priorPending = session.pendingPaint;
     let result: { data: string } | null = null;
     let lastError: unknown = null;
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -2742,39 +2791,28 @@ export class TakeoverSessionManager {
     }
     const viewport = session.page.viewportSize();
     const url = session.page.url();
-    const title = await session.page.title().catch(() => session.lastKnownTitle);
+    const [title, activeInput, openPages] = await Promise.all([
+      session.page.title().catch(() => session.lastKnownTitle),
+      inspectActiveInput(session.page),
+      this.collectOpenPages(session, refreshMetadata),
+    ]);
     session.lastKnownUrl = url;
     session.lastKnownTitle = title;
-    // Inspect non-secret activeElement editability so touch clients can auto-open the native keyboard.
-    const activeInput: TakeoverActiveInputInfo | null =
-      typeof session.page.evaluate === "function"
-        ? await session.page
-            .evaluate(() => {
-              const el = document.activeElement;
-              if (!el || !(el instanceof HTMLElement)) return { editable: false };
-              if (el.isContentEditable) return { editable: true, inputType: "text" };
-              if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) {
-                return { editable: true, inputType: "text" };
-              }
-              if (el instanceof HTMLInputElement && !el.disabled && !el.readOnly) {
-                const t = (el.type || "text").toLowerCase();
-                const nonText = new Set([
-                  "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden",
-                ]);
-                if (!nonText.has(t)) {
-                  return { editable: true, inputType: t };
-                }
-              }
-              return { editable: false };
-            })
-            .catch(() => null)
-        : null;
+    if (session.cdp !== boundCdp || session.pageSwitchVersion !== boundPageSwitchVersion ||
+        this.sessions.get(session.profileId) !== session) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "Active stream switched tabs during capture.");
+    }
+    // A newer compositor frame wins over a slow screenshot. Still return the
+    // fresh editability probe to the operator who just tapped a field.
+    if (session.latestFrame && session.latestFrame !== priorFrame) {
+      return { ...session.latestFrame, activeInput, openPages, barrier: session.lastBarrier };
+    }
+    if (priorPending === session.pendingPaint) this.clearPendingPaint(session);
     const frameHash = hashFrameData(result.data);
     if (frameHash !== session.frameHash) {
       session.frameHash = frameHash;
       session.frameRevision += 1;
     }
-    const openPages = await this.collectOpenPages(session, refreshMetadata);
     const snapshot: TakeoverFrameSnapshot = {
       profileId: session.profileId,
       mimeType: "image/jpeg",
@@ -2800,7 +2838,17 @@ export class TakeoverSessionManager {
       ...(openPages ? { openPages } : {}),
     };
     session.latestFrame = snapshot;
-    if (fanOut) {
+    if (fanOut && (
+      priorFrame?.frameHash !== frameHash ||
+      priorFrame.url !== url ||
+      priorFrame.width !== snapshot.width ||
+      priorFrame.height !== snapshot.height ||
+      priorFrame.mode !== snapshot.mode ||
+      priorFrame.bandwidthProfile !== snapshot.bandwidthProfile ||
+      priorFrame.barrier?.barrierKind !== snapshot.barrier?.barrierKind ||
+      priorFrame.agentAction?.ts !== snapshot.agentAction?.ts ||
+      priorFrame.openPages !== openPages
+    )) {
       for (const listener of session.listeners) {
         try {
           listener(snapshot);
@@ -2838,7 +2886,7 @@ export function sanitizeTakeoverStreamUrl(rawUrl: string): string {
  */
 export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Array<ArrayBuffer> {
   const decodedBytes = snapshot.base64
-    ? Uint8Array.from(Buffer.from(snapshot.base64, "base64"))
+    ? Buffer.from(snapshot.base64, "base64")
     : new Uint8Array(0);
   // Keep every frame strictly below the 1 MiB Relay limit so mailboxes never stall on oversized JPEGs.
   const imageBytes = decodedBytes.byteLength <= MAX_STREAM_IMAGE_BYTES ? decodedBytes : new Uint8Array(0);
@@ -2849,10 +2897,14 @@ export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Ar
     active: entry.active,
     isPopup: entry.isPopup,
   }));
+  const rect = snapshot.activeInput?.rect;
   const safeActiveInput =
     snapshot.activeInput && typeof snapshot.activeInput === "object"
       ? {
           editable: Boolean(snapshot.activeInput.editable),
+          ...(rect && [rect.x, rect.y, rect.width, rect.height].every(n => Number.isFinite(n) && n >= 0 && n <= 1)
+            ? { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
+            : {}),
           ...(typeof snapshot.activeInput.inputType === "string"
             ? { inputType: snapshot.activeInput.inputType.slice(0, 40) }
             : {}),

@@ -849,6 +849,33 @@ describe("CloudSupabaseAdapter", () => {
     });
   });
 
+  test("local and cloud vault requests preserve the selected account and both owner tokens only", async () => {
+    installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    setMockFetch(async (url, init) => {
+      calls.push({ url, body: JSON.parse(String(init?.body)) });
+      return jsonRes({ ok: true });
+    });
+    const local = new LocalDaemonAdapter();
+    const cloud = new CloudSupabaseAdapter();
+    const owner = { lockId: "active-lock", sessionId: "viewer", origin: "https://example.org" };
+    for (const [action, payload] of [
+      ["list_vault_accounts", owner],
+      ["reveal_vault_secret", { ...owner, accountId: "second", publicKeyJwk: { kty: "RSA", n: "public", e: "AQAB" } }],
+      ["autofill", { ...owner, accountId: "second", fillMode: "totp" }],
+    ] as const) {
+      const input = { ...payload, nodeId: "node-1", force: true, event: { type: "type", text: "ignored" } } as TakeoverCallInput;
+      await local.takeover("work", action, input);
+      expect(calls.at(-1)).toEqual({
+        url: "/api/profiles/work/" + (action === "autofill" ? action : "takeover/" + action),
+        body: payload,
+      });
+      await cloud.takeover("work", action, input);
+      expect(calls.at(-1)?.url).toEndWith("/nodes/node-1/takeover");
+      expect(calls.at(-1)?.body).toEqual({ profileId: "work", action, payload });
+    }
+  });
+
   test("HH-54: hosted takeover type/paste input seals with RSA-OAEP and fails closed when no public key is available", async () => {
     installMockWindow({
       sessionStorage: {

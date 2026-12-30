@@ -14,6 +14,7 @@ import {
   RELAY_MAX_BASE64_CHARS,
   RELAY_REQUEST_TIMEOUT_MS,
   RELAY_TIER_LIMITS,
+  TakeoverFrameWindow,
   RelayPayloadTooLargeError,
   RelayProtocolError,
   RelayRequestTimeoutError,
@@ -414,7 +415,7 @@ export class NodeRelayDO {
   private readonly catalogSockets = new WeakSet<RelayDurableSocket>();
   private readonly viewerStates = new WeakMap<
     RelayDurableSocket,
-    { profileId: string; inFlight: boolean; pendingPacket: Uint8Array | null; lastSentAt: number; lastRttSentAt: number }
+    { profileId: string; frames: TakeoverFrameWindow; lastRttSentAt: number }
   >();
   private readonly viewerStreamTickets = new Map<
     string,
@@ -637,9 +638,7 @@ export class NodeRelayDO {
 
   private getViewerState(ws: RelayDurableSocket): {
     profileId: string;
-    inFlight: boolean;
-    pendingPacket: Uint8Array | null;
-    lastSentAt: number;
+    frames: TakeoverFrameWindow;
     lastRttSentAt: number;
   } | null {
     const existing = this.viewerStates.get(ws);
@@ -648,9 +647,7 @@ export class NodeRelayDO {
     if (att?.role === "viewer" && typeof att.profileId === "string" && att.profileId.length > 0) {
       const hydrated = {
         profileId: att.profileId,
-        inFlight: false,
-        pendingPacket: null,
-        lastSentAt: 0,
+        frames: new TakeoverFrameWindow(),
         lastRttSentAt: 0,
       };
       this.viewerStates.set(ws, hydrated);
@@ -731,7 +728,7 @@ export class NodeRelayDO {
     for (const viewer of this.getLiveViewerSockets(profileId)) {
       this.closingSockets.add(viewer);
       const state = this.viewerStates.get(viewer);
-      if (state) state.pendingPacket = null;
+      state?.frames.clear();
       try {
         viewer.close(code, reason);
       } catch {
@@ -777,9 +774,7 @@ export class NodeRelayDO {
     server.serializeAttachment?.({ role: "viewer", profileId: verified.profileId });
     this.viewerStates.set(server, {
       profileId: verified.profileId,
-      inFlight: false,
-      pendingPacket: null,
-      lastSentAt: 0,
+      frames: new TakeoverFrameWindow(),
       lastRttSentAt: 0,
     });
     this.notifyNodeTakeoverSubscribe(verified.profileId, true);
@@ -801,55 +796,22 @@ export class NodeRelayDO {
       return;
     }
     const now = this.now();
-    if (state.lastSentAt > 0 && now - state.lastRttSentAt >= 2_000) {
+    const rttMs = state.frames.ack(now, packet => ws.send(packet));
+    if (rttMs !== undefined && now - state.lastRttSentAt >= 2_000) {
       state.lastRttSentAt = now;
-      const rttMs = Math.max(0, now - state.lastSentAt);
-      this.notifyNodeTakeoverSubscribe(state.profileId, true, rttMs);
-    }
-    state.inFlight = false;
-    const pending = state.pendingPacket;
-    state.pendingPacket = null;
-    if (pending) {
-      state.inFlight = true;
-      state.lastSentAt = now;
-      try {
-        ws.send(
-          pending.byteOffset === 0 && pending.byteLength === pending.buffer.byteLength && pending.buffer instanceof ArrayBuffer
-            ? pending.buffer
-            : (pending.buffer.slice(pending.byteOffset, pending.byteOffset + pending.byteLength) as ArrayBuffer),
-        );
-      } catch {
-        state.inFlight = false;
-      }
+      this.notifyNodeTakeoverSubscribe(state.profileId, true, Math.min(60_000, rttMs));
     }
   }
 
-  private fanOutTakeoverFramePush(profileId: string, packet: Uint8Array): void {
+  private fanOutTakeoverFramePush(profileId: string, packet: ArrayBuffer): void {
     const viewers = this.getLiveViewerSockets(profileId);
     if (viewers.length === 0) {
       this.notifyNodeTakeoverSubscribe(profileId, false);
       return;
     }
     const now = this.now();
-    const wirePayload =
-      packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength && packet.buffer instanceof ArrayBuffer
-        ? packet.buffer
-        : (packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength) as ArrayBuffer);
     for (const viewer of viewers) {
-      const state = this.getViewerState(viewer);
-      if (!state) continue;
-      if (state.inFlight) {
-        // 1-slot backpressure mailbox: drop stale intermediate frames on slow links.
-        state.pendingPacket = packet;
-        continue;
-      }
-      state.inFlight = true;
-      state.lastSentAt = now;
-      try {
-        viewer.send(wirePayload);
-      } catch {
-        state.inFlight = false;
-      }
+      this.getViewerState(viewer)?.frames.push(packet, now, bytes => viewer.send(bytes));
     }
   }
 
@@ -971,7 +933,7 @@ export class NodeRelayDO {
       peeked.profileId.length <= 128
     ) {
       // Zero-copy pass-through of pre-framed binary JPEG/WebP push packet to ready viewers.
-      this.fanOutTakeoverFramePush(peeked.profileId, new Uint8Array(message));
+      this.fanOutTakeoverFramePush(peeked.profileId, message);
       return;
     }
     const peekId =
@@ -1091,7 +1053,7 @@ export class NodeRelayDO {
     if (this.isViewerSocket(ws)) {
       const state = this.getViewerState(ws);
       if (state) {
-        state.pendingPacket = null;
+        state.frames.clear();
         if (this.getLiveViewerSockets(state.profileId).length === 0) {
           this.notifyNodeTakeoverSubscribe(state.profileId, false);
         }
@@ -1123,7 +1085,7 @@ export class NodeRelayDO {
     if (this.isViewerSocket(ws)) {
       const state = this.getViewerState(ws);
       if (state) {
-        state.pendingPacket = null;
+        state.frames.clear();
         if (this.getLiveViewerSockets(state.profileId).length === 0) {
           this.notifyNodeTakeoverSubscribe(state.profileId, false);
         }

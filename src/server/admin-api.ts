@@ -1,3 +1,4 @@
+import { parseVaultRequest } from "../browser/takeover-vault";
 import { providerIssues } from "@hansonhub/contracts/provider-issues";
 import { setupPurpose } from "../contracts/vault-setup";
 import type { VaultSetupEnrollment } from "./vault-setup";
@@ -918,11 +919,21 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      const remoteTakeoverMatch = /^\/api\/profiles\/([^/]+)\/takeover\/(frame|input|stop|mode|bandwidth)$/.exec(pathname);
+      const remoteTakeoverMatch = /^\/api\/profiles\/([^/]+)\/takeover\/(frame|input|stop|mode|bandwidth|list_vault_accounts|reveal_vault_secret)$/.exec(pathname);
       if (remoteTakeoverMatch) {
         const rawProfileId = safeDecodePathParam(remoteTakeoverMatch[1], "profileId");
         const takeoverOp = remoteTakeoverMatch[2];
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
+
+        if ((takeoverOp === "list_vault_accounts" || takeoverOp === "reveal_vault_secret") && method === "POST") {
+          const payload = parseInput(z.record(z.string(), z.unknown()), await readJsonBody(request));
+          const input = parseVaultRequest(takeoverOp, payload);
+          if (!browser.takeoverVault) throw new HansonError("BROWSER_UNAVAILABLE", "Vault unavailable.");
+          // Discovery can block on a local CLI. Do not hold up keyboard input or handback.
+          const result = await browser.takeoverVault(profileId, input);
+          store.appendAudit({ profileId, action: "admin.profile." + takeoverOp, decision: "allow", reasonCode: "OK" });
+          return jsonResponse(result);
+        }
 
         if (takeoverOp === "frame" && method === "GET") {
           if (!browser.getTakeoverFrame) {
@@ -1081,7 +1092,15 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
 
         if ((actionName === "takeover" || actionName === "resume" || actionName==="autofill") && method === "POST") {
-          const input = parseInput(takeoverOptionsSchema, await readJsonBody(request, { allowEmpty: true }));
+          const payload = parseInput(z.record(z.string(), z.unknown()), await readJsonBody(request, { allowEmpty: true }));
+          if (actionName === "autofill" && ("accountId" in payload || "fillMode" in payload)) {
+            const selection = parseVaultRequest(actionName, payload);
+            if (!browser.takeoverVault) throw new HansonError("BROWSER_UNAVAILABLE", "Vault unavailable.");
+            const result = await lifecycleGate.runForProfile(profileId, () => browser.takeoverVault!(profileId, selection));
+            store.appendAudit({ profileId, action: "admin.profile.autofill", decision: "allow", reasonCode: "OK" });
+            return jsonResponse(result);
+          }
+          const input = parseInput(takeoverOptionsSchema, payload);
           return await lifecycleGate.runForProfile(profileId, async () => {
             const origin = validateTakeoverOrigin(store, profileId, input.origin, actionName);
             if (!browser.takeOver || !browser.resumeProfile) throw new HansonError("BROWSER_UNAVAILABLE","Takeover unavailable.");

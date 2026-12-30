@@ -474,6 +474,8 @@ export type TakeoverAction =
   | "frame"
   | "input"
   | "autofill"
+  | "list_vault_accounts"
+  | "reveal_vault_secret"
   | "resume"
   | "stop"
   | "set_mode"
@@ -508,12 +510,21 @@ export interface TakeoverBarrierClassification {
   guidance: string[];
 }
 
+export interface TakeoverVaultAccount {
+  id: string;
+  provider: string;
+  username: string | null;
+  label?: string;
+  kind?: "login" | "secret";
+  host?: string;
+  scope?: "origin" | "search";
+  hasTotp: boolean;
+}
+
 export interface TakeoverFrameSnapshot {
   profileId: string;
   mimeType: "image/jpeg";
   base64: string;
-  /** Optional browser Blob URL populated from zero-base64 binary WebSocket push frames. */
-  objectUrl?: string;
   width: number;
   height: number;
   url: string;
@@ -530,7 +541,11 @@ export interface TakeoverFrameSnapshot {
   lockExpiresAt?: string;
   agentAction?: TakeoverAgentAction | null;
   barrier?: TakeoverBarrierClassification | null;
-  activeInput?: { editable: boolean; inputType?: string } | null;
+  activeInput?: {
+    editable: boolean;
+    inputType?: string;
+    rect?: { x: number; y: number; width: number; height: number };
+  } | null;
   openPages?: TakeoverOpenPageSummary[];
   copiedText?: string;
   redacted?: boolean;
@@ -558,6 +573,11 @@ export type TakeoverInputEvent =
   | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
 
 export interface TakeoverCallInput {
+  accountId?: string;
+  fillMode?: "login" | "totp" | "secret";
+  publicKeyJwk?: JsonWebKey;
+  query?: string;
+  scope?: "origin" | "search";
   handoffId?: string;
   nodeId?: string;
   origin?: string;
@@ -577,6 +597,9 @@ export interface TakeoverCallInput {
 export type TakeoverCallResult =
   | TakeoverFrameSnapshot
   | {
+      accounts?: TakeoverVaultAccount[];
+      truncated?: boolean;
+      sealed?: string;
       profileId?: string;
       paused?: boolean;
       pending?: string | null;

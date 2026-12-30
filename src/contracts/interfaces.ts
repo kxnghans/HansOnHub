@@ -1,3 +1,4 @@
+import type { TakeoverVaultRequest, TakeoverVaultResult } from "../browser/takeover-vault";
 import type { ResolvedVaultBinding } from "../browser/vault/bindings";
 import type { ControlStore } from "../core/controls";
 import type {
@@ -347,6 +348,7 @@ export interface IPolicyEvaluator {
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   setPendingRequestHandler?(handler: (() => void) | undefined): void;
+  takeoverVault?(id: string, request: TakeoverVaultRequest): Promise<TakeoverVaultResult>;
   autofill?(id:string,origin:string):Promise<void>;
   takeOver?(
     profileId: string,
