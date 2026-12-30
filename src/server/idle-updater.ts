@@ -23,6 +23,8 @@ export interface IdleAutoUpdaterOptions {
   isAutoInstallEnabled?: () => boolean;
   /** When true (Guest Mode / unpaired local node), makes ZERO outbound update check calls. */
   isGuestMode?: () => boolean;
+  /** Honors Hub Controls `autoUpdate` (Global -> Device): when false, skips update checks and clears notifications. */
+  isUpdateChecksEnabled?: () => boolean;
   installSource?: InstallSource;
   checkIntervalMs?: number;
   initialDelayMs?: number;
@@ -45,6 +47,7 @@ export class IdleAutoUpdater {
   private readonly currentVersion: string;
   private readonly isIdle: () => boolean;
   private readonly isGuestMode?: () => boolean;
+  private readonly isUpdateChecksEnabled?: () => boolean;
   private readonly installSource: InstallSource;
   private readonly checkIntervalMs: number;
   private readonly initialDelayMs: number;
@@ -62,6 +65,7 @@ export class IdleAutoUpdater {
     this.currentVersion = options.currentVersion;
     this.isIdle = options.isIdle;
     this.isGuestMode = options.isGuestMode;
+    this.isUpdateChecksEnabled = options.isUpdateChecksEnabled;
     this.installSource = options.installSource ?? detectInstallSource();
     this.checkIntervalMs = Math.max(1_000, options.checkIntervalMs ?? DEFAULT_UPDATE_INTERVAL_MS);
     this.initialDelayMs = Math.max(0, options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS);
@@ -94,6 +98,15 @@ export class IdleAutoUpdater {
   }
 
   public getStatus(): DaemonUpdateStatus {
+    if (this.isUpdateChecksEnabled?.() === false) {
+      return {
+        ...this.status,
+        updateAvailable: false,
+        autoInstallEnabled: false,
+        releaseUrl: null,
+        updateCommand: null,
+      };
+    }
     return {
       ...this.status,
       autoInstallEnabled: false,
@@ -131,8 +144,8 @@ export class IdleAutoUpdater {
     if (this.stopped || this.running || !this.isIdle()) {
       return this.getStatus();
     }
-    // Enforce zero outbound network calls in Guest Mode.
-    if (this.isGuestMode?.() === true) {
+    // Enforce zero outbound network calls in Guest Mode or when Update notifications (`autoUpdate`) are Off.
+    if (this.isGuestMode?.() === true || this.isUpdateChecksEnabled?.() === false) {
       return this.getStatus();
     }
     this.running = true;

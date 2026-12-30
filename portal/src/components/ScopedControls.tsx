@@ -1016,8 +1016,16 @@ export function ScopedControls({
                     hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
                     hubEntries.find((e) => e.online && next[e.nodeKey]);
                   const chosenState = preferredEntry ? next[preferredEntry.nodeKey]! : entries[0]![1];
+                  const baseHub = { ...(status.accountHubControls ?? {}) } as Record<string, unknown>;
+                  for (const legacyKey of [
+                    "stagingEnabled", "filesAndStaging", "autoLaunch", "headlessMode", "awake",
+                    "submitDelete", "destructive", "submitAndDestructive",
+                    "permissionsPreset", "agentActionsPreset",
+                  ]) {
+                    delete baseHub[legacyKey];
+                  }
                   const canonicalHub = {
-                    ...(status.accountHubControls ?? {}),
+                    ...baseHub,
                     ...chosenState.controls.hub,
                   };
                   const fleetSaved = await adapter.saveHubControls(
@@ -1025,6 +1033,34 @@ export function ScopedControls({
                     status.accountHubControlsRevision,
                   );
                   if (fleetSaved !== null) {
+                    // Persist any ControlImpact node/profile override adoptions or exclusions alongside hub save.
+                    const layerChanges = adapter.saveControls
+                      ? entries.filter(([machine, state]) => {
+                          const prev = states[machine]?.controls;
+                          return (
+                            JSON.stringify(prev?.node ?? {}) !== JSON.stringify(state.controls.node ?? {}) ||
+                            JSON.stringify(prev?.profiles ?? {}) !== JSON.stringify(state.controls.profiles ?? {})
+                          );
+                        })
+                      : [];
+                    if (layerChanges.length > 0 && adapter.saveControls) {
+                      await Promise.allSettled(
+                        layerChanges.map(([machine, state]) => {
+                          const targetNode = nodes.find((n) => n.id === machine);
+                          const mergedState: ControlState = {
+                            ...state,
+                            controls: { ...state.controls, hub: canonicalHub },
+                          };
+                          const compatibleState = supportsStagingAllowanceControls(targetNode?.daemonVersion)
+                            ? mergedState
+                            : {
+                                ...mergedState,
+                                controls: sanitizeControlsForDaemon(mergedState.controls, targetNode?.daemonVersion),
+                              };
+                          return adapter.saveControls!(machine, compatibleState);
+                        }),
+                      );
+                    }
                     const updated: Record<string, ControlState> = { ...states };
                     for (const [machine, state] of entries) {
                       updated[machine] = {

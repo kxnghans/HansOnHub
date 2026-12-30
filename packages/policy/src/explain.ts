@@ -111,6 +111,8 @@ export function buildPolicyExplanation(params: {
       return `Write is disabled by ${scope}${conflictSuffix}.`;
     case "FILES_DISABLED":
       return `Files is disabled by ${scope}${conflictSuffix}.`;
+    case "ADVANCED_CLIENT_REQUIRED":
+      return `${actionLabel} requires Advanced client enrollment.`;
     case "INTERACTION_DENIED":
       return `${actionLabel} is denied by ${scope}.`;
     case "APPROVAL_REQUIRED":

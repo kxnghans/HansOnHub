@@ -478,6 +478,21 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     });
   }
 
+  // Arbitrary JS `evaluate` requires explicit Advanced client enrollment (parity with PolicyEvaluator).
+  if (action === "evaluate" && !(input.controls.advanced ?? []).includes(target.clientId)) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "ADVANCED_CLIENT_REQUIRED",
+      winningScope: "client",
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      provenance,
+    });
+  }
+
   // Write=Off outranks site policies and temporary grants for mutating actions.
   if (action !== "download" && !resolved.write) {
     return makeDecision({
@@ -516,6 +531,35 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     action,
     nowIso: now,
   });
+
+  // Files=Off outranks explicit site policies for uploads/downloads unless an active operator temporary grant applies.
+  if ((action === "upload" || action === "download") && !resolved.files) {
+    if (activeTempGrant) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "TEMPORARY_GRANT_ALLOWED",
+        winningScope: "temporary_grant",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeTempGrant.id,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "FILES_DISABLED",
+      winningScope: provenance.files.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      conflict: provenance.files.conflict,
+      provenance,
+    });
+  }
 
   if (activeSitePolicy) {
     const tier = resolveEffectiveSiteTier({

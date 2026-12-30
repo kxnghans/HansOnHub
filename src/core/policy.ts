@@ -584,13 +584,13 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         const explicitAsk = globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
         const askPolicyId = actionCascade?.tier === "ask" ? actionCascade.matchedRuleId : null;
 
-        // Write=Off (e.g. a read-only client) always blocks mutating actions (including staged cleanup) before category checks.
+        // Write=Off (e.g. a read-only client) always blocks mutating page actions; downloads & staged cleanup are governed by Files.
         if (
           !resolved.write &&
           category !== "read" &&
           category !== "wait" &&
           category !== "scroll" &&
-          (category !== "download" || params.actionType === "cleanup_staged_file")
+          category !== "download"
         ) {
           return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
         }
@@ -644,7 +644,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       category !== "read" &&
       category !== "wait" &&
       category !== "scroll" &&
-      (category !== "download" || params.actionType === "cleanup_staged_file")
+      category !== "download"
     ) {
       if (!scopedControls.write) {
         return {
@@ -655,6 +655,28 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
         };
       }
+    }
+
+    const storedProfile = this.store.getProfile(params.profileId);
+    const effectiveFiles = scopedControls
+      ? storedProfile?.isProtected
+        ? scopedControls.files || storedProfile.stagingEnabled === true
+        : scopedControls.files
+      : undefined;
+
+    // Files=Off outranks explicit site policies for uploads/downloads unless the operator explicitly remembered this exact target.
+    const hasRememberedApproval =
+      policy.grantedBy !== "agent" &&
+      !storedProfile?.isProtected &&
+      this.store.remembers?.(policy, origin, params.targetHash) === true;
+    if ((category === "upload" || category === "download") && effectiveFiles === false && !hasRememberedApproval) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "FILES_DISABLED",
+        policyId: policy.id,
+        origin,
+      };
     }
 
     const tier = resolveEffectiveSiteTier({

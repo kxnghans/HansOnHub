@@ -211,7 +211,7 @@ export const ACCOUNT_DELETE_SELECTOR_PATTERN =
 export const PAYMENT_SUBMIT_PATTERN =
   /\b(?:pay\s+now|pay\s*\$|place\s+(?:your\s+)?order|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|submit\s+payment|authorize\s+payment|buy\s+now)\b/i;
 export const PAYMENT_IFRAME_HINT_SOURCE =
-  "(?:stripe|elements|payment|braintree|adyen|checkout|\\bcard\\b)";
+  "(?:js\\.stripe\\.com\\/v3\\/elements|__privateStripeFrame|assets\\.braintreegateway\\.com|braintree[-_]?hosted[-_]?field|checkoutshopper[^/]*\\.adyen\\.com|card[-_ ]?(?:number|num|pan|cvc|cvv|exp|expiry|input)|cc[-_ ]?(?:number|num|csc|cvv|cvc|exp)|credit[-_ ]?card|hosted[-_ ]?fields?)";
 export const PAYMENT_IFRAME_HINT_PATTERN = new RegExp(PAYMENT_IFRAME_HINT_SOURCE, "i");
 /** Max wait for a loading SPA shell to render after a non-SSO companion request was blocked. */
 export const SPA_SHELL_SETTLE_MS = 2_000;

@@ -605,8 +605,8 @@ interface PendingDownloadCapture {
   onAbort?: (err: Error) => void;
 }
 
-const NATIVE_BEGIN_CORRELATION_WAIT_MS = 150;
-const NATIVE_FRAME_LOOKUP_TIMEOUT_MS = 1000;
+const NATIVE_BEGIN_CORRELATION_WAIT_MS = 1500;
+const NATIVE_FRAME_LOOKUP_TIMEOUT_MS = 1500;
 const DOWNLOAD_GUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -801,10 +801,34 @@ export class PagePolicyInterceptor {
     if (!entry || entry.claimed || entry.state === "canceled") {
       return null;
     }
-    if (entry.url !== dlUrl || entry.suggestedFilename !== dlName) {
+    const urlMatches =
+      entry.url === dlUrl ||
+      (entry.url.startsWith("data:") &&
+        dlUrl.startsWith("data:") &&
+        (dlUrl.startsWith(entry.url) || entry.url.startsWith(dlUrl)));
+    if (!urlMatches || entry.suggestedFilename !== dlName) {
       return null;
     }
     return entry;
+  }
+
+  public recordBrowserDownloadWillBegin(event: {
+    frameId?: string;
+    guid?: string;
+    url?: string;
+    suggestedFilename?: string;
+  }): void {
+    if (!this.cdpSession) return;
+    this.recordCdpDownloadWillBegin(this.cdpSession, this.page, event);
+  }
+
+  public recordBrowserDownloadProgress(event: {
+    guid?: string;
+    receivedBytes?: number;
+    totalBytes?: number;
+    state?: string;
+  }): void {
+    this.handleCdpDownloadProgress(event);
   }
 
   private async correlateNativeDownload(
@@ -1783,6 +1807,8 @@ export class ContextPolicyCoordinator {
   private discoverTargetsEnabled = false;
   private targetCreatedListener: ((event: CdpTargetInfoEvent) => void) | null = null;
   private targetInfoChangedListener: ((event: CdpTargetInfoEvent) => void) | null = null;
+  private browserDownloadBeginListener: ((event: { frameId?: string; guid?: string; url?: string; suggestedFilename?: string }) => void) | null = null;
+  private browserDownloadProgressListener: ((event: { guid?: string; receivedBytes?: number; totalBytes?: number; state?: string }) => void) | null = null;
   private installed = false;
   private installPromise: Promise<void> | null = null;
   private routeHandler: ((route: Route) => Promise<void>) | null = null;
@@ -2042,9 +2068,28 @@ export class ContextPolicyCoordinator {
         this.recordTargetMetadata(event.targetInfo);
       }
     };
+    this.browserDownloadBeginListener = (event) => {
+      const frameOwner = event.frameId ? this.ownedFrameOwners.get(event.frameId) : undefined;
+      if (frameOwner) {
+        frameOwner.recordBrowserDownloadWillBegin(event);
+        return;
+      }
+      for (const interceptor of this.ownedPages.values()) {
+        if (interceptor.awaitingDownload) {
+          interceptor.recordBrowserDownloadWillBegin(event);
+        }
+      }
+    };
+    this.browserDownloadProgressListener = (event) => {
+      for (const interceptor of this.ownedPages.values()) {
+        interceptor.recordBrowserDownloadProgress(event);
+      }
+    };
 
     session.on("Target.targetCreated", this.targetCreatedListener);
     session.on("Target.targetInfoChanged", this.targetInfoChangedListener);
+    session.on("Browser.downloadWillBegin", this.browserDownloadBeginListener as never);
+    session.on("Browser.downloadProgress", this.browserDownloadProgressListener as never);
 
     try {
       await session.send("Target.setDiscoverTargets", { discover: true });
@@ -2096,6 +2141,14 @@ export class ContextPolicyCoordinator {
     if (this.targetInfoChangedListener) {
       session.off("Target.targetInfoChanged", this.targetInfoChangedListener);
       this.targetInfoChangedListener = null;
+    }
+    if (this.browserDownloadBeginListener) {
+      session.off("Browser.downloadWillBegin", this.browserDownloadBeginListener as never);
+      this.browserDownloadBeginListener = null;
+    }
+    if (this.browserDownloadProgressListener) {
+      session.off("Browser.downloadProgress", this.browserDownloadProgressListener as never);
+      this.browserDownloadProgressListener = null;
     }
 
     if (wasDiscovering) {
@@ -2507,7 +2560,7 @@ export class ContextPolicyCoordinator {
         }
 
         const headerEntries = Object.entries(headers).map(([name, value]) => ({ name, value }));
-        if (isDownloadDocumentResponse(headerEntries)) {
+        if (isDownloadDocumentResponse(headerEntries) && !owner.awaitingDownload) {
           await route.abort("blockedbyclient").catch(() => {});
           return;
         }

@@ -233,9 +233,19 @@ export async function runtimeRestartProfileForClient(
               (p) => !handle.reattachedOrphanPages!.has(p) || host.tabs.getPageOwner(p) !== null,
             )
           : handle.context.pages();
-        const blockerType = hasLiveOwnPopup
+        const rawBlockerType = hasLiveOwnPopup
           ? "operator_tab_or_popup"
           : restartBlockerHint(livePages, ownPagesSet, handle.startupPage);
+        // Honor Hub Controls `internalPages`: when `allow`, non-sensitive Chrome onboarding/error
+        // bootstrap pages do not block restarting the profile.
+        const internalPagesMode = host.store?.controls
+          ? resolveControls(host.store.controls.read().controls, { profileId: safeId, clientId }).internalPages
+          : "block";
+        const blockerType =
+          (rawBlockerType === "browser_onboarding" || rawBlockerType === "browser_navigation_error") &&
+          internalPagesMode === "allow"
+            ? null
+            : rawBlockerType;
         if (blockerType) {
           const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, livePages, handle.startupPage);
           const blockerLabel = hasLiveOwnPopup

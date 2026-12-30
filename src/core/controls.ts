@@ -37,13 +37,15 @@ export class ControlStore {
         advanced: [],
         grants: [],
         profiles: Object.fromEntries(
-          profiles.map((p) => [
-            p.id,
-            {
-              autoLaunch: !!p.auto_launch,
-              files: !!p.staging_enabled,
-            },
-          ]),
+          profiles.flatMap((p) => {
+            // Preserve non-default opt-ins (`staging_enabled = 1` -> `files: true`) and legacy
+            // `auto_launch = 0` (`autoLaunchBrowser: "block"` so upgrade never silently widens auto-launch),
+            // while NEVER stamping default `files: false` overrides that would shadow Global/Device `files: true`.
+            const overrides: Flags = {};
+            if (p.staging_enabled === 1) overrides.files = true;
+            if (p.auto_launch === 0) overrides.autoLaunchBrowser = "block";
+            return Object.keys(overrides).length > 0 ? [[p.id, overrides]] : [];
+          }),
         ),
       };
       db.run("INSERT OR IGNORE INTO controls VALUES(1,0,?)", [JSON.stringify(initial)]);
@@ -76,8 +78,21 @@ export class ControlStore {
   }
   override(id: string, patch: Partial<Flags> | null) {
     const { controls, revision } = this.read();
-    if (patch) controls.profiles[id] = { ...controls.profiles[id], ...patch };
-    else {
+    if (patch) {
+      const next: Partial<Flags> = { ...controls.profiles[id], ...patch };
+      // Normalize canonical overrides and strip shadowed legacy aliases so one control = one key.
+      if (patch.files !== undefined || patch.stagingEnabled !== undefined) {
+        next.files = patch.files ?? patch.stagingEnabled;
+        delete next.stagingEnabled;
+        delete next.filesAndStaging;
+      }
+      if (patch.autoLaunchBrowser !== undefined || patch.autoLaunch !== undefined) {
+        next.autoLaunchBrowser =
+          patch.autoLaunchBrowser ?? (patch.autoLaunch ? "allow" : "block");
+        delete next.autoLaunch;
+      }
+      controls.profiles[id] = next;
+    } else {
       delete controls.profiles[id];
       controls.companions = controls.companions?.filter((c) => c.profileId !== id);
       controls.grants = controls.grants.filter((g) => g.clientId !== id && g.profileId !== id);

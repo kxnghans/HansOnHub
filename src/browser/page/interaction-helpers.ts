@@ -206,6 +206,7 @@ export async function resolveInteractionTarget(
   canReadDiagnostics: (url: string) => boolean = () => false,
 ): Promise<{ handle: TargetHandle; targetUrl: string }> {
   const upload = actionType === "upload_file";
+  const isCheckAction = actionType === "check" || actionType === "uncheck";
   const hidden = (matchCount: number) => new HansonError(
     "ELEMENT_NOT_INTERACTABLE",
     "Target element is hidden",
@@ -216,6 +217,16 @@ export async function resolveInteractionTarget(
     if (upload && await handle.evaluate(
       (el) => el instanceof HTMLInputElement && el.type === "file",
     ).catch(() => false) === true) return;
+    if (isCheckAction && await handle.evaluate((el) => {
+      if (!(el instanceof HTMLInputElement) || (el.type !== "checkbox" && el.type !== "radio")) return false;
+      const isElVisible = (node: Element | null) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const st = getComputedStyle(node);
+        return st.display !== "none" && st.visibility !== "hidden" && node.getClientRects().length > 0;
+      };
+      if (el.labels && Array.from(el.labels).some(isElVisible)) return true;
+      return isElVisible(el.closest("label"));
+    }).catch(() => false) === true) return;
     throw hidden(matchCount);
   };
 
@@ -227,8 +238,8 @@ export async function resolveInteractionTarget(
 
   const locator = page.locator(selector);
   const visible = locator.filter({ visible: true });
-  // Uploads retain strict selector matching, including hidden native file inputs.
-  const eligible = upload ? locator : visible;
+  // Uploads and label-wrapped sr-only checkboxes/radios retain strict selector matching before verifyVisibility.
+  const eligible = upload || isCheckAction ? locator : visible;
   const deadline = performance.now() + timeoutMs;
   const counts = async () => {
     const [matchCount, visibleCount] = await Promise.all([

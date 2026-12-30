@@ -1225,7 +1225,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             (p) => !handle.reattachedOrphanPages!.has(p) || this.tabs.getPageOwner(p) !== null,
           )
         : handle.context.pages();
-      if (restartBlockerHint(livePages, ownPagesSet, handle.startupPage) !== null) {
+      const stepDownBlocker = restartBlockerHint(livePages, ownPagesSet, handle.startupPage);
+      const internalPagesMode = this.store?.controls
+        ? resolveControls(this.store.controls.read().controls, { profileId, clientId: entry.clientId }).internalPages
+        : "block";
+      if (
+        stepDownBlocker !== null &&
+        !(
+          internalPagesMode === "allow" &&
+          (stepDownBlocker === "browser_onboarding" || stepDownBlocker === "browser_navigation_error")
+        )
+      ) {
         continue;
       }
 
@@ -2977,15 +2987,30 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     if (!attachedState && options?.allowAutoLaunch === true && !isExternalAttachOnly) {
       const controlsSnapshot = this.store?.controls?.read().controls;
-      const autoLaunchMode: "block" | "ask" | "allow" = controlsSnapshot
-        ? resolveControls(controlsSnapshot, {
-            profileId,
-            ...(options.clientId ? { clientId: options.clientId } : {}),
-            ...(options.origin ? { origin: options.origin } : {}),
-          }).autoLaunchBrowser
-        : storedProfile?.autoLaunch === true
-          ? "allow"
-          : "block";
+      let autoLaunchMode: "block" | "ask" | "allow";
+      if (storedProfile?.isProtected === true) {
+        // Protected profiles never inherit default `"allow"` auto-launch from Global/Device (Principle #2).
+        const profileLayer = controlsSnapshot?.profiles?.[profileId];
+        const explicitMode =
+          profileLayer?.autoLaunchBrowser ??
+          (typeof profileLayer?.autoLaunch === "boolean"
+            ? profileLayer.autoLaunch
+              ? "allow"
+              : "block"
+            : undefined);
+        autoLaunchMode =
+          explicitMode ?? (storedProfile.autoLaunch === true ? "allow" : "block");
+      } else {
+        autoLaunchMode = controlsSnapshot
+          ? resolveControls(controlsSnapshot, {
+              profileId,
+              ...(options.clientId ? { clientId: options.clientId } : {}),
+              ...(options.origin ? { origin: options.origin } : {}),
+            }).autoLaunchBrowser
+          : storedProfile?.autoLaunch === true
+            ? "allow"
+            : "block";
+      }
 
       let shouldLaunch = autoLaunchMode === "allow";
       if (autoLaunchMode === "ask" && options.clientId) {
@@ -3032,7 +3057,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       if (shouldLaunch) {
-        const resolvedBg = this.resolveRunInBackgroundMode(profileId, storedProfile);
+        const resolvedBg = this.resolveRunInBackgroundMode(profileId, storedProfile, {
+          ...(options.clientId ? { clientId: options.clientId } : {}),
+          ...(options.origin ? { origin: options.origin } : {}),
+        });
         const storeHeadless = resolvedBg !== "off";
         const headless =
           process.env.HANSONHUB_HEADED === "1"
@@ -3101,9 +3129,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (this.store.getPaused() || this.store.recovery?.state(profileId).paused ||
         this.takeoverSessions.getMode(profileId) === "control") {
       throw new HansonError("PROFILE_PAUSED", "Browser operations are paused.");
-    }
-    if (changesSelection && (profile.isProtected || profile.unmanaged)) {
-      throw new HansonError("FORBIDDEN", "Tab changes require an unprotected managed profile.");
     }
     if (changesSelection && this.store.recovery?.state(profileId).pending) {
       throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before changing tabs.");

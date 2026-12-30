@@ -39,9 +39,13 @@ export function recoverDestination(tab: OwnedClientTab, policy: IPolicyEvaluator
 export function checkErrorDocument(tab: OwnedClientTab, policy: IPolicyEvaluator) {
   const failure = failures.get(tab);
   if (!failure || !/^(?:chrome-error|edge-error):/.test(tab.page.url())) return;
-  if (failure.expires <= Date.now() || !policy.evaluateNavigation(tab.clientId, tab.profileId, failure.url).allowed) {
+  if (failure.expires <= Date.now()) {
     failures.delete(tab);
-    throw new HansonError("ORIGIN_NOT_ALLOWED", "The previous destination is unavailable.");
+    throw new HansonError("STALE_REF", "The previous failed navigation expired. Navigate to an authorized URL.");
+  }
+  if (!policy.evaluateNavigation(tab.clientId, tab.profileId, failure.url).allowed) {
+    failures.delete(tab);
+    throw new HansonError("ORIGIN_NOT_ALLOWED", "The previous destination is no longer authorized.");
   }
   throw navigationFailure(tab);
 }

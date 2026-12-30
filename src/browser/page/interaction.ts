@@ -1183,10 +1183,18 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
         if (fOrigin !== pageOrigin) continue;
         const populated = await frame
           .evaluate(() => {
+            const isVisibleField = (node: Element): boolean => {
+              if (!(node instanceof HTMLElement)) return true;
+              const st = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+              if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+              return typeof node.getClientRects === "function" ? node.getClientRects().length > 0 : true;
+            };
             const secretEls = document.querySelectorAll(
               'input[type="password"], [data-hansonhub-secret-field="1"], [autocomplete*="cc-number" i], [autocomplete*="cc-csc" i], [autocomplete*="cc-exp" i], [autocomplete*="current-password" i], [autocomplete*="new-password" i]',
             );
             for (const el of Array.from(secretEls)) {
+              const explicitSecret = el.getAttribute?.("data-hansonhub-secret-field") === "1";
+              if (!explicitSecret && !isVisibleField(el)) continue;
               if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
                 if ((el.value ?? "").length > 0) return true;
               } else if (el instanceof HTMLElement && el.isContentEditable) {
