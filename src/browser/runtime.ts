@@ -89,6 +89,7 @@ import {
 } from "./page/agent-visual-overlay";
 import { InteractionPacer, resolvePaceMinIntervalMs } from "./pacing";
 import { resolveControls } from "../contracts/controls";
+import { matchingSiteKey } from "@hansonhub/contracts/resolve-controls";
 import { SessionKeepAlive } from "./session-keepalive";
 import {
   TakeoverSessionManager,
@@ -1225,7 +1226,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             (p) => !handle.reattachedOrphanPages!.has(p) || this.tabs.getPageOwner(p) !== null,
           )
         : handle.context.pages();
-      if (restartBlockerHint(livePages, ownPagesSet, handle.startupPage) !== null) {
+      const stepDownBlocker = restartBlockerHint(livePages, ownPagesSet, handle.startupPage);
+      const internalPagesMode = this.store?.controls
+        ? resolveControls(this.store.controls.read().controls, { profileId, clientId: entry.clientId }).internalPages
+        : "block";
+      if (
+        stepDownBlocker !== null &&
+        !(
+          internalPagesMode === "allow" &&
+          (stepDownBlocker === "browser_onboarding" || stepDownBlocker === "browser_navigation_error")
+        )
+      ) {
         continue;
       }
 
@@ -2977,15 +2988,47 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     if (!attachedState && options?.allowAutoLaunch === true && !isExternalAttachOnly) {
       const controlsSnapshot = this.store?.controls?.read().controls;
-      const autoLaunchMode: "block" | "ask" | "allow" = controlsSnapshot
-        ? resolveControls(controlsSnapshot, {
-            profileId,
-            ...(options.clientId ? { clientId: options.clientId } : {}),
-            ...(options.origin ? { origin: options.origin } : {}),
-          }).autoLaunchBrowser
-        : storedProfile?.autoLaunch === true
-          ? "allow"
-          : "block";
+      let autoLaunchMode: "block" | "ask" | "allow";
+      if (storedProfile?.isProtected === true) {
+        // Protected profiles never inherit default `"allow"` auto-launch from Global/Device (Principle #2),
+        // while narrower explicit Site/Client `"block"` or `"ask"` overrides still tighten access (deny-wins).
+        const extractAutoLaunch = (
+          layer?: { autoLaunchBrowser?: "block" | "ask" | "allow"; autoLaunch?: boolean },
+        ): "block" | "ask" | "allow" | undefined =>
+          layer?.autoLaunchBrowser ??
+          (typeof layer?.autoLaunch === "boolean"
+            ? layer.autoLaunch
+              ? "allow"
+              : "block"
+            : undefined);
+        const rank: Record<"block" | "ask" | "allow", number> = { block: 0, ask: 1, allow: 2 };
+        const profileLayer = controlsSnapshot?.profiles?.[profileId];
+        let mode: "block" | "ask" | "allow" =
+          extractAutoLaunch(profileLayer) ?? (storedProfile.autoLaunch === true ? "allow" : "block");
+        const matchedSite = options.origin
+          ? matchingSiteKey(controlsSnapshot?.sites, options.origin)
+          : undefined;
+        const narrowerModes = [
+          options.clientId ? extractAutoLaunch(controlsSnapshot?.clients?.[options.clientId]) : undefined,
+          matchedSite ? extractAutoLaunch(controlsSnapshot?.sites?.[matchedSite]) : undefined,
+        ];
+        for (const narrower of narrowerModes) {
+          if (narrower && rank[narrower] < rank[mode]) {
+            mode = narrower;
+          }
+        }
+        autoLaunchMode = mode;
+      } else {
+        autoLaunchMode = controlsSnapshot
+          ? resolveControls(controlsSnapshot, {
+              profileId,
+              ...(options.clientId ? { clientId: options.clientId } : {}),
+              ...(options.origin ? { origin: options.origin } : {}),
+            }).autoLaunchBrowser
+          : storedProfile?.autoLaunch === true
+            ? "allow"
+            : "block";
+      }
 
       let shouldLaunch = autoLaunchMode === "allow";
       if (autoLaunchMode === "ask" && options.clientId) {
@@ -3032,7 +3075,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       if (shouldLaunch) {
-        const resolvedBg = this.resolveRunInBackgroundMode(profileId, storedProfile);
+        const resolvedBg = this.resolveRunInBackgroundMode(profileId, storedProfile, {
+          ...(options.clientId ? { clientId: options.clientId } : {}),
+          ...(options.origin ? { origin: options.origin } : {}),
+        });
         const storeHeadless = resolvedBg !== "off";
         const headless =
           process.env.HANSONHUB_HEADED === "1"
@@ -3101,9 +3147,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (this.store.getPaused() || this.store.recovery?.state(profileId).paused ||
         this.takeoverSessions.getMode(profileId) === "control") {
       throw new HansonError("PROFILE_PAUSED", "Browser operations are paused.");
-    }
-    if (changesSelection && (profile.isProtected || profile.unmanaged)) {
-      throw new HansonError("FORBIDDEN", "Tab changes require an unprotected managed profile.");
     }
     if (changesSelection && this.store.recovery?.state(profileId).pending) {
       throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before changing tabs.");

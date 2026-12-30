@@ -4,7 +4,11 @@ import type { Page } from "playwright-core";
 import { z } from "zod";
 import { HansonError, parseCanonicalOrigin } from "../contracts";
 import {
-  AUTH_PASSWORD_INPUT_SELECTOR, AUTH_USERNAME_INPUT_SELECTOR, OTP_INPUT_SELECTOR, SPLIT_OTP_INPUT_SELECTOR,
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_USERNAME_INPUT_SELECTOR,
+  isTrustedAuthFrameOrigin,
+  OTP_INPUT_SELECTOR,
+  SPLIT_OTP_INPUT_SELECTOR,
 } from "./login/trusted-frames";
 import { parseLoginSecretValue, type ResolvedVaultBinding } from "./vault/bindings";
 import { listResolvedVaultBindingsAsync, listTakeoverSearchBindings } from "./vault/folder-discovery";
@@ -166,13 +170,13 @@ function bindingToSearchCandidate(b: ResolvedVaultBinding) {
 
 // Check the document again inside the same synchronous operation that writes the values.
 // Never submit forms, follow redirects, or send raw Playwright errors back to the operator.
-async function fillFields(
-  page: Page,
-  origin: string,
+async function fillFieldsInTarget(
+  target: { evaluate: Page["evaluate"] },
+  expectedOrigin: string,
   binding: ResolvedVaultBinding,
   values: { username: string | null; password: string } | { code: string } | { secret: string },
-) {
-  const filled = await page.evaluate(({ origin, values, userSelector, passwordSelector, otpSelector }) => {
+): Promise<boolean> {
+  return target.evaluate(({ origin, values, userSelector, passwordSelector, otpSelector }) => {
     if (location.origin !== origin) return false;
     const isVisible = (el: HTMLElement) =>
       el.getClientRects().length > 0 && getComputedStyle(el).visibility === "visible";
@@ -247,11 +251,76 @@ async function fillFields(
     }
     return false;
   }, {
-    origin, values,
+    origin: expectedOrigin, values,
     userSelector: binding.usernameSelector ?? AUTH_USERNAME_INPUT_SELECTOR,
     passwordSelector: binding.passwordSelector ?? AUTH_PASSWORD_INPUT_SELECTOR,
     otpSelector: binding.totpSelector ?? `${OTP_INPUT_SELECTOR},${SPLIT_OTP_INPUT_SELECTOR}`,
   }).catch(() => false);
+}
+
+async function fillFields(
+  page: Page,
+  origin: string,
+  binding: ResolvedVaultBinding,
+  values: { username: string | null; password: string } | { code: string } | { secret: string },
+) {
+  let filled = await fillFieldsInTarget(page, origin, binding, values);
+  if (!filled && typeof page.frames === "function") {
+    const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+    for (const frame of page.frames()) {
+      if (!frame || frame === mainFrame || frame.isDetached?.()) continue;
+      // Re-verify top-level page origin before touching any child frame.
+      let topOrigin: string | null = null;
+      try {
+        topOrigin = parseCanonicalOrigin(page.url());
+      } catch {
+        topOrigin = null;
+      }
+      if (topOrigin !== origin) break;
+      let frameOrigin: string | null = null;
+      try {
+        frameOrigin = parseCanonicalOrigin(frame.url());
+      } catch {
+        frameOrigin = null;
+      }
+      if (!frameOrigin || !frameOrigin.startsWith("https://")) continue;
+      const frameAllowed =
+        frameOrigin === origin ||
+        frameOrigin === binding.origin ||
+        isTrustedAuthFrameOrigin(origin, frameOrigin);
+      if (!frameAllowed) continue;
+      // Verify the entire ancestor frame chain up to mainFrame stays attached and trusted,
+      // preventing an untrusted third-party iframe from nesting a matching-origin child frame.
+      let ancestorTrusted = true;
+      let parent = typeof frame.parentFrame === "function" ? frame.parentFrame() : mainFrame;
+      let depth = 0;
+      while (parent && parent !== mainFrame) {
+        depth += 1;
+        if (depth > 16 || parent.isDetached?.()) {
+          ancestorTrusted = false;
+          break;
+        }
+        let parentOrigin: string | null = null;
+        try {
+          parentOrigin = parseCanonicalOrigin(parent.url());
+        } catch {
+          parentOrigin = null;
+        }
+        if (
+          !parentOrigin ||
+          !parentOrigin.startsWith("https://") ||
+          (parentOrigin !== origin && !isTrustedAuthFrameOrigin(origin, parentOrigin))
+        ) {
+          ancestorTrusted = false;
+          break;
+        }
+        parent = typeof parent.parentFrame === "function" ? parent.parentFrame() : mainFrame;
+      }
+      if (!ancestorTrusted) continue;
+      filled = await fillFieldsInTarget(frame as unknown as { evaluate: Page["evaluate"] }, frameOrigin, binding, values);
+      if (filled) break;
+    }
+  }
   if (!filled) throw new HansonError("FORBIDDEN", "No matching field to fill.");
 }
 

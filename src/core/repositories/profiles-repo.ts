@@ -158,8 +158,8 @@ export class ProfilesRepository {
 
     if (params.autoLaunch !== undefined || params.stagingEnabled !== undefined) {
       this.controls.override(parsedId.data, {
-        ...(params.autoLaunch !== undefined ? { autoLaunch } : {}),
-        ...(params.stagingEnabled !== undefined ? { stagingEnabled } : {}),
+        ...(params.autoLaunch !== undefined ? { autoLaunchBrowser: autoLaunch ? "allow" : "block" } : {}),
+        ...(params.stagingEnabled !== undefined ? { files: stagingEnabled } : {}),
       });
     }
     return this.controls.profile({
@@ -237,8 +237,8 @@ export class ProfilesRepository {
 
     if (patch.autoLaunch !== undefined || patch.stagingEnabled !== undefined) {
       this.controls.override(existing.id, {
-        ...(patch.autoLaunch !== undefined ? { autoLaunch: nextAutoLaunch } : {}),
-        ...(patch.stagingEnabled !== undefined ? { stagingEnabled: nextStagingEnabled } : {}),
+        ...(patch.autoLaunch !== undefined ? { autoLaunchBrowser: nextAutoLaunch ? "allow" : "block" } : {}),
+        ...(patch.stagingEnabled !== undefined ? { files: nextStagingEnabled } : {}),
       });
     }
     return {

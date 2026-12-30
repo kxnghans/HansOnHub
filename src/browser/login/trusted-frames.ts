@@ -61,6 +61,11 @@ export const TRUSTED_AUTH_FRAME_RULES: readonly TrustedAuthFrameRule[] = [
     authContext2faTextSource:
       "two[\\s-]?factor\\s+authentication|enter\\s+(?:the\\s+)?verification\\s+code|trust\\s+this\\s+browser|verify\\s+with",
   },
+  {
+    id: "microsoft",
+    parentHosts: ["microsoft.com", "office.com", "live.com", "azure.com"],
+    trustedChildOrigins: ["https://login.microsoftonline.com", "https://login.live.com"],
+  },
 ];
 
 function canonicalHttpsDefaultPortOrigin(urlOrOrigin: string | null | undefined): string | null {

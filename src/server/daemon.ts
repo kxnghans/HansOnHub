@@ -1354,6 +1354,8 @@ export class DaemonServer implements IDaemonServer {
         autoInstall: false,
         isAutoInstallEnabled: () => false,
         isGuestMode: () => !this.relayConfig && !this.cloudSyncCredentials,
+        isUpdateChecksEnabled: () =>
+          this.store.controls ? resolveControls(this.store.controls.read().controls).autoUpdate : true,
         checkIntervalMs: this.autoUpdateIntervalMs,
         initialDelayMs: this.autoUpdateInitialDelayMs,
         checkImpl: this.checkForUpdatesImpl,

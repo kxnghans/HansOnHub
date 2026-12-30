@@ -5,6 +5,7 @@ import {
   type IStateStore,
   type ScopeFlags,
 } from "../contracts";
+import { matchingSiteKey } from "@hansonhub/contracts/resolve-controls";
 import { DEFAULT_MAX_STAGING_FILE_BYTES } from "./staging";
 
 export interface EffectiveFilePolicy {
@@ -93,13 +94,17 @@ export function resolveEffectiveFilePolicy(params: {
   });
 
   if (profile.isProtected) {
-    // Protected profiles never widen via inherited opt-out flags, but explicit narrower denials
-    // (direct `files: false`, legacy aliases, or `permissionsPreset: "block" | "ask"`) still apply.
-    const siteExplicit = origin ? resolveExplicitLayerFiles(controls.sites?.[origin]) : undefined;
+    // Protected profiles never widen via inherited Global/Device opt-out flags, but honor
+    // explicit profile-level opt-in/denial and narrower site (including wildcard) or client denials.
+    const profileExplicit = resolveExplicitLayerFiles(controls.profiles?.[profileId]);
+    const matchedSite = origin ? matchingSiteKey(controls.sites, origin) : undefined;
+    const siteExplicit = matchedSite ? resolveExplicitLayerFiles(controls.sites?.[matchedSite]) : undefined;
     const clientExplicit = clientId ? resolveExplicitLayerFiles(controls.clients?.[clientId]) : undefined;
-    const deniedByNarrowerScope = siteExplicit === false || clientExplicit === false;
+    const deniedByNarrowerScope =
+      profileExplicit === false || siteExplicit === false || clientExplicit === false;
+    const explicitlyEnabled = profileExplicit === true || profile.stagingEnabled === true;
     return {
-      enabled: profile.stagingEnabled === true && !deniedByNarrowerScope,
+      enabled: explicitlyEnabled && !deniedByNarrowerScope,
       maxFileBytes: resolved.maxStagingFileBytes,
       diskReserveBytes: resolved.stagingDiskReserveBytes,
       retentionMs: resolved.stagingRetentionMs,
@@ -138,14 +143,15 @@ export function hasAnyEffectiveFileAccess(params: {
   }
 
   for (const siteOrigin of Object.keys(controls.sites)) {
+    const probeOrigin = siteOrigin.includes("*.") ? siteOrigin.replace("*.", "sub.") : siteOrigin;
     const siteEffective = resolveEffectiveFilePolicy({
       store,
       profileId,
       clientId,
-      origin: siteOrigin,
+      origin: probeOrigin,
     });
     if (!siteEffective.enabled) continue;
-    if (!policy || !clientId || policy.evaluateNavigation(clientId, profileId, siteOrigin).allowed) {
+    if (!policy || !clientId || policy.evaluateNavigation(clientId, profileId, probeOrigin).allowed) {
       return true;
     }
   }

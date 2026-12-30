@@ -1821,11 +1821,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       }
 
       if (method === "POST" && (pathname === "/api/vaults/verify" || pathname === "/api/vaults/bitwarden")) {
-        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
-            !isAllowedLoopbackHostHeader(url.host) || !options.refreshVaultHealth) {
-          throw new HansonError("FORBIDDEN", "Use the local Guest Console on the browser device.");
+        if (!options.refreshVaultHealth) {
+          throw new HansonError("FORBIDDEN", "Vault health refresh is unavailable.");
         }
         if (pathname === "/api/vaults/bitwarden") {
+          if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+              !isAllowedLoopbackHostHeader(url.host)) {
+            throw new HansonError("FORBIDDEN", "Use the local Guest Console on the browser device.");
+          }
           const current = () => !request.signal.aborted && !store.getSettings().paused &&
             !store.controls?.read().controls.vaults?.some(v => v.id.toLowerCase() === "bitwarden" && !v.enabled);
           if (!current() || !options.bitwardenSession) throw new HansonError("FORBIDDEN", "Bitwarden access is unavailable.");
