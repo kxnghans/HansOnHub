@@ -44,6 +44,11 @@ export class ProfilesRepository {
   }
 
   getProfile(profileId: string): ProfileRecord | null {
+    const raw = this.getStoredProfile(profileId);
+    return raw ? this.controls.profile(raw) : null;
+  }
+
+  private getStoredProfile(profileId: string): ProfileRecord | null {
     // Prefer exact primary-key match; fall back to case-insensitive lookup for legacy mixed-case rows.
     const exact = this.db
       .query<ProfileRow, [string]>(
@@ -54,7 +59,7 @@ export class ProfilesRepository {
       )
       .get(profileId);
     if (exact) {
-      return this.controls.profile(mapProfileRow(exact));
+      return mapProfileRow(exact);
     }
 
     const caseFolded = this.db
@@ -67,7 +72,7 @@ export class ProfilesRepository {
          LIMIT 1`
       )
       .get(profileId);
-    return caseFolded ? this.controls.profile(mapProfileRow(caseFolded)) : null;
+    return caseFolded ? mapProfileRow(caseFolded) : null;
   }
 
   createProfile(params: CreateProfileParams): ProfileRecord {
@@ -179,7 +184,7 @@ export class ProfilesRepository {
   }
 
   updateProfile(profileId: string, patch: UpdateProfileParams): ProfileRecord {
-    const existing = this.getProfile(profileId);
+    const existing = this.getStoredProfile(profileId);
     if (!existing) {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile '${profileId}' not found`);
     }
@@ -241,15 +246,7 @@ export class ProfilesRepository {
         ...(patch.stagingEnabled !== undefined ? { files: nextStagingEnabled } : {}),
       });
     }
-    return {
-      ...existing,
-      name: nextName,
-      autoLaunch: nextAutoLaunch,
-      isProtected: nextProtected,
-      browseMode: nextBrowseMode,
-      stagingEnabled: nextStagingEnabled,
-      updatedAt,
-    };
+    return this.getProfile(existing.id)!;
   }
 
   deleteProfile(profileId: string): boolean {

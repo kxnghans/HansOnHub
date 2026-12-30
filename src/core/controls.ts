@@ -1,3 +1,4 @@
+import { canonicalLayer } from "@hansonhub/contracts/resolve-controls";
 import type { Database } from "bun:sqlite";
 import {
   controlsSchema,
@@ -79,23 +80,7 @@ export class ControlStore {
   override(id: string, patch: Partial<Flags> | null) {
     const { controls, revision } = this.read();
     if (patch) {
-      const next: Partial<Flags> = { ...controls.profiles[id], ...patch };
-      // Normalize canonical overrides and strip shadowed legacy aliases so one control = one key.
-      if (
-        patch.files !== undefined ||
-        patch.stagingEnabled !== undefined ||
-        patch.filesAndStaging !== undefined
-      ) {
-        next.files = patch.files ?? patch.stagingEnabled ?? patch.filesAndStaging;
-        delete next.stagingEnabled;
-        delete next.filesAndStaging;
-      }
-      if (patch.autoLaunchBrowser !== undefined || patch.autoLaunch !== undefined) {
-        next.autoLaunchBrowser =
-          patch.autoLaunchBrowser ?? (patch.autoLaunch ? "allow" : "block");
-        delete next.autoLaunch;
-      }
-      controls.profiles[id] = next;
+      controls.profiles[id] = canonicalLayer({ ...controls.profiles[id], ...canonicalLayer(patch) });
     } else {
       delete controls.profiles[id];
       controls.companions = controls.companions?.filter((c) => c.profileId !== id);
@@ -106,7 +91,7 @@ export class ControlStore {
   overrideSite(origin: string, patch: Partial<Flags> | null) {
     const { controls, revision } = this.read();
     const sites = { ...(controls.sites ?? {}) };
-    if (patch) sites[origin] = { ...sites[origin], ...patch };
+    if (patch) sites[origin] = canonicalLayer({ ...sites[origin], ...canonicalLayer(patch) });
     else delete sites[origin];
     controls.sites = sites;
     this.save(revision, controls);
@@ -114,13 +99,16 @@ export class ControlStore {
   overrideClient(clientId: string, patch: Partial<Flags> | null) {
     const { controls, revision } = this.read();
     const clients = { ...(controls.clients ?? {}) };
-    if (patch) clients[clientId] = { ...clients[clientId], ...patch };
+    if (patch) clients[clientId] = { ...clients[clientId], ...canonicalLayer(patch) };
     else delete clients[clientId];
     controls.clients = clients;
     this.save(revision, controls);
   }
   profile(p: ProfileRecord, controls = this.read().controls) {
-    const flags = resolveControls(controls, p.id);
-    return p.isProtected || p.unmanaged ? p : { ...p, ...flags };
+    const flags = resolveControls(controls, { profileId: p.id, profileProtected: p.isProtected });
+    if (p.unmanaged && !p.isProtected) return p;
+    return p.isProtected
+      ? { ...p, autoLaunch: flags.autoLaunch, stagingEnabled: flags.files }
+      : { ...p, ...flags };
   }
 }

@@ -790,7 +790,8 @@ export function Recovery({
   const [viewerSessionId] = useState(createViewerSessionId);
   const lockIdRef = useRef<string | undefined>(undefined);
   const streamModeRef = useRef<TakeoverMode>(initialMode ?? "control");
-  streamModeRef.current = streamMode;
+  const switchingRef = useRef(false);
+  const probingKeyboard = useRef(false);
   const cleanupRef = useRef<Promise<void>>(Promise.resolve());
   const takeoverSessionSeqRef = useRef(0);
   const viewportRevRef = useRef(0);
@@ -930,7 +931,7 @@ export function Recovery({
       if (
         takeoverSessionSeqRef.current !== sessionSeq ||
         viewportRevRef.current !== viewportRev ||
-        !snap
+        !snap || switchingRef.current || (snap.mode && snap.mode !== streamModeRef.current)
       ) {
         return false;
       }
@@ -938,7 +939,7 @@ export function Recovery({
       const hash = extractFrameHash(snap);
       if (hash) lastFrameHashRef.current = hash;
       if (snap.lockId) lockIdRef.current = snap.lockId;
-      if (snap.mode) setStreamMode(snap.mode);
+
       if (snap.bandwidthProfile) setBandwidthProfile(snap.bandwidthProfile);
       if (snap.base64 && !streamWsActiveRef.current) {
         painter.push(`data:image/jpeg;base64,${snap.base64}`);
@@ -958,6 +959,7 @@ export function Recovery({
       resizeTimerRef.current = null;
     }
     takeoverSessionSeqRef.current += 1;
+    switchingRef.current = false;
     takeoverActiveRef.current = false;
     frameGateRef.current.reset();
     inputQueueRef.current.reset();
@@ -1015,6 +1017,7 @@ export function Recovery({
     closeStreamSocket();
     clearInputRefreshTimer();
     takeoverSessionSeqRef.current += 1;
+    switchingRef.current = false;
     takeoverActiveRef.current = false;
     frameGateRef.current.reset();
     inputQueueRef.current.reset();
@@ -1030,7 +1033,8 @@ export function Recovery({
     setFullscreen(studioOnly ? isNarrowViewport() : false);
     setDesktopMode(false);
     setMagnified(false);
-    setStreamMode(initialMode ?? "control");
+    streamModeRef.current = initialMode ?? "control";
+    setStreamMode(streamModeRef.current);
     setSwitchingMode(false);
     setTouchKeyboardOpen(false);
     setRemoteInputType(undefined);
@@ -1188,7 +1192,7 @@ export function Recovery({
         cancelled ||
         inFlight ||
         streamWsActiveRef.current ||
-        inputInFlightCountRef.current > 0 ||
+        switchingRef.current || inputInFlightCountRef.current > 0 ||
         document.hidden ||
         !adapter.takeover
       ) {
@@ -1215,10 +1219,11 @@ export function Recovery({
             return;
           }
           const meta = extractUnchangedMetadata(res);
+          if (meta?.mode && meta.mode !== streamModeRef.current) { scheduleNext(); return; }
           if (meta?.frameHash) {
             lastFrameHashRef.current = meta.frameHash;
           }
-          if (meta?.mode) setStreamMode(meta.mode);
+
           if (meta?.bandwidthProfile) setBandwidthProfile(meta.bandwidthProfile);
           if (meta) {
             setFrame((prev) => (prev ? mergeUnchangedFrameMetadata(prev, meta) : prev));
@@ -1389,7 +1394,8 @@ export function Recovery({
       // while backgrounded so a hidden tab doesn't consume a live stream.
       if (document.hidden) deferredAcks++;
       else acknowledge();
-      if (closed) return;
+      // Acknowledge stale packets, but only the mode RPC can change ownership.
+      if (closed || switchingRef.current || (hdr.mode && hdr.mode !== streamModeRef.current)) return;
       if (decoded.imageBytes.byteLength) {
         painter.push(new Blob([decoded.imageBytes], { type: "image/jpeg" }), () => {
           if (closed) return;
@@ -1429,7 +1435,6 @@ export function Recovery({
       if (nextSnap.lockId) lockIdRef.current = nextSnap.lockId;
       if (samePreviewMetadata(lastMetadata, nextSnap)) return;
       lastMetadata = nextSnap;
-      if (nextSnap.mode) setStreamMode(nextSnap.mode);
       if (nextSnap.bandwidthProfile) setBandwidthProfile(nextSnap.bandwidthProfile);
       setFrame(previous => nextSnap.activeInput === undefined && previous?.url === nextSnap.url
         ? { ...nextSnap, activeInput: previous.activeInput } : nextSnap);
@@ -1464,7 +1469,7 @@ export function Recovery({
       resizeTimerRef.current = window.setTimeout(() => {
         if (
           takeoverSessionSeqRef.current !== sessionSeq ||
-          streamModeRef.current !== "control" ||
+          switchingRef.current || streamModeRef.current !== "control" ||
           !adapter.takeover
         ) {
           return;
@@ -1478,7 +1483,7 @@ export function Recovery({
           async () => {
             if (
               takeoverSessionSeqRef.current !== sessionSeq ||
-              streamModeRef.current !== "control" ||
+              switchingRef.current || streamModeRef.current !== "control" ||
               !adapter.takeover
             ) {
               resizeInFlightKeyRef.current = "";
@@ -1739,6 +1744,7 @@ export function Recovery({
       if (kind === "start") {
         viewportRevRef.current += 1;
         const ackViewportRev = viewportRevRef.current;
+        streamModeRef.current = resMode;
         setStreamMode(resMode);
         if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
         if (initialViewport) {
@@ -1801,18 +1807,21 @@ export function Recovery({
   };
 
   const switchStreamMode = async (nextMode: TakeoverMode) => {
-    if (!p || !adapter.takeover || !takeover || switchingMode || nextMode === streamMode) return;
+    if (!p || !adapter.takeover || !takeover || busy || switchingRef.current || nextMode === streamModeRef.current) return;
     if (nextMode === "watch" && pending) {
       setStatusNote("Finish verifying the interrupted action before handing back.");
       return;
     }
-    const prevMode = streamMode;
     const sessionSeq = takeoverSessionSeqRef.current;
-    const viewportRev = viewportRevRef.current;
-    const reqSeq = frameGateRef.current.next();
+    switchingRef.current = true;
+    viewportRevRef.current += 1;
     setSwitchingMode(true);
     setMagnified(false);
-    setStreamMode(nextMode);
+    showHud();
+    touchDragRef.current = null;
+    // Finish in-flight input before releasing the lock. New gestures are blocked.
+    await inputQueueRef.current.enqueue(async () => true);
+    if (takeoverSessionSeqRef.current !== sessionSeq) return;
     setError("");
     setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back…");
     if (nextMode === "watch") {
@@ -1854,6 +1863,10 @@ export function Recovery({
         lastViewportRef.current = "";
         resizeInFlightKeyRef.current = "";
       }
+      streamModeRef.current = confirmedMode;
+      switchingRef.current = false;
+      const viewportRev = ++viewportRevRef.current;
+      const reqSeq = frameGateRef.current.next();
       setStreamMode(confirmedMode);
       const snap = extractFrame(res);
       if (snap) {
@@ -1865,11 +1878,13 @@ export function Recovery({
       refresh();
     } catch (err) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
-      setStreamMode(prevMode);
       setStatusNote("");
       setError(err instanceof Error && err.message ? err.message : "Could not switch stream mode.");
     } finally {
-      if (takeoverSessionSeqRef.current === sessionSeq) setSwitchingMode(false);
+      if (takeoverSessionSeqRef.current === sessionSeq) {
+        switchingRef.current = false;
+        setSwitchingMode(false);
+      }
     }
   };
 
@@ -1909,6 +1924,7 @@ export function Recovery({
     queueMicrotask(() => {
       if (cancelled || autoStartKeyRef.current === key) return;
       autoStartKeyRef.current = key;
+      streamModeRef.current = targetMode;
       setStreamMode(targetMode);
       setFullscreen(isNarrowViewport());
       setOpen(true);
@@ -1956,7 +1972,7 @@ export function Recovery({
     event: TakeoverInputEvent,
     sessionSeq: number,
   ): Promise<{ frame: TakeoverFrameSnapshot | null; raw: TakeoverCallResult } | null> => {
-    if (!adapter.takeover || takeoverSessionSeqRef.current !== sessionSeq) return null;
+    if (!adapter.takeover || streamModeRef.current !== "control" || takeoverSessionSeqRef.current !== sessionSeq) return null;
     const viewportRev = viewportRevRef.current;
     const reqSeq = frameGateRef.current.next();
     inputInFlightCountRef.current += 1;
@@ -2011,7 +2027,7 @@ export function Recovery({
   };
 
   const sendInputRaw = (event: TakeoverInputEvent): Promise<TakeoverCallResult> => {
-    if (!p || !adapter.takeover || !takeover) return Promise.resolve(undefined);
+    if (!p || !adapter.takeover || !takeover || switchingRef.current || streamModeRef.current !== "control") return Promise.resolve(undefined);
     const sessionSeq = takeoverSessionSeqRef.current;
     return inputQueueRef.current
       .enqueue(
@@ -2022,7 +2038,7 @@ export function Recovery({
   };
 
   const sendInput = (event: TakeoverInputEvent): Promise<TakeoverFrameSnapshot | null> => {
-    if (!p || !adapter.takeover || !takeover) return Promise.resolve(null);
+    if (!p || !adapter.takeover || !takeover || switchingRef.current || streamModeRef.current !== "control") return Promise.resolve(null);
     const sessionSeq = takeoverSessionSeqRef.current;
     if (event.type === "move" || event.type === "scroll") {
       inputQueueRef.current.enqueueMotion(event, next => dispatchSingleInput(next, sessionSeq),
@@ -2165,7 +2181,9 @@ export function Recovery({
   // sending the click, then use its result solely to refine or dismiss focus.
   const tapRemote = (x: number, y: number, clickCount: number, touch: boolean) => {
     const proxy = touch ? kbdProxyRef.current : null;
+    probingKeyboard.current = true;
     proxy?.focus({ preventScroll: true });
+    probingKeyboard.current = false;
     const click = sendInput({ type: "click", x, y, button: "left", clickCount });
     if (!proxy) return;
     const target = click.then(snap => {
@@ -2175,6 +2193,7 @@ export function Recovery({
         return false;
       }
       showHud();
+      setTouchKeyboardOpen(true);
       setRemoteInputType(snap.activeInput.inputType);
       return true;
     });
@@ -2182,7 +2201,8 @@ export function Recovery({
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (pagesExpanded) setPagesExpanded(false);
+    if (pagesExpanded) { setPagesExpanded(false); e.preventDefault(); return; }
+    if (switchingRef.current) return;
     if (!takeover) return;
     if (isWatchMode) {
       if (hudHidden) showHud();
@@ -2206,14 +2226,12 @@ export function Recovery({
     if (!coarseTouch) {
       e.currentTarget.focus({ preventScroll: true });
     }
-    tuckHud();
     tapRemote(x, y, e.detail > 1 ? 2 : 1, coarseTouch);
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (pagesExpanded) setPagesExpanded(false);
-    if (!takeover || isWatchMode) return;
-    tuckHud();
+    if (pagesExpanded) { setPagesExpanded(false); e.preventDefault(); return; }
+    if (!takeover || switchingRef.current || isWatchMode) return;
     if (trackpadMode) {
       const tp = trackpadRef.current;
       const fw = frame?.width ?? 1280;
@@ -2282,8 +2300,7 @@ export function Recovery({
   };
 
   const handleViewportTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!takeover || isWatchMode) return;
-    tuckHud();
+    if (!takeover || switchingRef.current || isWatchMode) return;
     if (trackpadMode) {
       const tp = trackpadRef.current;
       const fw = frame?.width ?? 1280;
@@ -2366,8 +2383,7 @@ export function Recovery({
   };
 
   const handleViewportTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!takeover || isWatchMode) return;
-    tuckHud();
+    if (!takeover || switchingRef.current || isWatchMode) return;
     if (trackpadMode) {
       if (e.touches.length > 0) return;
       e.preventDefault();
@@ -2457,7 +2473,7 @@ export function Recovery({
   };
 
   const flushProxyText = (input: HTMLInputElement) => {
-    if (!takeover || isWatchMode) return;
+    if (!takeover || switchingRef.current || isWatchMode) return;
     const raw = input.value.replace(/^\u200b/, "");
     resetProxy(input);
     if (raw) void sendProxyBatch(splitPasteIntoInputEvents(raw));
@@ -2483,8 +2499,8 @@ export function Recovery({
   };
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    tuckHud();
-    if (!takeover || isWatchMode) return;
+    if (isWatchMode) tuckHud();
+    if (!takeover || switchingRef.current || isWatchMode) return;
     const { x, y } = mapPointerToRemoteCoords(
       previewRect(e.currentTarget),
       frame?.width ?? 1280,
@@ -2502,7 +2518,7 @@ export function Recovery({
   };
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!takeover || isWatchMode) return;
+    if (!takeover || switchingRef.current || isWatchMode) return;
     if (e.target === kbdProxyRef.current) return;
     if (composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
@@ -2511,7 +2527,6 @@ export function Recovery({
       closeBtnRef.current?.focus({ preventScroll: true });
       return;
     }
-    tuckHud();
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
       const lower = e.key.toLowerCase();
       if (lower === "v") {
@@ -2865,6 +2880,12 @@ export function Recovery({
                 )}
 
                 <div className="takeover-top-actions">
+                  {takeover && !isWatchMode && !touchKeyboardOpen && !hudPinned && (
+                    <button type="button" className="takeover-glass-circle" aria-label="Temporarily hide browser controls"
+                      title="Temporarily hide controls" onClick={tuckHud}>
+                      <PortalIcon name="eyeOff" size={16} />
+                    </button>
+                  )}
                   {takeover && (
                     <>
                       <button
@@ -2885,7 +2906,7 @@ export function Recovery({
                           title={magnified ? "Fit preview to screen" : "Magnify preview and pan locally"}
                           aria-pressed={magnified}
                           disabled={!frame}
-                          onClick={() => setMagnified(value => !value)}
+                          onClick={() => { showHud(); setMagnified(value => !value); }}
                         >
                           <PortalIcon name="search" size={16} />
                         </button>
@@ -2981,7 +3002,7 @@ export function Recovery({
                         : "Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
                   }
                   onClick={handleViewportClick}
-                  onScroll={isWatchMode ? tuckHud : undefined}
+                  onScroll={isWatchMode && magnified ? tuckHud : undefined}
                   onTouchStart={handleViewportTouchStart}
                   onTouchMove={handleViewportTouchMove}
                   onTouchEnd={handleViewportTouchEnd}
@@ -3040,7 +3061,7 @@ export function Recovery({
                       keyboardViewport.current = { height: visualHeight ?? window.innerHeight, reduced: false };
                       const stage = stageRef.current?.getBoundingClientRect();
                       if (stage?.height) overlayRef.current?.style.setProperty("--takeover-stage-height", `${stage.height}px`);
-                      setTouchKeyboardOpen(true);
+                      if (!probingKeyboard.current) setTouchKeyboardOpen(true);
                     }}
                     onBlur={e => {
                       keyboardViewport.current = null;

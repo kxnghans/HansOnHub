@@ -252,7 +252,7 @@ function writeLayerKeyFromResolved(
     layer.internalPages = resolved.internalPages;
   } else if (key === "autoLaunchBrowser") {
     layer.autoLaunchBrowser = resolved.autoLaunchBrowser;
-    layer.autoLaunch = resolved.autoLaunch;
+    delete layer.autoLaunch;
   } else {
     layer[key] = resolved[key];
   }
@@ -420,7 +420,7 @@ export function applyControlImpactSelection(params: {
       if (adoptOverrides.includes(token) && !p.isProtected) {
         const existingLayer = state.controls.profiles[p.id];
         if (existingLayer) {
-          const afterWithOverride = resolveControls(state.controls, { profileId: p.id });
+          const afterWithOverride = resolveControls(state.controls, { profileId: p.id, profileProtected: p.isProtected });
           const effectiveKeysToCheck =
             scopedChangedKeys.length > 0 ? scopedChangedKeys : activeControlKeys;
           const conflictingKeys = effectiveKeysToCheck.filter(
@@ -440,9 +440,9 @@ export function applyControlImpactSelection(params: {
       }
 
       // Preserve prior values as a profile override when the user detaches an inheriting branch.
-      if (!excluded.includes(token)) continue;
-      const old = resolveControls(before, { profileId: p.id });
-      const after = resolveControls(state.controls, { profileId: p.id });
+      if (p.isProtected || !excluded.includes(token)) continue;
+      const old = resolveControls(before, { profileId: p.id, profileProtected: p.isProtected });
+      const after = resolveControls(state.controls, { profileId: p.id, profileProtected: p.isProtected });
       for (const k of activeControlKeys) {
         if (old[k] !== after[k]) {
           const target = (state.controls.profiles[p.id] ??= {});
@@ -523,8 +523,8 @@ export function ControlImpactBody({
         recordResolvedDiff(prevParent, nextParent);
       }
       for (const p of profiles.filter((item) => item.nodeId === machine)) {
-        const old = resolveControls(before, { profileId: p.id });
-        const after = resolveControls(state.controls, { profileId: p.id });
+        const old = resolveControls(before, { profileId: p.id, profileProtected: p.isProtected });
+        const after = resolveControls(state.controls, { profileId: p.id, profileProtected: p.isProtected });
         recordResolvedDiff(old, after);
       }
       const beforeNode = resolveControls(before);
@@ -626,9 +626,9 @@ export function ControlImpactBody({
       const machineProfiles = profiles.filter((p) => p.nodeId === machine);
       const profileEntries = machineProfiles.map((p) => {
         const token = `${machine}:${p.id}`;
-        const afterBeforeProfileChoice = resolveControls(previewBaseControls, { profileId: p.id });
-        const afterResolved = resolveControls(resolvedControlsState, { profileId: p.id });
-        const old = before ? resolveControls(before, { profileId: p.id }) : undefined;
+        const afterBeforeProfileChoice = resolveControls(previewBaseControls, { profileId: p.id, profileProtected: p.isProtected });
+        const afterResolved = resolveControls(resolvedControlsState, { profileId: p.id, profileProtected: p.isProtected });
+        const old = before ? resolveControls(before, { profileId: p.id, profileProtected: p.isProtected }) : undefined;
         const changed = activeControlKeys.filter((k) => old?.[k] !== afterBeforeProfileChoice[k]);
         const hasProfileOverride = Boolean(
           before?.profiles[p.id] && Object.keys(before.profiles[p.id]!).length > 0,

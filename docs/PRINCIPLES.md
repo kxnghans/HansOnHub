@@ -12,7 +12,9 @@ An agent acts because the user asked it to, and modern AI models already enforce
 
 - **Default to Ask, not hard blocks:** If a normal browser can do it and the user has not explicitly placed a Block, HansOnHub should guide or ask rather than dead-ending.
 - **Hub Controls are authoritative (One Control = One Path):** `Block`, `Ask`, and `Allow` mean exactly what they say across the entire inheritance hierarchy (`Global → Device → Profile → Site / Client`) and across every enforcement surface (shared contracts, both policy engines, daemon runtime, MCP tool catalog, Relay, and Portal UI).
-  - Never ship a dead toggle, a shadow legacy flag (`stagingEnabled` / `autoLaunch`) that silently overrides a canonical Hub Control, or a hidden second lock (`advanced` / unpublished grant lists) that defeats an operator's `Allow` setting.
+  - Never ship a dead toggle, a shadow legacy flag (`stagingEnabled` / `autoLaunch`) that silently overrides a canonical Hub Control, or an unpublished restriction that defeats an operator's `Allow` setting.
+  - Arbitrary page JavaScript (`evaluate`) requires explicit Advanced client enrollment. Show this requirement in the Portal and explain it on denial. Enrollment still respects Write, site rules and sensitive-field protections.
+  - Protected profiles require explicit profile opt-in for Files and auto-launch. Site and client rules can narrow these permissions. Temporary approvals can satisfy Ask while Files is enabled and must expire on time.
   - Never stamp default `false` / `block` overrides onto lower scopes (profiles or devices) during migration or sync—**missing means inherit**; only explicit operator overrides live on lower scopes.
   - When the operator sets `Files`, `Submit & delete`, `Secrets & sign-in`, `Payments`, or `Add sites` to `Allow` / `On`, HansOnHub must execute (or propose, for `securityConfig: ask`) without hidden extra confirmation walls—while keeping invariant security boundaries intact.
 - **Opt-out by default:** Sites are accessible unless explicitly denied or caught by built-in guardrails.

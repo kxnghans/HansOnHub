@@ -111,6 +111,17 @@ test("Portal watches a repaint without input and refreshes without shifting the 
         if (width !== 390) await evidence("watch-" + width + "x" + height);
       }
       expect(await target.evaluate(() => window.innerWidth)).toBe(remoteWidth);
+      await viewer.getByRole("button", { name: "Take over browser control" }).tap();
+      const control = viewer.locator(".takeover-canvas-stage.is-interactive");
+      await control.waitFor();
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("control");
+      await control.tap({ position: { x: 150, y: 350 } });
+      await viewer.waitForFunction(() => document.activeElement !== document.querySelector(".takeover-kbd-proxy"));
+      expect(await viewer.locator(".is-hud-tucked").count()).toBe(0);
+      await evidence("control-mobile-dark");
+      await viewer.getByRole("button", { name: "Hand back control to agent" }).tap();
+      await viewer.locator(".takeover-canvas-stage.is-watching").waitFor();
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBe("watch");
       await viewer.getByRole("button", { name: "Close remote studio" }).tap();
       await viewer.locator(".takeover-overlay").waitFor({ state: "hidden" });
       expect(target.isClosed()).toBe(false);
@@ -132,6 +143,8 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       await viewer.locator(".page-refresh-btn").tap();
       await viewer.locator(".ptr-stage.is-pinned").waitFor();
       await viewer.waitForTimeout(400);
+      expect(await stage.evaluate(el => el.clientHeight)).toBeLessThanOrEqual(4);
+      expect(await viewer.getByText("Sign-in takeover needed on Studio").count()).toBe(0);
       await evidence("sticky-mobile-dark");
       expect(await viewer.evaluate(() => window.scrollY)).toBe(y);
       await viewer.locator(".ptr-stage.is-idle").waitFor({ state: "attached" });

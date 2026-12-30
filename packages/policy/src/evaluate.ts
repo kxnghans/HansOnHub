@@ -48,11 +48,8 @@ function classifyOriginError(raw: string): PolicyReasonCode {
   }
 }
 
-function isTimestampExpired(expiresAt: string | null | undefined, nowIso: string | undefined): boolean {
-  if (!expiresAt) {
-    return false;
-  }
-  if (!nowIso) {
+function isTimestampExpired(expiresAt: string | null | undefined, nowIso: string): boolean {
+  if (expiresAt == null) {
     return false;
   }
   const expiresMs = Date.parse(expiresAt);
@@ -65,7 +62,7 @@ function isTimestampExpired(expiresAt: string | null | undefined, nowIso: string
 
 function isSiteGrantActive(
   grant: PolicySiteGrant | null | undefined,
-  nowIso: string | undefined,
+  nowIso: string,
 ): grant is PolicySiteGrant {
   if (!grant) {
     return false;
@@ -82,7 +79,7 @@ function findActiveTemporaryGrant(params: {
   profileId: string;
   origin: string;
   action: ActionCategory;
-  nowIso: string | undefined;
+  nowIso: string;
 }): PolicyTemporaryGrant | null {
   const { grants, clientId, profileId, origin, action, nowIso } = params;
   if (!grants || grants.length === 0) {
@@ -96,7 +93,7 @@ function findActiveTemporaryGrant(params: {
     if (grant.remaining !== undefined && grant.remaining <= 0) {
       continue;
     }
-    if (isTimestampExpired(grant.expiresAt, nowIso)) {
+    if (!grant.expiresAt || isTimestampExpired(grant.expiresAt, nowIso)) {
       continue;
     }
     if (grant.origin && !matchesPolicyOrigin(grant.origin, origin)) {
@@ -161,7 +158,7 @@ function makeDecision(params: {
 }
 
 /**
- * Pure, deterministic policy evaluator for HansOnHub.
+ * Pass now to replay a decision deterministically. Live decisions sample the clock once.
  *
  * Enforces:
  * - SSRF & canonical origin validation
@@ -174,7 +171,7 @@ function makeDecision(params: {
  * - Plain-language explanations on every result
  */
 export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationResult {
-  const { action, target, controls, now } = input;
+  const { action, target, controls, now = new Date().toISOString() } = input;
   const globalDefaults = input.defaultActionRules ?? {
     read: "auto",
     wait: "auto",
@@ -195,6 +192,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
 
   const resolvedState = resolvePolicyControls(controls, {
     profileId: target.profileId,
+    profileProtected: input.profileProtected,
     origin: normalizedOrigin ?? target.origin,
     clientId: target.clientId,
   });
@@ -555,21 +553,8 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
       });
     }
 
-    // Files=Off outranks explicit site policies for uploads/downloads unless an active operator temporary grant applies.
+    // Files=Off outranks explicit site policies for uploads/downloads and temporary grants.
     if ((action === "upload" || action === "download") && !resolved.files) {
-      if (activeTempGrant) {
-        return makeDecision({
-          allowed: true,
-          requiresApproval: false,
-          tier: "auto",
-          reasonCode: "TEMPORARY_GRANT_ALLOWED",
-          winningScope: "temporary_grant",
-          action,
-          origin: normalizedOrigin,
-          policyId: activeTempGrant.id,
-          provenance,
-        });
-      }
       return makeDecision({
         allowed: false,
         requiresApproval: false,
@@ -642,19 +627,6 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
 
   if (action === "upload" || action === "download") {
     if (!resolved.files) {
-      if (activeTempGrant) {
-        return makeDecision({
-          allowed: true,
-          requiresApproval: false,
-          tier: "auto",
-          reasonCode: "TEMPORARY_GRANT_ALLOWED",
-          winningScope: "temporary_grant",
-          action,
-          origin: normalizedOrigin,
-          policyId: activeTempGrant.id,
-          provenance,
-        });
-      }
       return makeDecision({
         allowed: false,
         requiresApproval: false,

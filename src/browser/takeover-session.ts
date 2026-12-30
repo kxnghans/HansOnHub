@@ -1292,6 +1292,7 @@ export class TakeoverSessionManager {
       session.mode === "control",
     );
     const now = Date.now();
+    if (mode !== session.mode) this.clearPendingPaint(session);
     if (mode === "watch") {
       void this.releasePressedMouseButton(session);
       if (session.viewportOverridden) {
@@ -1321,6 +1322,7 @@ export class TakeoverSessionManager {
             return;
           }
           await boundCdp.send("Page.stopScreencast").catch(() => {});
+          if (session.viewportVersion !== ver || this.sessions.get(profileId) !== session || session.cdp !== boundCdp) return;
           await boundCdp
             .send("Page.startScreencast", this.screencastOptions(session))
             .catch(() => {});
@@ -1689,7 +1691,8 @@ export class TakeoverSessionManager {
         void session.page
           .title()
           .then((t) => {
-            if (this.sessions.get(session.profileId) === session) {
+            if (this.sessions.get(session.profileId) === session && session.cdp === boundCdp &&
+                session.pageSwitchVersion === boundPageSwitchVersion && session.lastKnownUrl === url) {
               session.lastKnownTitle = t;
             }
           })

@@ -611,22 +611,31 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     throw lastErr;
   }
 
-  async readControls(node:string) {
-    const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
-      controls_applied:number;controls_revision:number;daemon_version?:string|null}>>("/rest/v1/nodes?select=desired_controls,controls_revision,controls_applied,daemon_version&id=eq."+encodeURIComponent(node));
-    if (row && typeof row.daemon_version === "string") {
-      this.nodeVersions.set(node, row.daemon_version);
-    }
-    if (!row) return null;
-    const controls = row.desired_controls ?? {
-      hub: {},
-      node: {},
-      profiles: {},
-      advanced: [],
-      grants: [],
-    };
-    return {controls,revision:row.controls_revision,applied:row.controls_applied};
+  async readControls(node: string) {
+    return (await this.readControlsBatch([node])).get(node) ?? null;
   }
+
+  async readControlsBatch(nodes: string[]) {
+    type State = import("../types").ControlState;
+    type Row = { id: string; desired_controls: State["controls"] | null;
+      controls_applied: number; controls_revision: number; daemon_version?: string | null };
+    const result = new Map<string, State>();
+    const ids = [...new Set(nodes)];
+    // Bound PostgREST URLs, quote each ID, and keep owner RLS in effect.
+    for (let offset = 0; offset < ids.length; offset += 32) {
+      const values = ids.slice(offset, offset + 32).map(id => encodeURIComponent(JSON.stringify(id)));
+      const rows = await this.supa<Row[]>("/rest/v1/nodes?select=id,desired_controls,controls_revision,controls_applied,daemon_version&id=in.(" + values.join(",") + ")");
+      for (const row of rows) {
+        if (typeof row.daemon_version === "string") this.nodeVersions.set(row.id, row.daemon_version);
+        result.set(row.id, {
+          controls: row.desired_controls ?? { hub: {}, node: {}, profiles: {}, advanced: [], grants: [] },
+          revision: row.controls_revision, applied: row.controls_applied,
+        });
+      }
+    }
+    return result;
+  }
+
   async saveControls(node:string,state:import("../types").ControlState) {
     let daemonVersion = this.nodeVersions.get(node);
     if (daemonVersion === undefined) {
@@ -675,7 +684,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // Graceful fallback when remote Postgres predates migration 0030.
-      if (/404|PGRST202|save_hub_controls|not found/i.test(msg)) {
+      if (/\b404\b|PGRST202|could not find the function .*save_hub_controls/i.test(msg)) {
         return null;
       }
       throw err;

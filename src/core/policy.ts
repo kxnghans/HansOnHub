@@ -1,7 +1,7 @@
 import { resolveEffectiveSiteTier } from "@hansonhub/policy/site-tier";
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
-import { resolveControls } from "../contracts/controls";
+import { resolveControls, type ResolvedControls } from "../contracts/controls";
 import type { AgentSecretsPolicyDecision } from "../contracts/agent-secrets";
 import { resolveEffectiveFilePolicy } from "../browser/file-policy";
 import { isSilentTrackerOrigin } from "../browser/interceptor";
@@ -68,6 +68,7 @@ type PolicyLookupResult =
       ok: true;
       origin: string;
       policy: OriginPolicyRecord | null;
+      resolved?: ResolvedControls;
       grantKind: "explicit" | "scope" | "open_browsing" | "opt_out";
     }
   | { ok: false; decision: PolicyDecision };
@@ -278,7 +279,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
-    const resolved = controls && resolveControls(controls, { profileId: profile.id, origin, clientId });
+    const resolved = controls && resolveControls(controls, { profileId: profile.id, profileProtected: profile.isProtected, origin, clientId });
     if (resolved && !resolved.read) {
       return {
         ok: false,
@@ -325,7 +326,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           },
         };
       }
-      return { ok: true, origin, policy, grantKind: "explicit" };
+      return { ok: true, origin, policy, resolved, grantKind: "explicit" };
     }
 
     // Resolve subresources: in Opt-Out mode (strictMode === false), auto-allow non-tracker third-party
@@ -361,7 +362,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       // locked by guardrails, or read is disabled at this scope. Evaluate opt-out BEFORE legacy
       // open_browsing so Write/Files/Submit toggles remain effective on open_browsing profiles too.
       if (resolved && !resolved.strictMode) {
-        return { ok: true, origin, policy: null, grantKind: "opt_out" };
+        return { ok: true, origin, policy: null, resolved, grantKind: "opt_out" };
       }
 
       // Legacy fallback when controls store is absent on open_browsing profiles.
@@ -559,12 +560,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
         };
       }
-      if (lookup.grantKind === "opt_out" && this.store.controls) {
-        const resolved = resolveControls(this.store.controls.read().controls, {
-          profileId: params.profileId,
-          origin,
-          clientId: params.clientId,
-        });
+      if (lookup.grantKind === "opt_out" && lookup.resolved) {
+        const resolved = lookup.resolved;
         const requireOptOutApproval = (policyId: string | null): PolicyDecision => {
           const approvalId = params.approvalId?.trim();
           if (!approvalId) {
@@ -632,13 +629,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
     // A scoped Write=Off (for example a read-only client) outranks an explicit site policy for mutating actions.
     // Downloads (capture_download / print_to_pdf) are governed by Files, not Write, matching opt-out & packages/policy.
-    const scopedControls = this.store.controls
-      ? resolveControls(this.store.controls.read().controls, {
-          profileId: params.profileId,
-          origin,
-          clientId: params.clientId,
-        })
-      : null;
+    const scopedControls = lookup.resolved;
 
     if (
       scopedControls &&
@@ -658,30 +649,20 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       }
     }
 
-    // Enforce authoritative `Files` policy consistently with `resolveEffectiveFilePolicy`
-    // (preserves Protected profile isolation and narrower profile/site/client denials).
-    if (category === "upload" || category === "download") {
-      const effectiveFiles = resolveEffectiveFilePolicy({
-        store: this.store,
-        profileId: params.profileId,
-        clientId: params.clientId,
-        origin,
-      }).enabled;
-      if (!effectiveFiles) {
-        return {
-          allowed: false,
-          requiresApproval: false,
-          reasonCode: "FILES_DISABLED",
-          policyId: policy.id,
-          origin,
-        };
-      }
-    }
-
     const tier = resolveEffectiveSiteTier({
       policy, category, globalDefaults, cascadeTier: actionCascade?.tier,
       submitAndDelete: scopedControls?.submitAndDelete,
     });
+
+    // A blocked site cannot be authorized by a file grant or a remembered approval.
+    if (tier !== "block" && (category === "upload" || category === "download")) {
+      const enabled = scopedControls?.files ?? resolveEffectiveFilePolicy({
+        store: this.store, profileId: params.profileId, clientId: params.clientId, origin,
+      }).enabled;
+      if (!enabled) {
+        return { allowed: false, requiresApproval: false, reasonCode: "FILES_DISABLED", policyId: policy.id, origin };
+      }
+    }
 
     switch (tier) {
       case "block":

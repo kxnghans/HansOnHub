@@ -202,7 +202,19 @@ async function applyCheckState(
   const kind = await handle
     .evaluate((el) => {
       if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
-        return { native: true, checked: el.checked };
+        // Playwright considers a clipped 1px input visible, but its center cannot receive a click.
+        const rect = el.getBoundingClientRect();
+        const labelIndex = rect.width <= 1 || rect.height <= 1 || getComputedStyle(el).pointerEvents === "none"
+          ? Array.from(el.labels ?? []).findIndex(label => {
+              const style = getComputedStyle(label);
+              return label.control === el && label.getClientRects().length > 0 &&
+                style.visibility === "visible" && style.pointerEvents !== "none" &&
+                !label.querySelector("a,button,select,textarea,[role=button],[contenteditable=true]") &&
+                Array.from(label.querySelectorAll("input")).every(input => input === el);
+            })
+          : -1;
+        return { native: true, checked: el.checked, labelIndex, disabled: el.matches(":disabled"),
+          keyboard: rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible" && !el.closest("[inert]") };
       }
       const role = (el.getAttribute("role") || "").toLowerCase();
       if (role === "checkbox" || role === "radio" || role === "switch") {
@@ -213,6 +225,34 @@ async function applyCheckState(
     .catch(() => ({ native: true, checked: false }));
 
   if (kind.native) {
+    if ("labelIndex" in kind && typeof kind.labelIndex === "number" && kind.labelIndex >= 0) {
+      if (kind.checked === desiredChecked) return;
+      if (kind.disabled) throw new HansonError("ELEMENT_NOT_INTERACTABLE", "The labeled input is disabled");
+      if (kind.keyboard) {
+        // Use the native keyboard behavior of focusable screen-reader inputs.
+        await handle.press("Space", { timeout: timeoutMs });
+        if (await handle.isChecked() !== desiredChecked) {
+          throw new HansonError("ELEMENT_NOT_INTERACTABLE", "Checkbox state did not change");
+        }
+        return;
+      }
+      const label = await handle.evaluateHandle((el, index) => {
+        if (!(el instanceof HTMLInputElement) || !["checkbox", "radio"].includes(el.type)) return null;
+        const target = el.labels?.[index];
+        return target?.control === el ? target : null;
+      }, kind.labelIndex);
+      try {
+        const element = label.asElement();
+        if (!element) throw new HansonError("ELEMENT_NOT_INTERACTABLE", "The associated label changed");
+        await element.click({ timeout: timeoutMs });
+        if (await handle.isChecked() !== desiredChecked) {
+          throw new HansonError("ELEMENT_NOT_INTERACTABLE", "The labeled input did not reach the requested state");
+        }
+      } finally {
+        await label.dispose().catch(() => {});
+      }
+      return;
+    }
     if (desiredChecked) {
       await handle.check({ timeout: timeoutMs });
     } else {

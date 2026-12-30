@@ -1183,6 +1183,7 @@ async function stageCapture(params: CaptureOptions | ScreenshotStagingOptions): 
     if (params.stillAuthorized && !params.stillAuthorized()) {
       throw new HansonError("FEATURE_DISABLED", "Download authorization revoked");
     }
+    let nativeBytesObserved = 0;
     const openReadStream = async () => {
       if (!download) return Readable.from([evidence!.buffer]);
       if (download.isStreamingCdp) {
@@ -1239,6 +1240,7 @@ async function stageCapture(params: CaptureOptions | ScreenshotStagingOptions): 
             ? prog.totalBytes
             : declaredTotal;
         const observedBytes = Math.max(0, Math.floor(prog.receivedBytes));
+        nativeBytesObserved = Math.max(nativeBytesObserved, observedBytes);
         if (observedBytes > maxBytes || (reportedTotal !== null && reportedTotal > maxBytes)) {
           failMonitor(
             new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
@@ -1336,6 +1338,11 @@ async function stageCapture(params: CaptureOptions | ScreenshotStagingOptions): 
       }
     } finally {
       await file.close();
+    }
+    if (bytes < nativeBytesObserved) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "Browser download stream ended before all received bytes were staged", {
+        reasonCode: "DOWNLOAD_INCOMPLETE", bytes, receivedBytes: nativeBytesObserved,
+      });
     }
     const expectedSha256 = hash.digest("hex");
 

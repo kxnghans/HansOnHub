@@ -337,7 +337,7 @@
   padding: 10px 14px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: var(--drawer-bg);
+  background: var(--surface-elevated);
   color: var(--ink);
   box-shadow: var(--shadow-md);
   font-size: 13.5px;

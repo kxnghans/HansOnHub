@@ -337,7 +337,7 @@ test("Account opens the selected remote vault and mounts the import guide only w
   expect(doc.activeElement).toBe(trigger);
 }));
 
-function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "control", input = async () => ({})) {
+function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "control", input = async () => ({}), changeMode = null) {
   const frame = {
     profileId: "work", mimeType: "image/jpeg", base64: "eA==", width: 390, height: 844,
     url: "https://example.com/", origin: "https://example.com", title: "Example", mode,
@@ -349,6 +349,7 @@ function renderPreview(root: ReturnType<typeof createRoot>, mode: "watch" | "con
       profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
       adapter: { mode: "cloud", takeover: async (_, action, options) => {
         if (action === "input") return input(options.event, frame);
+        if (action === "take_control" && changeMode) return changeMode();
         return { frame };
       } },
       refresh() {},
@@ -411,9 +412,34 @@ test("mobile keyboard focuses inside both gestures, handles soft edits and ignor
     });
     expect(events.some(event => event.text === "discard")).toBe(false);
     expect(focused()).toBe(false);
+    expect(tucked()).toBe(false);
+    await act(async () => win.document.querySelector('[aria-label="Temporarily hide browser controls"]')!.click());
     expect(tucked()).toBe(true);
     await act(async () => win.document.querySelector(".takeover-hud-reveal")!.click());
     expect(tucked()).toBe(false);
+  }));
+
+test("Take Over waits for confirmation, ignores repeated taps and stale watch polls", () =>
+  withPortal(async (win, root) => {
+    let confirm;
+    let switches = 0;
+    let inputs = 0;
+    await renderPreview(root, "watch", async () => { inputs++; return {}; }, () => {
+      switches++;
+      return new Promise(resolve => { confirm = resolve; });
+    });
+    const take = win.document.querySelector('[aria-label="Take over browser control"]')!;
+    const stage = win.document.querySelector(".takeover-canvas-stage")!;
+    await act(async () => { take.click(); take.click(); });
+    await act(async () => stage.click());
+    expect(switches).toBe(1);
+    expect(inputs).toBe(0);
+    expect(stage.classList.contains("is-watching")).toBe(true);
+    expect(win.document.querySelector(".is-hud-tucked")).toBeNull();
+    await act(async () => confirm({ mode: "control" }));
+    expect(stage.classList.contains("is-interactive")).toBe(true);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)); });
+    expect(stage.classList.contains("is-interactive")).toBe(true);
   }));
 
 test("Watch taps toggle controls, settle timer resets on activity and the tab menu pins the HUD", () =>

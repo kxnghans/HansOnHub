@@ -1,3 +1,4 @@
+import { explainPermissionDenial } from "../core/permission-diagnostics";
 import { relayDiagnostics } from "../contracts/relay";
 import { providerIssues, vaultState } from "@hansonhub/contracts/provider-issues";
 import { createHash } from "node:crypto";
@@ -239,6 +240,11 @@ function handleToolErrorImpl(params: {
       });
     }
 
+    const permission = detailReasonCode && profileId && (decision === "deny" || detailReasonCode === "STAGING_DISABLED")
+      ? explainPermissionDenial(store, clientId, profileId,
+          safeOriginFromUrl(typeof err.details?.origin === "string" ? err.details.origin : null) ?? resolvedOrigin,
+          detailReasonCode)
+      : undefined;
     const isError = err.code !== "APPROVAL_REQUIRED";
     const nextSteps = frictionSteps(err.code, detailReasonCode);
     const approvalExtras =
@@ -257,10 +263,13 @@ function handleToolErrorImpl(params: {
     return jsonTextResult(
       {
         code: err.code,
+        ...(err.code === "PROFILE_PAUSED" && params.portalUrl
+          ? { retry: false, portalUrl: params.portalUrl, takeoverUrl: params.portalUrl, resumeUrl: params.portalUrl } : {}),
         ...(err.code === "UNKNOWN_OUTCOME" ? {retry:false,resumeUrl:params.portalUrl,connection:params.connection} : {}),
         ...(err.code === "TAB_OWNERSHIP_VIOLATION" && params.portalUrl
           ? { portalUrl: params.portalUrl, retry: false } : {}),
         ...(detailReasonCode ? { reasonCode: detailReasonCode } : {}),
+        ...(permission ? { permission } : {}),
         message: err.message,
         ...(nextSteps ? { recommended_next_steps: nextSteps } : {}),
         ...approvalExtras,
@@ -319,7 +328,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   };
   const handleToolError = (
     params: Omit<Parameters<typeof handleToolErrorImpl>[0], "homeDir">,
-  ): CallToolResult => handleToolErrorImpl({ ...params, homeDir, connection: connection() });
+  ): CallToolResult => {
+    const { err, profileId } = params;
+    if (profileId && isHansonError(err) && err.code === "PROFILE_PAUSED" && err.details?.reasonCode !== "NODES_PAUSED") {
+      const handoff = activeTakeoverHandoffId(profileId, store.recovery?.state(profileId).origin ?? params.origin);
+      const url = handoff ? observedTakeoverUrl(profileId, handoff) : portalUrl("takeover", profileId);
+      return handleToolErrorImpl({ ...params, homeDir, connection: connection(), portalUrl: url });
+    }
+    return handleToolErrorImpl({ ...params, homeDir, connection: connection() });
+  };
 
   const cloudEnabled = () => Boolean(options.pairedNodeId || getDiagnosticsContext?.().cloudSync?.enabled ||
     (options.viaRelay && connection().portalOrigin));
@@ -328,7 +345,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const profile = store.getProfile(profileId);
     const state = await browser.getProfileRuntimeStatus(profileId);
     const authPromptDetected = auth === "needs_reauth";
-    const runtimeStateReason = !state.running ? "stopped" : !state.attached ? "detached" :
+    const streamMode = browser.getTakeoverStreamMode?.(profileId);
+    const paused = !!store.recovery?.state(profileId).paused || streamMode === "control";
+    const runtimeStateReason = paused ? "paused" : !state.running ? "stopped" : !state.attached ? "detached" :
       challenge ? "challenge" : blocked.length ? "blocked_companion" : authPromptDetected ? "sign_in" :
       auth === "unknown" ? "unknown" : "running";
     return {
@@ -336,7 +355,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       browserKind: state.runtime?.browserKind ?? profile?.browserKind ?? "unknown",
       headless: state.runtime?.headless ?? null, runtimeStateReason,
       authPromptDetected, challengeDetected:challenge, blockedCompanions: [...new Set(blocked)],
-      ...(blocked.length ? { canRequestAccess: !profile?.isProtected && !store.getPaused() } : {}),
+      ...(paused ? { paused, retry: false, canRequestAccess: false, streamMode } :
+        blocked.length ? { canRequestAccess: !profile?.isProtected && !store.getPaused() } : {}),
     };
   };
   const hostedPortal = () => (connection().portalOrigin ?? "https://hansonhub.dev") + "/portal";
