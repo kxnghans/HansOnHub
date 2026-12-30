@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
@@ -443,38 +444,328 @@ function isBlankUrl(url: string): boolean {
 }
 
 /**
- * Init script installed on every agent page and allowed popup. Runs before page scripts across
- * initial loads, redirects, cross-origin iframes, and `about:blank` iframes to lock out
- * Worker, SharedWorker, and ServiceWorker registration (whose scopes sit outside page WS guards)
- * with non-configurable, non-writable descriptors so page JS cannot restore them.
+ * Worker target types auto-attached at the CDP boundary so native `Worker`, `SharedWorker`,
+ * and `ServiceWorker` APIs remain completely untouched on agent pages while every worker's
+ * outbound HTTP(S) fetches and WebSocket/WebSocketStream connections enforce live policy.
  */
-async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
-  await targetPage.addInitScript(() => {
-    // Expose Worker/SharedWorker as non-writable, non-configurable `undefined` so feature-detection
-    // (`if (window.Worker)`) falls back cleanly to main-thread JS (e.g. Apple idmsa SRP login) while
-    // `new Worker(...)` still throws and page JS cannot restore either constructor.
-    for (const ctor of ["Worker", "SharedWorker"] as const) {
-      if (ctor in globalThis) {
-        Object.defineProperty(globalThis, ctor, {
-          value: undefined,
-          writable: false,
-          configurable: false,
-        });
+const WORKER_CDP_TARGET_TYPES: ReadonlySet<string> = new Set([
+  "worker",
+  "shared_worker",
+  "service_worker",
+]);
+
+const WORKER_WS_BINDING_NAME = "__hansonhubWsCheck";
+const WORKER_WS_ATTACH_KEY = "__hansonhubWsAttach";
+
+/**
+ * Shared WebSocket / WebSocketStream policy guard injected into worker scopes.
+ * Runs either as a t=0ms prelude inside `blob:`/`data:` dedicated workers (queuing any
+ * WebSocket constructed before CDP attaches, then attaching via an unforgeable per-page token)
+ * or directly via CDP `Runtime.evaluate` for `SharedWorker`, `ServiceWorker`, and `http(s):` workers.
+ */
+function buildWorkerWsGuardBody(): string {
+  return `
+  const NativeWS = globalThis.WebSocket;
+  const NativeWSS = globalThis.WebSocketStream;
+  const pending = new Map();
+  const queued = [];
+  let hostNotify = null;
+  let seq = 1;
+  const resolveUrl = (raw) => {
+    try { return new URL(String(raw), globalThis.location && globalThis.location.href).href; } catch { return String(raw); }
+  };
+  const sendCheck = (id, url) => {
+    const payload = JSON.stringify({ id, url });
+    if (typeof hostNotify === "function") hostNotify(payload);
+    else queued.push(payload);
+  };
+  if (typeof NativeWS === "function") {
+    const GuardedWebSocket = function WebSocket(rawUrl, protocols) {
+      if (!(this instanceof GuardedWebSocket)) {
+        throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator");
       }
-    }
-    const swProto = globalThis.ServiceWorkerContainer?.prototype;
-    if (swProto) {
-      Object.defineProperty(swProto, "register", {
-        value: () =>
-          Promise.reject(
-            new DOMException("Service Worker registration blocked by HansOnHub policy", "SecurityError")
-          ),
-        writable: false,
-        configurable: false,
+      const target = new EventTarget();
+      const url = resolveUrl(rawUrl);
+      const id = seq++;
+      let real = null;
+      let state = 0;
+      let binaryType = "blob";
+      let queuedSends = [];
+      let pendingClose = null;
+      const handlers = { open: null, message: null, error: null, close: null };
+      const selfWs = this;
+      const emit = (name, ev) => {
+        const h = handlers[name];
+        if (typeof h === "function") {
+          try { h.call(selfWs, ev); } catch {}
+        }
+        target.dispatchEvent(ev);
+      };
+      Object.defineProperties(this, {
+        CONNECTING: { value: 0 }, OPEN: { value: 1 }, CLOSING: { value: 2 }, CLOSED: { value: 3 },
+        url: { get: () => (real ? real.url : url) },
+        readyState: { get: () => (real ? real.readyState : state) },
+        bufferedAmount: { get: () => (real ? real.bufferedAmount : 0) },
+        extensions: { get: () => (real ? real.extensions : "") },
+        protocol: { get: () => (real ? real.protocol : "") },
+        binaryType: {
+          get: () => (real ? real.binaryType : binaryType),
+          set: (v) => { binaryType = v; if (real) real.binaryType = v; },
+        },
+        onopen: { get: () => handlers.open, set: (v) => { handlers.open = typeof v === "function" ? v : null; } },
+        onmessage: { get: () => handlers.message, set: (v) => { handlers.message = typeof v === "function" ? v : null; } },
+        onerror: { get: () => handlers.error, set: (v) => { handlers.error = typeof v === "function" ? v : null; } },
+        onclose: { get: () => handlers.close, set: (v) => { handlers.close = typeof v === "function" ? v : null; } },
       });
+      this.addEventListener = (...args) => target.addEventListener(...args);
+      this.removeEventListener = (...args) => target.removeEventListener(...args);
+      this.dispatchEvent = (ev) => target.dispatchEvent(ev);
+      this.send = (data) => {
+        if (real) { real.send(data); return; }
+        if (state === 0) { queuedSends.push(data); return; }
+        throw new DOMException("WebSocket is not open", "InvalidStateError");
+      };
+      this.close = (code, reason) => {
+        if (real) { real.close(code, reason); return; }
+        if (state >= 2) return;
+        state = 2;
+        pendingClose = [code, reason];
+      };
+      pending.set(id, (allowed) => {
+        if (!allowed) {
+          state = 3;
+          queuedSends = [];
+          emit("error", new Event("error"));
+          emit("close", new CloseEvent("close", { code: 1008, reason: "Origin not allowed", wasClean: false }));
+          return;
+        }
+        try {
+          real = protocols === undefined ? new NativeWS(url) : new NativeWS(url, protocols);
+          real.binaryType = binaryType;
+          real.onopen = () => {
+            if (pendingClose) { real.close(...pendingClose); return; }
+            for (const item of queuedSends) { try { real.send(item); } catch {} }
+            queuedSends = [];
+            emit("open", new Event("open"));
+          };
+          real.onmessage = (ev) => emit("message", new MessageEvent("message", {
+            data: ev.data, origin: ev.origin, lastEventId: ev.lastEventId,
+          }));
+          real.onerror = () => emit("error", new Event("error"));
+          real.onclose = (ev) => emit("close", new CloseEvent("close", {
+            code: ev.code, reason: ev.reason, wasClean: ev.wasClean,
+          }));
+          if (pendingClose) real.close(...pendingClose);
+        } catch {
+          state = 3;
+          emit("error", new Event("error"));
+          emit("close", new CloseEvent("close", { code: 1006, reason: "", wasClean: false }));
+        }
+      });
+      sendCheck(id, url);
+    };
+    Object.defineProperties(GuardedWebSocket, {
+      CONNECTING: { value: 0 }, OPEN: { value: 1 }, CLOSING: { value: 2 }, CLOSED: { value: 3 },
+    });
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: GuardedWebSocket,
+      configurable: false,
+      writable: false,
+    });
+  }
+  if (typeof NativeWSS === "function") {
+    const GuardedWebSocketStream = function WebSocketStream(rawUrl, options) {
+      if (!(this instanceof GuardedWebSocketStream)) {
+        throw new TypeError("Failed to construct 'WebSocketStream': Please use the 'new' operator");
+      }
+      const url = resolveUrl(rawUrl);
+      const id = seq++;
+      let real = null;
+      let pendingClose = null;
+      let resolveOpened, rejectOpened, resolveClosed, rejectClosed;
+      this.url = url;
+      this.opened = new Promise((res, rej) => { resolveOpened = res; rejectOpened = rej; });
+      this.closed = new Promise((res, rej) => { resolveClosed = res; rejectClosed = rej; });
+      this.close = (info) => {
+        if (real) { real.close(info); return; }
+        pendingClose = info ?? {};
+      };
+      pending.set(id, (allowed) => {
+        if (!allowed) {
+          const err = new DOMException("Origin not allowed", "SecurityError");
+          rejectOpened(err);
+          rejectClosed(err);
+          return;
+        }
+        try {
+          real = options === undefined ? new NativeWSS(url) : new NativeWSS(url, options);
+          if (pendingClose) real.close(pendingClose);
+          real.opened.then(resolveOpened, rejectOpened);
+          real.closed.then(resolveClosed, rejectClosed);
+        } catch (err) {
+          rejectOpened(err);
+          rejectClosed(err);
+        }
+      });
+      sendCheck(id, url);
+    };
+    Object.defineProperty(globalThis, "WebSocketStream", {
+      value: GuardedWebSocketStream,
+      configurable: false,
+      writable: false,
+    });
+  }
+  const resolveWsDecision = (id, allowed) => {
+    const fn = pending.get(id);
+    if (!fn) return;
+    pending.delete(id);
+    fn(Boolean(allowed));
+  };
+  const connectHost = (notify) => {
+    hostNotify = notify;
+    while (queued.length > 0) {
+      hostNotify(queued.shift());
     }
-  });
+    return resolveWsDecision;
+  };
+`;
 }
+
+function buildWorkerPreludeSource(token: string): string {
+  return `(() => {
+  const expectedToken = ${JSON.stringify(token)};
+  let attached = false;
+  ${buildWorkerWsGuardBody()}
+  Object.defineProperty(globalThis, ${JSON.stringify(WORKER_WS_ATTACH_KEY)}, {
+    value: (givenToken, notify) => {
+      if (attached || givenToken !== expectedToken || typeof notify !== "function") return null;
+      attached = true;
+      try { delete globalThis[${JSON.stringify(WORKER_WS_ATTACH_KEY)}]; } catch {}
+      return connectHost(notify);
+    },
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
+})();`;
+}
+
+function buildWorkerCdpAttachSource(token: string): string {
+  return `(() => {
+  const check = globalThis.${WORKER_WS_BINDING_NAME};
+  try { delete globalThis.${WORKER_WS_BINDING_NAME}; } catch {}
+  if (typeof check !== "function") return null;
+  const preloaded = globalThis[${JSON.stringify(WORKER_WS_ATTACH_KEY)}];
+  if (typeof preloaded === "function") {
+    return preloaded(${JSON.stringify(token)}, check);
+  }
+  ${buildWorkerWsGuardBody()}
+  return connectHost(check);
+})()`;
+}
+
+/**
+ * Preserve native `Worker` functionality (including `blob:` workers used by Cloudflare Managed
+ * Challenge and modern web apps) while injecting the t=0ms WebSocket policy prelude into
+ * `blob:`/`data:` dedicated workers before their first line executes.
+ */
+async function installDedicatedWorkerWsPrelude(page: Page, token: string): Promise<void> {
+  const prelude = buildWorkerPreludeSource(token);
+  await page.addInitScript(
+    ({ preludeSource }) => {
+      const NativeWorker = globalThis.Worker;
+      const NativeBlob = globalThis.Blob;
+      const NativeURL = globalThis.URL;
+      const NativeXHR = globalThis.XMLHttpRequest;
+      if (typeof NativeWorker !== "function" || typeof NativeBlob !== "function" || !NativeURL?.createObjectURL) {
+        return;
+      }
+      const createObjectURL = NativeURL.createObjectURL.bind(NativeURL);
+      const wrapWorkerArgs = (args: unknown[]): unknown[] => {
+        if (args.length === 0) return args;
+        let resolved: string;
+        try {
+          resolved = new NativeURL(String(args[0]), globalThis.location?.href).href;
+        } catch {
+          return args;
+        }
+        if (!/^blob:|^data:/i.test(resolved)) {
+          return args;
+        }
+        const opts = args[1] && typeof args[1] === "object" ? (args[1] as { type?: string }) : undefined;
+        const isModule = opts?.type === "module";
+        let inlinedText: string | null = null;
+        if (/^blob:/i.test(resolved) && typeof NativeXHR === "function") {
+          try {
+            const xhr = new NativeXHR();
+            xhr.open("GET", resolved, false);
+            xhr.send();
+            if (xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) {
+              inlinedText = xhr.responseText;
+            }
+          } catch {
+            inlinedText = null;
+          }
+        }
+        let wrappedUrl: string;
+        if (isModule) {
+          const targetModuleUrl =
+            inlinedText !== null
+              ? createObjectURL(new NativeBlob([inlinedText], { type: "application/javascript" }))
+              : resolved;
+          wrappedUrl = createObjectURL(
+            new NativeBlob([preludeSource, "\nawait import(", JSON.stringify(targetModuleUrl), ");\n"], {
+              type: "application/javascript",
+            }),
+          );
+        } else if (inlinedText !== null) {
+          wrappedUrl = createObjectURL(
+            new NativeBlob([preludeSource, "\n;\n", inlinedText], { type: "application/javascript" }),
+          );
+        } else {
+          wrappedUrl = createObjectURL(
+            new NativeBlob([preludeSource, "\nimportScripts(", JSON.stringify(resolved), ");\n"], {
+              type: "application/javascript",
+            }),
+          );
+        }
+        return [wrappedUrl, ...args.slice(1)];
+      };
+      const GuardedWorker = new Proxy(NativeWorker, {
+        construct(target, argArray, newTarget) {
+          return Reflect.construct(target, wrapWorkerArgs(argArray), newTarget);
+        },
+      });
+      try {
+        Object.defineProperty(globalThis, "Worker", {
+          value: GuardedWorker,
+          configurable: false,
+          writable: false,
+        });
+      } catch {
+        // Ignore if Worker is already non-configurable.
+      }
+    },
+    { preludeSource: prelude },
+  );
+}
+
+const WORKER_AUTO_ATTACH_PARAMS = {
+  autoAttach: true,
+  waitForDebuggerOnStart: true,
+  flatten: false,
+  filter: [
+    { type: "worker", exclude: false },
+    { type: "shared_worker", exclude: false },
+    { type: "service_worker", exclude: false },
+    { type: "browser", exclude: true },
+    { type: "tab", exclude: true },
+    { type: "page", exclude: true },
+    { type: "iframe", exclude: true },
+  ],
+};
+
+const WORKER_FETCH_PATTERNS = [{ urlPattern: "*", requestStage: "Request" as const }];
 
 /**
  * Close a set of agent pages while keeping at least one tab open in the context so detached
@@ -1023,6 +1314,8 @@ export class PagePolicyInterceptor {
     cancelDownload(download);
   };
 
+  private readonly workerBridgeToken = crypto.randomBytes(16).toString("hex");
+
   constructor(params: {
     profileId: string;
     clientId: string;
@@ -1290,11 +1583,10 @@ export class PagePolicyInterceptor {
     await session.send("Page.enable").catch(() => {});
     await session.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
 
-    // Bypass Service Workers already registered by operator browsing so they cannot answer
-    // agent-tab fetches, and lock out new Worker/SharedWorker/ServiceWorker creation across
-    // redirects, cross-origin iframes, and about:blank iframes (fails closed if attach fails).
-    await session.send("Network.setBypassServiceWorker", { bypass: true });
-    await installWorkerBlockInitScript(this.page);
+    // Preserve native Worker/SharedWorker/ServiceWorker APIs while enforcing HansOnHub's
+    // network policy at the CDP target boundary and pre-guarding `blob:`/`data:` worker WebSockets.
+    await installDedicatedWorkerWsPrelude(this.page, this.workerBridgeToken);
+    await this.attachWorkerTargetGuards(session, this.page);
 
     // Cancel browser downloads fail-closed unless an authorized `capture_download` window is armed.
     this.page.on("download", this.handleDownload);
@@ -1490,8 +1782,8 @@ export class PagePolicyInterceptor {
 
       await popupSession.send("Page.enable").catch(() => {});
       await popupSession.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
-      await popupSession.send("Network.setBypassServiceWorker", { bypass: true });
-      await installWorkerBlockInitScript(popup);
+      await installDedicatedWorkerWsPrelude(popup, this.workerBridgeToken);
+      await this.attachWorkerTargetGuards(popupSession, popup);
 
       await popup.routeWebSocket("**/*", (ws) => {
         const check = this.evaluateRequest(ws.url(), "websocket");
@@ -1574,6 +1866,7 @@ export class PagePolicyInterceptor {
     this.cdpSession = null;
 
     if (session) {
+      await session.send("Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false }).catch(() => {});
       await session.send("Fetch.disable").catch(() => {});
       await session.detach().catch(() => {});
     }
@@ -1582,6 +1875,7 @@ export class PagePolicyInterceptor {
     await Promise.all(
       popups.map(async ([popupSession, release]) => {
         release();
+        await popupSession.send("Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false }).catch(() => {});
         await popupSession.send("Fetch.disable").catch(() => {});
         await popupSession.detach().catch(() => {});
       })
@@ -1691,6 +1985,267 @@ export class PagePolicyInterceptor {
       maxBytes,
       ...(responseOrigin ? { origin: responseOrigin } : {}),
     });
+  }
+
+  /**
+   * Enforce HansOnHub's exact network policy inside dedicated, shared, and service workers
+   * purely at the CDP target boundary (`Target.setAutoAttach` with `waitForDebuggerOnStart`)
+   * without mutating `window.Worker`, `SharedWorker`, or `navigator.serviceWorker`.
+   */
+  private async attachWorkerTargetGuards(session: CDPSession, ownerPage: Page): Promise<void> {
+    let nextCmdId = 1;
+    type ParentSend = (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+    interface ChildSessionState {
+      send: ParentSend;
+      pending: Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>;
+      wsResolverObjectId: string | null;
+      pendingWsChecks: Array<{ id: number; url: string }>;
+      children: Map<string, ChildSessionState>;
+    }
+
+    const rootChildren = new Map<string, ChildSessionState>();
+    const rootSend: ParentSend = (method, params) =>
+      session.send(method as Parameters<CDPSession["send"]>[0], params as never);
+
+    const resolveWorkerWsCheck = (state: ChildSessionState, id: number, url: string): void => {
+      if (!state.wsResolverObjectId) {
+        state.pendingWsChecks.push({ id, url });
+        return;
+      }
+      const check = this.evaluateRequest(url, "websocket", ownerPage.url());
+      void state
+        .send("Runtime.callFunctionOn", {
+          objectId: state.wsResolverObjectId,
+          functionDeclaration: "function(id, allowed) { this(id, allowed); }",
+          arguments: [{ value: id }, { value: check.allowed }],
+        })
+        .catch(() => {});
+    };
+
+    const createChildState = (parentSend: ParentSend, childSessionId: string): ChildSessionState => {
+      const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
+      const send: ParentSend = (method, params) => {
+        const id = nextCmdId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          parentSend("Target.sendMessageToTarget", {
+            sessionId: childSessionId,
+            message: JSON.stringify(params ? { id, method, params } : { id, method }),
+          }).catch((err) => {
+            pending.delete(id);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          });
+        });
+      };
+      return { send, pending, wsResolverObjectId: null, pendingWsChecks: [], children: new Map() };
+    };
+
+    const rejectAllPending = (state: ChildSessionState): void => {
+      for (const entry of state.pending.values()) {
+        entry.reject(new Error("Worker target detached"));
+      }
+      state.pending.clear();
+      for (const nested of state.children.values()) {
+        rejectAllPending(nested);
+      }
+      state.children.clear();
+    };
+
+    const guardAttachedTarget = async (
+      parentSend: ParentSend,
+      parentChildren: Map<string, ChildSessionState>,
+      childSessionId: string,
+      targetInfo: { targetId?: string; type?: string; url?: string } | undefined,
+      waitingForDebugger: boolean | undefined,
+    ): Promise<void> => {
+      const state = createChildState(parentSend, childSessionId);
+      parentChildren.set(childSessionId, state);
+
+      const targetType = targetInfo?.type ?? "";
+      if (!WORKER_CDP_TARGET_TYPES.has(targetType)) {
+        if (waitingForDebugger) {
+          await state.send("Runtime.runIfWaitingForDebugger").catch(() => {});
+        }
+        await parentSend("Target.detachFromTarget", { sessionId: childSessionId }).catch(() => {});
+        parentChildren.delete(childSessionId);
+        rejectAllPending(state);
+        return;
+      }
+
+      const targetUrl = targetInfo?.url ?? "";
+      if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+        const scriptCheck = this.evaluateRequest(targetUrl, "script", ownerPage.url());
+        if (!scriptCheck.allowed) {
+          if (targetInfo?.targetId) {
+            await session.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
+          }
+          await parentSend("Target.detachFromTarget", { sessionId: childSessionId }).catch(() => {});
+          parentChildren.delete(childSessionId);
+          rejectAllPending(state);
+          return;
+        }
+      }
+
+      try {
+        // Dedicated workers inherit the owning page's RenderFrameHost Fetch.enable interception
+        // and do not expose a per-worker Fetch domain (-32601); shared/service workers have
+        // independent network stacks and require their own Fetch.enable before resuming.
+        if (targetType !== "worker") {
+          await state.send("Fetch.enable", { patterns: WORKER_FETCH_PATTERNS });
+        }
+        await state.send("Runtime.enable");
+        await state.send("Runtime.addBinding", { name: WORKER_WS_BINDING_NAME });
+        const evalRes = (await state.send("Runtime.evaluate", {
+          expression: buildWorkerCdpAttachSource(this.workerBridgeToken),
+          returnByValue: false,
+        })) as { result?: { objectId?: string }; exceptionDetails?: unknown } | undefined;
+        if (!evalRes?.result?.objectId || evalRes.exceptionDetails) {
+          throw new Error("Worker WebSocket guard installation failed");
+        }
+        state.wsResolverObjectId = evalRes.result.objectId;
+        while (state.pendingWsChecks.length > 0) {
+          const item = state.pendingWsChecks.shift()!;
+          resolveWorkerWsCheck(state, item.id, item.url);
+        }
+        await state.send("Target.setAutoAttach", WORKER_AUTO_ATTACH_PARAMS).catch(() => {});
+        if (waitingForDebugger) {
+          await state.send("Runtime.runIfWaitingForDebugger");
+        }
+      } catch {
+        // Fail closed if worker Fetch or WebSocket interception could not be armed.
+        await state.send("Runtime.evaluate", { expression: "self.close()" }).catch(() => {});
+        if (targetInfo?.targetId) {
+          await session.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
+        }
+        parentChildren.delete(childSessionId);
+        rejectAllPending(state);
+      }
+    };
+
+    const handleTargetMessage = (state: ChildSessionState, rawMessage: string): void => {
+      let msg: {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      try {
+        msg = JSON.parse(rawMessage) as typeof msg;
+      } catch {
+        return;
+      }
+      if (typeof msg.id === "number") {
+        const entry = state.pending.get(msg.id);
+        if (entry) {
+          state.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || "CDP worker command failed"));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+        return;
+      }
+      if (msg.method === "Fetch.requestPaused" && msg.params) {
+        const params = msg.params as unknown as PausedCdpFetchEvent;
+        const resourceType = mapCdpResourceType(params.resourceType, false);
+        const check = this.evaluateRequest(params.request.url, resourceType, ownerPage.url());
+        if (check.allowed) {
+          void state.send("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
+        } else {
+          void state
+            .send("Fetch.failRequest", { requestId: params.requestId, errorReason: "BlockedByClient" })
+            .catch(() => {});
+        }
+        return;
+      }
+      if (msg.method === "Runtime.bindingCalled" && msg.params) {
+        const { name, payload } = msg.params as { name?: string; payload?: string };
+        if (name !== WORKER_WS_BINDING_NAME || typeof payload !== "string") {
+          return;
+        }
+        let parsed: { id?: number; url?: string };
+        try {
+          parsed = JSON.parse(payload) as { id?: number; url?: string };
+        } catch {
+          return;
+        }
+        if (typeof parsed.id !== "number" || typeof parsed.url !== "string") {
+          return;
+        }
+        resolveWorkerWsCheck(state, parsed.id, parsed.url);
+        return;
+      }
+      if (msg.method === "Target.attachedToTarget" && msg.params) {
+        const nested = msg.params as {
+          sessionId?: string;
+          targetInfo?: { targetId?: string; type?: string; url?: string };
+          waitingForDebugger?: boolean;
+        };
+        if (nested.sessionId) {
+          void guardAttachedTarget(
+            state.send,
+            state.children,
+            nested.sessionId,
+            nested.targetInfo,
+            nested.waitingForDebugger,
+          );
+        }
+        return;
+      }
+      if (msg.method === "Target.receivedMessageFromTarget" && msg.params) {
+        const nested = msg.params as { sessionId?: string; message?: string };
+        if (nested.sessionId && typeof nested.message === "string") {
+          const child = state.children.get(nested.sessionId);
+          if (child) {
+            handleTargetMessage(child, nested.message);
+          }
+        }
+        return;
+      }
+      if (msg.method === "Target.detachedFromTarget" && msg.params) {
+        const nested = msg.params as { sessionId?: string };
+        if (nested.sessionId) {
+          const child = state.children.get(nested.sessionId);
+          if (child) {
+            state.children.delete(nested.sessionId);
+            rejectAllPending(child);
+          }
+        }
+      }
+    };
+
+    session.on("Target.attachedToTarget", (event) => {
+      const ev = event as {
+        sessionId?: string;
+        targetInfo?: { targetId?: string; type?: string; url?: string };
+        waitingForDebugger?: boolean;
+      };
+      if (ev.sessionId) {
+        void guardAttachedTarget(rootSend, rootChildren, ev.sessionId, ev.targetInfo, ev.waitingForDebugger);
+      }
+    });
+    session.on("Target.receivedMessageFromTarget", (event) => {
+      const ev = event as { sessionId?: string; message?: string };
+      if (ev.sessionId && typeof ev.message === "string") {
+        const child = rootChildren.get(ev.sessionId);
+        if (child) {
+          handleTargetMessage(child, ev.message);
+        }
+      }
+    });
+    session.on("Target.detachedFromTarget", (event) => {
+      const ev = event as { sessionId?: string };
+      if (!ev.sessionId) return;
+      const child = rootChildren.get(ev.sessionId);
+      if (child) {
+        rootChildren.delete(ev.sessionId);
+        rejectAllPending(child);
+      }
+    });
+
+    await session.send("Target.setAutoAttach", WORKER_AUTO_ATTACH_PARAMS).catch(() => {});
   }
 
   private async handleCdpRequestPaused(
