@@ -270,14 +270,15 @@ export function readInfisicalScopeMetadata(
   return defaults;
 }
 
-const pendingCliLogins = new Map<string, Promise<{ started: true; authUrl?: string }>>();
+const defaultLoginLifetime = new AbortController();
+const pendingCliLogins = new WeakMap<AbortSignal, Map<string, Promise<{ started: true; authUrl?: string }>>>();
 
 /**
  * Launch the official `infisical login` browser OAuth handshake locally on this device.
  * Never passes shell strings; captures only an optional HTTPS login URL printed by the CLI.
  */
 export async function startInfisicalCliBrowserLogin(
-  input: { apiUrl?: string } = {},
+  input: { apiUrl?: string; signal?: AbortSignal } = {},
   detectInstalled: () => DetectedVaultProvider[] = detectInstalledVaultProviders,
 ): Promise<{ started: true; authUrl?: string }> {
   const rawUrl = input.apiUrl?.trim() || "https://app.infisical.com";
@@ -285,7 +286,11 @@ export async function startInfisicalCliBrowserLogin(
     throw new HansonError("VALIDATION_ERROR", "Use a public HTTPS Infisical URL without embedded credentials.");
   }
   const { origin } = new URL(rawUrl);
-  const pending = pendingCliLogins.get(origin);
+  const signal = input.signal ?? defaultLoginLifetime.signal;
+  signal.throwIfAborted();
+  const logins = pendingCliLogins.get(signal) ?? new Map<string, Promise<{ started: true; authUrl?: string }>>();
+  pendingCliLogins.set(signal, logins);
+  const pending = logins.get(origin);
   if (pending) return pending;
   const detected = detectInstalled().find((item) => item.id === "infisical");
   const executable = detected?.provider.kind === "cli" ? detected.provider.executable : undefined;
@@ -302,6 +307,7 @@ export async function startInfisicalCliBrowserLogin(
     let combined = "";
     const child = spawn(executable, args, {
       stdio: ["ignore", "pipe", "pipe"],
+      signal,
       timeout: 5 * 60_000,
       env: { ...process.env, INFISICAL_DISABLE_UPDATE_CHECK: "true" },
     });
@@ -326,7 +332,7 @@ export async function startInfisicalCliBrowserLogin(
       }
     };
     child.once("close", code => {
-      pendingCliLogins.delete(origin);
+      if (logins.get(origin) === login) logins.delete(origin);
       if (!settled && code !== 0) {
         settled = true;
         clearTimeout(timer);
@@ -343,8 +349,8 @@ export async function startInfisicalCliBrowserLogin(
     });
     const timer = setTimeout(() => finish(), 1500);
   });
-  pendingCliLogins.set(origin, login);
-  void login.catch(() => pendingCliLogins.delete(origin));
+  logins.set(origin, login);
+  void login.catch(() => { if (logins.get(origin) === login) logins.delete(origin); });
   return login;
 }
 

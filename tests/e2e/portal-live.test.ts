@@ -157,12 +157,15 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       }
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
       expect(hub.runtime.store.recovery!.state(profile.id).paused).toBe(true);
+      const takeoverNotice = viewer.getByText("Sign-in takeover needed on Studio");
+      await takeoverNotice.waitFor();
       hub.runtime.store.recovery!.resume(profile.id, null);
 
       const stage = viewer.locator(".ptr-stage");
       await viewer.locator(".page-refresh-btn").tap();
       await viewer.locator(".ptr-stage.is-refreshing").waitFor();
       await viewer.waitForFunction(() => (document.querySelector(".ptr-stage")?.clientHeight ?? 0) >= 150);
+      await takeoverNotice.waitFor({ state: "hidden", timeout: 2000 });
       await evidence("orbit-mobile-dark");
       await viewer.locator(".ptr-stage.is-diamond-fold").waitFor();
       await viewer.waitForTimeout(307);

@@ -756,12 +756,15 @@ function PortalAppContent({
     const prev = prevNotificationIdsRef.current;
     const nextSet = new Set(derivedNotifications.actionableIds);
     prevNotificationIdsRef.current = nextSet;
+    // A successful hand-back or approval can resolve an alert before its toast times out.
+    setToast(current => current?.notificationIds?.every(id => !nextSet.has(id)) ? null : current);
     if (prev === null) return;
     const alert = derivedNotifications.describeNewItems(prev);
     if (!alert) return;
     if (activePage !== "workspace" || workspaceTab !== "pending") {
       showToast({
         message: alert.message,
+        notificationIds: [...nextSet].filter(id => !prev.has(id)),
         tone: alert.urgent ? "danger" : "info",
       });
     }

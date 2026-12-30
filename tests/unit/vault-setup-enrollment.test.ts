@@ -166,7 +166,7 @@ test("local Bitwarden sign-in verifies a session before saving and reuses it wit
 
 test("Infisical setup rejects local and credential-bearing endpoints before fetching or launching", async () => {
   let calls = 0;
-  for (const host of ["localhost.", "service.localhost", "127.1", "[::1]", "[::ffff:127.0.0.1]",
+  for (const host of ["localhost.", "service.localhost", "127.1", "[::1]", "[::ffff:127.0.0.1]", "[::127.0.0.1]", "[64:ff9b::127.0.0.1]",
     "10.0.0.1", "172.16.5.1", "192.168.0.2", "169.254.169.254", "[fd00::1]", "[fe80::1]", "a:b@example.org"]) {
     const apiUrl = "https://" + host;
     expect(httpsApiUrl.safeParse(apiUrl).success).toBe(false);

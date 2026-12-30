@@ -218,6 +218,7 @@ export class DaemonServer implements IDaemonServer {
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
+  private loginLifetime = new AbortController();
   private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
@@ -1286,7 +1287,9 @@ export class DaemonServer implements IDaemonServer {
       this.cloudSyncCoordinator?.nudgeSync();
     });
 
+    if (this.loginLifetime.signal.aborted) this.loginLifetime = new AbortController();
     this.adminHandler = createAdminApiHandler({
+      loginSignal: this.loginLifetime.signal,
       homeDir: this.homeDir,
       version: this.version,
       instanceId: this.instanceId,
@@ -1429,6 +1432,7 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        this.loginLifetime.abort();
         this.vaultHealth?.stop();
         this.vaultHealth = undefined;
         if (this.pruneTimer !== null) {

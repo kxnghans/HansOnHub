@@ -145,6 +145,7 @@ export interface AdminApiOptions {
   instanceId?: string;
   getHost: () => string;
   getPort: () => number;
+  loginSignal?: AbortSignal;
   getStartedAt: () => string;
   getAdminToken: () => string;
   /** In-memory per-daemon secret carried by the dashboard cookie instead of the persistent admin token. */
@@ -1974,7 +1975,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const input = parseInput(z.object({
           apiUrl: z.string().url().max(256).optional(),
         }).strict(), rawBody ?? {});
-        const result = await startInfisicalCliBrowserLogin(input);
+        const result = await startInfisicalCliBrowserLogin({ ...input, signal: options.loginSignal });
         store.appendAudit({
           action: "admin.vault.infisical_cli.login_start",
           decision: "allow",
