@@ -2909,7 +2909,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           }
         };
 
-        if (action.type !== "wait") {
+        if (action.type !== "wait" && action.type !== "dialog") {
           await verifyTargetStable(initialTargetPage);
         }
         const targetOrigin = await this.resolvePacedInteractionOrigin(tab, action, initialTargetPage);
@@ -2929,11 +2929,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           onTargetPage: (page) => {
             targetPage = page;
           },
-          beforeDispatch: action.type === "wait" ? undefined : verifyTargetStable,
+          beforeDispatch: action.type === "wait" || action.type === "dialog" ? undefined : verifyTargetStable,
           onVisualAction: (page, overlay, telemetry) =>
             this.emitAgentVisualAction(safeId, page, overlay, telemetry),
         });
-        if (res.status === "executed" && res.origin) {
+        if (res.status === "executed" && res.origin && !tab.pendingDialog) {
           const surfaced = await withBoundedTimeout(
             POPUP_CHALLENGE_PROBE_TIMEOUT_MS,
             this.surfacePageAuthChallenge(clientId, safeId, targetPage, res.origin),
@@ -2971,10 +2971,28 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         }
         return { ...res, tabId: tab.tabId };
     };
+    // Handling or arming a native JS alert/confirm/prompt dialog must bypass per-tab/profile
+    // queues so an agent can immediately unblock a click that opened a synchronous JS dialog.
+    if (action.type === "dialog") {
+      return withOperationDeadline(this.opQueueTimeoutMs, async () => {
+        while (this.profileRestarts.has(safeId)) {
+          await this.profileRestarts.get(safeId);
+        }
+        assertRequestNotAborted("interact.dialog");
+        this.takeoverSessions.assertNotUnderTakeover(safeId, "agent operation");
+        if (this.store?.recovery?.state(safeId).paused) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${safeId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${safeId}\`.`,
+          );
+        }
+        return runInteract();
+      });
+    }
     return this.enqueueClientOp(
       safeId,
       clientId,
-      () => (isReadOnlyInteract ? runInteract() : this.enqueueProfileWrite(safeId, runInteract)),
+      () => (isReadOnlyInteract ? runInteract() : this.enqueueProfileWrite(safeId, runInteract, tabId)),
       { tabId },
     );
   }
@@ -3600,8 +3618,62 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     tabId: string,
     options?: { confirmUnowned?: boolean; expectedOrigin?: string },
-  ) {
+  ): Promise<{ closed: true; activeTabId: string | null; unowned?: true }> {
     const safeId = this.canonicalTabProfileId(profileId);
+    // Owned tab closure bypasses per-tab/profile queues so an agent can self-heal and close
+    // its own hung or wedged tab without deadlocking behind a stuck operation in queue_wait.
+    if (!tabId.startsWith("unowned:")) {
+      return withOperationDeadline(this.opQueueTimeoutMs, async () => {
+        while (this.profileRestarts.has(safeId)) {
+          await this.profileRestarts.get(safeId);
+        }
+        assertRequestNotAborted("manage_tabs.close");
+        this.takeoverSessions.assertNotUnderTakeover(safeId, "write operation");
+        if (this.store?.recovery?.state(safeId).paused) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${safeId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${safeId}\`.`,
+          );
+        }
+        this.assertTabLifecycleAllowed(clientId, safeId, true);
+        let requestedExpectedOrigin: string | null = null;
+        if (options?.expectedOrigin !== undefined) {
+          requestedExpectedOrigin = this.policy.normalizeOrigin(options.expectedOrigin);
+          if (!requestedExpectedOrigin) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              "expectedOrigin must be a valid http(s) origin.",
+            );
+          }
+        }
+        const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
+        const selected = this.describeOwnedTab(tab);
+        if (!selected) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
+        if (requestedExpectedOrigin && selected.origin !== requestedExpectedOrigin) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Tab navigated to a different origin before closure. Call manage_tabs(action: 'list') to verify before retrying.",
+          );
+        }
+        await withBoundedTimeout(
+          1200,
+          this.yieldForHumanActivity(tab, { targetPage: tab.page }),
+          undefined,
+        );
+        if (requestedExpectedOrigin) {
+          const afterWait = this.describeOwnedTab(tab);
+          if (!afterWait || afterWait.origin !== requestedExpectedOrigin) {
+            throw new HansonError(
+              "TAB_OWNERSHIP_VIOLATION",
+              "Tab navigated to a different origin while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
+            );
+          }
+        }
+        await this.tabs.closeOwnedTab(tab);
+        const active = this.tabs.getExistingTab(safeId, clientId);
+        return { closed: true as const, activeTabId: active ? this.describeOwnedTab(active)?.tabId ?? null : null };
+      });
+    }
     return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, true);
       let requestedExpectedOrigin: string | null = null;
@@ -3951,7 +4023,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
 
-  private enqueueProfileWrite<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
+  private enqueueProfileWrite<T>(profileId: string, operation: () => Promise<T>, tabId?: string): Promise<T> {
     return this.profileWrites.run(profileId, () => {
       this.takeoverSessions.assertNotUnderTakeover(profileId, "write operation");
       if (this.store?.recovery?.state(profileId).paused) {
@@ -3961,7 +4033,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         );
       }
       return operation();
-    });
+    }, tabId);
   }
 
   private enqueueClientOp<T>(
@@ -4026,7 +4098,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (this.store?.getPaused()) return false;
     if (this.store?.recovery?.state(profileId).paused) return false;
     if (this.store?.getProfile(profileId)?.unmanaged) return false;
-    if (this.profileWrites.active.has(profileId)) return false;
+    for (const key of this.profileWrites.active.keys()) {
+      if (key === profileId || key.startsWith(profileId + ":")) return false;
+    }
     for (const key of this.opQueues.keys()) {
       if (key.startsWith(profileId + ":")) return false;
     }
