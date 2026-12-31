@@ -3,6 +3,7 @@ import {
   RELAY_BINARY_DEFLATE_CAPABILITY,
   RELAY_TAKEOVER_WS_CAPABILITY,
   RelayPayloadTooLargeError,
+  TakeoverFrameWindow,
   decodeBinaryRelayFrame,
   decodeTakeoverStreamPacket,
   encodeBinaryRelayFrame,
@@ -469,6 +470,36 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     relayDo.webSocketClose(viewerPair.serverSocket);
     const unsubMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
     expect(unsubMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: false });
+  });
+
+  test("TakeoverFrameWindow sustains 60 FPS across 15ms–150ms RTTs without burst storms and throttles congested links", () => {
+    const measureFps = (rttMs: number) => {
+      const win = new TakeoverFrameWindow();
+      const ackQueue: number[] = [];
+      const pkt = new ArrayBuffer(16);
+      win.push(pkt, 0, () => { ackQueue.push(rttMs); });
+      win.ack(rttMs, () => { ackQueue.push(rttMs * 2); });
+      const start = rttMs + 100;
+      let delivered = 0;
+      for (let t = start; t < start + 1000; t += 1) {
+        while (ackQueue.length && ackQueue[0]! <= t) {
+          ackQueue.shift();
+          win.ack(t, () => { delivered++; ackQueue.push(t + rttMs); });
+        }
+        const prevIdx = Math.floor((t - 1 - start) / 16.6667);
+        const curIdx = Math.floor((t - start) / 16.6667);
+        if (curIdx > prevIdx) {
+          win.push(pkt, t, () => { delivered++; ackQueue.push(t + rttMs); });
+        }
+      }
+      return delivered;
+    };
+    expect(measureFps(15)).toBeGreaterThanOrEqual(60);
+    expect(measureFps(60)).toBeGreaterThanOrEqual(60);
+    expect(measureFps(100)).toBeGreaterThanOrEqual(60);
+    expect(measureFps(150)).toBeGreaterThanOrEqual(60);
+    // Congested >250ms links still tighten backpressure instead of building bufferbloat.
+    expect(measureFps(300)).toBeLessThan(10);
   });
 
   test("authenticateTakeoverWithSupabaseJwt absorbs one transient 503 blip on ownership check while failing closed on 401", async () => {

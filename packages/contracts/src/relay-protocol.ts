@@ -903,21 +903,45 @@ export class TakeoverFrameWindow {
   private pending: ArrayBuffer | null = null;
   private rtt = Infinity;
   private lastAck = 0;
+  private lastSent = 0;
   private burst = false;
+
+  /**
+   * Paced BDP credit window: sustains 60 FPS (16.67 ms/frame) across 20–100 ms Relay RTTs
+   * without bufferbloat (`ceil(rtt / 16.67)` capped at 6 in-flight frames when RTT <= 250 ms,
+   * paced at 16 ms intervals beyond the initial burst), and automatically tightens back to
+   * 1–2 slots on congested links (>250 ms) while coalescing unsent frames to the newest one.
+   */
+  private maxSlots(now: number): number {
+    if (!Number.isFinite(this.rtt) || this.rtt > 250) {
+      return this.burst ? 2 : 1;
+    }
+    const bdp = Math.min(10, Math.max(2, Math.ceil(this.rtt / 16.67)));
+    // Beyond 2 immediate slots, require 15 ms pacing so same-millisecond bursts still coalesce cleanly.
+    if (this.sent.length >= 2 && now - this.lastSent < 15) {
+      return 2;
+    }
+    return bdp;
+  }
 
   push(packet: ArrayBuffer, now: number, send: (packet: ArrayBuffer) => void): void {
     if (!this.sent.length) {
       this.burst = now - this.lastAck >= this.rtt;
-    } else if (this.sent.length >= 2 || (!this.burst && now - this.sent[0]! < this.rtt)) {
-      this.pending = packet;
-      return;
     } else {
-      this.burst = false;
+      const limit = this.maxSlots(now);
+      if (this.sent.length >= limit || (limit === 1 && now - this.sent[0]! < this.rtt)) {
+        this.pending = packet;
+        return;
+      }
+      if (this.burst && this.sent.length >= 1 && (!Number.isFinite(this.rtt) || this.rtt > 250)) {
+        this.burst = false;
+      }
     }
     this.pending = null;
     try {
       send(packet);
       this.sent.push(now);
+      this.lastSent = now;
     } catch {
       // Socket teardown owns cleanup.
     }

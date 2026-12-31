@@ -1,10 +1,56 @@
 // Keep the previous pixels visible until the next JPEG has fully decoded.
-// At most one decode runs and only the newest waiting frame is retained.
+// At most one decode runs, only the newest waiting frame is retained, and live
+// blits align to requestAnimationFrame for tear-free 60/120 Hz pacing with 1-bitmap VRAM.
 export function createPreviewPainter() {
   let canvas: HTMLCanvasElement | null = null;
   let generation = 0;
   let busy = false;
   let pending: { source: Blob | string; onError?: () => void; onPainted?: () => void } | null = null;
+  let readyFrame: {
+    target: HTMLCanvasElement;
+    image: ImageBitmap | HTMLImageElement;
+    bitmap?: ImageBitmap;
+    url?: string;
+    onPainted?: () => void;
+  } | null = null;
+  let rafId: number | null = null;
+
+  function releaseFrame(frame: typeof readyFrame) {
+    if (!frame) return;
+    frame.bitmap?.close();
+    if (frame.url) URL.revokeObjectURL(frame.url);
+  }
+
+  function flushFrame() {
+    rafId = null;
+    const frame = readyFrame;
+    readyFrame = null;
+    if (!frame) return;
+    try {
+      if (canvas !== frame.target) return;
+      const ctx = frame.target.getContext("2d", { alpha: false });
+      if (!ctx) return;
+      if (frame.target.width !== frame.image.width) frame.target.width = frame.image.width;
+      if (frame.target.height !== frame.image.height) frame.target.height = frame.image.height;
+      ctx.drawImage(frame.image, 0, 0);
+      frame.onPainted?.();
+    } finally {
+      releaseFrame(frame);
+    }
+  }
+
+  function scheduleBlit(frame: NonNullable<typeof readyFrame>) {
+    // Supersede any unblitted frame immediately so VRAM stays bounded at 1 bitmap.
+    releaseFrame(readyFrame);
+    readyFrame = frame;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function" && !document.hidden) {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushFrame);
+      }
+    } else {
+      flushFrame();
+    }
+  }
 
   async function paint() {
     if (!canvas || !pending || busy) return;
@@ -15,6 +61,7 @@ export function createPreviewPainter() {
     busy = true;
     let bitmap: ImageBitmap | undefined;
     let url: string | undefined;
+    let handedOff = false;
     try {
       let image: ImageBitmap | HTMLImageElement;
       if (typeof source !== "string" && typeof createImageBitmap === "function") {
@@ -27,17 +74,15 @@ export function createPreviewPainter() {
         await image.decode();
       }
       if (generation !== current) return;
-      const ctx = target.getContext("2d", { alpha: false });
-      if (!ctx) return;
-      if (target.width !== image.width) target.width = image.width;
-      if (target.height !== image.height) target.height = image.height;
-      ctx.drawImage(image, 0, 0);
-      onPainted?.();
+      handedOff = true;
+      scheduleBlit({ target, image, bitmap, url, onPainted });
     } catch {
       if (generation === current && !pending) onError?.();
     } finally {
-      bitmap?.close();
-      if (url) URL.revokeObjectURL(url);
+      if (!handedOff) {
+        bitmap?.close();
+        if (url) URL.revokeObjectURL(url);
+      }
       busy = false;
       if (pending) void paint();
     }
@@ -46,6 +91,12 @@ export function createPreviewPainter() {
   function reset() {
     generation++;
     pending = null;
+    if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+    }
+    rafId = null;
+    releaseFrame(readyFrame);
+    readyFrame = null;
   }
 
   return {

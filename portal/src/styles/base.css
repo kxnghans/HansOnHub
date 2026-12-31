@@ -1062,6 +1062,41 @@ summary:focus-visible {
   box-shadow: inset 0 0 0 1px var(--line);
 }
 
+.session-icons-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-4px);
+  filter: blur(3px);
+  pointer-events: none;
+  margin: 0;
+  transition:
+    grid-template-rows 280ms var(--ease-silk),
+    opacity 220ms var(--ease-silk),
+    transform 280ms var(--ease-silk),
+    filter 220ms var(--ease-silk);
+}
+
+.session-icons-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+  filter: blur(0);
+  pointer-events: auto;
+}
+
+.session-icons-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.session-carousel-spacer {
+  display: block;
+  width: 42px;
+  height: 42px;
+  flex: none;
+}
+
 .session-icons.is-carousel {
   display: flex;
   flex-direction: column;
@@ -1145,20 +1180,10 @@ summary:focus-visible {
   display: none;
 }
 
-.session-icons-list.is-unavailable-list {
-  flex-wrap: wrap;
-  gap: 6px 10px;
-}
-
 .session-carousel-item {
   display: inline-flex;
   flex: none;
   scroll-snap-align: start;
-}
-
-.session-unavailable {
-  color: var(--ink-muted);
-  overflow-wrap: anywhere;
 }
 
 .session-icons .session-icon {

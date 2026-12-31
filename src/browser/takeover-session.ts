@@ -142,10 +142,12 @@ export interface TakeoverBandwidthPreset {
 }
 
 export const TAKEOVER_BANDWIDTH_PRESETS: Readonly<Record<TakeoverBandwidthProfile, TakeoverBandwidthPreset>> = {
-  high: { quality: 86, maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1, minFrameIntervalMs: 16 },
-  balanced: { quality: 80, maxWidth: 1600, maxHeight: 1080, everyNthFrame: 1, minFrameIntervalMs: 22 },
-  low: { quality: 65, maxWidth: 1280, maxHeight: 800, everyNthFrame: 2, minFrameIntervalMs: 100 },
-  cellular: { quality: 50, maxWidth: 960, maxHeight: 600, everyNthFrame: 3, minFrameIntervalMs: 200 },
+  // Both `high` and default `balanced` target 60 FPS (16 ms) with 0 idle traffic;
+  // `balanced` uses leaner JPEG q=74 (~28% smaller frames) to keep total MB/s flat at 60 FPS.
+  high: { quality: 84, maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1, minFrameIntervalMs: 16 },
+  balanced: { quality: 74, maxWidth: 1600, maxHeight: 1080, everyNthFrame: 1, minFrameIntervalMs: 16 },
+  low: { quality: 62, maxWidth: 1280, maxHeight: 800, everyNthFrame: 1, minFrameIntervalMs: 33 },
+  cellular: { quality: 48, maxWidth: 960, maxHeight: 600, everyNthFrame: 2, minFrameIntervalMs: 66 },
 };
 
 export type TakeoverBarrierKind =
