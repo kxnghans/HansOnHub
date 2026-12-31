@@ -318,10 +318,46 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   const tabsNote = profile.tabCount && profile.tabCount > 1 ? ` · ${profile.tabCount} tabs` : "";
   const action = controlled ? `${profile.name} · Reopen Take Over` : `Watch ${profile.name} live`;
   const label = `${action}${tabsNote} · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${host ? " · " + host : ""}`;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressedRef = useRef(false);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   return (
+    <span className="session-btn-wrap" style={{ position: "relative", display: "inline-flex" }}>
     <button type="button" aria-haspopup="dialog" aria-label={label} title={label}
       className={compact ? (controlled ? "icon-btn session-icon is-controlled" : "icon-btn session-icon is-live") : "btn-watch-live"}
-      onClick={() => watch.open(key, controlled ? "control" : "watch")}>
+      onContextMenu={(e) => {
+        if (!compact) return;
+        e.preventDefault();
+        setMenuOpen((v) => !v);
+      }}
+      onPointerDown={() => {
+        if (!compact) return;
+        longPressedRef.current = false;
+        clearLongPress();
+        longPressTimerRef.current = window.setTimeout(() => {
+          longPressedRef.current = true;
+          setMenuOpen(true);
+        }, 480);
+      }}
+      onPointerUp={clearLongPress}
+      onPointerLeave={clearLongPress}
+      onPointerCancel={clearLongPress}
+      onClick={() => {
+        if (longPressedRef.current) {
+          longPressedRef.current = false;
+          return;
+        }
+        setMenuOpen(false);
+        watch.open(key, controlled ? "control" : "watch");
+      }}>
       <span className="session-icon-media" aria-hidden="true">
         {compact && !controlled && (
           <>
@@ -339,6 +375,20 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       </span>
       {!compact && (controlled ? "Open Take Over" : "Watch live")}
     </button>
+    {compact && menuOpen && (
+      <div role="menu" aria-label={`${profile.name} session actions`} className="session-context-menu"
+        style={{ position: "absolute", top: "100%", right: 0, zIndex: 40, marginTop: 6, minWidth: 152, padding: 4, borderRadius: 10, background: "var(--surface-elevated)", border: "1px solid var(--border)", boxShadow: "var(--shadow-lg, 0 8px 24px rgba(0,0,0,0.45))" }}>
+        <button type="button" role="menuitem" className="btn-ghost" style={{ width: "100%", justifyContent: "flex-start" }}
+          onClick={() => { setMenuOpen(false); watch.open(key, controlled ? "control" : "watch"); }}>
+          Open session
+        </button>
+        <button type="button" role="menuitem" className="btn-ghost" style={{ width: "100%", justifyContent: "flex-start", color: "var(--danger)" }}
+          onClick={() => { setMenuOpen(false); watch.open(key, "control"); }}>
+          Close session
+        </button>
+      </div>
+    )}
+    </span>
   );
 }
 

@@ -1276,3 +1276,13 @@
   }
 }
 
+/* Step 5: Ensure mobile Take Over status/error toasts clear the top-right × close button */
+@media (max-width: 640px) {
+  .takeover-toast {
+    max-width: calc(100vw - 112px);
+    z-index: 35;
+    pointer-events: auto;
+    white-space: normal;
+    word-break: break-word;
+  }
+}
