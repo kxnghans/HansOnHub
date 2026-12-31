@@ -6,15 +6,9 @@ import { encryptFormInputJwe } from "../../../portal/src/utils/challenge-e2ee";
 import { build2faGuidance, classifyBlindFillFailure } from "../../../src/browser/login/blind-fill-diagnostics";
 import { SignInCircuitBreaker } from "../../../src/browser/login/challenge-registry";
 
-async function generateTestRsaKeyPair() {
-  const pair = (await globalThis.crypto.subtle.generateKey(
-    { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
-    true,
-    ["encrypt", "decrypt"],
-  )) as CryptoKeyPair;
-  const publicJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.publicKey);
-  const privateJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.privateKey);
-  const privateKey = crypto.createPrivateKey({ key: privateJwk as unknown as crypto.JsonWebKey, format: "jwk" });
+async function generateTestRsaKeyPair(): Promise<{ publicJwk: JsonWebKey; privateKey: crypto.KeyObject }> {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const publicJwk = publicKey.export({ format: "jwk" }) as JsonWebKey;
   return { publicJwk, privateKey };
 }
 
