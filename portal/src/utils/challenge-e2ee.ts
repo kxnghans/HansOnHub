@@ -79,10 +79,10 @@ export async function encryptFormInputJwe(
       rawCek,
     );
     const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-    const aadBytes = new TextEncoder().encode(aadJson);
-    const plaintextBytes = new TextEncoder().encode(JSON.stringify(fieldValues));
+    const aadBytes = new Uint8Array(new TextEncoder().encode(aadJson));
+    const plaintextBytes = new Uint8Array(new TextEncoder().encode(JSON.stringify(fieldValues)));
     const ciphertextBuf = await globalThis.crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: aadBytes },
+      { name: "AES-GCM", iv: new Uint8Array(iv), additionalData: aadBytes },
       cek,
       plaintextBytes,
     );

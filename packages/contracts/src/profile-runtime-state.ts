@@ -50,6 +50,11 @@ export interface AuthObservationFacts {
   identityVerified: boolean;
   authStatus: SessionHealthStatus;
   signalReason?: string | null;
+  hasPasswordInput?: boolean;
+  hasOtpInput?: boolean;
+  hasPushChallenge?: boolean;
+  hasQrChallenge?: boolean;
+  hasCaptchaFrame?: boolean;
   observedAt: string;
 }
 
@@ -117,6 +122,11 @@ export const AuthObservationFactsSchema = z.object({
   identityVerified: z.boolean(),
   authStatus: z.enum(["authenticated", "needs_reauth", "browser_stopped", "unknown"]),
   signalReason: z.string().max(64).nullable().optional(),
+  hasPasswordInput: z.boolean().optional(),
+  hasOtpInput: z.boolean().optional(),
+  hasPushChallenge: z.boolean().optional(),
+  hasQrChallenge: z.boolean().optional(),
+  hasCaptchaFrame: z.boolean().optional(),
   observedAt: z.string().min(1),
 });
 
