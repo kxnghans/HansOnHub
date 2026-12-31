@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import type { VaultAccountDescriptor } from "../../contracts";
 
 const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
-const MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS = 3;
+// Factual attempt counter retained for diagnostics; only explicit rate_limited hard-stops retries.
 
 interface SignInAttemptEntry {
   generation: number;
@@ -17,9 +17,7 @@ interface SignInAttemptEntry {
 
 /**
  * Agent-driven sign-in attempt guard per `(profileId, origin)`.
- * Serializes concurrent in-flight fills, blocks immediately after explicit IdP credential/rate-limit
- * rejections, and caps runaway retry loops (max 3 submissions in 5 min) without hair-trigger 1-try
- * locks that break normal 2FA, SSO, or multi-step flows.
+ * Serializes fills and respects explicit provider rate limits. Counts are advisory.
  */
 export class SignInCircuitBreaker {
   private readonly entries = new Map<string, SignInAttemptEntry>();
@@ -51,11 +49,7 @@ export class SignInCircuitBreaker {
   public isTripped(profileId: string, origin: string): boolean {
     const entry = this.getLiveEntry(profileId, origin);
     if (!entry) return false;
-    return (
-      entry.inFlight ||
-      Boolean(entry.rejected) ||
-      entry.attempts >= MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS
-    );
+    return entry.inFlight || entry.rejected === "rate_limited";
   }
 
   public getRejectionReason(profileId: string, origin: string): "invalid_credentials" | "rate_limited" | null {
@@ -73,11 +67,7 @@ export class SignInCircuitBreaker {
     const k = this.key(profileId, origin);
     const existing = this.entries.get(k);
     if (existing) {
-      if (
-        existing.inFlight ||
-        existing.rejected ||
-        existing.attempts >= MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS
-      ) {
+      if (existing.inFlight || existing.rejected === "rate_limited") {
         return false;
       }
       this.entries.set(k, {
@@ -251,10 +241,49 @@ function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
  * and bounded tombstoning so terminal records never accumulate metadata in memory.
  */
 export class SignInChallengeRegistry {
+  private readonly waits = new Map<string, { count: number; wake?: (result: "check" | "stopped") => void }>();
+
+  // One budget per live challenge, shared across repeated observations and MCP sessions.
+  constructor(private readonly delays: readonly [number, number, number] = [5000, 10000, 15000]) {}
+
+  public nextVerificationWait(clientId: string, profileId: string, id: string): number | undefined {
+    const challenge = this.get(id);
+    if (!challenge || challenge.status !== "pending" || challenge.clientId !== clientId ||
+        challenge.profileId !== profileId || !["otp", "phone_push", "qr_link", "qr_opaque"].includes(challenge.kind)) return;
+    const wait = this.waits.get(id);
+    if (!wait?.wake) return this.delays[wait?.count ?? 0];
+  }
+
+  public async waitForVerification(clientId: string, profileId: string, id: string, signal: AbortSignal): Promise<"check" | "stopped"> {
+    const delay = this.nextVerificationWait(clientId, profileId, id);
+    const challenge = this.challenges.get(id);
+    if (signal.aborted || delay === undefined || !challenge) return "stopped";
+    const wait = this.waits.get(id) ?? { count: 0 };
+    this.waits.set(id, wait);
+    wait.count++;
+    return new Promise(resolve => {
+      const finish = (result: "check" | "stopped") => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        delete wait.wake;
+        resolve(result);
+      };
+      const abort = () => finish("stopped");
+      const timer = setTimeout(() => {
+        if (Date.now() >= challenge.expiresAt) this.retire(id, "expired");
+        else finish("check");
+      }, Math.min(delay, challenge.expiresAt - Date.now()));
+      wait.wake = finish;
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
   private readonly challenges = new Map<string, AuthChallengeRecord>();
   private readonly tombstones = new Map<string, "canceled" | "revoked" | "consumed" | "expired">();
 
   private retire(challengeId: string, state: "canceled" | "revoked" | "consumed" | "expired"): void {
+    this.waits.get(challengeId)?.wake?.(state === "consumed" ? "check" : "stopped");
+    this.waits.delete(challengeId);
     this.challenges.delete(challengeId);
     this.tombstones.set(challengeId, state);
     if (this.tombstones.size > MAX_TOMBSTONE_IDS) {

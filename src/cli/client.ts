@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { ProfileRuntimeState } from "../contracts";
 import type { Controls } from "../contracts/controls";
 import type { GrantPolicyParams } from "../contracts/interfaces";
 import {
@@ -113,6 +114,7 @@ export interface CompanionPresetSummary {
 }
 
 export interface ProfileRuntimeStatusResponse {
+  runtimeState?: ProfileRuntimeState;
   running: boolean;
   attached: boolean;
   runtime: BrowserRuntimeState | null;
@@ -398,7 +400,7 @@ export class HansonAdminClient {
 
   public async resumeProfile(
     profileId: string,
-    options?: { origin?: string; force?: boolean; pending?: string | null }
+    options?: { origin?: string; force?: boolean; pending?: string | null; ackPending?: string }
   ): Promise<{ profileId: string; paused: boolean }> {
     return this.request<{ profileId: string; paused: boolean }>(
       "POST",
@@ -406,6 +408,7 @@ export class HansonAdminClient {
       {
         body: {
           pending: options?.pending ?? null,
+          ...(options?.ackPending ? { ackPending: options.ackPending } : {}),
           ...(options?.origin ? { origin: options.origin } : {}),
           ...(options?.force ? { force: true } : {}),
         },

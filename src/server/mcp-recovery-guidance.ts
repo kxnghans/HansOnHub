@@ -177,6 +177,25 @@ export function authOutcomeGuidance(
   return {};
 }
 
+export function verificationFollowUp(
+  profileId: string, id: string, delayMs: number | undefined, steps: string[] = [],
+  target?: { tabId?: string; popupIndex?: number },
+) {
+  if (delayMs === undefined) return {
+    recommended_next_steps: ["Automatic checks have stopped. Leave the challenge available to the operator. Do not resubmit."],
+  };
+  return {
+    verificationWait: {
+      tool: "session_status", delayMs,
+      arguments: { profileId, waitForChallenge: id, tabId: target?.tabId, popupIndex: target?.popupIndex },
+    },
+    recommended_next_steps: [
+      ...steps.slice(0, 1),
+      "Notify the operator once. Immediately call session_status with verificationWait.arguments without waiting for a chat reply. The tool waits for you. Follow only returned waits, then verify the same tab with read_page before continuing. Never replay a submission.",
+    ],
+  };
+}
+
 export function activeChallengeSteps(
   challenge: { id: string; kind: "otp" | "phone_push" | "qr_link" | "qr_opaque"; status: "otp_required" | "push_approval_required" | "qr_required" },
   canSubmitOtp: boolean,
@@ -249,7 +268,10 @@ export function fileTransferSteps(params: {
 
 export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
   if (reasonCode === "PENDING_RECOVERY_REQUIRES_CONFIRM") {
-    return ["Share resumeUrl so the operator can check the interrupted action and tap Resume. Do not repeat the write."];
+    return [
+      "Check session_status. If Control is idle, use restart_profile(mode: 'recover'), then inspect the result. Never repeat an uncertain write.",
+      "For your own verified review pass its exact ID as ackPending in recover mode. During Control share resumeUrl so the operator can tap Resume.",
+    ];
   }
   if (reasonCode === "TAB_RECYCLED_IDLE") {
     return [
@@ -350,7 +372,10 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
         "The request was cancelled or timed out before execution. Call read_page to verify current state before retrying any mutating action.",
       ];
     case "UNKNOWN_OUTCOME":
-      return ["Reconcile prior writes with read_page and read_daemon_logs; do not repeat an uncertain write."];
+      return [
+        "Inspect live page state with read_page and structured diagnostics with read_daemon_logs before deciding whether to retry.",
+        "Allow leaves the agent free to inspect and continue. For Ask, share the Portal review card for that operation. Never replay it automatically.",
+      ];
     default:
       return undefined;
   }

@@ -378,13 +378,13 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
       expect(fakeA.clicks.length).toBe(0);
       expect(runtime.getClientTabManager().getExistingTab("work", clientAId)?.tabId).toBe("tab-a");
 
-      // Cross-client tabId and nonexistent tabId must throw TAB_OWNERSHIP_VIOLATION
+      // A missing tab is stale. A live foreign tab remains inaccessible.
       await expect(
         runtime.screenshot(clientAId, "work", { tabId: "tab-foreign" }),
       ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
       await expect(
         runtime.navigate(clientAId, "work", "https://a.example.com", { tabId: "tab-missing" }),
-      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+      ).rejects.toMatchObject({ code: "STALE_REF" });
     });
 
     it("keeps @e... element refs isolated per Playwright Page across concurrent reads", async () => {
@@ -724,7 +724,7 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
       expect(frictionSteps("REQUEST_ABORTED")?.join(" ")).toContain("read_page");
     });
 
-    it("throws TAB_RECYCLED_IDLE only for genuinely recycled owned tabId within 15m and preserves TAB_OWNERSHIP_VIOLATION for bogus, stale, or foreign tabIds", async () => {
+    it("throws TAB_RECYCLED_IDLE only for genuinely recycled owned tabId within 15m and distinguishes stale references from foreign tabIds", async () => {
       const fakeForeign = makeFakePage("https://a.example.com/foreign", "Foreign");
       const tabForeign = makeOwnedTab({
         tabId: "tab-foreign-live",
@@ -763,10 +763,10 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
       expect(runtime.getClientTabManager().wasTabRecycled("work", clientAId, "tab-recycled-1")).toBe(true);
       expect(runtime.getClientTabManager().hadRecycledTabs("work", clientAId)).toBe(true);
 
-      // Before recycle maintenance audit row -> missing tabId still throws TAB_OWNERSHIP_VIOLATION
+      // Before recycle maintenance audit row -> missing tabId still throws STALE_REF
       await expect(
         runtime.screenshot(clientAId, "work", { tabId: "tab-recycled-1" }),
-      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+      ).rejects.toMatchObject({ code: "STALE_REF" });
 
       // Record idle_memory_recycle maintenance event
       store.appendAudit({
@@ -789,10 +789,10 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
         },
       });
 
-      // (b) Bogus nonexistent tabId -> ALWAYS TAB_OWNERSHIP_VIOLATION even after recent recycle!
+      // (b) Bogus nonexistent tabId -> ALWAYS STALE_REF even after recent recycle!
       await expect(
         runtime.screenshot(clientAId, "work", { tabId: "tab-bogus-never-owned" }),
-      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+      ).rejects.toMatchObject({ code: "STALE_REF" });
 
       // Another client's LIVE tabId MUST still strictly throw TAB_OWNERSHIP_VIOLATION!
       await expect(
@@ -806,7 +806,7 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
         .run(staleTs);
       await expect(
         runtime.screenshot(clientAId, "work", { tabId: "tab-recycled-1" }),
-      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+      ).rejects.toMatchObject({ code: "STALE_REF" });
     });
 
     it("enforces SQLite is_active uniqueness on upsertAgentTab and promotes surviving tab when closing active tab", async () => {

@@ -208,6 +208,8 @@ const TAKEOVER_CONTROL_ACTIONS = new Set<RelayTakeoverAction>([
   "set_mode",
   "take_control",
   "release_control",
+  "close_session",
+  "ack_fence",
 ]);
 
 const NON_MUTATING_JSONRPC_METHODS = new Set([
@@ -323,7 +325,7 @@ function isMutatingJsonRpcMessage(message: unknown): boolean {
     const toolName = typeof params?.name === "string" ? params.name.trim() : "";
     if (
       toolName.length > 0 &&
-      READ_ONLY_TOOL_NAME_PATTERN.test(toolName) &&
+      (toolName === "session_status" || READ_ONLY_TOOL_NAME_PATTERN.test(toolName)) &&
       !MUTATING_TOOL_NAME_PATTERN.test(toolName)
     ) {
       return false;
@@ -1869,16 +1871,19 @@ export class NodeRelayDO {
         !response.ok && typeof responseRecord?.outcome === "string"
           ? responseRecord.outcome
           : undefined;
-      if ((rec.action === "stop" || rec.action === "resume") && response.ok) {
+      if ((rec.action === "stop" || rec.action === "resume") && response.ok && responseRecord?.streamActive !== true) {
         this.advanceViewerStreamGeneration(frame.profileId);
         this.closeViewerSockets(frame.profileId, 1000, "Takeover stopped");
         this.notifyNodeTakeoverSubscribe(frame.profileId, false);
       }
       let streamGen: number | undefined;
       if (rec.action === "start" && response.ok) {
-        streamGen = this.advanceViewerStreamGeneration(frame.profileId);
-        // Close any viewer sockets bound to a previous session generation before issuing the new ticket.
-        this.closeViewerSockets(frame.profileId, 1000, "Session replaced");
+        if (payload?.mode === "watch" || payload?.force === true && responseRecord?.streamReused === true) {
+          streamGen = this.viewerStreamGenerations.get(frame.profileId) ?? 0;
+        } else {
+          streamGen = this.advanceViewerStreamGeneration(frame.profileId);
+          this.closeViewerSockets(frame.profileId, 1000, "Session replaced");
+        }
       } else if (
         rec.action === "frame" && payload?.renewStream === true &&
         responseRecord?.streamRenewed === true && responseRecord.lockId === payload.lockId &&

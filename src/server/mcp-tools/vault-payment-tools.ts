@@ -10,7 +10,7 @@ import {
 } from "../../browser/credential-provider";
 import { allowedVaultPluginScope, listVaultPluginBindings } from "../../browser/vault-plugin-proposals";
 import { SIGN_IN_REMINDER } from "../../contracts/mcp-guidance";
-import { agentAuthResponse } from "../mcp-recovery-guidance";
+import { agentAuthResponse, verificationFollowUp } from "../mcp-recovery-guidance";
 import {
   HansonError,
   SafeIdentifierSchema,
@@ -338,6 +338,11 @@ export function registerVaultPaymentTools(ctx: McpToolRegistrationContext): void
           : guided.takeover_url;
         return jsonTextResult({
           ...guided,
+          ...(browser.nextVerificationWait && result.challenge_id &&
+            ["otp_required", "push_approval_required", "qr_required"].includes(result.status)
+            ? verificationFollowUp(profile.id, result.challenge_id,
+              browser.nextVerificationWait(clientId, profile.id, result.challenge_id), guided.recommended_next_steps, args)
+            : {}),
           ...(result.status === "blocked" ? { agentGuidance: SIGN_IN_REMINDER } : {}),
           ...(result.status === "blocked" || result.status === "signed_in" ? {} : scopedVaultRecovery(profile.id, origin)),
           takeover_url: resolvedTakeoverUrl,

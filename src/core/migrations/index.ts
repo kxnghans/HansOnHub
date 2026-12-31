@@ -1,3 +1,4 @@
+import { profileRuntimeSql, importRecovery } from "./profile-runtime";
 import type { Database } from "bun:sqlite";
 import initialSchemaSql from "./0001_initial_schema.sql" with { type: "text" };
 import controlsAndPoliciesSql from "./0002_controls_and_policies.sql" with { type: "text" };
@@ -105,6 +106,12 @@ export const SCHEMA_MIGRATIONS: readonly SqlMigration[] = [
     version: 9,
     name: "0009_audit_keyset_index",
     sql: auditKeysetIndexSql,
+  },
+  {
+    version: 10,
+    name: "0010_profile_runtime",
+    sql: profileRuntimeSql,
+    afterApply: importRecovery,
   },
 ];
 

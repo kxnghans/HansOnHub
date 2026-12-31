@@ -193,7 +193,8 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
 
           const challengeGuidance = result.activeChallenge
             ? {
-                ...authReadGuidance(args.profileId, result.origin, "needs_reauth", result.activeChallenge),
+                ...authReadGuidance(args.profileId, result.origin, "needs_reauth", result.activeChallenge,
+                  true, undefined, undefined, { tabId: result.tabId ?? args.tabId, popupIndex: args.popupIndex }),
                 takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
               }
             : result.takeoverHandoffId

@@ -926,6 +926,7 @@ export class DaemonServer implements IDaemonServer {
                   const confirm = input.data.confirm === true;
                   const requestedMode = input.data.mode ?? "control";
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
+                  const priorGeneration = this.browser.getTakeoverSessionGeneration?.(profileId);
                   const startedFrame = await this.browser.takeOver!(profileId, confirm, origin, {
                     remote: true,
                     handoffId: input.data.handoffId,
@@ -952,7 +953,7 @@ export class DaemonServer implements IDaemonServer {
                     snapshot && typeof snapshot === "object" && "lockExpiresAt" in snapshot && typeof (snapshot as { lockExpiresAt?: unknown }).lockExpiresAt === "string"
                       ? (snapshot as { lockExpiresAt: string }).lockExpiresAt
                       : undefined;
-                  const activeMode = this.browser.getTakeoverStreamMode?.(profileId) ?? requestedMode;
+                  const activeMode = requestedMode === "watch" ? "watch" : this.browser.getTakeoverStreamMode?.(profileId) ?? requestedMode;
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
                   this.eventBus.publish("takeover");
                   this.cloudSyncCoordinator?.nudgeSync();
@@ -962,6 +963,8 @@ export class DaemonServer implements IDaemonServer {
                     data: {
                       profileId,
                       mode: activeMode,
+                      ...(priorGeneration != null && this.browser.getTakeoverSessionGeneration?.(profileId) === priorGeneration
+                        ? { streamReused: true } : {}),
                       suspendedAgents: activeMode === "control",
                       paused: this.store.recovery?.state(profileId).paused ?? activeMode === "control",
                       origin: this.store.recovery?.state(profileId).origin ?? origin,
@@ -982,7 +985,7 @@ export class DaemonServer implements IDaemonServer {
                 const lastFrameHash =
                   typeof payload?.lastFrameHash === "string" ? payload.lastFrameHash : undefined;
                 const { lockId, sessionId } = input.data;
-                const streamOwner = payload?.renewStream === true && lockId && sessionId
+                const streamOwner = lockId && sessionId
                   ? { lockId, sessionId } : undefined;
                 const frameOpts = streamOwner || ifNoneMatch || lastFrameHash
                   ? { ifNoneMatch, lastFrameHash, ...(streamOwner ? { streamOwner } : {}) } : undefined;
@@ -991,7 +994,7 @@ export class DaemonServer implements IDaemonServer {
                 if (!snapshot) {
                   return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
                 }
-                const data = streamOwner && snapshot.lockId === streamOwner.lockId
+                const data = payload?.renewStream && streamOwner && snapshot.lockId === streamOwner.lockId
                   ? { ...snapshot, streamRenewed: true } : snapshot;
                 return { status: 200, ok: true, data };
               }
@@ -1025,6 +1028,7 @@ export class DaemonServer implements IDaemonServer {
                     reasonCode: "OK",
                   });
                   this.eventBus.publish("takeover");
+                  this.cloudSyncCoordinator?.nudgeSync();
                   return { status: 200, ok: true, data: { ok: true, ...switched } };
                 });
               }
@@ -1168,6 +1172,24 @@ export class DaemonServer implements IDaemonServer {
                   return { status: 200, ok: true, data: { ok: true, profileId } };
                 });
               }
+              if (action === "close_session" || action === "ack_fence") {
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const stale = checkFresh();
+                  if (stale) return expiredResponse(stale);
+                  const target = input.data.targetId;
+                  if (!target) throw new HansonError("VALIDATION_ERROR", "Missing review or page ID.");
+                  if (action === "close_session") {
+                    if (!this.browser.closeActiveSession) throw new HansonError("BROWSER_UNAVAILABLE", "Close unavailable.");
+                    await this.browser.closeActiveSession(profileId, target);
+                  } else if (!this.store.recovery?.ackFencedOp(profileId, target)) {
+                    throw new HansonError("SESSION_EXPIRED", "This operation has already been reviewed.");
+                  }
+                  this.store.appendAudit({ profileId, action: "relay.profile." + action, decision: "allow", reasonCode: "OK" });
+                  this.eventBus.publish("takeover");
+                  this.cloudSyncCoordinator?.nudgeSync();
+                  return { status: 200, ok: true, data: { ok: true, profileId } };
+                });
+              }
               if (action === "resume") {
                 if (!this.browser.resumeProfile) {
                   return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };
@@ -1181,7 +1203,7 @@ export class DaemonServer implements IDaemonServer {
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
                   this.eventBus.publish("takeover");
                   this.cloudSyncCoordinator?.nudgeSync();
-                  return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
+                  return { status: 200, ok: true, data: { ok: true, profileId, paused: false, streamActive: !!this.browser.getTakeoverStreamMode?.(profileId) } };
                 });
               }
               if (action === "stop") {
@@ -1203,6 +1225,7 @@ export class DaemonServer implements IDaemonServer {
                   data: {
                     ok: true,
                     profileId,
+                    streamActive: !!this.browser.getTakeoverStreamMode?.(profileId),
                     paused: this.store.recovery?.state(profileId).paused ?? false,
                   },
                 };

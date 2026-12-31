@@ -186,6 +186,8 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "set_mode",
   "take_control",
   "release_control",
+  "close_session",
+  "ack_fence",
   "set_bandwidth",
   "autofill",
   "list_vault_accounts",

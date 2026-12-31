@@ -530,6 +530,7 @@ export const ResetGuestDataInputSchema = z.object({
 // --- Lean MCP Tool Input Schemas ---
 
 export const SessionStatusInputSchema = z.object({
+  waitForChallenge: SafeIdentifierSchema.optional(),
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema.optional(),
   tabId: SafeIdentifierSchema.optional(),

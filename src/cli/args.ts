@@ -103,6 +103,7 @@ export type ParsedCliCommand =
       profileId: string;
       origin?: string;
       force: boolean;
+      ackPending?: string;
       port?: number;
       json: boolean;
     }
@@ -600,9 +601,9 @@ export const CLI_COMMAND_SPECS = [
     command: "profile",
     subcommand: "resume",
     section: "Profiles",
-    usage: "hansonhub profile resume <id> [--force] [--origin <origin>] [--json]",
+    usage: "hansonhub profile resume <id> [--force] [--ack-pending <opId>] [--origin <origin>] [--json]",
     summary: "Resume a paused profile",
-    valueFlags: ["--origin", "--port"],
+    valueFlags: ["--origin", "--ack-pending", "--port"],
     booleanFlags: ["--force", "--json"],
     exactPositionals: 1,
   },
@@ -1476,12 +1477,14 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     case "resume": {
       const { positionals, flags } = parseAgainstSpec(subRest, "profile.resume");
       const rawOrigin = getStringFlag(flags, "--origin");
+      const rawAckPending = getStringFlag(flags, "--ack-pending")?.trim();
       return {
         command: "profile",
         subcommand: "resume",
         profileId: parseProfileId(positionals[0] ?? ""),
         ...(rawOrigin !== undefined ? { origin: parseCanonicalOrigin(rawOrigin) } : {}),
         force: getBooleanFlag(flags, "--force"),
+        ...(rawAckPending ? { ackPending: rawAckPending } : {}),
         port: parseOptionalPort(flags),
         json: getBooleanFlag(flags, "--json"),
       };

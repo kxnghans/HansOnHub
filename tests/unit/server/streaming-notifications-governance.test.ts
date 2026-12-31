@@ -65,6 +65,47 @@ function createFakeTakeoverPage(initialUrl = "https://app.example.com/work") {
 }
 
 describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
+  test("three viewers share one capture while an explicit handoff rotates only input ownership", async () => {
+    const manager = new TakeoverSessionManager();
+    const { page, cdpCalls } = createFakeTakeoverPage();
+    const starts = () => cdpCalls.filter(c => c.method === "Page.startScreencast");
+    try {
+      const a = await manager.start("work", page, { mode: "watch", sessionId: "a" });
+      const generation = manager.getSessionGeneration("work");
+      const b = await manager.start("work", page, { mode: "watch", sessionId: "b" });
+      const c = await manager.start("work", page, { mode: "watch", sessionId: "c" });
+      expect(new Set([a.lockId, b.lockId, c.lockId]).size).toBe(3);
+      expect(starts()).toHaveLength(1);
+      expect(starts()[0]?.params).toMatchObject({ everyNthFrame: 3 });
+      const control = manager.setMode("work", "control", { sessionId: "a", lockId: a.lockId });
+      expect(control.lockId).not.toBe(a.lockId);
+      const old = { sessionId: "a", lockId: control.lockId };
+      await Bun.sleep(0);
+      expect(starts().at(-1)?.params).toMatchObject({ everyNthFrame: 1 });
+      const next = manager.setMode("work", "control", { sessionId: "b", lockId: b.lockId, force: true });
+      expect(next.lockId).not.toBe(control.lockId);
+      expect(next.controlGeneration).toBeGreaterThan(control.controlGeneration);
+      expect(manager.getSessionGeneration("work")).toBe(generation);
+      expect(manager.viewerFrame("work", old, (await manager.getLatestFrame("work"))!)).toMatchObject({
+        mode: "watch", lockId: control.lockId,
+      });
+      await expect(manager.dispatchInput("work", { type: "type", text: "late" }, { ...old, force: true }))
+        .rejects.toMatchObject({ details: { reasonCode: "TAKEOVER_ACTIVE" } });
+      expect(() => manager.setMode("work", "watch", { ...old, force: true })).toThrow();
+      await manager.stop("work", old);
+      expect(manager.getMode("work")).toBe("control");
+      await manager.stop("work", { sessionId: "b", lockId: next.lockId });
+      await Bun.sleep(0);
+      expect(manager.getMode("work")).toBe("watch");
+      expect(starts().at(-1)?.params).toMatchObject({ everyNthFrame: 3 });
+      expect(manager.getSessionGeneration("work")).toBe(generation);
+      await manager.stop("work", { sessionId: "c", lockId: c.lockId });
+      expect(manager.getMode("work")).toBeNull();
+    } finally {
+      await manager.stop("work");
+    }
+  });
+
   test("watch mode streams without pausing agents, rejects input with WATCH_MODE_READ_ONLY, and switches live to control", async () => {
     const manager = new TakeoverSessionManager();
     const { page, cdpCalls } = createFakeTakeoverPage();
@@ -648,7 +689,7 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       await expect(runtime.takeOver("work", true, undefined, { remote: true, mode: "watch" }))
         .rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
 
-      // Pending interrupted write MUST refuse Control -> Watch handback (never silently unpause or lie paused: false)!
+      // A still-running dispatch must drain before handback. A stale journal is advisory.
       const { page } = createFakeTakeoverPage("https://app.example.com/checkout");
       const sessions = (runtime as unknown as { takeoverSessions: TakeoverSessionManager }).takeoverSessions;
       const snap = await sessions.start("work", page, { mode: "watch", sessionId: "tab-a" });
@@ -669,9 +710,14 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       expect(store.recovery.state("work").paused).toBe(true);
       expect(sessions.getMode("work")).toBe("control");
       store.recovery.finish("work", pending);
-      expect(await runtime.setTakeoverMode("work", "watch", owner)).toMatchObject({
-        mode: "watch", paused: false, pending: null, origin: undefined,
-      });
+      const watch = await runtime.setTakeoverMode("work", "watch", owner);
+      expect(watch).toMatchObject({ mode: "watch", paused: false, pending: null, origin: undefined });
+      const stale = store.recovery.begin("work", "cli_1", origin, { action: "submit" });
+      store.recovery.interrupted("work", stale);
+      const again = await runtime.setTakeoverMode("work", "control", { sessionId: "tab-a", lockId: watch.lockId });
+      expect(await runtime.setTakeoverMode("work", "watch", { sessionId: "tab-a", lockId: again.lockId }))
+        .toMatchObject({ mode: "watch", paused: false, pending: stale, origin });
+      expect(store.recovery.advisory("work")?.operationId).toBe(stale);
       await sessions.stopAll();
     } finally {
       store.close();

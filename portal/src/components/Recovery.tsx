@@ -85,6 +85,7 @@ type Props = Pick<PortalSnapshot, "profiles" | "clients" | "nodes" | "policies">
   autoStart?: boolean;
   handoffId?: string;
   initialMode?: TakeoverMode;
+  claimControl?: boolean;
   studioOnly?: boolean;
   adapter: PortalAdapter;
   refresh: () => void;
@@ -99,6 +100,7 @@ export function Recovery({
   autoStart,
   handoffId,
   initialMode,
+  claimControl,
   studioOnly = false,
   profiles,
   clients,
@@ -173,6 +175,7 @@ export function Recovery({
   const [remoteRecovery, setRemoteRecovery] = useState<{ pending: string | null; origin?: string } | null>(null);
   const autoStartKeyRef = useRef<string | null>(null);
   const [viewerSessionId] = useState(createViewerSessionId);
+  const controlGenerationRef = useRef(0);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   const onStudioCloseRef = useRef(onStudioClose);
@@ -516,6 +519,17 @@ export function Recovery({
     activeNodeId,
     adapter,
     painter,
+    controlGenerationRef,
+    onControlTransferred: () => {
+      inputQueueRef.current.reset();
+      streamModeRef.current = "watch";
+      setStreamMode("watch");
+      setRemoteRecovery(null);
+      setTouchKeyboardOpen(false);
+      setTrackpadMode(false);
+      setCursorDragging(false);
+      setStatusNote("Another device took control. You’re watching.");
+    },
     streamTicketState,
     setStreamTicketState,
     viewerSessionId,
@@ -545,7 +559,7 @@ export function Recovery({
     // A tab close or reload need not unmount React. Release only this viewer's
     // acquired lock. A backgrounded or back-forward cached page can still return.
     const leave = (event: PageTransitionEvent) => {
-      if (!event.persisted && streamModeRef.current === "control" && lockIdRef.current) dispatchStop(true);
+      if (!event.persisted && lockIdRef.current) dispatchStop(true);
     };
     window.addEventListener("pagehide", leave);
     return () => {
@@ -697,7 +711,7 @@ export function Recovery({
           : undefined;
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
-        origin: kind === "start" && (handoffId || requestedMode === "watch") ? undefined : effectiveOrigin,
+        origin: kind === "start" && (handoffId || requestedMode === "watch" || (studioOnly && opts?.force)) ? undefined : effectiveOrigin,
         ...(kind === "autofill"
           ? { accountId: opts?.accountId, fillMode: opts?.fillMode, ...(opts?.scope ? { scope: opts.scope } : {}) }
           : {}),
@@ -730,6 +744,7 @@ export function Recovery({
       if (kind === "start") {
         viewportRevRef.current += 1;
         const ackViewportRev = viewportRevRef.current;
+        controlGenerationRef.current = res && "frame" in res ? res.frame?.controlGeneration ?? 0 : 0;
         streamModeRef.current = resMode;
         setStreamMode(resMode);
         if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
@@ -851,6 +866,7 @@ export function Recovery({
       const res = await adapter.takeover(p.id, action, {
         nodeId: p.nodeId,
         mode: nextMode,
+        ...(nextMode === "control" ? { force: true } : {}),
         ...(precomputedViewport ? { viewport: precomputedViewport } : {}),
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
         sessionId: viewerSessionId,
@@ -870,6 +886,8 @@ export function Recovery({
         resizeInFlightKeyRef.current = "";
         lastAckFitViewportRef.current = true;
       }
+      if (res && "controlGeneration" in res && typeof res.controlGeneration === "number")
+        controlGenerationRef.current = res.controlGeneration;
       streamModeRef.current = confirmedMode;
       switchingRef.current = false;
       const viewportRev = ++viewportRevRef.current;
@@ -948,13 +966,13 @@ export function Recovery({
       setFullscreen(true);
       setOpen(true);
       if (studioOnly || targetMode === "watch" || handoffId) {
-        void runActionRef.current("start", undefined, { mode: targetMode });
+        void runActionRef.current("start", undefined, { mode: targetMode, force: claimControl });
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [autoStart, studioOnly, activeProfileKey, canTakeover, handoffId, initialMode]);
+  }, [autoStart, studioOnly, activeProfileKey, canTakeover, handoffId, initialMode, claimControl]);
 
   const vaultOrigin = isHttpsOrigin(frame?.origin) ? frame.origin : "";
   const vaultKey = open && takeover && streamMode === "control" && connState === "connected" && vaultOrigin

@@ -512,7 +512,7 @@ export type ScreenshotResult = ScreenshotEvidenceMetadata & {
   byteLength: number;
   capturedAt: string;
   effectiveViewport: ObservedViewport | null;
-  geometryCheck: "verified" | "unverified";
+  geometryCheck: "verified" | "mismatch" | "unverified";
   evidenceMode: boolean;
 } & ({ base64: string; evidence?: never } | { evidence: StagedScreenshotReceipt; base64?: never });
 

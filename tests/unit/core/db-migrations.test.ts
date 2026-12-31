@@ -49,7 +49,7 @@ describe("embedded numbered SQLite migrations", () => {
     const dbPath = createTempDbPath();
     const db = openDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBe(9);
+      expect(SCHEMA_VERSION).toBe(10);
       const plan = db.query("EXPLAIN QUERY PLAN SELECT id FROM profiles WHERE lower(id) = lower(?) ORDER BY id LIMIT 1").all("Work");
       expect(JSON.stringify(plan)).toContain("idx_profiles_folded_id");
       const auditPlan = db
@@ -57,7 +57,7 @@ describe("embedded numbered SQLite migrations", () => {
         .all("2026-12-30T00:00:00.000Z", "aud_ffff");
       expect(JSON.stringify(auditPlan)).toContain("SEARCH audit_logs");
       expect(JSON.stringify(auditPlan)).toContain("idx_audit_logs_ts_id");
-      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
       expect(getSchemaVersion(db)).toBe(SCHEMA_VERSION);
 
       const journalMode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
@@ -87,7 +87,8 @@ describe("embedded numbered SQLite migrations", () => {
         "policy_change_requests",
         "agent_tabs",
         "setting_change_requests",
-        "recovery",
+        "profile_runtime_state",
+        "profile_ops",
         "companion_presets",
         "blocked_origins",
         "workflows",

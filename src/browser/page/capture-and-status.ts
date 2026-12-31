@@ -349,18 +349,21 @@ export async function takeScreenshot(params: {
   const cssGeometry = clipBox ?? (fullPage && effectiveViewport
     ? { width: effectiveViewport.scrollableWidth, height: effectiveViewport.scrollableHeight }
     : visible);
-  const geometryCheck: ScreenshotResult["geometryCheck"] = cssGeometry && effectiveViewport ? "verified" : "unverified";
+  let geometryCheck: ScreenshotResult["geometryCheck"] = cssGeometry && effectiveViewport ? "verified" : "unverified";
   if (cssGeometry && effectiveViewport) {
     const { devicePixelRatio } = effectiveViewport;
     if (!matchesScreenshotGeometry(dimensions, cssGeometry, effectiveViewport, fullPage)) {
-      throw new HansonError("BROWSER_UNAVAILABLE", "Encoded screenshot geometry differs from the observed capture area", {
-        reasonCode: "SCREENSHOT_GEOMETRY_MISMATCH", captureMode, ...dimensions,
-        expectedWidth: Math.round(cssGeometry.width * devicePixelRatio),
-        expectedHeight: Math.round(cssGeometry.height * devicePixelRatio),
-        effectiveDpr: devicePixelRatio,
-      });
+      geometryCheck = "mismatch";
+      if (evidenceMode) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Encoded screenshot geometry differs from the observed capture area", {
+          reasonCode: "SCREENSHOT_GEOMETRY_MISMATCH", captureMode, ...dimensions,
+          expectedWidth: Math.round(cssGeometry.width * devicePixelRatio),
+          expectedHeight: Math.round(cssGeometry.height * devicePixelRatio),
+          effectiveDpr: devicePixelRatio,
+        });
+      }
     }
-  } else if (evidenceMode || requested) {
+  } else if (evidenceMode) {
     throw new HansonError("BROWSER_UNAVAILABLE", "Could not verify the screenshot capture area", {
       reasonCode: "SCREENSHOT_GEOMETRY_UNVERIFIED", captureMode,
     });

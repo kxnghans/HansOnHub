@@ -37,6 +37,8 @@ export interface UseTakeoverStreamOptions {
   takeoverSessionSeqRef: MutableRefObject<number>;
   viewportRevRef: MutableRefObject<number>;
   streamModeRef: MutableRefObject<TakeoverMode>;
+  controlGenerationRef: MutableRefObject<number>;
+  onControlTransferred: () => void;
   switchingRef: MutableRefObject<boolean>;
   switchingFrame: MutableRefObject<{ snap: TakeoverFrameSnapshot; image: Blob } | null>;
   inputInFlightCountRef: MutableRefObject<number>;
@@ -75,6 +77,8 @@ export function useTakeoverStream({
   takeoverSessionSeqRef,
   viewportRevRef,
   streamModeRef,
+  controlGenerationRef,
+  onControlTransferred,
   switchingRef,
   switchingFrame,
   inputInFlightCountRef,
@@ -158,14 +162,21 @@ export function useTakeoverStream({
           nodeId: activeNodeId,
           signal: controller.signal,
           ...(lastFrameHashRef.current ? { ifNoneMatch: lastFrameHashRef.current } : {}),
-          ...(renewStream ? { renewStream, lockId, sessionId: viewerSessionId } : {}),
+          ...(lockId ? { renewStream, lockId, sessionId: viewerSessionId } : {}),
         });
         if (cancelled || streamWsActiveRef.current || takeoverSessionSeqRef.current !== sessionSeq || unavailable()) return;
+        // A mode RPC can rotate the lock while this HTTP poll is in flight.
+        if (switchingRef.current || viewportRevRef.current !== viewportRev || lockId !== lockIdRef.current) {
+          scheduleNext(200);
+          return;
+        }
         const responseLock = extractResponseLockId(res);
         if (responseLock && lockIdRef.current && responseLock !== lockIdRef.current) {
           handleTerminalFailure("disconnected");
           return;
         }
+        if (streamModeRef.current === "control" &&
+            lockId && responseLock === lockId && res && "mode" in res && res.mode === "watch") onControlTransferred();
         if (renewStream) {
           retry.current.due = Infinity;
           const ticket = readStreamTicket(res, sessionSeq);
@@ -173,10 +184,6 @@ export function useTakeoverStream({
         }
         if (consecutiveFailures > 0) setStatusNote?.("");
         consecutiveFailures = 0;
-        if (viewportRevRef.current !== viewportRev) {
-          scheduleNext(200);
-          return;
-        }
         if (isUnchangedFrameResponse(res)) {
           if (!frameGateRef.current.accept(reqSeq)) {
             scheduleNext();
@@ -417,8 +424,17 @@ export function useTakeoverStream({
       // while backgrounded so a hidden tab doesn't consume a live stream.
       if (document.hidden) deferredAcks++;
       else acknowledge();
-      // Acknowledge stale packets, but only the mode RPC can change ownership.
-      if (closed || (!switchingRef.current && hdr.mode && hdr.mode !== streamModeRef.current)) return;
+      if (closed) return;
+      // Only an explicit RPC can grant input. A newer generation revokes it even on a quiet page.
+      if (!switchingRef.current && typeof hdr.controlGeneration === "number") {
+        if (hdr.controlGeneration < controlGenerationRef.current) return;
+        if (streamModeRef.current === "control" && controlGenerationRef.current &&
+            hdr.controlGeneration > controlGenerationRef.current) onControlTransferred();
+        controlGenerationRef.current = hdr.controlGeneration;
+        hdr.mode = streamModeRef.current;
+        hdr.suspendedAgents = hdr.mode === "control";
+      }
+      if (!switchingRef.current && hdr.mode && hdr.mode !== streamModeRef.current) return;
       const nextSnap: TakeoverFrameSnapshot = {
         profileId: typeof hdr.profileId === "string" ? hdr.profileId : activeProfileId,
         mimeType,

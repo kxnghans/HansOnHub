@@ -730,6 +730,96 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(serializedStatuses).not.toContain(newSecret);
   });
 
+  test("stream frames, verification and diagnostics continue during an unresponsive submission", async () => {
+    const relaySecret = "simultaneous-traffic-test-secret";
+    const packets: number[] = [];
+    const harness = startMockRelayServer(relaySecret, { onBinaryResponse: bytes => packets.push(bytes[0]!) });
+    activeServers.push(harness.server);
+    let push: ((packet: Uint8Array) => void) | undefined;
+    let calls = 0;
+    let finish!: () => void;
+    const client = new NodeRelayClient({
+      config: { nodeId: "stream", relayUrl: harness.origin, relaySecret },
+      maxInFlightRequests: 1, controlDispatchTimeoutMs: 100, mcpDispatchTimeoutMs: 1500,
+      subscribeTakeoverStream: (_, send) => { push = send; return () => { push = undefined; }; },
+      dispatchLocalMcp: async request => {
+        const { id } = await request.json() as { id: string };
+        if (id === "interact") {
+          calls++;
+          await new Promise<void>(resolve => { finish = resolve; });
+        }
+        if (id === "session_status") await Bun.sleep(180);
+        return new Response("ok");
+      },
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    harness.getActiveSocket()!.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: true }));
+    await waitUntil(() => !!push);
+    const call = (id: string) => harness.sendMcpRequest({
+      type: "mcp_request", id, method: "POST", headers: {},
+      bodyBase64: Buffer.from(JSON.stringify({ id, method: "tools/call", params: { name: id,
+        arguments: id === "session_status" ? { waitForChallenge: "chg_1" } : {} } })).toString("base64"),
+    });
+    const pending = call("interact");
+    await waitUntil(() => calls === 1);
+    push!(Uint8Array.of(1));
+    const check = call("session_status");
+    expect((await call("read_daemon_logs")).status).toBe(200);
+    push!(Uint8Array.of(2));
+    expect((await check).status).toBe(200);
+    await waitUntil(() => packets.length === 2);
+    expect(packets).toEqual([1, 2]);
+    finish();
+    expect((await pending).status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  test("reconnect isolates hung submissions and diagnostics, even when their handlers ignore abort", async () => {
+    const relaySecret = "reconnect-lanes-test-secret";
+    const harness = startMockRelayServer(relaySecret);
+    activeServers.push(harness.server);
+    const seen: string[] = [];
+    const gates: Array<() => void> = [];
+    const client = new NodeRelayClient({
+      config: { nodeId: "reconnect", relayUrl: harness.origin, relaySecret },
+      maxInFlightRequests: 1, maxInFlightControlRequests: 1, reconnectBaseMs: 25, reconnectMaxMs: 100,
+      dispatchLocalMcp: async request => {
+        const { id } = await request.json() as { id: string };
+        seen.push(id);
+        if (id.startsWith("old") || id === "fresh-held") await new Promise<void>(resolve => gates.push(resolve));
+        return new Response("ok");
+      },
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    const frame = (id: string, name: string) => ({
+      type: "mcp_request" as const, id, method: "POST" as const, headers: {},
+      bodyBase64: Buffer.from(JSON.stringify({ id, method: "tools/call", params: { name } })).toString("base64"),
+    });
+    const socket = harness.getActiveSocket()!;
+    socket.send(JSON.stringify(frame("old-submit", "interact")));
+    socket.send(JSON.stringify(frame("old-logs", "read_daemon_logs")));
+    await waitUntil(() => seen.length === 2);
+    socket.close(1012, "dropped");
+    await harness.waitForConnections(2);
+    const held = harness.sendMcpRequest(frame("fresh-held", "read_page"));
+    const logs = await harness.sendMcpRequest(frame("fresh-logs", "read_daemon_logs"));
+    expect(logs.status).toBe(200);
+    await waitUntil(() => gates.length === 3);
+    gates.shift()?.();
+    gates.shift()?.();
+    const next = harness.sendMcpRequest(frame("fresh-next", "read_page"));
+    await Bun.sleep(40);
+    expect(seen).not.toContain("fresh-next");
+    gates.shift()?.();
+    expect((await held).status).toBe(200);
+    expect((await next).status).toBe(200);
+    expect(seen.filter(id => id === "old-submit")).toHaveLength(1);
+  });
+
   test("relay drains queued requests in order and drops queued work when disconnected", async () => {
     const relaySecret = "queue-test-secret-123456";
     const harness = startMockRelayServer(relaySecret);

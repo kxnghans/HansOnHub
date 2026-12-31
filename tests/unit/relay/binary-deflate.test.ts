@@ -424,6 +424,27 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     const subMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
     expect(subMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true });
 
+    // A second device joins the same generation. Its credits and disconnect are independent.
+    const joined = relayDo.fetch(new Request("https://node-relay.internal/takeover", {
+      method: "POST", headers: { "content-type": "application/json", "x-hansonhub-node-id": "node-mac" },
+      body: JSON.stringify({ profileId: "work", action: "start", payload: { mode: "watch", sessionId: "b" } }),
+    }));
+    await Bun.sleep(10);
+    const joinRequest = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+    const joinResponse = await encodeBinaryRelayFrame(
+      { type: "takeover_response", id: joinRequest.id, status: 200, ok: true },
+      new TextEncoder().encode(JSON.stringify({ ok: true, mode: "watch" })),
+    );
+    relayDo.webSocketMessage(daemonPair.serverSocket,
+      joinResponse.buffer.slice(joinResponse.byteOffset, joinResponse.byteOffset + joinResponse.byteLength) as ArrayBuffer);
+    const ticket = (await (await joined).json() as { streamTicket: string }).streamTicket;
+    const joinUpgrade = await relayDo.fetch(new Request(
+      `https://node-relay.internal/takeover-stream?ticket=${encodeURIComponent(ticket)}`,
+      { headers: { Upgrade: "websocket" } },
+    ));
+    expect(joinUpgrade.status).toBe(200);
+    const secondViewer = pairs[2]!;
+
     // 4. Daemon pushes 3 binary frames before viewer ACKs -> frame 1 sent immediately, frame 2 overwritten by frame 3.
     const makeFrame = (seq: number) => {
       const pkt = encodeTakeoverStreamPacket(
@@ -437,6 +458,11 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     relayDo.webSocketMessage(daemonPair.serverSocket, makeFrame(3));
     expect(viewerPair.sentToClient).toHaveLength(1);
     expect(decodeTakeoverStreamPacket(viewerPair.sentToClient[0] as ArrayBuffer)!.header.seq).toBe(1);
+
+    expect(decodeTakeoverStreamPacket(secondViewer.sentToClient[0] as ArrayBuffer)!.header.seq).toBe(1);
+    secondViewer.serverSocket.readyState = 3;
+    relayDo.webSocketClose(secondViewer.serverSocket);
+    expect(viewerPair.serverSocket.readyState).toBe(1);
 
     // Viewer sends ACK after 2100ms -> flushes frame 3 (skipping stale frame 2) AND forwards RTT to daemon!
     nowMs += 2_100;

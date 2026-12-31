@@ -299,7 +299,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
         )}
       </div>
 
-      <div className="modal-footer-actions">
+      <div className="modal-footer-actions setup-wizard-actions">
         <button type="button" className="btn-secondary" onClick={close}>
           {secure ? "Skip & finish" : "Open workspace"}
         </button>

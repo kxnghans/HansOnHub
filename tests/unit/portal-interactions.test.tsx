@@ -59,6 +59,13 @@ test("session actions respect device identity, viewer access, and revocation", (
   expect(buttons()[2]?.getAttribute("aria-haspopup")).toBe("dialog");
   expect(buttons()[2]?.classList.contains("is-controlled")).toBe(true);
   expect(buttons()[2]?.querySelector(".session-site")).toBeNull();
+  await act(async () => buttons()[2]!.click());
+  const menu = win.document.querySelector(".session-context-menu")!;
+  expect([...menu.querySelectorAll("button")].map(b => b.textContent)).toEqual([
+    "Join as Watch", "Take over control", "Close session",
+  ]);
+  expect(win.document.activeElement).toBe(menu.querySelector("button"));
+  await act(async () => win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape" })));
   snapshot.profiles[0] = { ...work, watchHost: "mail.yahoo.com", headless: true };
   snapshot.profiles[1] = { ...work, nodeId: "two", headless: false, watchHost: "private.local" };
   await render();
@@ -632,7 +639,7 @@ test("binary push acknowledges immediately without React commits for new pixels 
           studioOnly: true, initialMode: "watch", focus: "work", clients: [], nodes: [], policies: [],
           profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
           adapter: { mode: "cloud", takeover: async (_, action) => {
-              if (action === "take_control") return { mode: "control" };
+              if (action === "take_control") return { mode: "control", controlGeneration: 2 };
               if (action === "release_control") return new Promise(resolve => { release = resolve; });
               return { streamTicket: "one", streamPath: "/stream" };
             },
@@ -668,6 +675,20 @@ test("binary push acknowledges immediately without React commits for new pixels 
       await act(async () => { release({ mode: "watch" }); await Bun.sleep(0); });
       expect(painted.at(-1)).toBe(240);
       expect(win.document.querySelector(".takeover-canvas-stage canvas")!.width).toBe(240);
+      await act(async () => win.document.querySelector('[aria-label="Take over browser control"]')!.click());
+      const socket = MockViewer.instance;
+      expect(win.document.querySelector(".takeover-canvas-stage.is-interactive")).toBeTruthy();
+      for (const controlGeneration of [3, 2]) {
+        await act(async () => socket.onmessage!({
+          data: encodeTakeoverStreamPacket({
+            type: "takeover_frame_push", profileId: "work", mode: "control", controlGeneration,
+            width: 240, height: 80, frameRevision: 7,
+          }, new Uint8Array([7])).buffer,
+        }));
+        expect(win.document.querySelector(".takeover-canvas-stage.is-interactive")).toBeNull();
+        expect(win.document.querySelector('[aria-label="Take over browser control"]')).toBeTruthy();
+        expect(socket.readyState).toBe(1);
+      }
     } finally {
       for (const [name, descriptor] of [["WebSocket", originalWs], ["createImageBitmap", originalBitmap]] as const) {
         if (descriptor) Object.defineProperty(globalThis, name, descriptor);

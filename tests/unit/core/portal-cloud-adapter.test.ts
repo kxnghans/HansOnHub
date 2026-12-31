@@ -1,3 +1,4 @@
+import { createDefaultProfileRuntimeState } from "../../../packages/contracts/src/profile-runtime-state";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { compactDecrypt } from "jose";
 import { CloudSupabaseAdapter, StaleSessionError } from "../../../portal/src/adapters/cloud";
@@ -299,7 +300,7 @@ describe("CloudSupabaseAdapter", () => {
       ]);
       if (url.includes("/node_profiles?")) return jsonRes([
         { node_id: "old", profile_id: "work", browser_running: true, stream_mode: "watch" },
-        { node_id: "live", profile_id: "work", health_status: "authenticated" },
+        { node_id: "live", profile_id: "work", health_status: "authenticated", runtime_state: createDefaultProfileRuntimeState("work") },
         { node_id: "live", profile_id: "stopped", browser_running: false, stream_mode: "control" },
       ]);
       if (url.includes("/challenges")) return jsonRes({ challenges: [], watchHosts: [
@@ -320,6 +321,7 @@ describe("CloudSupabaseAdapter", () => {
     expect(snapshot.status.connected).toBe(true);
     expect(snapshot.profiles[0]).toMatchObject({ browserRunning: false, streamMode: null });
     expect(snapshot.profiles[0]?.headless).toBeUndefined();
+    expect(snapshot.profiles[1]?.runtimeState).toEqual(createDefaultProfileRuntimeState("work"));
     expect(snapshot.profiles[1]).toMatchObject({ browserRunning: true, headless: false, tabCount: 4, watchHost: "example.org" });
     expect(snapshot.profiles[2]?.headless).toBeUndefined();
     expect(resolvePortalFocus(snapshot, "profile:live::work")?.profileKey).toBe("live::work");

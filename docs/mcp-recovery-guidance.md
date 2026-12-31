@@ -6,13 +6,19 @@ Discover the current catalog (`tools/list` when exposed), then list visible prof
 
 For a low-risk exploratory target on an already loaded page, start with `interact.timeoutMs` of 250–1000 ms. On timeout, refresh with `read_page` and inspect the current state before deciding whether to act again. Use a longer bounded wait for a known slow transition. `settleMs` is a separate post-action delay. Never replay an uncertain write.
 
+## Follow verification without another chat reply
+
+For OTP, phone approval and QR challenges, notify the operator once. Call `session_status` immediately with `verificationWait.arguments` and follow each returned wait. The node waits 5, 10 and 15 seconds at most, waking earlier on a challenge change. Each wait runs outside the browser queue. Ordinary status calls stay immediate. Repeated observations share the original challenge budget. A host that ends its turn must resume it itself.
+
+Verify the same tab with `read_page` before continuing. A redirect, submitted code or dismissed card alone cannot confirm sign-in or transaction success. When the host loses a tool response, try a fresh read and check `read_daemon_logs` on the same device. Report only errors actually returned. A healthy stream and an unavailable tool connection can coexist.
+
 ## Review a live session
 
 In Workspace, select a globe under Notifications to watch that browser. The active-sessions row collapses smoothly when no sessions are running and stays visible while at least one session is active, showing a site favicon for the active tab or open popup and a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
 
 Watch leaves the agent running. Taking control pauses the profile until you hand it back. If an interrupted write needs review, check the result on the original site and tap **Resume** in the same viewer. This releases control without repeating the action.
 
-When an agent sees `PENDING_RECOVERY_REQUIRES_CONFIRM`, share `resumeUrl` with the operator. The CLI cannot confirm an interrupted write. For a stale pause with no active operator or pending write, use `restart_profile(mode: "recover")` once.
+While a person controls the browser, wait for handback. For a stale pause use `restart_profile(mode: "recover")` once. System management follows Allow, Ask or Block. Inspect the current page before repeating any interrupted action. Reviewing a write never restarts the browser or ends someone else’s active viewer.
 
 The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
 
@@ -55,3 +61,17 @@ checkpoint and inspect connectivity through an available authorized connection.
 For `UNKNOWN_OUTCOME` or a missing dispatch receipt, reconcile with `read_page` and
 `read_daemon_logs` before deciding whether any further action is needed. Never replay
 a batch or an uncertain write automatically.
+
+## Beta.2 recovery and diagnostics
+
+The daemon builds one `ProfileRuntimeState` snapshot per profile. The revision survives restarts. SQLite migration 0010 imports earlier journals into `profile_runtime_state` and `profile_ops` transactionally. The second table holds in-flight writes and outstanding Ask reviews. The Cloud snapshot uses schema version 1 and accepts updates with a newer revision. Older nodes can omit this field.
+
+- **Allow** continues after an interruption. Inspect the result of a possibly dispatched write before retrying. A pre-dispatch timeout leaves no review.
+- **Ask** keeps each uncertain write under its own `opId`. Reads and unrelated work remain available. **Block** denies execution.
+- **Recovery** uses `restart_profile({profileId, mode: "recover"})` to release an abandoned pause without relaunching the browser. After verifying an outcome, add `ackPending` with the exact ID to acknowledge your own interrupted operation. System Management controls this action. Ask creates an approval in Portal. Operators can also use Confirm and clear or `hansonhub profile resume <id> --force --ack-pending <opId>`.
+- **Verification** may return `verificationWait`. Notify the operator once, then call `session_status` with the supplied arguments up to three times. Each wait can end early. Check the original tab after verification. The host must keep the agent running to make those calls.
+- **Watch** shares one passive stream across devices. Take over control moves the input lock and returns the previous controller to Watch. Handback releases the lock without certifying identity.
+- **Diagnostics** use `read_daemon_logs` with a visible `profileId`. Select `live` for recent events, `audit` for decisions, `recovery` for outstanding operations or `watchdog` for browser timeouts and the node restart count. Filter events with `reasonCode`, `sinceMinutes` and `limit` (maximum 200). The live ring holds 50 events. Raw logs stay on the node and `lines` is always empty.
+- **Screenshots** report geometry mismatches for inspection. Evidence mode still requires verified geometry.
+
+The proposed Complete form handoff is deferred. No form-input tool is advertised.

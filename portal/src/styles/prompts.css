@@ -278,8 +278,8 @@
   .launch-cmd-actions .setup-copy-actions,
   .preview-sandbox-card .setup-copy-actions,
   .chart-empty-actions .setup-copy-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: wrap;
     width: 100%;
   }
 
@@ -288,7 +288,12 @@
     border-top: 1px solid var(--line);
   }
 
+  .setup-copy-actions svg {
+    flex-shrink: 0;
+  }
+
   .setup-copy-actions > button {
+    flex: 1 0 auto;
     min-height: var(--touch-min);
     justify-content: center;
   }

@@ -129,6 +129,9 @@ describe("Local vault binding picker", () => {
           onResolved: () => {},
         }),
       );
+    const recoveryHtml = renderBanner({ ...base, operation: "system:recover" });
+    expect(recoveryHtml).toContain("Recover browser");
+    expect(recoveryHtml).not.toContain("Launch browser");
     const restartHtml = renderBanner({
       ...base,
       operation: "system:restart",

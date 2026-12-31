@@ -1,3 +1,4 @@
+import { build2faGuidance } from "./blind-fill-diagnostics";
 import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
 import { assertRequestNotAborted } from "../../core/recovery";
 import type { Page } from "playwright-core";
@@ -758,9 +759,10 @@ export function verificationGuidance(
   const entry = vault?.totpKey && vault.origin === origin
     ? vault.descriptor.vault + " · " + vault.descriptor.label : undefined;
   if (method === "authenticator") {
+    const guidance = build2faGuidance({ method: "totp", totpRemainingSeconds: 30 - Math.floor(Date.now() / 1000) % 30 });
     return { ...context, method, source: selected && entry ? "Check " + entry : "Authenticator app",
       ...(candidate && entry ? { hint: "Possible entry in " + entry } : {}),
-      action: "Enter the current code from the app you set up, such as Apple Passwords." };
+      action: guidance.waitForNextTotpWindow ? guidance.steps.join(" ") : "Enter the current code for this account from your authenticator. If rejected, verify the account and use a fresh code." };
   }
   return { ...context, method, source: "Code source unknown",
     ...(entry ? { hint: "Possible entry in " + entry } : {}),

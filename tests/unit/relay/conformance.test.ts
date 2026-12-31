@@ -657,6 +657,9 @@ describe("PA-08 NodeRelayDO hibernation, generation fencing, delivery semantics,
         )
       )
     ).toBe(true);
+    expect(classifyMcpRequestMutability("POST", new TextEncoder().encode(JSON.stringify({
+      method: "tools/call", params: { name: "session_status", arguments: { waitForChallenge: "chg_wait" } },
+    })))).toBe(false);
     expect(classifyMcpRequestMutability("DELETE", null)).toBe(true);
 
     const state = new HibernatingDOState();

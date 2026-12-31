@@ -241,9 +241,9 @@ describe("Track A — PROFILE_PAUSED deadlock, operator resume & binding diagnos
       // 2. Force-resume with pending === null clears a pause even with no dedicated takeover tab.
       store.recovery.pause("work", "https://accounts.google.com");
       internal.takeoverPages.delete("work");
-      await expect(runtime.resumeProfile("work", null, "https://accounts.google.com")).rejects.toThrow(
-        /signed-in site/,
-      );
+      await runtime.resumeProfile("work", null, "https://accounts.google.com");
+      expect(store.recovery.state("work").paused).toBe(false);
+      store.recovery.pause("work", "https://accounts.google.com");
       await runtime.resumeProfile("work", null, "https://accounts.google.com", { force: true });
       expect(store.recovery.state("work").paused).toBe(false);
 
@@ -291,10 +291,9 @@ describe("Track A — PROFILE_PAUSED deadlock, operator resume & binding diagnos
 
       store.recovery.pause("work", "https://accounts.google.com");
 
-      // Non-headed restart still rejects with actionable PROFILE_PAUSED copy.
-      await expect(
-        runtime.restartProfileForClient("client-a", "work", { mode: "headless" }),
-      ).rejects.toThrow(/hansonhub profile resume work/);
+      // An orphaned pause does not veto a permission-approved restart.
+      expect((await runtime.restartProfileForClient("client-a", "work", { mode: "headless" })).mode).toBe("headless");
+      store.recovery.pause("work", "https://accounts.google.com");
 
       // Switching headless -> headed succeeds without throwing PROFILE_PAUSED catch-22.
       const prevDisplay = process.env.DISPLAY;

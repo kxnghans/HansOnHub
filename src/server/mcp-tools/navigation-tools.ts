@@ -1,3 +1,4 @@
+import { getActiveRequestSignal } from "../../core/recovery";
 import { z } from "zod";
 import { resolveControls } from "../../contracts/controls";
 import { summarizeNodeHealth } from "../node-health";
@@ -17,6 +18,7 @@ import {
   jsonTextResult,
   safeOriginFromUrl,
   truncateText,
+  scopedRuntimeState,
   type McpToolRegistrationContext,
 } from "./shared";
 
@@ -200,16 +202,16 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
     {
       title: "Session Status",
       description:
-        "Check a session using profileId and optional origin, tabId, or popupIndex. Supply the exact permitted origin to check vaultAccess for this client, and the tab to match a sign-in handoff. Use read_page for page-level recovery guidance and read_daemon_logs for node diagnostics.",
+        "Check a session using profileId and optional origin, tabId, or popupIndex. When verificationWait is returned, call now with its arguments for up to three automatic 2FA checks. Supply the exact permitted origin to check vaultAccess for this client, and the tab to match a sign-in handoff. Use read_page for page-level recovery guidance and read_daemon_logs for node diagnostics.",
       inputSchema: SessionStatusInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
-    async (args) => {
+    async (args, extra) => {
       const originHint = args.origin ?? null;
       try {
-        assertProfileVisible(args.profileId, false);
-
-        if (args.origin) {
+        const checkAccess = () => {
+          assertProfileVisible(args.profileId, false);
+          if (!args.origin) return;
           const decision = policy.evaluateNavigation(clientId, args.profileId, args.origin);
           if (!decision.allowed) {
             throw new HansonError(
@@ -218,25 +220,44 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
               { reasonCode: decision.reasonCode }
             );
           }
+        };
+        checkAccess();
+        if (args.waitForChallenge && !store.recovery?.state(args.profileId).paused) {
+          const upstream = getActiveRequestSignal();
+          const signal = upstream ? AbortSignal.any([extra.signal, upstream]) : extra.signal;
+          const result = await browser.waitForVerification?.(clientId, args.profileId, args.waitForChallenge, signal);
+          checkAccess();
+          if (result !== "check" || signal.aborted) return jsonTextResult({
+            status: "unknown", verificationWaitStopped: true,
+            recommended_next_steps: ["Stop waiting. Check the same tab with read_page for a redirect or completed verification. Do not repeat the submission."],
+          });
         }
 
         const nodeHealth = summarizeNodeHealth(getDiagnosticsContext?.(), store.listAudit(25));
         const recovery = store.recovery?.state(args.profileId);
-        const unknownOutcomeAdvisory = store.recovery?.advisory?.(args.profileId) ?? null;
-        const pausedHandoffId = recovery?.paused
+        const unknownOutcomeAdvisory = recovery?.owner === clientId ? store.recovery?.advisory?.(args.profileId) : null;
+        const lastInterruptedAction = store.recovery?.getLastInterruptedAction?.(args.profileId);
+        const fencedOps = store.recovery?.listFencedOps?.(args.profileId)
+          .filter(op => op.clientId === clientId).map(({ opId, action, recordedAt }) => ({ opId, action, recordedAt }));
+        const pausedHandoffId = recovery?.paused && !recovery.pending
           ? activeTakeoverHandoffId(args.profileId, recovery.origin ?? originHint)
           : undefined;
         const takeoverUrl = pausedHandoffId
           ? observedTakeoverUrl(args.profileId, pausedHandoffId)
           : portalUrl("takeover", args.profileId);
         if (recovery?.paused) return jsonTextResult({
+          runtimeState: scopedRuntimeState(browser, args.profileId, clientId),
+          ...(recovery.owner === clientId && recovery.pending ? { interruptedOperationId: recovery.pending } : {}),
           connection: connection(), runtimeStateReason: "paused", canRequestAccess:false,
           status: recovery.pending ? "unknown" : "waiting_for_login", takeoverUrl,
           ...(pausedHandoffId ? { takeoverHandoffId: pausedHandoffId } : {}),
           resumeUrl: takeoverUrl, retry: false, nodeHealth,
           ...(recovery.pending ? {
             reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
-            recommended_next_steps: frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
+            recommended_next_steps: recovery.owner === clientId && browser.getTakeoverStreamMode?.(args.profileId) !== "control"
+              ? ["Use restart_profile with mode recover to clear an idle pause. Check the same tab before repeating any write.",
+                 "After reconciliation use restart_profile with mode recover and ackPending set to interruptedOperationId. This only clears your review."]
+              : frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
           } : {}),
         });
         const status = args.tabId !== undefined || args.popupIndex !== undefined
@@ -262,11 +283,16 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           ...await diagnostics(args.profileId, status.status, undefined, status.challengeDetected === true),
           ...(status.activeOrigin && (status.activeChallenge || status.signal_reason === "auth_method_selector")
             ? authReadGuidance(args.profileId, status.activeOrigin, status.status, status.activeChallenge,
-                status.challengeDetected, undefined, status.signal_reason)
+                status.challengeDetected, undefined, status.signal_reason, args)
             : {}),
+          ...(args.waitForChallenge && !status.activeChallenge && status.signal_reason !== "auth_method_selector" ? {
+            recommended_next_steps: ["Verify the result on the same tab with read_page. Continue only when the page confirms it. Never repeat an uncertain submission."],
+          } : {}),
           ...(status.signal_reason === "auth_method_selector" ? {} : { takeoverUrl: observedUrl }),
           nodeHealth,
-          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
+          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory, interruptedOperationId: unknownOutcomeAdvisory.operationId } : {}),
+          ...(lastInterruptedAction?.clientId === clientId ? { lastInterruptedAction } : {}),
+          ...(fencedOps?.length ? { fencedOps, resumeUrl: portalUrl("takeover", args.profileId) } : {}),
           ...(blockingTabs.length > 0 ? { blockingTabs } : {}),
         });
       } catch (err) {
@@ -373,7 +399,7 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           ...result,
           ...(args.destinationRef ? { url: result.origin } : {}),
           ...navDiag,
-          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge, result.challengeDetected === true, navDiag.headless, result.signal_reason),
+          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge, result.challengeDetected === true, navDiag.headless, result.signal_reason, { tabId: result.tabId ?? args.tabId }),
           ...(result.signal_reason === "auth_method_selector" ? {} : { takeoverUrl: observedTakeoverUrl(profile.id, result.takeoverHandoffId) }),
         });
       } catch (err) {
@@ -455,6 +481,7 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           result.challengeDetected === true,
           readDiag.headless,
           result.signal_reason,
+          { tabId: result.tabId ?? args.tabId, popupIndex: args.popupIndex },
         );
         const hasFileActionCue = Boolean(
           result.refs?.some((r) =>

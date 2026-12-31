@@ -171,6 +171,7 @@ export interface PortalNode {
 }
 
 export interface PortalProfile {
+  runtimeState?: import("@hansonhub/contracts/profile-runtime-state").ProfileRuntimeState;
   local?: { unmanaged: boolean; browserKind?: string; fallback?: boolean; consoleErrors: number; networkErrors:number };
   groupSubdomains?:boolean;
   loginOrigin?:string;
@@ -498,6 +499,8 @@ export type TakeoverMode = "watch" | "control";
 export type TakeoverBandwidthProfile = "high" | "balanced" | "low" | "cellular";
 
 export type TakeoverAction =
+  | "close_session"
+  | "ack_fence"
   | "start"
   | "frame"
   | "input"
@@ -550,6 +553,7 @@ export interface TakeoverVaultAccount {
 }
 
 export interface TakeoverFrameSnapshot {
+  controlGeneration?: number;
   profileId: string;
   mimeType: "image/jpeg" | "image/webp";
   base64: string;
@@ -604,6 +608,7 @@ export type TakeoverInputEvent =
   | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
 
 export interface TakeoverCallInput {
+  targetId?: string;
   accountId?: string;
   fillMode?: "login" | "totp" | "secret";
   publicKeyJwk?: JsonWebKey;
@@ -635,6 +640,7 @@ export type TakeoverCallResult =
       sealed?: string;
       profileId?: string;
       paused?: boolean;
+      controlGeneration?: number;
       pending?: string | null;
       origin?: string;
       mode?: TakeoverMode;

@@ -16,14 +16,44 @@ jobs:
   preflight:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - name: Verify green exact-commit CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bun -e '
+            const repo = process.env.GITHUB_REPOSITORY;
+            const sha = process.env.GITHUB_SHA;
+            const token = process.env.GH_TOKEN;
+            if (!repo || !sha || !token) throw new Error("Missing GITHUB_REPOSITORY, GITHUB_SHA, or GH_TOKEN");
+            const headers = {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+            };
+            const url = `https://api.github.com/repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&per_page=1`;
+            const res = await fetch(url, { headers });
+            if (!res.ok) throw new Error(`GitHub API error querying CI runs: HTTP ${res.status}`);
+            const data = await res.json();
+            const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+            const green = runs[0]?.head_sha === sha && runs[0].status === "completed" && runs[0].conclusion === "success" && runs[0];
+            if (!green) {
+              const summary = runs.map((r) => `#${r.id}(${r.status}/${r.conclusion ?? "pending"})`).join(", ") || "none";
+              throw new Error(`Refusing to publish: no green CI workflow run found for exact commit ${sha}. Observed runs: ${summary}`);
+            }
+            console.log(`Exact-commit CI verified green for ${sha}: run #${green.id} (${green.html_url})`);
+          '
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.5.0"
       - name: Verify release tag and clean npm install
         run: |
           version="$(node -p "require('./package.json').version")"

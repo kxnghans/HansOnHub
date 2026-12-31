@@ -495,7 +495,7 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
     expect((await runtime.readPage(clientId, profileId)).text).toContain("NOT_CLICKED");
     await expect(runtime.switchTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
     await expect(runtime.closeTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
-    await expect(runtime.switchTab(clientId, profileId, "missing-id")).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    await expect(runtime.switchTab(clientId, profileId, "missing-id")).rejects.toMatchObject({ code: "STALE_REF" });
     expect(await runtime.switchTab(clientId, profileId, first.tabId)).toEqual({ tabId: first.tabId, origin: originA, active: true });
     expect((await runtime.readPage(clientId, profileId)).text).toContain("Settled OK");
     const pending = store.recovery.begin(profileId, otherId, originA, { action: "click" });

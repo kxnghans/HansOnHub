@@ -399,6 +399,7 @@ export interface McpToolRegistrationContext {
     challengeDetected?: boolean,
     headless?: boolean | null,
     signal?: ReadPageResult["signal_reason"],
+    target?: { tabId?: string; popupIndex?: number },
   ) => AuthReadGuidanceResult;
   advanced: () => boolean;
   disabled: (feature: string) => HansonError;
@@ -407,4 +408,15 @@ export interface McpToolRegistrationContext {
     profile: { id: string; isProtected?: boolean; stagingEnabled?: boolean },
     origin?: string,
   ) => EffectiveFileTransfer;
+}
+
+/** Never include another client's interrupted operations in an MCP response. */
+export function scopedRuntimeState(browser: McpToolRegistrationContext["browser"], profileId: string, clientId: string) {
+  const state = browser.getProfileRuntimeState?.(profileId);
+  if (!state) return;
+  return {
+    ...state,
+    fencedOps: state.fencedOps.filter(op => op.clientId === clientId),
+    lastInterruptedAction: state.lastInterruptedAction?.clientId === clientId ? state.lastInterruptedAction : null,
+  };
 }

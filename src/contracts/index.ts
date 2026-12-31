@@ -13,3 +13,4 @@ export * from "./relay";
 export * from "./site-policy";
 export * from "./controls";
 export * from "./agent-secrets";
+export * from "../../packages/contracts/src/profile-runtime-state";

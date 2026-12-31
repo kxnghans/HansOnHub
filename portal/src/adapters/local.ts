@@ -109,6 +109,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
     input: import("../types").TakeoverCallInput = {},
   ): Promise<import("../types").TakeoverCallResult> {
     const base = "/api/profiles/" + encodeURIComponent(id);
+    if (action === "close_session" || action === "ack_fence") {
+      return localFetch(base + "/takeover/" + action, {
+        method: "POST", body: JSON.stringify({ targetId: input.targetId }),
+      });
+    }
     if (action === "start") {
       return localFetch(base + "/takeover", {
         method: "POST",
@@ -135,8 +140,9 @@ export class LocalDaemonAdapter implements PortalAdapter {
         signal: input.signal,
         headers: {
           ...(input.ifNoneMatch ? { "If-None-Match": input.ifNoneMatch } : {}),
-          ...(input.renewStream && input.lockId && input.sessionId
-            ? { "X-Takeover-Lock": input.lockId, "X-Takeover-Session": input.sessionId } : {}),
+          ...(input.lockId && input.sessionId
+            ? { "X-Takeover-Lock": input.lockId, "X-Takeover-Session": input.sessionId,
+                "X-Takeover-Renew": input.renewStream ? "1" : "0" } : {}),
         },
       });
     }
@@ -422,6 +428,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       consoleErrors?: number;
       networkErrors?: number;
       recovery?: PortalProfile["recovery"];
+      runtimeState?: PortalProfile["runtimeState"];
       streamMode?: PortalProfile["streamMode"];
       browserRunning?: boolean;
       watchHost?: string;
@@ -558,6 +565,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       local:{unmanaged:!!p.unmanaged, browserKind:p.browserKind, fallback:p.fallback,
         consoleErrors:p.consoleErrors ?? 0, networkErrors:p.networkErrors ?? 0},
       recovery:p.recovery,
+      runtimeState: p.runtimeState,
       watchHost: p.watchHost,
       headless: !p.unmanaged && !p.isProtected && (p.running || p.browserRunning) ? p.headless ?? undefined : undefined,
       tabCount: p.tabCount,

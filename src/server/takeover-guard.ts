@@ -122,6 +122,8 @@ export const takeoverOptionsSchema = z.object({
   confirm: z.boolean().optional(),
   handoffId: z.string().uuid().optional(),
   pending: z.string().uuid().nullable().optional(),
+  ackPending: z.string().uuid().optional(),
+  targetId: z.string().uuid().optional(),
   origin: z.string().optional(),
   remote: z.boolean().optional(),
   force: z.boolean().optional(),

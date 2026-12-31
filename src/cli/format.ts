@@ -143,13 +143,19 @@ export function formatProfileStatus(
   if (json) {
     return formatJson({ profileId, ...status });
   }
+  const state = status.runtimeState;
+  const activity = state ? [
+    `  Control ${state.control ? "active" : "idle"} | Watchers ${state.watchers.length} | Reviews ${state.fencedOps.length}`,
+    ...state.fencedOps.map(op => `  Review ${op.opId} · ${op.action ?? "write"} · ${op.recordedAt}`),
+  ] : [];
   if (!status.running || !status.runtime) {
-    return `Profile "${profileId}": stopped`;
+    return [`Profile "${profileId}": stopped`, ...activity].join("\n");
   }
   return [
     `Profile "${profileId}": running (attached: ${status.attached ? "yes" : "no"})`,
     `  PID: ${status.runtime.pid} | CDP port: ${status.runtime.cdpPort} | Headless: ${status.runtime.headless ? "yes" : "no"}`,
     `  Started: ${status.runtime.startedAt}`,
+    ...activity,
   ].join("\n");
 }
 

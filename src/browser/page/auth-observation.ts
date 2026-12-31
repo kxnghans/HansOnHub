@@ -1,3 +1,4 @@
+import type { AuthObservationFacts } from "../../contracts";
 import type { Page } from "playwright-core";
 import type {
   ReadPageAuthAdvisory,
@@ -666,3 +667,31 @@ export async function resetPageToBlank(page: Page): Promise<void> {
  * Navigate a client's isolated tab to `url` with pre-flight policy verification,
  * live CDP redirect/frame interception, and post-load final-origin verification.
  */
+
+export function toAuthObservationFacts(
+  obs: AuthObservation,
+  observedAt: string = new Date().toISOString(),
+  accountMatched = false,
+): AuthObservationFacts {
+  const authRequired = obs.status === "needs_reauth";
+  const identityVerified = accountMatched && obs.status === "authenticated";
+  const pageReadable = obs.status !== "browser_stopped";
+  return {
+    pageReadable,
+    authRequired,
+    identityVerified,
+    authStatus: obs.status,
+    signalReason: obs.advisory?.signal_reason ?? null,
+    observedAt,
+  };
+}
+
+export async function observeAuthFacts(
+  page: Page,
+  lastHttpStatus: number | null,
+  blockedRecords?: readonly BlockedRequestRecord[],
+  softRedirectLanding?: string,
+): Promise<AuthObservationFacts> {
+  const obs = await observePageAuth(page, lastHttpStatus, blockedRecords, softRedirectLanding);
+  return toAuthObservationFacts(obs);
+}

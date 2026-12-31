@@ -1276,3 +1276,40 @@
   }
 }
 
+/* Step 5: Ensure mobile Take Over status/error toasts clear the top-right × close button */
+@media (max-width: 640px) {
+  .takeover-toast {
+    max-width: calc(100vw - 112px);
+    z-index: 35;
+    pointer-events: auto;
+    white-space: normal;
+    word-break: break-word;
+  }
+}
+
+.session-menu-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+}
+
+.session-context-menu, .session-review {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.session-context-menu {
+  position: absolute;
+  width: min(206px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  box-shadow: var(--shadow-lg);
+}
+
+.session-context-menu button { min-height: 44px; }
+.session-context-menu button:last-child { color: var(--danger); }

@@ -271,6 +271,26 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       expect(journal.state(profile.id)).toMatchObject({ paused: false, pending: null });
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
       expect(target.isClosed()).toBe(false);
+
+      const review = journal.fenceOperation(profile.id, {
+        clientId: client.id, origin, action: "click", targetSummary: null,
+        dispatchOutcome: "possibly_dispatched", subcode: "post_dispatch_timeout",
+        recordedAt: new Date(Date.now() - 3600000).toISOString(),
+      });
+      const unrelated = await context.newPage();
+      await viewer.reload();
+      const clear = viewer.getByRole("button", { name: "Confirm and clear" });
+      await clear.waitFor();
+      expect(journal.listFencedOps(profile.id)[0]?.opId).toBe(review.opId);
+      await clear.tap();
+      await clear.waitFor({ state: "hidden" });
+      expect(journal.listFencedOps(profile.id)).toEqual([]);
+      await icon.click({ button: "right" });
+      const close = viewer.getByRole("button", { name: "Close session" });
+      await close.waitFor();
+      await Promise.all([target.waitForEvent("close", { timeout: 5000 }), close.tap()]);
+      expect(unrelated.isClosed()).toBe(false);
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
     } finally {
       await browser.close();
       await session.close();

@@ -40,7 +40,8 @@ import {
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
 const CDP_TARGET_HEALTH_TIMEOUT_MS = 1_500;
-const CDP_LAUNCH_TIMEOUT_MS = 25_000;
+const CDP_LAUNCH_TIMEOUT_MS = process.env.CI === "true" ? 45_000 : 25_000;
+const LINUX_CI_RETRY_TIMEOUT_MS = 45_000;
 const WIN_HEADED_FALLBACK_TIMEOUT_MS = 10_000;
 const WIN_HEADLESS_RETRY_TIMEOUT_MS = 14_000;
 const CDP_POLL_INTERVAL_MS = 120;
@@ -972,12 +973,15 @@ export class ProfileBrowserLauncher {
       }
 
       // Ubuntu 24.04 AppArmor restricts unprivileged userns for Chrome for Testing in CI/containers.
-      // Keep the OS sandbox enabled by default on desktop Linux unless CI headless or explicitly opted in.
+      // Keep the OS sandbox enabled by default on desktop Linux unless CI or explicitly opted in.
       if (
         process.platform === "linux" &&
-        (process.env.HANSONHUB_BROWSER_NO_SANDBOX === "1" || (headless && process.env.CI === "true"))
+        (process.env.HANSONHUB_BROWSER_NO_SANDBOX === "1" || process.env.CI === "true")
       ) {
-        args.push("--no-sandbox", "--disable-setuid-sandbox");
+        args.push("--no-sandbox", "--disable-setuid-sandbox", "--disable-crash-reporter");
+        if (!args.includes("--disable-dev-shm-usage")) {
+          args.push("--disable-dev-shm-usage");
+        }
       }
       args.push(options?.initialUrl ?? "about:blank");
 
@@ -988,6 +992,9 @@ export class ProfileBrowserLauncher {
         windowsHide: true,
       });
       child.once("exit", () => {
+        exitedEarly = true;
+      });
+      child.once("error", () => {
         exitedEarly = true;
       });
       child.unref();
@@ -1017,6 +1024,13 @@ export class ProfileBrowserLauncher {
       );
       headless = true;
       launched = await launchAttempt(true, WIN_HEADLESS_RETRY_TIMEOUT_MS);
+    }
+    if (!launched && process.platform === "linux" && process.env.CI === "true") {
+      // Under parallel Ubuntu CI runner load, a single Chromium startup can transiently stall before binding CDP.
+      console.warn(
+        `[hansonhub] Chromium CDP readiness timed out on Linux CI for profile "${safeId}"; retrying once.`
+      );
+      launched = await launchAttempt(headless, LINUX_CI_RETRY_TIMEOUT_MS);
     }
     if (!launched) {
       throw new HansonError(

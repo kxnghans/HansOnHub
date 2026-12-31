@@ -42,26 +42,20 @@ describe("SignInCircuitBreaker (Principle #9 agent-driven sign-in guard)", () =>
     expect(guard.getAttemptCount("work", "https://accounts.google.com")).toBe(1);
   });
 
-  test("locks on explicit invalid_credentials / rate_limited and enforces bounded runaway cap", () => {
+  test("keeps credential errors advisory and enforces the in-flight mutex and rate limits", () => {
     const guard = new SignInCircuitBreaker();
-    expect(guard.tryReserve("work", "https://github.com")).toBe(true);
-    guard.recordFailure("work", "https://github.com", "invalid_credentials");
-    expect(guard.isTripped("work", "https://github.com")).toBe(true);
-    expect(guard.getRejectionReason("work", "https://github.com")).toBe("invalid_credentials");
-    expect(guard.tryReserve("work", "https://github.com")).toBe(false);
-
-    guard.reset("work", "https://github.com");
-    expect(guard.isTripped("work", "https://github.com")).toBe(false);
-
-    // Three consecutive non-succeeding attempts cap runaway loops without blocking on try 1 or 2.
-    for (let i = 0; i < 3; i += 1) {
-      expect(guard.isTripped("work", "https://app.example.com")).toBe(false);
-      expect(guard.tryReserve("work", "https://app.example.com")).toBe(true);
-      guard.releaseInFlight("work", "https://app.example.com");
+    const origin = "https://github.com";
+    for (let i = 1; i <= 4; i++) {
+      expect(guard.tryReserve("work", origin)).toBe(true);
+      expect(guard.tryReserve("work", origin)).toBe(false);
+      guard.recordFailure("work", origin, "invalid_credentials");
+      expect(guard.getRejectionReason("work", origin)).toBe("invalid_credentials");
+      expect(guard.getAttemptCount("work", origin)).toBe(i);
     }
-    expect(guard.getAttemptCount("work", "https://app.example.com")).toBe(3);
-    expect(guard.isTripped("work", "https://app.example.com")).toBe(true);
-    expect(guard.tryReserve("work", "https://app.example.com")).toBe(false);
+    guard.recordFailure("work", origin, "rate_limited");
+    expect(guard.tryReserve("work", origin)).toBe(false);
+    guard.reset("work", origin);
+    expect(guard.isTripped("work", origin)).toBe(false);
   });
 
   test("stale verification-tab close listener cannot release a newer reservation or in-flight lock", () => {

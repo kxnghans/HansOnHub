@@ -13,6 +13,7 @@ import { listVaultAccounts } from "../browser/credential-provider";
 import { MCP_RECOVERY_INSTRUCTIONS } from "../contracts/mcp-guidance";
 import {
   activeChallengeSteps,
+  verificationFollowUp,
   authReadSteps,
   verifiedVaultProviders,
 } from "./mcp-recovery-guidance";
@@ -33,6 +34,7 @@ import {
   TOOL_LIST_REVISION_META_KEY,
   handleToolErrorImpl,
   safeOriginFromUrl,
+  scopedRuntimeState,
   sharedVaultLookupCache,
   type AuthReadGuidanceResult,
   type McpDiagnosticsContext,
@@ -44,6 +46,7 @@ import { registerNavigationTools } from "./mcp-tools/navigation-tools";
 import { registerInteractTool } from "./mcp-tools/interact-tool";
 import { registerPolicyAdminTools, registerReadDaemonLogsTool } from "./mcp-tools/policy-admin-tools";
 import { registerVaultPaymentTools } from "./mcp-tools/vault-payment-tools";
+import { registerSkillsTool } from "./mcp-tools/skills-tool";
 
 export type { McpDiagnosticsContext, McpToolsOptions };
 
@@ -91,11 +94,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const { err, profileId } = params;
     if (profileId && isHansonError(err) && err.code === "PROFILE_PAUSED" && err.details?.reasonCode !== "NODES_PAUSED") {
       const recovery = store.recovery?.state(profileId);
-      const handoff = activeTakeoverHandoffId(profileId, recovery?.origin ?? params.origin);
+      const handoff = recovery?.pending ? undefined : activeTakeoverHandoffId(profileId, recovery?.origin ?? params.origin);
       const url = handoff ? observedTakeoverUrl(profileId, handoff) : portalUrl("takeover", profileId);
-      // A paused journal is not necessarily a sign-in. Never give the agent the operator's token.
+      // Only session_status can expose the caller’s own interrupted operation ID.
       const pause = recovery?.paused && recovery.pending
-        ? new HansonError("PROFILE_PAUSED", "An interrupted write needs operator review in Take Over.", {
+        ? new HansonError("PROFILE_PAUSED", "An interrupted write needs review. Check session_status before continuing.", {
             reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
           })
         : err;
@@ -119,7 +122,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const runtimeStateReason = paused ? "paused" : !state.running ? "stopped" : !state.attached ? "detached" :
       challenge ? "challenge" : blocked.length ? "blocked_companion" : authPromptDetected ? "sign_in" :
       auth === "unknown" ? "unknown" : "running";
-    const pausedHandoffId = profilePaused && !globalPaused
+    const pausedHandoffId = profilePaused && !globalPaused && !recovery?.pending
       ? activeTakeoverHandoffId(profileId, recovery?.origin)
       : undefined;
     const pauseUrl = globalPaused
@@ -128,6 +131,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         ? (pausedHandoffId ? observedTakeoverUrl(profileId, pausedHandoffId) : portalUrl("takeover", profileId))
         : undefined;
     return {
+      runtimeState: scopedRuntimeState(browser, profileId, clientId),
       profileKind: profile?.unmanaged ? "attached" as const : "managed" as const,
       browserKind: state.runtime?.browserKind ?? profile?.browserKind ?? "unknown",
       headless: state.runtime?.headless ?? null, runtimeStateReason,
@@ -366,6 +370,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     challengeDetected?: boolean,
     headless?: boolean | null,
     signal?: ReadPageResult["signal_reason"],
+    target?: { tabId?: string; popupIndex?: number },
   ): AuthReadGuidanceResult {
     if (signal === "auth_method_selector") {
       return {
@@ -380,11 +385,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       return {
         authStage: "active_challenge" as const,
         activeChallenge,
-        recommended_next_steps: activeChallengeSteps(
-          activeChallenge,
-          capabilities.supportsOtp,
-          capabilities.supportsTakeover,
-        ),
+        ...(browser.nextVerificationWait
+          ? verificationFollowUp(profileId, activeChallenge.id,
+            browser.nextVerificationWait(clientId, profileId, activeChallenge.id),
+            activeChallengeSteps(activeChallenge, capabilities.supportsOtp, capabilities.supportsTakeover), target)
+          : { recommended_next_steps: activeChallengeSteps(activeChallenge, capabilities.supportsOtp, capabilities.supportsTakeover) }),
       };
     }
     if (challengeDetected && status === "needs_reauth") {
@@ -557,6 +562,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   registerPolicyAdminTools(ctx);
   registerVaultPaymentTools(ctx);
   registerReadDaemonLogsTool(ctx);
+  registerSkillsTool(ctx);
 
   // Memoize the 4 public MCP tool catalog variants (filesEnabled x advancedEnabled)
   // so tools/list and control updates avoid recompiling Zod schemas and hashing identical descriptors.

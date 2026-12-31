@@ -878,6 +878,9 @@ function ChallengeCard({
 
   /* 11: Auto-Launch / System Management Browser Approval (Ask) */
   const systemActionTitle =
+    challenge.operation?.startsWith("system:acknowledge:") ? "Clear interrupted action" :
+    challenge.operation?.startsWith("system:diagnostics:") ? "Read device diagnostics" :
+    challenge.operation === "system:recover" ? "Recover browser" :
     challenge.operation === "system:stop"
       ? "Stop browser"
       : challenge.operation === "system:headed"
