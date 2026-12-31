@@ -55,3 +55,15 @@ checkpoint and inspect connectivity through an available authorized connection.
 For `UNKNOWN_OUTCOME` or a missing dispatch receipt, reconcile with `read_page` and
 `read_daemon_logs` before deciding whether any further action is needed. Never replay
 a batch or an uncertain write automatically.
+
+## Policy-Driven Recovery, Structured Diagnostics & Form-Input Handoff (Beta.2)
+
+- **Unified `ProfileRuntimeState` (`schemaVersion: 1`):** Tracks `globalPause`, `control`, `watchers`, `fencedOps`, `lastInterruptedAction`, and `authFacts` (`pageReadable`, `authRequired`, `identityVerified`) with a monotonic `revision`.
+- **Policy-driven interruption rules:**
+  - `pre_dispatch_timeout` (`definitely_not_dispatched`): never fences or pauses on any tier.
+  - **Allow** + `possibly_dispatched`: returns factual `UNKNOWN_OUTCOME` metadata (`reasonSubcode`, `dispatchOutcome`, `opId`) without fencing or pausing; the agent inspects the live page and decides autonomously.
+  - **Ask** + `possibly_dispatched`: appends a unique `opId` to `fencedOps` (never clobbered by another write); reads and unrelated tabs remain open. Clear via 1-tap Portal Confirm/Clear or CLI `hansonhub profile resume <id> --force --ack-pending <opId>`.
+  - **Control release:** Operator `resumeProfile` releases `control = null` unconditionally without heuristic auth vetoes.
+- **Structured `read_daemon_logs` diagnostics:** Retains `lines: []` (zero raw logs) and exposes bounded non-secret `diagnostics` entries (`reasonSubcode`, `dispatchOutcome`, `elapsedMs`, `opId`, `origin`, `action`, `controlActive`).
+- **Observation screenshots vs. `evidenceMode`:** Observation screenshots with `geometryCheck: "mismatch" | "unverified"` succeed for visual inspection while rejecting unverified captures in `evidenceMode`.
+- **Missing-field handoff (`Complete form`):** Hybrid RSA-OAEP-256 + A256GCM JWE bound to `(requestId, profileId, tabId, origin, fieldRefs, operatorId, nonce)` with fill-only semantics and post-fill redaction.

@@ -81,3 +81,8 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 - Close temporary tabs or popups you opened via `manage_tabs(action: "close")` once the task is complete; idle managed browsers also prune stray blank tabs and auto-hibernate after inactivity while keeping persistent cookies intact.
 - When handing off to the operator, give the exact clickable `portalUrl` or `takeoverUrl` and the single action needed.
 - Report verified page/receipt facts separately from pending, unconfirmed, or blocked steps; never invent tool outcomes.
+
+### 6. Policy-Driven Recovery & Missing-Field Handoff
+
+- **Allow vs. Ask interruptions:** On `Allow` tier `UNKNOWN_OUTCOME`, inspect the live page with `read_page` and `read_daemon_logs` (`diagnostics`) to decide autonomously — the profile is not locked. On `Ask` tier fenced operations, ask the operator to confirm in Portal or run `hansonhub profile resume <id> --force --ack-pending <opId>`.
+- **Bank blind-fill & 2FA:** Follow structured `shadow_dom_input` / `cross_origin_iframe` / `late_render_timeout` diagnostics and 2FA rollover guidance; never ask for verification codes or missing form secrets in chat.
