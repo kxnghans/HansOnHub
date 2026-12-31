@@ -63,8 +63,12 @@ describe("Next Proposal completion invariants", () => {
         operationId: op1,
         origin: "https://example.org",
         action: "click",
-        targetSummary: "click(#submit)",
+        targetSummary: null,
       });
+      // Recovery stores only the operation, never a page-controlled selector.
+      expect(JSON.stringify(store.recovery.state("work"))).not.toContain("#submit");
+      expect(JSON.stringify(store.recovery.diagnostics("client-a", ["work"], "recovery", "2000-01-01", 1)))
+        .not.toContain("#submit");
       // Cross-client stomping stays blocked.
       expect(() => store.recovery.begin("work", "client-b", "https://example.org")).toThrow();
       // Same owner can proceed after inspecting live page state (no hard profile freeze).

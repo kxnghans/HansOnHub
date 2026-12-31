@@ -133,3 +133,31 @@ describe("Step 2: ProfileRuntimeState, Policy-Driven Recovery & Auth Facts", () 
     expect(last?.controlActive).toBe(false);
   });
 });
+
+test("draft to canonical upgrade preserves revisions and isolates filtered client diagnostics", () => {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE profiles(id TEXT PRIMARY KEY);
+    INSERT INTO profiles VALUES ('work'),('hidden');
+    CREATE TABLE recovery_runtime(profile TEXT PRIMARY KEY,revision INTEGER,last_fact TEXT);
+    INSERT INTO recovery_runtime VALUES ('work',42,NULL);
+    CREATE TABLE recovery_dispatch(op_id TEXT PRIMARY KEY,profile TEXT,client_id TEXT,tab_id TEXT,origin TEXT,action TEXT,recorded_at TEXT,ask INTEGER);
+    INSERT INTO recovery_dispatch VALUES ('one','work','a','t',NULL,'click','2026-01-02',1),('two','work','b',NULL,NULL,'click','2026-01-03',1);
+    CREATE TABLE recovery_fenced_ops(op_id TEXT PRIMARY KEY,profile TEXT,client_id TEXT,tab_id TEXT,origin TEXT,action TEXT,subcode TEXT,dispatch_outcome TEXT,recorded_at TEXT);
+    INSERT INTO recovery_fenced_ops VALUES ('three','hidden','a',NULL,NULL,'submit','disconnected','possibly_dispatched','2026-01-03');
+    CREATE TABLE audit_logs(ts TEXT,client_id TEXT,profile_id TEXT,action TEXT,reason_code TEXT,decision TEXT);
+    INSERT INTO audit_logs VALUES ('2026-01-02','a','work','mcp.read_page','OK','allow'),
+     ('2026-01-03','a','hidden','mcp.read_page','OK','allow'),('2026-01-04','b','work','mcp.read_page','OK','allow');
+  `);
+  try {
+    const recovery = new Recovery(db);
+    expect(recovery.getRevision("work")).toBeGreaterThan(42);
+    expect(recovery.listFencedOps("work")).toHaveLength(2);
+    expect(recovery.diagnostics("a",["work"],"recovery","2026-01-01",200,"disconnected").map(r => r.opId)).toEqual(["one"]);
+    expect(recovery.diagnostics("a",["work"],"audit","2026-01-01",200,"OK")).toHaveLength(1);
+    expect(recovery.diagnostics("a",["work"],"audit","2026-01-03",200)).toHaveLength(0);
+    expect(recovery.diagnostics("a",["work"],"watchdog","2026-01-01",200)).toHaveLength(0);
+    expect(db.query("SELECT name FROM sqlite_master WHERE name LIKE 'recovery%'").all()).toEqual([]);
+    expect(new Recovery(db).listFencedOps("work")).toHaveLength(2);
+  } finally { db.close(); }
+});
