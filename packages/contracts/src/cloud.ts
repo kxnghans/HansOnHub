@@ -1,4 +1,5 @@
 import { browserKinds } from "./types";
+import { ProfileRuntimeStateSchema } from "./profile-runtime-state";
 import { z } from "zod";
 import { POLICY_CASCADE_LEVELS, SETTING_CHANGE_TARGETS } from "./policy-cascade";
 import {
@@ -307,6 +308,7 @@ export const CloudNodeProfileSnapshotSchema = z.object({
   browserRunning: z.boolean().optional(),
   browserKind: z.enum(browserKinds).optional(),
   streamMode: z.enum(["watch", "control"]).nullable().optional(),
+  runtimeState: ProfileRuntimeStateSchema.optional(),
   lastHealthCheckAt: UtcIsoTimestampSchema.nullable(),
   isProtected: z.boolean().optional(),
   autoLaunch: z.boolean().optional(),

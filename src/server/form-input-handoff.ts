@@ -137,10 +137,10 @@ export class FormInputHandoffRegistry {
     try {
       parsedValues = JSON.parse(plaintext);
     } catch {
-      throw new HansonError("VALIDATION_ERROR", "Decrypted form input payload is not valid JSON.");
+      throw new HansonError("FORBIDDEN", "Decrypted form input payload is not valid JSON.");
     }
     if (!parsedValues || typeof parsedValues !== "object" || Array.isArray(parsedValues)) {
-      throw new HansonError("VALIDATION_ERROR", "Decrypted form input payload must be a field map.");
+      throw new HansonError("FORBIDDEN", "Decrypted form input payload must be a field map.");
     }
 
     const allowedRefs = new Set(req.fields.map((f) => f.ref));
@@ -152,7 +152,7 @@ export class FormInputHandoffRegistry {
         });
       }
       if (typeof val !== "string") {
-        throw new HansonError("VALIDATION_ERROR", `Field "${ref}" value must be a string.`);
+        throw new HansonError("FORBIDDEN", `Field "${ref}" value must be a string.`);
       }
       fieldValues[ref] = val;
     }

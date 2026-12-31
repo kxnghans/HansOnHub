@@ -2879,7 +2879,16 @@ async function authorizeAndDispatch(params: {
         complete();
         throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
       }
-      if (decision.requiresApproval && dispatch) {
+      const askEval = policy.evaluateInteraction({
+        clientId,
+        profileId,
+        currentUrl,
+        actionType: effectiveAction.type,
+        targetHash: policy.hashActionTarget(effectiveAction.type, effectiveAction.selector, effectiveAction.value),
+        actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
+      });
+      const requiresAskFence = Boolean(largeFileApprovalConsumed || forceSecretPasteApproval || askEval.requiresApproval);
+      if (requiresAskFence && dispatch) {
         store?.recovery?.fenceOperation(profileId, {
           opId: dispatch,
           clientId,
