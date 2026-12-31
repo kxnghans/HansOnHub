@@ -1,0 +1,103 @@
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { Recovery } from "../../../src/core/recovery";
+import { LOGIN_PATH_PATTERN } from "../../../src/browser/page/common";
+import { toAuthObservationFacts } from "../../../src/browser/page/auth-observation";
+import {
+  getRecentStructuredDiagnostics,
+  recordStructuredDiagnostic,
+} from "../../../src/server/daemon-log";
+import { ProfileRuntimeStateSchema } from "../../../packages/contracts/src/profile-runtime-state";
+
+function createRecoveryDb() {
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE profiles (id TEXT PRIMARY KEY COLLATE NOCASE)");
+  db.run("INSERT INTO profiles (id) VALUES (?)", ["work"]);
+  return { db, recovery: new Recovery(db) };
+}
+
+describe("Step 2: ProfileRuntimeState, Policy-Driven Recovery & Auth Facts", () => {
+  test("LOGIN_PATH_PATTERN does not false-positive on generic /auth/ routes", () => {
+    expect(LOGIN_PATH_PATTERN.test("/docs/auth/tokens")).toBe(false);
+    expect(LOGIN_PATH_PATTERN.test("/settings/auth")).toBe(false);
+    expect(LOGIN_PATH_PATTERN.test("/login")).toBe(true);
+    expect(LOGIN_PATH_PATTERN.test("/oauth/authorize")).toBe(true);
+    expect(LOGIN_PATH_PATTERN.test("/two-factor")).toBe(true);
+  });
+
+  test("fencedOps appends unique opIds without clobbering and clears cleanly via ackFencedOp", () => {
+    const { db, recovery } = createRecoveryDb();
+    try {
+      const op1 = recovery.fenceOperation("work", {
+        clientId: "client-a",
+        origin: "https://example.com",
+        action: "submit",
+        targetSummary: "submit(#pay)",
+        subcode: "post_dispatch_timeout",
+        dispatchOutcome: "possibly_dispatched",
+      });
+      const op2 = recovery.fenceOperation("work", {
+        clientId: "client-a",
+        origin: "https://example.com",
+        action: "click",
+        targetSummary: "click(#confirm)",
+        subcode: "target_closed",
+        dispatchOutcome: "possibly_dispatched",
+      });
+
+      const state = recovery.getRuntimeState("work");
+      const parsed = ProfileRuntimeStateSchema.parse(state);
+      expect(parsed.schemaVersion).toBe(1);
+      expect(parsed.fencedOps.map((o) => o.opId)).toEqual([op1.opId, op2.opId]);
+      expect(parsed.revision).toBeGreaterThanOrEqual(2);
+
+      expect(recovery.ackFencedOp("work", op1.opId)).toBe(true);
+      const afterAck = recovery.getRuntimeState("work");
+      expect(afterAck.fencedOps.map((o) => o.opId)).toEqual([op2.opId]);
+      expect(afterAck.revision).toBeGreaterThan(parsed.revision);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("toAuthObservationFacts separates pageReadable, authRequired, and identityVerified", () => {
+    const authed = toAuthObservationFacts({ status: "authenticated" });
+    expect(authed.pageReadable).toBe(true);
+    expect(authed.authRequired).toBe(false);
+    expect(authed.identityVerified).toBe(true);
+
+    const needsReauth = toAuthObservationFacts({
+      status: "needs_reauth",
+      advisory: { auth_signal: "possible_sign_in_wall", signal_reason: "visible_login_form" },
+    });
+    expect(needsReauth.pageReadable).toBe(false);
+    expect(needsReauth.authRequired).toBe(true);
+    expect(needsReauth.identityVerified).toBe(false);
+    expect(needsReauth.signalReason).toBe("visible_login_form");
+
+    const unknownReadable = toAuthObservationFacts({ status: "unknown" });
+    expect(unknownReadable.pageReadable).toBe(true);
+    expect(unknownReadable.authRequired).toBe(false);
+    expect(unknownReadable.identityVerified).toBe(false);
+  });
+
+  test("recordStructuredDiagnostic stores allowlisted non-secret diagnostic fields", () => {
+    recordStructuredDiagnostic({
+      profileId: "work",
+      reasonSubcode: "pre_dispatch_timeout",
+      dispatchOutcome: "definitely_not_dispatched",
+      elapsedMs: 5012,
+      opId: "op-test-1",
+      origin: "https://example.com",
+      action: "click",
+      controlActive: false,
+    });
+    const recent = getRecentStructuredDiagnostics(5);
+    const last = recent[recent.length - 1];
+    expect(last?.reasonSubcode).toBe("pre_dispatch_timeout");
+    expect(last?.dispatchOutcome).toBe("definitely_not_dispatched");
+    expect(last?.elapsedMs).toBe(5012);
+    expect(last?.origin).toBe("https://example.com");
+    expect(last?.controlActive).toBe(false);
+  });
+});

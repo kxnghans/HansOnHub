@@ -1095,17 +1095,17 @@ export async function runCliCommand(
             );
             return 0;
           }
-          if (target.recovery?.pending) {
+          if (target.recovery?.pending && !(parsed.force && parsed.ackPending === target.recovery.pending)) {
             throw new HansonError(
               "UNKNOWN_OUTCOME",
-              `Profile "${target.id}" has an interrupted write (${target.recovery.origin ?? "unknown origin"}). Inspect the site and resume from the Control Portal.`,
+              `Profile "${target.id}" has an interrupted write (${target.recovery.origin ?? "unknown origin"}, opId: ${target.recovery.pending}). Inspect the site and resume from the Control Portal, or pass --force --ack-pending ${target.recovery.pending}.`,
             );
           }
-          // When no interrupted write is pending, explicit local operator CLI resume may force-clear a latched pause.
           const effectiveOrigin = parsed.origin ?? target.recovery?.origin ?? undefined;
           const result = await client.resumeProfile(target.id, {
             ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
-            pending: null,
+            pending: parsed.ackPending ?? null,
+            ...(parsed.ackPending ? { ackPending: parsed.ackPending } : {}),
             force: parsed.force || target.recovery?.pending == null,
           });
           writeOut(

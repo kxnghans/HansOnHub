@@ -28,6 +28,7 @@ import {
 import { elicitPolicyDecision } from "../policy-elicitation";
 import { memoryDiagnostics } from "../runtime-health";
 import { summarizeNodeHealth } from "../node-health";
+import { getRecentStructuredDiagnostics } from "../daemon-log";
 import { fileTransferSteps, frictionSteps } from "../mcp-recovery-guidance";
 import {
   MCP_SERVER_VERSION,
@@ -798,6 +799,7 @@ export function registerReadDaemonLogsTool(ctx: McpToolRegistrationContext): voi
           nodeHealth,
           ...memoryDiagnostics(),
           ...diag?.runtimeHealth?.(),
+          diagnostics: getRecentStructuredDiagnostics(25),
           lineCount: 0,
           lines: [],
         });

@@ -1,6 +1,7 @@
 import { Readable } from "node:stream";
 import type { Page } from "playwright-core";
 import { assertRequestNotAborted } from "../../core/recovery";
+import { recordStructuredDiagnostic } from "../../server/daemon-log";
 import { resolveRef } from "../element-refs";
 import { resolveDestination } from "../delivery";
 import {
@@ -2843,15 +2844,68 @@ async function authorizeAndDispatch(params: {
       });
     }
     if (targetPage.isClosed() || /disconnected|target closed|browser has been closed|timeout/i.test(String(err))) {
+      const errText = String(err);
+      const isPreDispatchTimeout =
+        /waiting for (?:locator|selector|element)/i.test(errText) && !targetPage.isClosed();
+      const subcode = targetPage.isClosed()
+        ? "target_closed"
+        : /disconnected|browser has been closed/i.test(errText)
+          ? "disconnected"
+          : isPreDispatchTimeout
+            ? "pre_dispatch_timeout"
+            : "post_dispatch_timeout";
+      const dispatchOutcome = isPreDispatchTimeout ? "definitely_not_dispatched" : "possibly_dispatched";
+      const recordedAt = new Date().toISOString();
+      store?.recovery?.recordInterruptedAction(profileId, {
+        opId: dispatch ?? null,
+        clientId,
+        origin: currentOrigin,
+        action: effectiveAction.type,
+        targetSummary,
+        subcode,
+        dispatchOutcome,
+        recordedAt,
+      });
+      recordStructuredDiagnostic({
+        profileId,
+        reasonSubcode: subcode,
+        dispatchOutcome,
+        opId: dispatch ?? null,
+        origin: currentOrigin,
+        action: effectiveAction.type,
+        controlActive: false,
+      });
+      if (isPreDispatchTimeout) {
+        complete();
+        throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
+      }
+      if (decision.requiresApproval && dispatch) {
+        store?.recovery?.fenceOperation(profileId, {
+          opId: dispatch,
+          clientId,
+          origin: currentOrigin,
+          action: effectiveAction.type,
+          targetSummary,
+          subcode,
+          dispatchOutcome,
+          recordedAt,
+        });
+      } else {
+        // Allow tier: return facts and never lock/fence/pause the profile.
+        complete();
+      }
       throw new HansonError(
         "UNKNOWN_OUTCOME",
         "The prior write was interrupted before confirmation. Inspect the live page state before deciding whether to retry.",
         {
           operationId: dispatch ?? null,
+          opId: dispatch ?? null,
           origin: currentOrigin,
           action: effectiveAction.type,
           targetSummary,
-          recordedAt: new Date().toISOString(),
+          reasonSubcode: subcode,
+          dispatchOutcome,
+          recordedAt,
           advisory: true,
         },
       );

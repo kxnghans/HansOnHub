@@ -1411,6 +1411,17 @@ export class CloudSyncCoordinator {
         browserRunning: isRunning,
         browserKind: isRunning ? this.browser.getAttachedBrowserKind?.(profile.id) ?? profile.browserKind : undefined,
         streamMode: this.browser.getTakeoverStreamMode?.(profile.id) ?? null,
+        ...(this.store.recovery
+          ? {
+              runtimeState: this.store.recovery.getRuntimeState(profile.id, {
+                globalPause: {
+                  local: this.store.getPaused?.() ?? false,
+                  remote: false,
+                  pausedAt: recovery?.pausedAt ?? null,
+                },
+              }),
+            }
+          : {}),
       };
     });
 

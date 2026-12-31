@@ -209,3 +209,45 @@ export function logDaemonEvent(homeDir: string | undefined, event: DaemonOperati
     // Non-fatal: operational logging must never interfere with request handling.
   }
 }
+
+export interface StructuredDiagnosticEvent {
+  timestamp: string;
+  profileId?: string | null;
+  reasonSubcode?: string;
+  dispatchOutcome?: string;
+  elapsedMs?: number;
+  opId?: string | null;
+  origin?: string | null;
+  action?: string;
+  controlActive?: boolean;
+}
+
+const MAX_STRUCTURED_DIAGNOSTICS = 50;
+const structuredDiagnosticsRing: StructuredDiagnosticEvent[] = [];
+
+export function recordStructuredDiagnostic(entry: Omit<StructuredDiagnosticEvent, "timestamp">): void {
+  const safe: StructuredDiagnosticEvent = {
+    timestamp: new Date().toISOString(),
+    ...(entry.profileId !== undefined ? { profileId: sanitizeShortToken(entry.profileId, 64) ?? null } : {}),
+    ...(entry.reasonSubcode ? { reasonSubcode: sanitizeShortToken(entry.reasonSubcode, 64) } : {}),
+    ...(entry.dispatchOutcome ? { dispatchOutcome: sanitizeShortToken(entry.dispatchOutcome, 64) } : {}),
+    ...(typeof entry.elapsedMs === "number" && Number.isFinite(entry.elapsedMs) && entry.elapsedMs >= 0
+      ? { elapsedMs: Math.round(entry.elapsedMs) }
+      : {}),
+    ...(entry.opId !== undefined ? { opId: sanitizeShortToken(entry.opId, 128) ?? null } : {}),
+    ...(entry.origin !== undefined && typeof entry.origin === "string" && /^https?:\/\/[^\s/?#]+$/i.test(entry.origin)
+      ? { origin: entry.origin }
+      : {}),
+    ...(entry.action ? { action: sanitizeShortToken(entry.action, 64) } : {}),
+    ...(typeof entry.controlActive === "boolean" ? { controlActive: entry.controlActive } : {}),
+  };
+  structuredDiagnosticsRing.push(safe);
+  if (structuredDiagnosticsRing.length > MAX_STRUCTURED_DIAGNOSTICS) {
+    structuredDiagnosticsRing.splice(0, structuredDiagnosticsRing.length - MAX_STRUCTURED_DIAGNOSTICS);
+  }
+}
+
+export function getRecentStructuredDiagnostics(limit = 20): StructuredDiagnosticEvent[] {
+  const bounded = Math.max(1, Math.min(MAX_STRUCTURED_DIAGNOSTICS, Math.floor(limit)));
+  return structuredDiagnosticsRing.slice(-bounded);
+}

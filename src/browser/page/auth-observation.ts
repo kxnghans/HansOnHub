@@ -666,3 +666,30 @@ export async function resetPageToBlank(page: Page): Promise<void> {
  * Navigate a client's isolated tab to `url` with pre-flight policy verification,
  * live CDP redirect/frame interception, and post-load final-origin verification.
  */
+
+export function toAuthObservationFacts(
+  obs: AuthObservation,
+  observedAt: string = new Date().toISOString(),
+): import("../../contracts").AuthObservationFacts {
+  const authRequired = obs.status === "needs_reauth";
+  const identityVerified = obs.status === "authenticated";
+  const pageReadable = obs.status !== "browser_stopped" && !authRequired;
+  return {
+    pageReadable,
+    authRequired,
+    identityVerified,
+    authStatus: obs.status,
+    signalReason: obs.advisory?.signal_reason ?? null,
+    observedAt,
+  };
+}
+
+export async function observeAuthFacts(
+  page: Page,
+  lastHttpStatus: number | null,
+  blockedRecords?: readonly BlockedRequestRecord[],
+  softRedirectLanding?: string,
+): Promise<import("../../contracts").AuthObservationFacts> {
+  const obs = await observePageAuth(page, lastHttpStatus, blockedRecords, softRedirectLanding);
+  return toAuthObservationFacts(obs);
+}

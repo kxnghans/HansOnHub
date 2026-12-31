@@ -28,7 +28,7 @@ export const UNTRUSTED_CONTENT_NOTICE =
 export type TargetHandle = ElementHandle<HTMLElement | SVGElement>;
 
 export const LOGIN_PATH_PATTERN =
-  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|two-factor|2fa|mfa|otp|verify-email|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
+  /(?:^|\/)(?:login|log-in|signin|sign-in|sso|oauth|two-factor|2fa|mfa|otp|verify-email|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
 
 export const KNOWN_SSO_HOSTNAMES = new Set([
   "accounts.google.com",

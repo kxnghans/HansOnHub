@@ -1863,13 +1863,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     id: string,
     pending: string | null,
     origin?: string,
-    options?: { force?: boolean; lockId?: string; sessionId?: string },
+    options?: { force?: boolean; lockId?: string; sessionId?: string; ackPending?: string },
   ) {
     const recovery = this.store?.recovery;
     if (!recovery || this.store?.getPaused()) throw new HansonError("PROFILE_PAUSED", "Hub paused.");
     await this.attachProfile(id);
     const state = recovery.state(id);
-    if (!state.paused || pending !== state.pending) {
+    if (options?.ackPending) {
+      recovery.ackFencedOp(id, options.ackPending);
+    }
+    if (!state.paused) {
+      if (options?.ackPending) {
+        const page = this.getDedicatedTakeoverPage(id);
+        await this.stopTakeoverStream(id, { lockId: options?.lockId, sessionId: options?.sessionId, force: options?.force });
+        this.dismissTakeoverTargets(page);
+        return;
+      }
+      throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
+    }
+    if (pending !== state.pending && !(options?.force === true && options?.ackPending && options.ackPending === state.pending)) {
       throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
     }
     // Resume must release the same viewer's lock, even if the request also supplied force.
@@ -1882,19 +1894,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       const originAllowed = Boolean(origin && this.isOriginAllowedForProfile(id, origin));
       // If reconciling an interrupted write whose origin grant was since revoked, allow explicit pending confirmation without requiring a live tab on the revoked site.
-      if (!(origin && !originAllowed)) {
-        if (
-          !page ||
-          (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
-          (await detectPageAuthStatus(page, null)) !== "authenticated"
-        ) {
-          throw new HansonError("SESSION_EXPIRED", "Open the signed-in site on this node before selecting Done.");
-        }
-        const site = loginSite(this.homeDir, id, origin, this.store?.controls?.read().controls.vaults);
-        if (site && !(await verifiedAccount(page, site))) {
-          throw new HansonError("SESSION_EXPIRED", "Confirm the configured account before resuming.");
-        }
-      }
+      // Control release / pending reconciliation is operator-driven and must never be vetoed by heuristic auth status.
       await this.stopTakeoverStream(id, owner);
       this.dismissTakeoverTargets(page);
       recovery.resume(id, pending);
@@ -1920,9 +1920,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       !effectiveOrigin ||
       pageOrigin === effectiveOrigin ||
       this.isPostLoginRedirectAllowed(id, effectiveOrigin, pageOrigin);
-    if (!page || !originMatches || (await detectPageAuthStatus(page, null)) !== "authenticated") {
-      throw new HansonError("SESSION_EXPIRED", "Open the signed-in site on this node before selecting Done.");
-    }
+    // Unconditional operator control release: do not veto resume on detectPageAuthStatus heuristics.
     if (effectiveOrigin && pageOrigin === effectiveOrigin) {
       const site = loginSite(this.homeDir, id, effectiveOrigin, this.store?.controls?.read().controls.vaults);
       if (site && !(await verifiedAccount(page, site))) {
