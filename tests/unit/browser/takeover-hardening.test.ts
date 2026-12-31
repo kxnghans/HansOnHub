@@ -601,6 +601,30 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     await manager.stopAll();
   });
 
+  test("subdivides large remote scrolls into 3 eased micro-steps preserving exact delta while keeping short scrolls 1-shot", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, { operatorId: "scroll-bench", headless: false });
+
+    await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 32 }, { settleMs: 0 });
+    const shortWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(shortWheels).toHaveLength(1);
+    expect(shortWheels[0]?.params?.deltaY).toBe(32);
+
+    mock.cdpCalls.length = 0;
+    await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 240 }, { settleMs: 0 });
+    const smoothWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(smoothWheels).toHaveLength(3);
+    const totalY = smoothWheels.reduce((sum, c) => sum + Number(c.params?.deltaY ?? 0), 0);
+    expect(totalY).toBe(240);
+
+    const humanBarrier = classifyTakeoverBarrier({ text: "Just a moment... Verify you are human" });
+    expect(humanBarrier?.barrierKind).toBe("human_check");
+    expect(humanBarrier?.remoteCompletable).toBe(true);
+
+    await manager.stopAll();
+  });
+
   test("automatically releases a held trackpad drag on hand-back (setMode watch) and stop", async () => {
     const mock = createMockTakeoverPage();
     const manager = new TakeoverSessionManager();

@@ -531,10 +531,10 @@ export interface TakeoverAgentAction {
 }
 
 export interface TakeoverBarrierClassification {
-  barrierKind: "hardware_key" | "passkey" | "os_biometric" | "os_native_dialog";
+  barrierKind: "hardware_key" | "passkey" | "os_biometric" | "os_native_dialog" | "human_check";
   title: string;
   message: string;
-  remoteCompletable: false;
+  remoteCompletable: boolean;
   guidance: string[];
 }
 

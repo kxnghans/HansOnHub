@@ -316,7 +316,7 @@ export function TakeoverOverlayHud({
                 <span className="takeover-pill-host mono">{displayHost}</span>
                 {takeover && (
                   <span className="takeover-pill-state">
-                    {isWatchMode ? "Watching" : "In control"}
+                    {statusNote === "Reconnecting…" ? "Reconnecting…" : isWatchMode ? "Watching" : "In control"}
                   </span>
                 )}
                 {deviceName && (

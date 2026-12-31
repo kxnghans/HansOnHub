@@ -453,6 +453,39 @@ function isBlankUrl(url: string): boolean {
  * Close a set of agent pages while keeping at least one tab open in the context so detached
  * Chromium processes (and their signed-in operator cookies) survive daemon restarts.
  */
+async function forceClosePageWithCdpFallback(context: BrowserContext, page: Page): Promise<void> {
+  if (page.isClosed()) return;
+  let closeSettled = false;
+  const closePromise = page.close().then(
+    () => { closeSettled = true; },
+    () => { closeSettled = true; },
+  );
+  await Promise.race([
+    closePromise,
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 2500);
+      t.unref?.();
+    }),
+  ]);
+  if (closeSettled || page.isClosed()) return;
+  // Wedged renderer fallback: evict the target via CDP Target.closeTarget so an agent can
+  // always self-heal and close its own hung tab without affecting sibling tabs or the browser.
+  try {
+    const cdp = await context.newCDPSession(page);
+    try {
+      const info = (await cdp.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
+      const targetId = info?.targetInfo?.targetId;
+      if (targetId) {
+        await cdp.send("Target.closeTarget", { targetId });
+      }
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  } catch {
+    await page.close({ runBeforeUnload: false }).catch(() => {});
+  }
+}
+
 async function closePagesPreservingBrowser(context: BrowserContext, pages: Page[]): Promise<void> {
   const openPages = pages.filter((item) => !item.isClosed());
   if (openPages.length === 0) {
@@ -465,7 +498,7 @@ async function closePagesPreservingBrowser(context: BrowserContext, pages: Page[
     await context.newPage().catch(() => null);
   }
 
-  await Promise.all(openPages.map((item) => item.close().catch(() => {})));
+  await Promise.all(openPages.map((item) => forceClosePageWithCdpFallback(context, item)));
 }
 
 /**

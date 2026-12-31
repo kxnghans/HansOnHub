@@ -523,7 +523,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private attachTakeoverTarget<T extends NavigateResult | ReadPageResult>(result: T, tab: OwnedClientTab, page: Page = tab.page): T {
-    if (result.authStatus === "needs_reauth" || result.activeChallenge) {
+    const hasInlineChallenge = "challengeDetected" in result && result.challengeDetected === true;
+    if (result.authStatus === "needs_reauth" || result.activeChallenge || hasInlineChallenge) {
       const hint = this.authTakeoverHint(tab, page, result.url, result.signal_reason);
       if (hint.takeoverHandoffId || result.signal_reason === "auth_method_selector") {
         return { ...result, ...hint };

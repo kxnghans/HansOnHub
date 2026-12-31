@@ -1215,6 +1215,11 @@ export function Recovery({
       probingKeyboard.current = false;
     }
     const click = sendInput({ type: "click", x, y, button: "left", clickCount });
+    if (frame?.barrier && frame.barrier.remoteCompletable === false) {
+      setStatusNote(
+        `Prompt may open on ${device?.name || "host"} · Approve there or pick another option`,
+      );
+    }
     if (!proxy) return;
     const target = click.then((snap) => {
       if (keyboardTarget.current !== target || document.activeElement !== proxy) return false;
@@ -1409,12 +1414,13 @@ export function Recovery({
     drag.lastX = t.clientX;
     drag.lastY = t.clientY;
     const totalDist = Math.hypot(t.clientX - drag.startX, t.clientY - drag.startY);
-    if (drag.moved || totalDist > 14) {
+    if (drag.moved || totalDist > 9) {
       drag.moved = true;
       drag.accX += dx;
       drag.accY += dy;
       const now = Date.now();
-      if (now - drag.lastScrollSentAt >= 65) {
+      const scrollCadenceMs = adapter.mode === "cloud" ? 85 : 42;
+      if (now - drag.lastScrollSentAt >= scrollCadenceMs) {
         const deltaX = Math.round(drag.accX * 1.4);
         const deltaY = Math.round(drag.accY * 1.4);
         drag.accX = 0;
@@ -1699,8 +1705,9 @@ export function Recovery({
     vaultKey && (!knownInputState || inEditableField || frame?.activeInput?.hasLoginForm || vaultOpen),
   );
   const currentBwLabel = BANDWIDTH_CYCLE.find((item) => item.id === bandwidthProfile)?.label ?? "Auto";
+  const isReconnecting = statusNote === "Reconnecting…";
   const statusDotClass =
-    connState === "expired"
+    connState === "expired" || isReconnecting
       ? "takeover-pill-dot is-warn"
       : connState === "disconnected"
         ? "takeover-pill-dot is-danger"

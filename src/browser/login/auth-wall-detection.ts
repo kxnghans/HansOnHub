@@ -531,9 +531,14 @@ async function detectAuthWallOnTarget(
       const methods = channels.filter(method => method !== false);
       const otpMethod = methods.length === 1 ? methods[0] : "unknown" as const;
 
+      const hasAuthRoute =
+        hasChallengeRoute ||
+        /\/(?:login|signin|sign-in|auth|oauth|verify|webauthn|sudo|checkpoint)(?:\/|$)/i.test(
+          document.location.pathname,
+        );
       const isOtpWall =
         (hasOtp && !hasPassword) ||
-        (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText);
+        (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText && hasAuthRoute);
 
       const isExplicitQrChallenge = Boolean(
         qrEl &&

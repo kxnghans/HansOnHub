@@ -152,13 +152,14 @@ export type TakeoverBarrierKind =
   | "hardware_key"
   | "passkey"
   | "os_biometric"
-  | "os_native_dialog";
+  | "os_native_dialog"
+  | "human_check";
 
 export interface TakeoverBarrierClassification {
   barrierKind: TakeoverBarrierKind;
   title: string;
   message: string;
-  remoteCompletable: false;
+  remoteCompletable: boolean;
   guidance: string[];
 }
 
@@ -802,6 +803,23 @@ export function classifyTakeoverBarrier(signals: {
       guidance: [
         "Approve or dismiss the native prompt directly on the host machine.",
         "Once cleared, reconnect or tap Resume to return control to agents.",
+      ],
+    };
+  }
+
+  if (
+    /\b(?:verify you are human|performing security verification|checking your browser|just a moment|attention required|complete the security check|are you a robot|i'?m not a robot)\b/i.test(
+      text,
+    )
+  ) {
+    return {
+      barrierKind: "human_check",
+      title: "Human verification check",
+      message: "Complete the anti-bot check directly in the stream to continue.",
+      remoteCompletable: true,
+      guidance: [
+        "Tap the verification checkbox directly in Take Over.",
+        "Once the page advances, tap Hand back so the agent can continue.",
       ],
     };
   }
@@ -2647,15 +2665,44 @@ export class TakeoverSessionManager {
         break;
       }
 
-      case "scroll":
-        await cdp.send("Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: event.x,
-          y: event.y,
-          deltaX: event.deltaX,
-          deltaY: event.deltaY,
-        });
+      case "scroll": {
+        // Subdivide larger single-packet scroll jumps into 3 eased micro-steps at 14ms (~60 FPS)
+        // inside one request so remote scrolling glides smoothly without increasing HTTP/Relay calls.
+        const dist = Math.hypot(event.deltaX, event.deltaY);
+        if (dist > 48) {
+          const weights = [0.28, 0.44, 0.28] as const;
+          let sentX = 0;
+          let sentY = 0;
+          for (let i = 0; i < weights.length; i += 1) {
+            const isLast = i === weights.length - 1;
+            const stepX = isLast ? Math.round(event.deltaX - sentX) : Math.round(event.deltaX * weights[i]!);
+            const stepY = isLast ? Math.round(event.deltaY - sentY) : Math.round(event.deltaY * weights[i]!);
+            sentX += stepX;
+            sentY += stepY;
+            if (stepX !== 0 || stepY !== 0) {
+              await cdp.send("Input.dispatchMouseEvent", {
+                type: "mouseWheel",
+                x: event.x,
+                y: event.y,
+                deltaX: stepX,
+                deltaY: stepY,
+              });
+            }
+            if (!isLast && this.sessions.get(profileId) === session && !session.page.isClosed()) {
+              await new Promise((resolve) => setTimeout(resolve, 14));
+            }
+          }
+        } else {
+          await cdp.send("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: event.x,
+            y: event.y,
+            deltaX: event.deltaX,
+            deltaY: event.deltaY,
+          });
+        }
         break;
+      }
 
       case "type":
         // Uses CDP Input.insertText directly; never logs or persists typed input.

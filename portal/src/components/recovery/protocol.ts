@@ -18,15 +18,15 @@ export const BANDWIDTH_CYCLE: ReadonlyArray<{ id: TakeoverBandwidthProfile; labe
 
 export type TakeoverConnectionState = "idle" | "connecting" | "connected" | "expired" | "disconnected";
 
-export function isBandwidthProfile(v: unknown): v is TakeoverBandwidthProfile {
+function isBandwidthProfile(v: unknown): v is TakeoverBandwidthProfile {
   return v === "high" || v === "balanced" || v === "low" || v === "cellular";
 }
 
-export function isTakeoverMode(v: unknown): v is TakeoverMode {
+function isTakeoverMode(v: unknown): v is TakeoverMode {
   return v === "watch" || v === "control";
 }
 
-export function parseAgentAction(v: unknown): TakeoverAgentAction | null | undefined {
+function parseAgentAction(v: unknown): TakeoverAgentAction | null | undefined {
   if (v === null) return null;
   if (!v || typeof v !== "object") return undefined;
   const obj = v as Record<string, unknown>;
@@ -43,7 +43,7 @@ export function parseAgentAction(v: unknown): TakeoverAgentAction | null | undef
   };
 }
 
-export function parseOpenPages(v: unknown): TakeoverOpenPageSummary[] | undefined {
+function parseOpenPages(v: unknown): TakeoverOpenPageSummary[] | undefined {
   if (!Array.isArray(v)) return undefined;
   const out: TakeoverOpenPageSummary[] = [];
   for (const item of v) {
@@ -61,7 +61,7 @@ export function parseOpenPages(v: unknown): TakeoverOpenPageSummary[] | undefine
   return out;
 }
 
-export function openPagesEqual(
+function openPagesEqual(
   a: readonly TakeoverOpenPageSummary[] | undefined,
   b: readonly TakeoverOpenPageSummary[] | undefined,
 ): boolean {
@@ -77,7 +77,7 @@ export function openPagesEqual(
   return true;
 }
 
-export function agentActionsEqual(
+function agentActionsEqual(
   a: TakeoverAgentAction | null | undefined,
   b: TakeoverAgentAction | null | undefined,
 ): boolean {
@@ -109,6 +109,7 @@ export function compactBarrierLabel(barrier: NonNullable<TakeoverFrameSnapshot["
     case "os_biometric": return "Biometric prompt · Use password or host";
     case "passkey": return "Passkey prompt · Use password or host";
     case "os_native_dialog": return "Host prompt · Approve on device";
+    case "human_check": return "Human check · Tap to verify";
     default: return barrier.title;
   }
 }
