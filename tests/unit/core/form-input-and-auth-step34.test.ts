@@ -7,14 +7,14 @@ import { build2faGuidance, classifyBlindFillFailure } from "../../../src/browser
 import { SignInCircuitBreaker } from "../../../src/browser/login/challenge-registry";
 
 async function generateTestRsaKeyPair() {
-  const pair = await globalThis.crypto.subtle.generateKey(
+  const pair = (await globalThis.crypto.subtle.generateKey(
     { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
     true,
     ["encrypt", "decrypt"],
-  );
+  )) as CryptoKeyPair;
   const publicJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.publicKey);
   const privateJwk = await globalThis.crypto.subtle.exportKey("jwk", pair.privateKey);
-  const privateKey = crypto.createPrivateKey({ key: privateJwk as crypto.JsonWebKey, format: "jwk" });
+  const privateKey = crypto.createPrivateKey({ key: privateJwk as unknown as crypto.JsonWebKey, format: "jwk" });
   return { publicJwk, privateKey };
 }
 

@@ -67,11 +67,11 @@ export async function encryptFormInputJwe(
       false,
       ["encrypt"],
     );
-    const cek = await globalThis.crypto.subtle.generateKey(
+    const cek = (await globalThis.crypto.subtle.generateKey(
       { name: "AES-GCM", length: 256 },
       true,
       ["encrypt"],
-    );
+    )) as CryptoKey;
     const rawCek = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", cek));
     const encryptedKeyBuf = await globalThis.crypto.subtle.encrypt(
       { name: "RSA-OAEP" },
