@@ -404,6 +404,18 @@ describe("Worker guard security & compatibility", () => {
       expect(policy.requiresStrictIsolation(client.id, "normal")).toBe(true);
       await normalInterceptor.ensureAttached();
       expect(normalInterceptor.isStrictIsolationActive()).toBe(true);
+
+      // Removing the strict script restores native Worker APIs on the next navigation.
+      const strict = store.controls.read();
+      store.controls.save(strict.revision, {
+        ...strict.controls, hub: { ...strict.controls.hub, strictMode: false },
+      });
+      await normalInterceptor.ensureAttached();
+      expect(normalInterceptor.isStrictIsolationActive()).toBe(false);
+      await normalPage.goto(allowedOrigin);
+      expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("function");
+      expect(await normalPage.evaluate(() => Object.getOwnPropertyDescriptor(globalThis, "Worker")?.configurable)).toBe(true);
+      await expect(normalPage.goto(deniedHttpOrigin)).rejects.toThrow();
     } finally {
       await normalInterceptor.detach().catch(() => {});
       await lockedInterceptor.detach().catch(() => {});

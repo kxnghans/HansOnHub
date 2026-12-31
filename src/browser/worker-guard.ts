@@ -638,7 +638,7 @@ function buildWorkerCdpAttachSource(token: string): string {
  * - Keeps `SharedWorker` and `ServiceWorker` registration blocked on agent tabs because those
  *   workers are shared across the entire BrowserContext (including operator tabs and other clients).
  */
-export async function installAgentWorkerInitScript(page: Page, token: string): Promise<void> {
+export async function installAgentWorkerInitScript(page: Page, token: string) {
   const blobPrelude = buildBlobWorkerPreludeSource(token);
   const scriptSource = `(() => {
   const _blobWorkerPrelude = ${JSON.stringify(blobPrelude)};
@@ -661,7 +661,7 @@ export async function installAgentWorkerInitScript(page: Page, token: string): P
     } catch {}
   }
 })();`;
-  await page.addInitScript({ content: scriptSource });
+  return page.addInitScript({ content: scriptSource });
 }
 
 export function createWorkerBridgeToken(): string {

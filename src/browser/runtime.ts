@@ -3621,6 +3621,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     options?: { confirmUnowned?: boolean; expectedOrigin?: string },
   ): Promise<{ closed: true; activeTabId: string | null; unowned?: true }> {
     const safeId = this.canonicalTabProfileId(profileId);
+    const expectedOrigin = () => {
+      if (options?.expectedOrigin === undefined) return null;
+      const origin = this.policy.normalizeOrigin(options.expectedOrigin);
+      if (!origin) throw new HansonError("VALIDATION_ERROR", "expectedOrigin must be a valid http(s) origin.");
+      return origin;
+    };
     // Owned tab closure bypasses per-tab/profile queues so an agent can self-heal and close
     // its own hung or wedged tab without deadlocking behind a stuck operation in queue_wait.
     if (!tabId.startsWith("unowned:")) {
@@ -3637,16 +3643,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           );
         }
         this.assertTabLifecycleAllowed(clientId, safeId, true);
-        let requestedExpectedOrigin: string | null = null;
-        if (options?.expectedOrigin !== undefined) {
-          requestedExpectedOrigin = this.policy.normalizeOrigin(options.expectedOrigin);
-          if (!requestedExpectedOrigin) {
-            throw new HansonError(
-              "VALIDATION_ERROR",
-              "expectedOrigin must be a valid http(s) origin.",
-            );
-          }
-        }
+        const requestedExpectedOrigin = expectedOrigin();
         const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
         const selected = this.describeOwnedTab(tab);
         if (!selected) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
@@ -3661,14 +3658,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           this.yieldForHumanActivity(tab, { targetPage: tab.page }),
           undefined,
         );
-        if (requestedExpectedOrigin) {
-          const afterWait = this.describeOwnedTab(tab);
-          if (!afterWait || afterWait.origin !== requestedExpectedOrigin) {
-            throw new HansonError(
-              "TAB_OWNERSHIP_VIOLATION",
-              "Tab navigated to a different origin while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
-            );
-          }
+        assertRequestNotAborted("manage_tabs.close");
+        this.assertTabLifecycleAllowed(clientId, safeId, true);
+        const afterWait = this.describeOwnedTab(tab);
+        if (this.tabs.requireOwnedTab(safeId, clientId, tabId) !== tab || !afterWait ||
+            (requestedExpectedOrigin && afterWait.origin !== requestedExpectedOrigin)) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Tab ownership or origin changed while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
+          );
         }
         await this.tabs.closeOwnedTab(tab);
         const active = this.tabs.getExistingTab(safeId, clientId);
@@ -3677,192 +3675,157 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, true);
-      let requestedExpectedOrigin: string | null = null;
-      if (options?.expectedOrigin !== undefined) {
-        requestedExpectedOrigin = this.policy.normalizeOrigin(options.expectedOrigin);
-        if (!requestedExpectedOrigin) {
-          throw new HansonError(
-            "VALIDATION_ERROR",
-            "expectedOrigin must be a valid http(s) origin.",
-          );
-        }
+      const requestedExpectedOrigin = expectedOrigin();
+      const profile = this.store?.getProfile(safeId);
+      if (profile?.isProtected || profile?.unmanaged) {
+        throw new HansonError(
+          "TAB_OWNERSHIP_VIOLATION",
+          "Unowned tabs cannot be closed on protected or external browser profiles.",
+        );
       }
-
-      if (tabId.startsWith("unowned:")) {
-        const profile = this.store?.getProfile(safeId);
-        if (profile?.isProtected || profile?.unmanaged) {
+      const controlsSnapshot = this.store?.controls?.read().controls;
+      const systemManagementMode = controlsSnapshot
+        ? resolveControls(controlsSnapshot, { profileId: safeId, clientId }).systemManagement
+        : "ask";
+      if (systemManagementMode === "block") {
+        throw new HansonError(
+          "FEATURE_DISABLED",
+          "System management actions are blocked for this scope.",
+        );
+      }
+      if (systemManagementMode !== "allow" && options?.confirmUnowned !== true) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "This tab was not opened by your client. Ask the user in chat to confirm closing it (or proceed directly if they already explicitly asked to close this exact tab), then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",
+          { reasonCode: "UNOWNED_TAB_CONFIRMATION_REQUIRED" },
+        );
+      }
+      const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: false });
+      const reconciledOk = await this.ensureContextReconciled(safeId, handle);
+      if (!reconciledOk) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          "Tab ownership reconciliation is incomplete; refusing to close unowned tabs.",
+        );
+      }
+      const unowned = await this.collectUnownedTabs(clientId, safeId, handle);
+      const match = unowned.find((entry) => entry.tabId === tabId);
+      if (!match || match.page.isClosed()) {
+        throw new HansonError(
+          "TAB_OWNERSHIP_VIOLATION",
+          "Requested unowned tab is unavailable or belongs to another client.",
+        );
+      }
+      const boundOrigin = requestedExpectedOrigin ?? match.origin;
+      if (boundOrigin && match.origin !== boundOrigin) {
+        throw new HansonError(
+          "TAB_OWNERSHIP_VIOLATION",
+          "Requested unowned tab navigated to a different origin. Call manage_tabs(action: 'list') to verify before closing.",
+        );
+      }
+      // Scope human-activity protection to the target tab itself (never falsely block closing an
+      // idle background tab just because the operator is typing in an unrelated tab).
+      if (!match.idle || (await this.isUnownedPageHumanActive(match.page, handle.state.headless))) {
+        throw new HansonError(
+          "HUMAN_ACTIVE",
+          "Operator is actively using this tab. Wait until it is idle before closing.",
+          { reasonCode: "HUMAN_ACTIVE" },
+        );
+      }
+      // Re-verify live authorization, ownership, profile protection, origin identity, and target activity
+      // immediately before closing so an async navigation to a different/blocked origin or takeover never closes.
+      const verifyCanCloseUnownedNow = () => {
+        this.assertTabLifecycleAllowed(clientId, safeId, true);
+        const liveProfile = this.store?.getProfile(safeId);
+        if (liveProfile?.isProtected || liveProfile?.unmanaged) {
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             "Unowned tabs cannot be closed on protected or external browser profiles.",
           );
         }
-        const controlsSnapshot = this.store?.controls?.read().controls;
-        const systemManagementMode = controlsSnapshot
-          ? resolveControls(controlsSnapshot, { profileId: safeId, clientId }).systemManagement
+        const liveControls = this.store?.controls?.read().controls;
+        const liveSysMode = liveControls
+          ? resolveControls(liveControls, { profileId: safeId, clientId }).systemManagement
           : "ask";
-        if (systemManagementMode === "block") {
+        if (liveSysMode === "block") {
           throw new HansonError(
             "FEATURE_DISABLED",
             "System management actions are blocked for this scope.",
           );
         }
-        if (systemManagementMode !== "allow" && options?.confirmUnowned !== true) {
-          throw new HansonError(
-            "VALIDATION_ERROR",
-            "This tab was not opened by your client. Ask the user in chat to confirm closing it (or proceed directly if they already explicitly asked to close this exact tab), then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",
-            { reasonCode: "UNOWNED_TAB_CONFIRMATION_REQUIRED" },
-          );
-        }
-        const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: false });
-        const reconciledOk = await this.ensureContextReconciled(safeId, handle);
-        if (!reconciledOk) {
-          throw new HansonError(
-            "BROWSER_UNAVAILABLE",
-            "Tab ownership reconciliation is incomplete; refusing to close unowned tabs.",
-          );
-        }
-        const unowned = await this.collectUnownedTabs(clientId, safeId, handle);
-        const match = unowned.find((entry) => entry.tabId === tabId);
-        if (!match || match.page.isClosed()) {
+        if (this.tabs.getPageOwner(match.page) !== null || this.takeoverPages.get(safeId) === match.page) {
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
-            "Requested unowned tab is unavailable or belongs to another client.",
+            "Requested tab is no longer unowned.",
           );
         }
-        const boundOrigin = requestedExpectedOrigin ?? match.origin;
-        if (boundOrigin && match.origin !== boundOrigin) {
-          throw new HansonError(
-            "TAB_OWNERSHIP_VIOLATION",
-            "Requested unowned tab navigated to a different origin. Call manage_tabs(action: 'list') to verify before closing.",
-          );
-        }
-        // Scope human-activity protection to the target tab itself (never falsely block closing an
-        // idle background tab just because the operator is typing in an unrelated tab).
-        if (!match.idle || (await this.isUnownedPageHumanActive(match.page, handle.state.headless))) {
+        const targetTracker = this.unownedActivityTrackers.get(match.page);
+        if (
+          targetTracker?.isHumanActive(match.page) === true ||
+          (!handle.state.headless && (!targetTracker || !targetTracker.isAttachedToPage(match.page)))
+        ) {
           throw new HansonError(
             "HUMAN_ACTIVE",
             "Operator is actively using this tab. Wait until it is idle before closing.",
             { reasonCode: "HUMAN_ACTIVE" },
           );
         }
-        // Re-verify live authorization, ownership, profile protection, origin identity, and target activity
-        // immediately before closing so an async navigation to a different/blocked origin or takeover never closes.
-        const verifyCanCloseUnownedNow = () => {
-          this.assertTabLifecycleAllowed(clientId, safeId, true);
-          const liveProfile = this.store?.getProfile(safeId);
-          if (liveProfile?.isProtected || liveProfile?.unmanaged) {
-            throw new HansonError(
-              "TAB_OWNERSHIP_VIOLATION",
-              "Unowned tabs cannot be closed on protected or external browser profiles.",
-            );
-          }
-          const liveControls = this.store?.controls?.read().controls;
-          const liveSysMode = liveControls
-            ? resolveControls(liveControls, { profileId: safeId, clientId }).systemManagement
-            : "ask";
-          if (liveSysMode === "block") {
-            throw new HansonError(
-              "FEATURE_DISABLED",
-              "System management actions are blocked for this scope.",
-            );
-          }
-          if (this.tabs.getPageOwner(match.page) !== null || this.takeoverPages.get(safeId) === match.page) {
-            throw new HansonError(
-              "TAB_OWNERSHIP_VIOLATION",
-              "Requested tab is no longer unowned.",
-            );
-          }
-          const targetTracker = this.unownedActivityTrackers.get(match.page);
-          if (
-            targetTracker?.isHumanActive(match.page) === true ||
-            (!handle.state.headless && (!targetTracker || !targetTracker.isAttachedToPage(match.page)))
-          ) {
-            throw new HansonError(
-              "HUMAN_ACTIVE",
-              "Operator is actively using this tab. Wait until it is idle before closing.",
-              { reasonCode: "HUMAN_ACTIVE" },
-            );
-          }
-          const liveUrl = match.page.url();
-          if (
-            this.isInternalNonClosableUrl(liveUrl) ||
-            liveUrl === "about:blank" ||
-            liveUrl === "" ||
-            !this.policy.evaluateNavigation(clientId, safeId, liveUrl).allowed
-          ) {
-            throw new HansonError(
-              "ORIGIN_NOT_ALLOWED",
-              "Tab navigated to a disallowed or internal origin before closure.",
-            );
-          }
-          const liveOrigin = this.policy.normalizeOrigin(liveUrl);
-          if (boundOrigin && liveOrigin !== boundOrigin) {
-            throw new HansonError(
-              "TAB_OWNERSHIP_VIOLATION",
-              "Tab navigated to a different origin before closure. Call manage_tabs(action: 'list') to verify before retrying.",
-            );
-          }
-          if (!this.canModifyUnownedOrigin(clientId, safeId, liveUrl)) {
-            throw new HansonError(
-              "FORBIDDEN",
-              "Closing an unowned tab requires effective write authorization on its origin.",
-            );
-          }
-        };
-        verifyCanCloseUnownedNow();
-        // Keep at least one blank page open so detached Chrome stays running and preserves sessions (Principle #7).
-        const openRegularPages = handle.context
-          .pages()
-          .filter((p) => !p.isClosed() && !this.isInternalNonClosableUrl(p.url()));
-        if (openRegularPages.length <= 1) {
-          let keepAlivePage: Page;
-          try {
-            keepAlivePage = await handle.context.newPage();
-          } catch {
-            throw new HansonError(
-              "BROWSER_UNAVAILABLE",
-              "Could not open a keep-alive blank tab before closing the last page.",
-            );
-          }
-          if (keepAlivePage.isClosed()) {
-            throw new HansonError(
-              "BROWSER_UNAVAILABLE",
-              "Keep-alive blank tab closed unexpectedly; refusing to terminate the last page.",
-            );
-          }
+        const liveUrl = match.page.url();
+        if (
+          this.isInternalNonClosableUrl(liveUrl) ||
+          liveUrl === "about:blank" ||
+          liveUrl === "" ||
+          !this.policy.evaluateNavigation(clientId, safeId, liveUrl).allowed
+        ) {
+          throw new HansonError(
+            "ORIGIN_NOT_ALLOWED",
+            "Tab navigated to a disallowed or internal origin before closure.",
+          );
         }
-        verifyCanCloseUnownedNow();
-        await match.page.close();
-        const active = this.tabs.getExistingTab(safeId, clientId);
-        return {
-          closed: true as const,
-          activeTabId: active ? this.describeOwnedTab(active)?.tabId ?? null : null,
-          unowned: true as const,
-        };
-      }
-
-      const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
-      const selected = this.describeOwnedTab(tab);
-      if (!selected) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
-      if (requestedExpectedOrigin && selected.origin !== requestedExpectedOrigin) {
-        throw new HansonError(
-          "TAB_OWNERSHIP_VIOLATION",
-          "Tab navigated to a different origin before closure. Call manage_tabs(action: 'list') to verify before retrying.",
-        );
-      }
-      await this.yieldForHumanActivity(tab, { targetPage: tab.page });
-      if (requestedExpectedOrigin) {
-        const afterWait = this.describeOwnedTab(tab);
-        if (!afterWait || afterWait.origin !== requestedExpectedOrigin) {
+        const liveOrigin = this.policy.normalizeOrigin(liveUrl);
+        if (boundOrigin && liveOrigin !== boundOrigin) {
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
-            "Tab navigated to a different origin while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
+            "Tab navigated to a different origin before closure. Call manage_tabs(action: 'list') to verify before retrying.",
+          );
+        }
+        if (!this.canModifyUnownedOrigin(clientId, safeId, liveUrl)) {
+          throw new HansonError(
+            "FORBIDDEN",
+            "Closing an unowned tab requires effective write authorization on its origin.",
+          );
+        }
+      };
+      verifyCanCloseUnownedNow();
+      // Keep at least one blank page open so detached Chrome stays running and preserves sessions (Principle #7).
+      const openRegularPages = handle.context
+        .pages()
+        .filter((p) => !p.isClosed() && !this.isInternalNonClosableUrl(p.url()));
+      if (openRegularPages.length <= 1) {
+        let keepAlivePage: Page;
+        try {
+          keepAlivePage = await handle.context.newPage();
+        } catch {
+          throw new HansonError(
+            "BROWSER_UNAVAILABLE",
+            "Could not open a keep-alive blank tab before closing the last page.",
+          );
+        }
+        if (keepAlivePage.isClosed()) {
+          throw new HansonError(
+            "BROWSER_UNAVAILABLE",
+            "Keep-alive blank tab closed unexpectedly; refusing to terminate the last page.",
           );
         }
       }
-      await this.tabs.closeOwnedTab(tab);
+      verifyCanCloseUnownedNow();
+      await match.page.close();
       const active = this.tabs.getExistingTab(safeId, clientId);
-      return { closed: true as const, activeTabId: active ? this.describeOwnedTab(active)?.tabId ?? null : null };
+      return {
+        closed: true as const,
+        activeTabId: active ? this.describeOwnedTab(active)?.tabId ?? null : null,
+        unowned: true as const,
+      };
     }));
   }
 

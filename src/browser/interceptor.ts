@@ -455,19 +455,19 @@ function isBlankUrl(url: string): boolean {
  */
 async function forceClosePageWithCdpFallback(context: BrowserContext, page: Page): Promise<void> {
   if (page.isClosed()) return;
-  let closeSettled = false;
-  const closePromise = page.close().then(
-    () => { closeSettled = true; },
-    () => { closeSettled = true; },
-  );
-  await Promise.race([
-    closePromise,
-    new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, 2500);
-      t.unref?.();
-    }),
-  ]);
-  if (closeSettled || page.isClosed()) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const closed = await Promise.race([
+      page.close().then(() => true, () => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 2500);
+        timer.unref?.();
+      }),
+    ]);
+    if (closed || page.isClosed()) return;
+  } finally {
+    clearTimeout(timer);
+  }
   // Wedged renderer fallback: evict the target via CDP Target.closeTarget so an agent can
   // always self-heal and close its own hung tab without affecting sibling tabs or the browser.
   try {
@@ -1106,6 +1106,7 @@ export class PagePolicyInterceptor {
   private workerGuardHandle: WorkerTargetGuardHandle | null = null;
   private readonly popupWorkerGuards = new Map<CDPSession, WorkerTargetGuardHandle>();
   private strictIsolation = false;
+  private readonly routedWebSockets = new WeakSet<Page>();
 
   private resolveStrictIsolation(): boolean {
     if (typeof this.policy.requiresStrictIsolation === "function") {
@@ -1127,19 +1128,32 @@ export class PagePolicyInterceptor {
   private async attachStrictPageGuards(page: Page, session: CDPSession, isPopup: boolean): Promise<void> {
     const workerToken = createWorkerBridgeToken();
     await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
-    await installAgentWorkerInitScript(page, workerToken);
-    const workerGuard = await attachWorkerTargetGuards({
+    const script = await installAgentWorkerInitScript(page, workerToken);
+    const targets = await attachWorkerTargetGuards({
       session,
       ownerPage: page,
       token: workerToken,
       evaluateRequest: (url, type, parentUrl) => this.evaluateRequest(url, type, parentUrl),
+    }).catch(async error => {
+      await script?.dispose().catch(() => {});
+      throw error;
     });
+    const workerGuard = {
+      cleanup: async () => {
+        // Remove the strict prelude from future documents on this same tab.
+        await script?.dispose().catch(() => {});
+        await targets.cleanup();
+      },
+    };
     if (isPopup) {
       this.popupWorkerGuards.set(session, workerGuard);
     } else {
       this.workerGuardHandle = workerGuard;
     }
 
+    // Playwright keeps the route for the page lifetime. Reuse its live policy
+    // callback across toggles instead of stacking handlers on every upgrade.
+    if (this.routedWebSockets.has(page)) return;
     const wsHandler = (ws: WebSocketRoute) => {
       const check = this.evaluateRequest(ws.url(), "websocket");
       if (!check.allowed) {
@@ -1149,6 +1163,7 @@ export class PagePolicyInterceptor {
       ws.connectToServer();
     };
     await page.routeWebSocket("**/*", wsHandler);
+    this.routedWebSockets.add(page);
   }
 
   private async syncStrictIsolation(): Promise<void> {
