@@ -1180,6 +1180,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
                 force: input.force === true,
                 lockId: input.lockId,
                 sessionId: input.sessionId,
+                ...(input.ackPending ? { ackPending: input.ackPending } : {}),
               });
             }
             store.appendAudit({ profileId, action: "admin.profile." + actionName, decision: "allow", reasonCode: "OK" });

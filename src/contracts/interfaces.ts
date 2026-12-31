@@ -462,7 +462,7 @@ export interface IBrowserRuntime {
   ): Promise<void>;
   hasActiveTakeover?(): boolean;
   hasActiveBackgroundWork?(): boolean;
-  resumeProfile?(profileId: string, pending: string|null, origin?: string, options?: { force?: boolean; lockId?: string; sessionId?: string }): Promise<void>;
+  resumeProfile?(profileId: string, pending: string|null, origin?: string, options?: { force?: boolean; lockId?: string; sessionId?: string; ackPending?: string }): Promise<void>;
   discoverBrowser(): Promise<DiscoveredBrowser | null>;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
   attachProfile(profileId: string): Promise<BrowserRuntimeState | null>;

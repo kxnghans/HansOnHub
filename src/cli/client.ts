@@ -398,7 +398,7 @@ export class HansonAdminClient {
 
   public async resumeProfile(
     profileId: string,
-    options?: { origin?: string; force?: boolean; pending?: string | null }
+    options?: { origin?: string; force?: boolean; pending?: string | null; ackPending?: string }
   ): Promise<{ profileId: string; paused: boolean }> {
     return this.request<{ profileId: string; paused: boolean }>(
       "POST",
@@ -406,6 +406,7 @@ export class HansonAdminClient {
       {
         body: {
           pending: options?.pending ?? null,
+          ...(options?.ackPending ? { ackPending: options.ackPending } : {}),
           ...(options?.origin ? { origin: options.origin } : {}),
           ...(options?.force ? { force: true } : {}),
         },

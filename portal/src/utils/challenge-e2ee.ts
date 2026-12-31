@@ -37,3 +37,64 @@ export async function encryptChallengeSecret(
     return null;
   }
 }
+
+export interface FormInputJwePayload {
+  alg: "RSA-OAEP-256";
+  enc: "A256GCM";
+  encryptedKey: string;
+  iv: string;
+  ciphertext: string;
+  aad: string;
+}
+
+/**
+ * Encrypt operator-entered missing form fields using hybrid RSA-OAEP-256 + A256GCM JWE
+ * bound via AAD to (requestId, profileId, tabId, origin, fieldRefs, operatorId, nonce).
+ */
+export async function encryptFormInputJwe(
+  publicKeyJwk: JsonWebKey | undefined,
+  fieldValues: Record<string, string>,
+  aadJson: string,
+): Promise<FormInputJwePayload | null> {
+  if (!publicKeyJwk || typeof globalThis.crypto?.subtle?.importKey !== "function") {
+    return null;
+  }
+  try {
+    const rsaKey = await globalThis.crypto.subtle.importKey(
+      "jwk",
+      publicKeyJwk,
+      { name: "RSA-OAEP", hash: "SHA-256" },
+      false,
+      ["encrypt"],
+    );
+    const cek = await globalThis.crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      true,
+      ["encrypt"],
+    );
+    const rawCek = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", cek));
+    const encryptedKeyBuf = await globalThis.crypto.subtle.encrypt(
+      { name: "RSA-OAEP" },
+      rsaKey,
+      rawCek,
+    );
+    const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    const aadBytes = new TextEncoder().encode(aadJson);
+    const plaintextBytes = new TextEncoder().encode(JSON.stringify(fieldValues));
+    const ciphertextBuf = await globalThis.crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aadBytes },
+      cek,
+      plaintextBytes,
+    );
+    return {
+      alg: "RSA-OAEP-256",
+      enc: "A256GCM",
+      encryptedKey: bytesToBase64Url(new Uint8Array(encryptedKeyBuf)),
+      iv: bytesToBase64Url(iv),
+      ciphertext: bytesToBase64Url(new Uint8Array(ciphertextBuf)),
+      aad: bytesToBase64Url(aadBytes),
+    };
+  } catch {
+    return null;
+  }
+}

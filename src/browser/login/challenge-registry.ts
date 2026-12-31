@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import type { VaultAccountDescriptor } from "../../contracts";
 
 const SIGN_IN_ATTEMPT_TTL_MS = 5 * 60 * 1000;
-const MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS = 3;
+// Factual attempt counter retained for diagnostics; only explicit rate_limited hard-stops retries.
 
 interface SignInAttemptEntry {
   generation: number;
@@ -51,11 +51,7 @@ export class SignInCircuitBreaker {
   public isTripped(profileId: string, origin: string): boolean {
     const entry = this.getLiveEntry(profileId, origin);
     if (!entry) return false;
-    return (
-      entry.inFlight ||
-      Boolean(entry.rejected) ||
-      entry.attempts >= MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS
-    );
+    return entry.inFlight || entry.rejected === "rate_limited";
   }
 
   public getRejectionReason(profileId: string, origin: string): "invalid_credentials" | "rate_limited" | null {
@@ -73,11 +69,7 @@ export class SignInCircuitBreaker {
     const k = this.key(profileId, origin);
     const existing = this.entries.get(k);
     if (existing) {
-      if (
-        existing.inFlight ||
-        existing.rejected ||
-        existing.attempts >= MAX_CONSECUTIVE_SIGN_IN_ATTEMPTS
-      ) {
+      if (existing.inFlight || existing.rejected === "rate_limited") {
         return false;
       }
       this.entries.set(k, {
