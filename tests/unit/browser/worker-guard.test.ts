@@ -416,6 +416,26 @@ describe("Worker guard security & compatibility", () => {
       expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("function");
       expect(await normalPage.evaluate(() => Object.getOwnPropertyDescriptor(globalThis, "Worker")?.configurable)).toBe(true);
       await expect(normalPage.goto(deniedHttpOrigin)).rejects.toThrow();
+
+      // 4. Site-level strictMode: true override engages strict isolation only for that origin.
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "normal",
+        origin: allowedOrigin,
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const optOut = store.controls.read();
+      store.controls.save(optOut.revision, {
+        ...optOut.controls,
+        sites: { ...optOut.controls.sites, [allowedOrigin]: { strictMode: true } },
+      });
+      expect(policy.requiresStrictIsolation(client.id, "normal")).toBe(false);
+      expect(policy.requiresStrictIsolation(client.id, "normal", allowedOrigin)).toBe(true);
+      await normalInterceptor.ensureAttached(allowedOrigin);
+      expect(normalInterceptor.isStrictIsolationActive()).toBe(true);
+      await normalPage.goto(allowedOrigin);
+      expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("undefined");
     } finally {
       await normalInterceptor.detach().catch(() => {});
       await lockedInterceptor.detach().catch(() => {});

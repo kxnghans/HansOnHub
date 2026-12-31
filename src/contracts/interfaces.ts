@@ -366,7 +366,7 @@ export interface IPolicyEvaluator {
    * native JS runtime, workers, ServiceWorkers, WebSockets, and subresources untouched while still
    * enforcing Document-level SSRF / explicit-Block navigation guards and tool-layer Hub Controls.
    */
-  requiresStrictIsolation?(clientId: string, profileId: string): boolean;
+  requiresStrictIsolation?(clientId: string, profileId: string, origin?: string | null): boolean;
   evaluateInteraction(params: {
     clientId: string;
     profileId: string;

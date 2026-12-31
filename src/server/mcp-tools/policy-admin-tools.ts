@@ -671,14 +671,14 @@ export function registerPolicyAdminTools(ctx: McpToolRegistrationContext): void 
           throw new HansonError("VALIDATION_ERROR", "profile is required");
         }
         const { profile } = assertProfileVisible(targetProfile, false);
+        const mode = args.mode ?? "restart";
         const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }) : null;
-        if (effControls?.systemManagement === "block") {
+        if (mode !== "recover" && effControls?.systemManagement === "block") {
           throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
         }
         if (!browser.restartProfileForClient) {
           throw new HansonError("INTERNAL_ERROR", "Profile restart is unavailable on this runtime");
         }
-        const mode = args.mode ?? "restart";
         const result = await browser.restartProfileForClient(clientId, profile.id, { mode });
         store.appendAudit({
           clientId,

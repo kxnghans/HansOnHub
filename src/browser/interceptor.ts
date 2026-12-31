@@ -1108,9 +1108,21 @@ export class PagePolicyInterceptor {
   private strictIsolation = false;
   private readonly routedWebSockets = new WeakSet<Page>();
 
-  private resolveStrictIsolation(): boolean {
+  private resolveStrictIsolation(targetUrl?: string): boolean {
     if (typeof this.policy.requiresStrictIsolation === "function") {
-      return this.policy.requiresStrictIsolation(this.clientId, this.profileId);
+      let origin: string | undefined;
+      const rawUrl = targetUrl ?? (this.page.isClosed() ? "" : this.page.url());
+      if (rawUrl) {
+        try {
+          const parsed = new URL(rawUrl);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            origin = parsed.origin;
+          }
+        } catch {
+          // Ignore non-URL targets such as about:blank.
+        }
+      }
+      return this.policy.requiresStrictIsolation(this.clientId, this.profileId, origin);
     }
     // Preserve strict allowlist isolation for mock policy evaluators that do not implement opt-out controls.
     return true;
@@ -1166,8 +1178,8 @@ export class PagePolicyInterceptor {
     this.routedWebSockets.add(page);
   }
 
-  private async syncStrictIsolation(): Promise<void> {
-    const desired = this.resolveStrictIsolation();
+  private async syncStrictIsolation(targetUrl?: string): Promise<void> {
+    const desired = this.resolveStrictIsolation(targetUrl);
     if (desired === this.strictIsolation || !this.cdpSession || !this.attached) {
       return;
     }
@@ -1435,13 +1447,13 @@ export class PagePolicyInterceptor {
    * Ensure both context-level route interception (for newly created popups) and
    * page-level CDP `Fetch.enable` (for 302 redirects and frames) are active.
    */
-  public async ensureAttached(): Promise<void> {
+  public async ensureAttached(targetUrl?: string): Promise<void> {
     if (this.attached && this.cdpSession) {
-      await this.syncStrictIsolation();
+      await this.syncStrictIsolation(targetUrl);
       return;
     }
 
-    this.strictIsolation = this.resolveStrictIsolation();
+    this.strictIsolation = this.resolveStrictIsolation(targetUrl);
     await this.coordinator.ensureInstalled();
     this.coordinator.registerOwnedPage(this.page, this);
     await this.coordinator.syncContextRoute();
@@ -1943,6 +1955,9 @@ export class PagePolicyInterceptor {
     try {
       if (check.allowed) {
         await session.send("Fetch.continueRequest", { requestId: event.requestId });
+        if (resourceType === "document" && !isSubFrame && !closeOnBlockPage) {
+          void this.syncStrictIsolation(event.request.url).catch(() => {});
+        }
       } else {
         await session.send("Fetch.failRequest", {
           requestId: event.requestId,

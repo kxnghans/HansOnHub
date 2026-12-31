@@ -494,7 +494,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
    * Normal Opt-Out browsing (`strictMode === false` on a non-protected profile) runs on unmodified
    * Chrome with Document-level navigation/SSRF checks and tool-layer Hub Controls.
    */
-  public requiresStrictIsolation(clientId: string, profileId: string): boolean {
+  public requiresStrictIsolation(clientId: string, profileId: string, origin?: string | null): boolean {
     const profile = this.store.getProfile(profileId);
     if (!profile || profile.isProtected === true) {
       return true;
@@ -505,6 +505,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         profileId: profile.id,
         profileProtected: profile.isProtected,
         clientId,
+        ...(origin ? { origin } : {}),
       });
       return resolved.strictMode === true;
     }

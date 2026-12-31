@@ -393,7 +393,7 @@ export async function navigatePage(params: {
     destination = curUrl;
   }
 
-  await interceptor.ensureAttached();
+  await interceptor.ensureAttached(destination);
   assertRequestNotAborted("navigate");
   interceptor.clearLastBlocked();
   clearNavigationFailure(tab);
