@@ -174,7 +174,7 @@ export interface AdminApiOptions {
   }>;
   lifecycleGate?: ProfileLifecycleGate;
   eventBus?: LocalNotificationEventBus;
-  issueTakeoverStreamTicket?: (profileId: string) => { streamTicket: string; streamPath: string };
+  issueTakeoverStreamTicket?: (profileId: string) => { streamTicket: string; streamPath: string; wsInput?: boolean; wsProbe?: boolean };
   onKeepAwakeChange?: () => void;
   onPauseChange?: () => void;
   onPendingRequestCreated?: () => void;
@@ -969,11 +969,18 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             url.searchParams.get("lastFrameHash")?.trim() ||
             request.headers.get("if-none-match")?.trim() ||
             undefined;
+          const lockId = request.headers.get("x-takeover-lock");
+          const sessionId = request.headers.get("x-takeover-session");
+          const streamOwner = lockId && sessionId && lockId.length <= 128 && sessionId.length <= 128
+            ? { lockId, sessionId } : undefined;
           const frame = await browser.getTakeoverFrame(
             profileId,
-            ifNoneMatch ? { ifNoneMatch } : undefined,
+            streamOwner ? { ifNoneMatch, streamOwner } : ifNoneMatch ? { ifNoneMatch } : undefined,
           );
           if (!frame) throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover session for this profile.");
+          if (streamOwner && frame.lockId === lockId) {
+            return jsonResponse({ ...frame, ...options.issueTakeoverStreamTicket?.(profileId) });
+          }
           return jsonResponse(frame);
         }
 

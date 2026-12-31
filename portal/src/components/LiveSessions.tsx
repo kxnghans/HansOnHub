@@ -344,30 +344,67 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
 
 export function SessionIcons({ label = "Watch active sessions" }: { label?: string } = {}) {
   const watch = useContext(WatchContext);
-  if (!watch) return null;
-  const { sessions, unavailable } = watch;
-  if (!sessions.length && !unavailable.length) return null;
+  const sessions = watch?.sessions ?? [];
+  const hasActive = sessions.length > 0;
+  const [phase, setPhase] = useState<"closed" | "opening" | "open" | "closing">(hasActive ? "open" : "closed");
+
+  useEffect(() => {
+    if (hasActive) {
+      if (phase === "open") return;
+      if (phase === "closed") {
+        setPhase("opening");
+        return;
+      }
+      if (phase === "opening") {
+        const raf = typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+          ? window.requestAnimationFrame(() => setPhase("open"))
+          : null;
+        if (raf === null) {
+          setPhase("open");
+          return;
+        }
+        return () => window.cancelAnimationFrame(raf);
+      }
+      setPhase("open");
+      return;
+    }
+    if (phase === "open" || phase === "opening") {
+      setPhase("closing");
+      const timer = window.setTimeout(() => setPhase("closed"), 290);
+      return () => window.clearTimeout(timer);
+    }
+  }, [hasActive, phase]);
+
+  if (!watch || phase === "closed") return null;
+  const isOpen = phase === "open" && hasActive;
   return (
-    <div className="session-icons is-carousel" role="group" aria-label="Watch active browser sessions">
-      <span className="session-icons-label">
-        {sessions.length > 0 && <span className="session-live-dot" aria-hidden="true" />}
-        <span>{label}</span>
-      </span>
-      {sessions.length > 0 ? (
-        <div className="session-icons-list" role="list">
-          {sessions.map(session => (
-            <span key={session.key} className="session-carousel-item" role="listitem">
-              <WatchButton session={session} compact />
-            </span>
-          ))}
+    <div
+      className={isOpen ? "session-icons-collapse is-open" : "session-icons-collapse"}
+      aria-hidden={!hasActive || undefined}
+    >
+      <div className="session-icons-collapse-inner">
+        <div
+          className={hasActive ? "session-icons is-carousel" : "session-icons is-carousel is-closing"}
+          role={hasActive ? "group" : undefined}
+          aria-label={hasActive ? "Watch active browser sessions" : undefined}
+        >
+          <span className="session-icons-label">
+            {hasActive && <span className="session-live-dot" aria-hidden="true" />}
+            <span>{label}</span>
+          </span>
+          <div className="session-icons-list" role={hasActive ? "list" : undefined}>
+            {hasActive ? (
+              sessions.map(session => (
+                <span key={session.key} className="session-carousel-item" role="listitem">
+                  <WatchButton session={session} compact />
+                </span>
+              ))
+            ) : (
+              <span className="session-carousel-spacer" aria-hidden="true" />
+            )}
+          </div>
         </div>
-      ) : (
-        <div className="session-icons-list is-unavailable-list">
-          {unavailable.map(({ key, name, reason }) => (
-            <small key={key} className="session-unavailable">{name} · {reason}</small>
-          ))}
-        </div>
-      )}
+      </div>
     </div>
   );
 }

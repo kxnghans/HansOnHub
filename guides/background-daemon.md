@@ -1,17 +1,8 @@
 # Keep HansOnHub running in the background
 
-Use the standard setup command on your desktop:
-`npx @hansonhub/cli init --auto` (or `@hansonhub/cli@beta` on the Beta lane). Pass `--no-service` to start locally
-without adding a login service; it does not remove an existing registration. A plain `npx @hansonhub/cli` prints help
-and does not change startup settings.
+Use the standard setup command on your desktop: `npx @hansonhub/cli init --auto` (or `@hansonhub/cli@beta` on Beta). Pass `--no-service` to start without adding a login service (existing registrations stay intact). Plain `npx @hansonhub/cli` prints help and changes nothing.
 
-HansOnHub installs for the current user, not as an administrator or system
-account. The Windows task runs in the logged-in user's session, macOS uses
-an Aqua LaunchAgent, and Linux uses a systemd user service. They keep the
-daemon separate from the terminal and start it at sign-in. They cannot keep
-a sleeping machine reachable, provide a GUI session before login, or bypass
-an OS shutdown or desktop lock. Linux hosts without a systemd user manager
-continue using the normal local startup path.
+HansOnHub installs for the current user, not as administrator/root: Windows Task Scheduler in your user session, macOS Aqua LaunchAgent, or Linux `systemd --user`. They survive terminal close and start at sign-in, but cannot wake a sleeping machine, run before login, or bypass OS lock. Linux hosts without a user manager use the normal local startup path.
 
 The login service records runtime directories at install time so vault CLIs can find Node after a restart. After moving Node or a vault CLI, stop idle services and run `hansonhub service install` again. For paired hosts, `hansonhub doctor` and `hansonhub status` flag a missing or disabled login service. Standalone stdio warns on stderr when the paired daemon is unavailable. It cannot deliver live Portal requests.
 
@@ -36,10 +27,7 @@ recovery leaves detached Chromium sessions available for reattachment.
 Staged npm services do not self-update. Update checks still report a newer
 version; use the newer package to explicitly reinstall the service when ready.
 
-The 250 MiB idle RSS threshold is unchanged. A watchdog recycle now records the
-five numeric memory fields in local diagnostics and won't interrupt an
-active takeover. These fields help separate heap growth from other resident
-memory. They do not establish or fix the cause of a memory leak.
+The 250 MiB idle RSS watchdog logs five numeric memory fields in local diagnostics and never interrupts an active Take Over.
 
 ## Release verification on each OS
 

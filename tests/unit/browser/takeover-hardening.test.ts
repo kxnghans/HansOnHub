@@ -177,6 +177,24 @@ describe("PA-06 TakeoverSessionManager — exclusivity, suspension, reconnect & 
     }
   });
 
+  test("interrupts interpolated motion at handback, even after immediate reacquisition", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    try {
+      await manager.start("work", mock.page as never);
+      const scroll = manager.dispatchInput("work", { type: "scroll", x: 30, y: 50, deltaX: 0, deltaY: 300 });
+      await Bun.sleep(0);
+      const steps = () => mock.cdpCalls.filter(c => c.params?.type === "mouseWheel").length;
+      expect(steps()).toBe(1);
+      manager.setMode("work", "watch");
+      manager.setMode("work", "control");
+      await scroll;
+      expect(steps()).toBe(1);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
   test("throttles screencast listener fanout on mobile presets while immediately ACKing every CDP frame", async () => {
     const mock = createMockTakeoverPage();
     const manager = new TakeoverSessionManager();
@@ -554,9 +572,78 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       { type: "mouseMoved", x: 260, y: 240, buttons: 1 },
       { type: "mouseReleased", x: 260, y: 240, button: "left", buttons: 0, clickCount: 1 },
       { type: "mouseMoved", x: 260, y: 240 },
-      { type: "mousePressed", x: 260, y: 240, button: "right", clickCount: 1 },
-      { type: "mouseReleased", x: 260, y: 240, button: "right", clickCount: 1 },
+      { type: "mousePressed", x: 260, y: 240, button: "right", buttons: 2, clickCount: 1 },
+      { type: "mouseReleased", x: 260, y: 240, button: "right", buttons: 0, clickCount: 1 },
     ]);
+
+    await manager.stopAll();
+  });
+
+  test("skips periodic quiet-repaint captureScreenshot polling on headed browsers to avoid host compositor flicker", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, {
+      operatorId: "mobile-headed",
+      headless: false,
+      viewport: { width: 430, height: 873, deviceScaleFactor: 3, isMobile: true },
+    });
+    const shotsBefore = mock.cdpCalls.filter((c) => c.method === "Page.captureScreenshot").length;
+    const unsub = manager.subscribe("work", () => {}, { emitLatest: true });
+    await Bun.sleep(1050);
+    const shotsAfter = mock.cdpCalls.filter((c) => c.method === "Page.captureScreenshot").length;
+    expect(shotsAfter).toBe(shotsBefore);
+    unsub();
+    await manager.stopAll();
+  });
+
+  test("keeps CDP screencast active while a live WS stream subscriber is attached, then idles after unsubscribe", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager({ screencastIdlePauseMs: 90 });
+    await manager.start("work", mock.page as never, {
+      operatorId: "ws-viewer",
+      headless: false,
+      screencastIdlePauseMs: 90,
+    });
+    const received: number[] = [];
+    const unsub = manager.subscribe("work", (f) => received.push(f.frameRevision ?? 0), { emitLatest: true });
+    await Bun.sleep(160);
+    // Screencast must stay active while the WS viewer is watching a static screen (e.g. awaiting passkey/redirect).
+    expect(mock.cdpCalls.some((c) => c.method === "Page.stopScreencast")).toBe(false);
+    // A sudden post-login repaint arrives immediately without needing a manual tap.
+    mock.emitFrame("post-login-frame", 1);
+    expect(received.length).toBeGreaterThanOrEqual(2);
+    // Once the last WS subscriber disconnects, the idle timer stops screencast cleanly.
+    unsub();
+    await Bun.sleep(160);
+    expect(mock.cdpCalls.some((c) => c.method === "Page.stopScreencast")).toBe(true);
+    await manager.stopAll();
+  });
+
+  test("subdivides large remote scrolls into 3 eased micro-steps preserving exact delta while keeping short scrolls 1-shot", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, { operatorId: "scroll-bench", headless: false });
+
+    await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 32 }, { settleMs: 0 });
+    const shortWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(shortWheels).toHaveLength(1);
+    expect(shortWheels[0]?.params?.deltaY).toBe(32);
+
+    mock.cdpCalls.length = 0;
+    await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 120 }, { settleMs: 0 });
+    const medWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(medWheels).toHaveLength(3);
+    expect(medWheels.reduce((sum, c) => sum + Number(c.params?.deltaY ?? 0), 0)).toBe(120);
+
+    mock.cdpCalls.length = 0;
+    await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 240 }, { settleMs: 0 });
+    const flickWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(flickWheels).toHaveLength(4);
+    expect(flickWheels.reduce((sum, c) => sum + Number(c.params?.deltaY ?? 0), 0)).toBe(240);
+
+    const humanBarrier = classifyTakeoverBarrier({ text: "Just a moment... Verify you are human" });
+    expect(humanBarrier?.barrierKind).toBe("human_check");
+    expect(humanBarrier?.remoteCompletable).toBe(true);
 
     await manager.stopAll();
   });
@@ -728,6 +815,9 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     expect(JSON.stringify(decoded!.header)).not.toContain("access_token");
     expect(JSON.stringify(decoded!.header)).not.toContain("publicKeyPem");
 
+    const oversized = snapshotToStreamPacket({ ...started, base64: "a".repeat(1_500_000) });
+    expect(decodeTakeoverStreamPacket(oversized)?.imageBytes.byteLength).toBe(0);
+
     // Replacing a watch session fires onClose on prior subscribers and advances sessionGeneration.
     let closedCount = 0;
     manager.subscribe("work", () => {}, {
@@ -810,8 +900,15 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
         for (const reason of ["timeout", "close"]) {
           store.recovery.pause("mac");
           const { page } = createMockTakeoverPage();
-          await manager.start("mac", page as never, { mode, idleTimeoutMs: 1000 });
+          const start = await manager.start("mac", page as never, { mode, idleTimeoutMs: 1000, sessionId: "owner" });
           const session = sessions.get("mac")!;
+          const beforeRead = session.lastActivityAt;
+          const streamOwner = { lockId: start.lockId!, sessionId: "owner" };
+          await expect(runtime.getTakeoverFrame("mac", {
+            streamOwner: { ...streamOwner, sessionId: "other" },
+          })).rejects.toThrow(/owns this stream/);
+          expect((await runtime.getTakeoverFrame("mac", { streamOwner }))?.lockId).toBe(start.lockId);
+          expect(session.lastActivityAt).toBe(beforeRead);
           if (reason === "timeout") {
             session.lastActivityAt = Date.now() - 2000;
             expect(manager.sweepExpiredSessions()).toEqual(["mac"]);
@@ -881,5 +978,47 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       store.close();
       fs.rmSync(homeDir, { recursive: true, force: true });
     }
+  });
+
+  test("defaults screencast to WebP and falls back seamlessly to JPEG if CDP rejects webp format", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    const webpSnap = await manager.start("webp-ok", mock.page as never, { operatorId: "op-1" });
+    expect(webpSnap.mimeType).toBe("image/webp");
+    const firstStart = mock.cdpCalls.find((c) => c.method === "Page.startScreencast");
+    expect(firstStart?.params?.format).toBe("webp");
+
+    // Simulate an older CDP peer rejecting `format: "webp"`.
+    const fallbackCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const fallbackPage = {
+      isClosed: () => false,
+      once: () => {},
+      off: () => {},
+      url: () => "https://example.com/fallback",
+      title: async () => "Fallback",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      evaluate: async () => ({ text: "", url: "https://example.com/fallback", hasWebAuthnInput: false }),
+      context: () => ({
+        newCDPSession: async () => ({
+          on: () => {},
+          detach: async () => {},
+          send: async (method: string, params?: Record<string, unknown>) => {
+            fallbackCalls.push({ method, params });
+            if (method === "Page.startScreencast" && params?.format === "webp") {
+              throw new Error("Invalid parameters: unsupported screencast format webp");
+            }
+            if (method === "Page.captureScreenshot") {
+              return { data: "fallback-jpeg" };
+            }
+            return {};
+          },
+        }),
+      }),
+    };
+    const jpegSnap = await manager.start("jpeg-fallback", fallbackPage as never, { operatorId: "op-1" });
+    expect(jpegSnap.mimeType).toBe("image/jpeg");
+    const startCalls = fallbackCalls.filter((c) => c.method === "Page.startScreencast");
+    expect(startCalls.map((c) => c.params?.format)).toEqual(["webp", "jpeg"]);
+    await manager.stopAll();
   });
 });

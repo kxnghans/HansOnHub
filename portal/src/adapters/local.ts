@@ -128,7 +128,12 @@ export class LocalDaemonAdapter implements PortalAdapter {
           : "";
       return localFetch(base + "/takeover/frame" + qs, {
         method: "GET",
-        ...(input.ifNoneMatch ? { headers: { "If-None-Match": input.ifNoneMatch } } : {}),
+        signal: input.signal,
+        headers: {
+          ...(input.ifNoneMatch ? { "If-None-Match": input.ifNoneMatch } : {}),
+          ...(input.renewStream && input.lockId && input.sessionId
+            ? { "X-Takeover-Lock": input.lockId, "X-Takeover-Session": input.sessionId } : {}),
+        },
       });
     }
     if (action === "set_mode" || action === "take_control" || action === "release_control") {

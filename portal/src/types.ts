@@ -531,10 +531,10 @@ export interface TakeoverAgentAction {
 }
 
 export interface TakeoverBarrierClassification {
-  barrierKind: "hardware_key" | "passkey" | "os_biometric" | "os_native_dialog";
+  barrierKind: "hardware_key" | "passkey" | "os_biometric" | "os_native_dialog" | "human_check";
   title: string;
   message: string;
-  remoteCompletable: false;
+  remoteCompletable: boolean;
   guidance: string[];
 }
 
@@ -551,7 +551,7 @@ export interface TakeoverVaultAccount {
 
 export interface TakeoverFrameSnapshot {
   profileId: string;
-  mimeType: "image/jpeg";
+  mimeType: "image/jpeg" | "image/webp";
   base64: string;
   width: number;
   height: number;
@@ -621,6 +621,8 @@ export interface TakeoverCallInput {
   lockId?: string;
   sessionId?: string;
   ifNoneMatch?: string;
+  renewStream?: boolean;
+  signal?: AbortSignal;
   viewport?: TakeoverViewportSpec;
   event?: TakeoverInputEvent;
 }
@@ -664,6 +666,8 @@ export type TakeoverCallResult =
       redacted?: boolean;
       streamTicket?: string;
       streamPath?: string;
+      wsInput?: boolean;
+      wsProbe?: boolean;
       ok?: boolean;
     }
   | void;

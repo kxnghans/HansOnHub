@@ -5,7 +5,7 @@ import path from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { PlaywrightBrowserRuntime } from "../../../src/browser/runtime";
 import { isSignInRoute } from "../../../src/browser/page/auth-observation";
-import { TakeoverSessionManager } from "../../../src/browser/takeover-session";
+import { TAKEOVER_BANDWIDTH_PRESETS, TakeoverSessionManager } from "../../../src/browser/takeover-session";
 import {
   buildCloudApprovalSummary,
   normalizeCloudActionType,
@@ -140,7 +140,12 @@ describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
       expect(cdpCalls.some((c) => c.method === "Emulation.setDeviceMetricsOverride")).toBe(true);
       await manager.setBandwidthProfile("work", "low", { sessionId: "tab-a", lockId: switched.lockId });
       const lastStart = [...cdpCalls].reverse().find((c) => c.method === "Page.startScreencast");
-      expect(lastStart?.params).toMatchObject({ quality: 65, maxWidth: 1280, maxHeight: 800 });
+      expect(lastStart?.params).toMatchObject({
+        quality: TAKEOVER_BANDWIDTH_PRESETS.low.quality,
+        maxWidth: TAKEOVER_BANDWIDTH_PRESETS.low.maxWidth,
+        maxHeight: TAKEOVER_BANDWIDTH_PRESETS.low.maxHeight,
+        everyNthFrame: 1,
+      });
 
       const afterClick = await manager.dispatchInput(
         "work",
@@ -169,6 +174,7 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
     const adminToken = "test_admin_token_secret_123456";
     let currentMode: "watch" | "control" | null = "watch";
     let lastIfNoneMatch: string | undefined;
+    let streamOwner: unknown;
 
     try {
       store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "profiles", "work") });
@@ -187,10 +193,12 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
         listActiveProfileIds: async () => ["work"],
         getProfileRuntimeStatus: async () => ({ running: true, attached: true, runtime: null }),
         getTakeoverStreamMode: () => currentMode,
-        getTakeoverFrame: async (_id: string, opts?: { ifNoneMatch?: string }) => {
+        getTakeoverFrame: async (_id: string, opts?: { ifNoneMatch?: string; streamOwner?: unknown }) => {
+          streamOwner = opts?.streamOwner;
           lastIfNoneMatch = opts?.ifNoneMatch;
           return {
             unchanged: true as const,
+            lockId: "active",
             profileId: "work",
             frameHash: "abc123",
             frameRevision: 2,
@@ -238,6 +246,7 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
         getDashboardSessionSecret: () => "session_secret_123456",
         store,
         browser: fakeBrowser,
+        issueTakeoverStreamTicket: () => ({ streamTicket: "single-use", streamPath: "/stream", wsProbe: true }),
         eventBus,
         onRequestStop: async () => {},
       });
@@ -298,6 +307,13 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       );
       expect(frameRes.status).toBe(200);
       expect(lastIfNoneMatch).toBe("abc123");
+      expect(await frameRes.json()).not.toHaveProperty("streamTicket");
+      const frameUrl = new URL("http://127.0.0.1:4321/api/profiles/work/takeover/frame");
+      const renewal = await handler.handleRequest(new Request(frameUrl, {
+        headers: { ...authHeaders, "X-Takeover-Lock": "active", "X-Takeover-Session": "viewer" },
+      }), frameUrl);
+      expect(streamOwner).toEqual({ lockId: "active", sessionId: "viewer" });
+      expect(await renewal.json()).toMatchObject({ streamTicket: "single-use", wsProbe: true });
 
       // 5. Watch-mode input returns HTTP 409 WATCH_MODE_READ_ONLY
       const watchInputRes = await handler.handleRequest(

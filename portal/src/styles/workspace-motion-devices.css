@@ -1,0 +1,307 @@
+/* ==========================================================================
+   Portal ScrollCraft Reveal, Smooth Accordions, & Modal/Sheet Transitions
+   GPU-only (transform + opacity), 100% tokenized, reduced-motion safe.
+   ========================================================================== */
+
+.portal-scroll-reveal:not(.is-revealed) {
+  opacity: 0;
+  filter: blur(2.5px);
+  transform: translate3d(0, 14px, 0) scale(0.988);
+}
+
+.toggle-switch {
+  transition:
+    background-color var(--dur-med) var(--ease-silk),
+    border-color var(--dur-med) var(--ease-silk);
+}
+
+.toggle-thumb {
+  transition:
+    transform var(--dur-med) var(--ease-silk),
+    background-color var(--dur-med) var(--ease-silk);
+}
+
+.stat-tile,
+.site-row-card {
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.plan-head,
+.pass-links button,
+.site-customize-btn {
+  transition:
+    color var(--dur-fast) var(--ease-silk),
+    background-color var(--dur-fast) var(--ease-silk),
+    border-color var(--dur-fast) var(--ease-silk),
+    transform var(--dur-fast) var(--ease-silk);
+}
+
+.plan-head:active,
+.pass-links button:active,
+.site-customize-btn:active {
+  transform: scale(0.985);
+}
+
+.portal-scroll-reveal {
+  transition:
+    opacity 300ms var(--ease-morph) var(--portal-reveal-delay, 0ms),
+    filter 300ms var(--ease-morph) var(--portal-reveal-delay, 0ms),
+    transform 480ms var(--ease-morph) var(--portal-reveal-delay, 0ms);
+}
+
+.portal-scroll-reveal.is-revealed {
+  opacity: 1;
+  filter: blur(0px);
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+@keyframes portalRevealDown {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+    transform: translate3d(0, -5px, 0) scale(0.992);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    filter: blur(2.5px);
+    transform: translate3d(0, 8px, 0) scale(0.974);
+  }
+  62% {
+    opacity: 1;
+    filter: blur(0px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0.4;
+    transform: translate3d(0, 100%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.hub-permissions-details,
+.policy-review-panel,
+.approval-review-panel,
+.plan-expand-body,
+.vault-detail-panel,
+.site-customize-drawer,
+.account-support-details[open] > .readonly-well,
+.connection[open] > :not(summary),
+.disclosure-card[open] > .disclosure-body,
+.disclosure-card[open] > .pending-list {
+  animation: portalRevealDown var(--dur-glide) var(--ease-morph) both;
+}
+
+.modal-card {
+  animation: modalPopIn var(--dur-slow) var(--ease-morph) both;
+}
+
+.modal-card.is-fullscreen {
+  animation: backdropIn var(--dur-med) var(--ease-out) both;
+}
+
+@media (max-width: 640px) {
+  .modal-card {
+    animation: sheetSlideUp var(--dur-slow) var(--ease-glide) both;
+  }
+
+  .modal-card.is-fullscreen {
+    animation: backdropIn var(--dur-med) var(--ease-out) both;
+  }
+}
+
+.details-disclosure-chevron, .disclosure-caret {
+  transition: transform var(--dur-med) var(--ease-silk);
+}
+
+.details-disclosure-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.disclosure-caret.is-open {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .portal-scroll-reveal, .portal-scroll-reveal:not(.is-revealed) {
+    opacity: 1;
+    filter: none;
+    transform: none;
+    transition: none;
+  }
+
+  .hub-permissions-details,
+  .policy-review-panel,
+  .approval-review-panel,
+  .plan-expand-body,
+  .vault-detail-panel,
+  .site-customize-drawer,
+  .account-support-details[open] > .readonly-well,
+  .connection[open] > :not(summary),
+  .disclosure-card[open] > .disclosure-body,
+  .disclosure-card[open] > .pending-list,
+  .modal-card,
+  .modal-card.is-fullscreen,
+  .takeover-action-ticker,
+  .takeover-ticker-pulse {
+    animation: none;
+  }
+
+  .details-disclosure-chevron, .disclosure-caret {
+    transition: none;
+  }
+}
+
+fieldset.workspace-guard,
+fieldset#policies {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+fieldset.workspace-guard {
+  border: 0;
+}
+
+fieldset.workspace-guard:not(.disclosure-body) {
+  padding: 0;
+}
+
+/* Device Priority Rank & Reorder Mode */
+
+.devices-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.device-priority-rank {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--ink-muted);
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+}
+
+.device-priority-rank.is-primary {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface-alt));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+}
+
+.device-reorder-hint {
+  margin: 0;
+}
+
+.device-reorder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-reorder-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  cursor: grab;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-silk),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.device-reorder-row:active {
+  cursor: grabbing;
+}
+
+.device-reorder-row.is-dragging {
+  opacity: 0.55;
+  transform: scale(0.99);
+}
+
+.device-reorder-row.is-drag-over {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-alt));
+}
+
+.device-reorder-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 2px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+  color: var(--ink-muted);
+  cursor: grab;
+  flex-shrink: 0;
+}
+
+.device-reorder-row:hover .device-reorder-grip {
+  color: var(--ink);
+}
+
+.device-reorder-arrows {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.device-reorder-step {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+}
+
+@media (max-width: 640px) {
+  .notif-advisory-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .notif-advisory-row .notif-card-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+

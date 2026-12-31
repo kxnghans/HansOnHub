@@ -299,7 +299,7 @@ async function detectAuthWallOnTarget(
           ),
         ).some(isVisibleCaptchaWidget);
 
-      const hasPasskey = Array.from(
+      const hasPasskeyInput = Array.from(
         document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
       ).some((el) => {
         if (!isVisible(el)) return false;
@@ -321,6 +321,21 @@ async function detectAuthWallOnTarget(
         }
         return true;
       });
+      const hasPasskeyButton = Array.from(
+        document.querySelectorAll('button,a,[role="button"],input[type="submit"],input[type="button"]'),
+      ).some((el) => {
+        if (!isVisible(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+        const rawText =
+          el instanceof HTMLInputElement ? (el.value || el.getAttribute("aria-label") || "") : (el.getAttribute("aria-label") || el.textContent || "");
+        const label = rawText.replace(/\s+/g, " ").trim();
+        return /^(?:use|verify(?:\s+with)?|sign\s+in\s+with|authenticate(?:\s+with)?)\s+(?:a\s+|your\s+)?(?:security\s+key|passkey|hardware\s+key)$/i.test(
+          label,
+        );
+      });
+      const hasWebauthnRouteHint =
+        /\/webauthn(?:\/|$)/i.test(document.location.pathname) &&
+        /\b(?:security\s+key|passkey|webauthn)\b/i.test(bodyText);
+      const hasPasskey = hasPasskeyInput || hasPasskeyButton || hasWebauthnRouteHint;
 
       const passwordFallbackRe = new RegExp(`^(?:${passwordFallbackSource})$`, "i");
       const availableAuthOptions: NonNullable<AgentAuthBlockerPayload["available_auth_options"]> = [];
@@ -516,9 +531,14 @@ async function detectAuthWallOnTarget(
       const methods = channels.filter(method => method !== false);
       const otpMethod = methods.length === 1 ? methods[0] : "unknown" as const;
 
+      const hasAuthRoute =
+        hasChallengeRoute ||
+        /\/(?:login|signin|sign-in|auth|oauth|verify|webauthn|sudo|checkpoint)(?:\/|$)/i.test(
+          document.location.pathname,
+        );
       const isOtpWall =
         (hasOtp && !hasPassword) ||
-        (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText);
+        (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText && hasAuthRoute);
 
       const isExplicitQrChallenge = Boolean(
         qrEl &&

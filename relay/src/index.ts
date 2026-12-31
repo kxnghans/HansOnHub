@@ -1332,20 +1332,25 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     const readTakeoverBody = async (): Promise<
-      { ok: true; bytes: Uint8Array<ArrayBuffer>; action: unknown } | { ok: false; response: Response }
+      { ok: true; bytes: Uint8Array<ArrayBuffer>; cacheable: boolean } | { ok: false; response: Response }
     > => {
       try {
         const bytes = await readBoundedBodyBytes(request, TAKEOVER_MAX_BODY_BYTES, 3000);
-        let action: unknown;
+        let cacheable = false;
         if (bytes.byteLength > 0) {
           try {
-            const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { action?: unknown };
-            action = parsed?.action;
+            const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+              action?: unknown; renewStream?: unknown; payload?: { renewStream?: unknown };
+            };
+            // Issuing a new WS credential always requires a live ownership check.
+            // The DO accepts both nested and legacy flat request payloads.
+            cacheable = parsed.action === "input" || parsed.action === "set_bandwidth" ||
+              (parsed.action === "frame" && parsed.payload?.renewStream !== true && parsed.renewStream !== true);
           } catch {
-            action = undefined;
+            // Only known streaming reads and inputs can use cached authentication.
           }
         }
-        return { ok: true, bytes, action };
+        return { ok: true, bytes, cacheable };
       } catch (err) {
         if (err instanceof RelayPayloadTooLargeError) {
           return {
@@ -1397,8 +1402,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       // actions (`frame`, `input`, `set_bandwidth`) may reuse the short-TTL cache, while
       // session/privilege lifecycle actions (`start`, `stop`, `resume`, `autofill`, `set_mode`,
       // `take_control`, `release_control`) always perform live Supabase verification.
-      const isCacheableStreamAction = (action: unknown): boolean =>
-        action === "frame" || action === "input" || action === "set_bandwidth";
       const tokenHash = await sha256Hex(bearerToken);
       jwtCacheKey = `${nodeId}:${tokenHash}`;
       const cached = getCachedTakeoverJwt(jwtCacheKey, now());
@@ -1409,7 +1412,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           return withTakeoverCors(request, bodyResult.response);
         }
         bodyBytes = bodyResult.bytes;
-        if (isCacheableStreamAction(bodyResult.action)) {
+        if (bodyResult.cacheable) {
           authResult = { ok: true, relayTier: cached.relayTier };
           usedJwtCache = true;
         } else {
@@ -1442,7 +1445,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           return withTakeoverCors(request, bodyResult.response);
         }
         bodyBytes = bodyResult.bytes;
-        if (isCacheableStreamAction(bodyResult.action)) {
+        if (bodyResult.cacheable) {
           setCachedTakeoverJwt(jwtCacheKey, authResult.relayTier, now());
           usedJwtCache = true;
         }

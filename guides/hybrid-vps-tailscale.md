@@ -4,7 +4,7 @@ Run HansOnHub 24/7 on a small Linux VPS while routing browser traffic through yo
 
 ## Prerequisites
 
-- A Linux VPS (2 vCPU, 2-4 GB RAM) with Bun (`>=1.2.0`) and Chromium installed.
+- A Linux VPS (2 vCPU, 2-4 GB RAM) with Node.js 18+ (or a standalone release binary) and Chromium installed.
 - Tailscale installed on both the VPS and a home device advertising an exit node (`tailscale up --advertise-exit-node`).
 
 ## 1. Route VPS traffic through your home exit node
@@ -35,7 +35,7 @@ Initialize HansOnHub and enable auto-launch on your profile:
 npx @hansonhub/cli init --auto
 ```
 
-To sign in to sites interactively the first time, forward the VPS display over SSH (`ssh -X`) or use a temporary VNC tunnel over Tailscale, sign in once in the HansOnHub Chromium profile, and close the VNC session. Cookies stay on disk inside `HANSONHUB_HOME/profiles/`.
+To sign in the first time, forward the display over SSH (`ssh -X`), use a temporary VNC tunnel over Tailscale, or use Remote Take Over in the Control Portal. Cookies stay on disk in `HANSONHUB_HOME/profiles/`.
 
 ## 3. Connect privately or via HansOn Relay
 

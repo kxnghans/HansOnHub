@@ -299,7 +299,7 @@ export class AuditAndRecoveryRepository {
       const delAuditCap = this.db
         .query(
           `DELETE FROM audit_logs
-           WHERE rowid IN (SELECT rowid FROM audit_logs ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 10000)`
+           WHERE rowid IN (SELECT rowid FROM audit_logs ORDER BY ts DESC, id DESC LIMIT -1 OFFSET 10000)`
         )
         .run().changes;
 

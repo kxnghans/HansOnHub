@@ -198,6 +198,43 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(stops).toBe(1);
   });
 
+  test("congested daemon uplink sends only the latest waiting repaint and cancels drains", async () => {
+    const relaySecret = "relay_secret_uplink_feedback_123";
+    const seen: number[] = [];
+    const harness = startMockRelayServer(relaySecret, { onBinaryResponse: packet => seen.push(packet[0]!) });
+    activeServers.push(harness.server);
+    let push: ((packet: Uint8Array) => void) | undefined;
+    let stops = 0;
+    const client = new NodeRelayClient({
+      config: { relayUrl: harness.origin, nodeId: "work", relaySecret },
+      dispatchLocalMcp: async () => new Response(),
+      subscribeTakeoverStream: (_, send) => {
+        push = send;
+        return () => { stops++; };
+      },
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    const ws = harness.getActiveSocket()!;
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: true }));
+    await waitUntil(() => !!push);
+    let buffered = 1024 * 1024;
+    Object.defineProperty((client as unknown as { socket: WebSocket }).socket, "bufferedAmount", { get: () => buffered });
+    for (let i = 0; i < 30; i++) push!(Uint8Array.of(i));
+    expect(seen).toEqual([]);
+    buffered = 0;
+    await waitUntil(() => seen.length > 0);
+    expect(seen).toEqual([29]);
+    buffered = 1024 * 1024;
+    push!(Uint8Array.of(30));
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: false }));
+    await waitUntil(() => stops === 1);
+    buffered = 0;
+    await Bun.sleep(75);
+    expect(seen).toEqual([29]);
+  });
+
   test("authenticates with X-HansonHub-Relay-Secret and roundtrips POST, DELETE, 401, and 200 MCP traffic", async () => {
     const relaySecret = "relay_secret_integration_test_998877";
     const harness = startMockRelayServer(relaySecret);

@@ -837,6 +837,10 @@ export async function detectAndSurfaceActiveChallenge(params: {
     return { id: rec.challengeId, kind: "phone_push", status: "push_approval_required", createdAt: new Date(rec.createdAt).toISOString() };
   }
 
+  if (wall.blocker === "passkey_required" || wall.blocker === "captcha_required") {
+    return null;
+  }
+
   if (wall.blocker === "otp_required" || wall.hasOtp) {
     const candidates = wall.otpMethod === "sms" || wall.otpMethod === "email" ? [] :
       (await params.lookupLogins?.() ?? []).filter(item => item.origin === expectedOrigin && item.totpKey);
