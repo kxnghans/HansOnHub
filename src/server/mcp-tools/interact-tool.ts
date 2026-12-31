@@ -97,7 +97,7 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
             fields: req.fields,
             fillOnly: true,
             expiresAt: req.expiresAt,
-            portalUrl: portalUrl(),
+            portalUrl: portalUrl("challenge", req.requestId),
             message:
               "Ask the operator to submit the requested missing fields in the Control Portal. Fill-only: never implies form submission and never request secrets in chat.",
           });

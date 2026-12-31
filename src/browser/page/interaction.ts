@@ -2884,7 +2884,7 @@ async function authorizeAndDispatch(params: {
         profileId,
         currentUrl,
         actionType: effectiveAction.type,
-        targetHash: policy.hashActionTarget(effectiveAction.type, effectiveAction.selector, effectiveAction.value),
+        targetHash: policy.hashActionTarget(effectiveAction.type, effectiveAction.selector ?? "", effectiveAction.value),
         actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
       });
       const requiresAskFence = Boolean(largeFileApprovalConsumed || forceSecretPasteApproval || askEval.requiresApproval);

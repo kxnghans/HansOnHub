@@ -350,7 +350,10 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
         "The request was cancelled or timed out before execution. Call read_page to verify current state before retrying any mutating action.",
       ];
     case "UNKNOWN_OUTCOME":
-      return ["Reconcile prior writes with read_page and read_daemon_logs; do not repeat an uncertain write."];
+      return [
+        "Inspect live page state with read_page and structured diagnostics with read_daemon_logs before deciding whether to retry.",
+        "On Allow-tier writes the profile is never fenced or paused; on Ask-tier writes with an active opId fence, share resumeUrl so the operator can verify and reconcile (or pass --force --ack-pending <opId> locally).",
+      ];
     default:
       return undefined;
   }
