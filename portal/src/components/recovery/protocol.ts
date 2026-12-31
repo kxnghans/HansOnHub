@@ -547,7 +547,7 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   });
 }
 
-export function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "transient" {
+export function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "reconnecting" | "transient" {
   const status =
     err && typeof err === "object" && "status" in err && typeof err.status === "number"
       ? err.status
@@ -562,15 +562,20 @@ export function classifyTakeoverFailure(err: unknown): "expired" | "disconnected
   }
   if (
     status === 404 ||
+    code === "BROWSER_UNAVAILABLE" ||
+    /no active.*takeover/i.test(message)
+  ) {
+    return "disconnected";
+  }
+  if (
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    code === "BROWSER_UNAVAILABLE" ||
     code === "NODE_OFFLINE" ||
     code === "BAD_GATEWAY" ||
-    /no active.*takeover|offline|disconnected/i.test(message)
+    /offline|disconnected/i.test(message)
   ) {
-    return "disconnected";
+    return "reconnecting";
   }
   return "transient";
 }

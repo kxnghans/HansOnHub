@@ -53,6 +53,7 @@ export interface UseTakeoverStreamOptions {
   setFrame: Dispatch<SetStateAction<TakeoverFrameSnapshot | null>>;
   setConnState: Dispatch<SetStateAction<TakeoverConnectionState>>;
   setStageTransitioning: Dispatch<SetStateAction<boolean>>;
+  setStatusNote?: Dispatch<SetStateAction<string>>;
 }
 
 export function useTakeoverStream({
@@ -81,6 +82,7 @@ export function useTakeoverStream({
   setFrame,
   setConnState,
   setStageTransitioning,
+  setStatusNote,
 }: UseTakeoverStreamOptions): void {
   // Adaptive frame polling: fast smooth cadence when frames change / in watch mode, gentle backoff when idle.
   useEffect(() => {
@@ -138,6 +140,7 @@ export function useTakeoverStream({
           : { nodeId: activeNodeId };
         const res = await adapter.takeover(activeProfileId, "frame", frameInput);
         if (cancelled || streamWsActiveRef.current || takeoverSessionSeqRef.current !== sessionSeq) return;
+        if (consecutiveFailures > 0) setStatusNote?.("");
         consecutiveFailures = 0;
         if (viewportRevRef.current !== viewportRev) {
           scheduleNext(200);
@@ -177,8 +180,14 @@ export function useTakeoverStream({
           return;
         }
         consecutiveFailures += 1;
-        if (consecutiveFailures >= 3) {
+        const maxRetries = failure === "reconnecting" ? 6 : 3;
+        if (consecutiveFailures >= maxRetries) {
           handleTerminalFailure("disconnected");
+          return;
+        }
+        if (failure === "reconnecting") {
+          setStatusNote?.("Reconnecting…");
+          scheduleNext(consecutiveFailures <= 2 ? 1200 : 1800);
           return;
         }
         scheduleNext(1000);

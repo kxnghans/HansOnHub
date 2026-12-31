@@ -398,7 +398,8 @@ export function Recovery({
       inputInFlightCountRef.current = 0;
       lastFrameHashRef.current = undefined;
       resizeInFlightKeyRef.current = "";
-      lockIdRef.current = undefined;
+      lastViewportRef.current = "";
+      lastAckFitViewportRef.current = false;
       setBusy(false);
       setFrame(null);
       setTakeover(false);
@@ -530,6 +531,7 @@ export function Recovery({
     setFrame,
     setConnState,
     setStageTransitioning,
+    setStatusNote,
   });
 
   useEffect(() => {
@@ -779,7 +781,9 @@ export function Recovery({
         setTakeoverConflict(true);
       }
       const failure = classifyTakeoverFailure(e);
-      if (kind === "start") setConnState(failure === "transient" ? "idle" : failure);
+      if (kind === "start") {
+        setConnState(failure === "transient" ? "idle" : failure === "reconnecting" ? "disconnected" : failure);
+      }
       setError(errMsg || "Couldn't connect. Check that the device is online.");
     } finally {
       if (takeoverSessionSeqRef.current === sessionSeq) setBusy(false);
@@ -968,6 +972,7 @@ export function Recovery({
   const dispatchSingleInput = async (
     event: TakeoverInputEvent,
     sessionSeq: number,
+    retried = false,
   ): Promise<{ frame: TakeoverFrameSnapshot | null; raw: TakeoverCallResult } | null> => {
     if (!adapter.takeover || streamModeRef.current !== "control" || takeoverSessionSeqRef.current !== sessionSeq) return null;
     const viewportRev = viewportRevRef.current;
@@ -981,6 +986,7 @@ export function Recovery({
         event,
       });
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+      if (retried) setStatusNote("");
       const snap = extractFrame(res);
       if (streamWsActiveRef.current && snap?.activeInput !== undefined) {
         setFrame((prev) => prev && prev.origin === snap.origin && !sameActiveInput(prev.activeInput, snap.activeInput)
@@ -1014,6 +1020,24 @@ export function Recovery({
       const failure = classifyTakeoverFailure(err);
       if (failure === "expired" || failure === "disconnected") {
         handleTerminalFailure(failure);
+        return null;
+      }
+      if (failure === "reconnecting") {
+        const status =
+          err && typeof err === "object" && "status" in err && typeof err.status === "number"
+            ? err.status
+            : undefined;
+        setStatusNote("Reconnecting…");
+        // 503 NODE_OFFLINE means the Relay rejected before the daemon received the input.
+        // Wait briefly for the daemon's ~1.4s auto-reconnect and retry once without dropping the view.
+        if (!retried && (status === 503 || code === "NODE_OFFLINE")) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 1600));
+          if (takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control") {
+            return dispatchSingleInput(event, sessionSeq, true);
+          }
+          return null;
+        }
+        frameKickRef.current?.();
         return null;
       }
       setError("Failed to forward input.");
