@@ -498,8 +498,9 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(measureFps(60)).toBeGreaterThanOrEqual(60);
     expect(measureFps(100)).toBeGreaterThanOrEqual(60);
     expect(measureFps(150)).toBeGreaterThanOrEqual(60);
-    // Congested >250ms links still tighten backpressure instead of building bufferbloat.
-    expect(measureFps(300)).toBeLessThan(10);
+    expect(measureFps(300)).toBeGreaterThanOrEqual(60);
+    // Severe >500ms stalls still tighten backpressure instead of building bufferbloat.
+    expect(measureFps(650)).toBeLessThan(10);
   });
 
   test("authenticateTakeoverWithSupabaseJwt absorbs one transient 503 blip on ownership check while failing closed on 401", async () => {

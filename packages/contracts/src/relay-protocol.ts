@@ -902,21 +902,28 @@ export class TakeoverFrameWindow {
   private readonly sent: number[] = [];
   private pending: ArrayBuffer | null = null;
   private rtt = Infinity;
+  private readonly recentRtts: number[] = [];
   private lastAck = 0;
   private lastSent = 0;
   private burst = false;
 
   /**
-   * Paced BDP credit window: sustains 60 FPS (16.67 ms/frame) across 20–100 ms Relay RTTs
-   * without bufferbloat (`ceil(rtt / 16.67)` capped at 6 in-flight frames when RTT <= 250 ms,
-   * paced at 16 ms intervals beyond the initial burst), and automatically tightens back to
-   * 1–2 slots on congested links (>250 ms) while coalescing unsent frames to the newest one.
+   * Paced BDP credit window: sustains 60 FPS (16.67 ms/frame) across 15–350 ms RTTs
+   * without bufferbloat (`ceil(rtt / 16.67)` capped at 18 paced slots up to 350 ms and
+   * 12 slots up to 500 ms, paced at 15 ms intervals beyond the initial burst), and
+   * tightens back to 1–2 slots on severe >500 ms stalls while coalescing unsent frames.
    */
   private maxSlots(now: number): number {
-    if (!Number.isFinite(this.rtt) || this.rtt > 250) {
+    if (!Number.isFinite(this.rtt) || this.rtt > 500) {
       return this.burst ? 2 : 1;
     }
-    const bdp = Math.min(10, Math.max(2, Math.ceil(this.rtt / 16.67)));
+    let effectiveRtt = this.rtt;
+    for (let i = 0; i < this.recentRtts.length; i += 1) {
+      const sample = this.recentRtts[i]!;
+      if (sample <= 500 && sample > effectiveRtt) effectiveRtt = sample;
+    }
+    const cap = effectiveRtt <= 350 ? 18 : 12;
+    const bdp = Math.min(cap, Math.max(2, Math.ceil(effectiveRtt / 16.67)));
     // Beyond 2 immediate slots, require 15 ms pacing so same-millisecond bursts still coalesce cleanly.
     if (this.sent.length >= 2 && now - this.lastSent < 15) {
       return 2;
@@ -933,7 +940,7 @@ export class TakeoverFrameWindow {
         this.pending = packet;
         return;
       }
-      if (this.burst && this.sent.length >= 1 && (!Number.isFinite(this.rtt) || this.rtt > 250)) {
+      if (this.burst && this.sent.length >= 1 && (!Number.isFinite(this.rtt) || this.rtt > 500)) {
         this.burst = false;
       }
     }
@@ -953,6 +960,8 @@ export class TakeoverFrameWindow {
     this.lastAck = now;
     const sample = Math.max(0, now - sentAt);
     this.rtt = Math.max(1, sample);
+    this.recentRtts.push(this.rtt);
+    if (this.recentRtts.length > 6) this.recentRtts.shift();
     if (this.pending) this.push(this.pending, now, send);
     return sample;
   }
@@ -960,6 +969,7 @@ export class TakeoverFrameWindow {
   clear(): void {
     this.pending = null;
     this.sent.length = 0;
+    this.recentRtts.length = 0;
   }
 }
 

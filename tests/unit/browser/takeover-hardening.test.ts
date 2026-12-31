@@ -612,11 +612,16 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     expect(shortWheels[0]?.params?.deltaY).toBe(32);
 
     mock.cdpCalls.length = 0;
+    await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 120 }, { settleMs: 0 });
+    const medWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(medWheels).toHaveLength(3);
+    expect(medWheels.reduce((sum, c) => sum + Number(c.params?.deltaY ?? 0), 0)).toBe(120);
+
+    mock.cdpCalls.length = 0;
     await manager.dispatchInput("work", { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 240 }, { settleMs: 0 });
-    const smoothWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
-    expect(smoothWheels).toHaveLength(3);
-    const totalY = smoothWheels.reduce((sum, c) => sum + Number(c.params?.deltaY ?? 0), 0);
-    expect(totalY).toBe(240);
+    const flickWheels = mock.cdpCalls.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mouseWheel");
+    expect(flickWheels).toHaveLength(4);
+    expect(flickWheels.reduce((sum, c) => sum + Number(c.params?.deltaY ?? 0), 0)).toBe(240);
 
     const humanBarrier = classifyTakeoverBarrier({ text: "Just a moment... Verify you are human" });
     expect(humanBarrier?.barrierKind).toBe("human_check");
