@@ -8,6 +8,7 @@ import {
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_BINARY_DEFLATE_CAPABILITY,
   RELAY_TAKEOVER_WS_CAPABILITY,
+  RELAY_TAKEOVER_WS_INPUT_CAPABILITY,
   RELAY_CATALOG_NOTIFY_SSE,
   RELAY_CATALOG_IDLE_SSE,
   isCatalogListen,
@@ -32,6 +33,7 @@ import {
   jsonSecurityResponse,
   normalizeRelayTier,
   parseRelayFrame,
+  parseTakeoverMotionEvent,
   peekBinaryRelayHeader,
   readBoundedBodyBytes,
   sha256Hex,
@@ -792,7 +794,40 @@ export class NodeRelayDO {
     } catch {
       return;
     }
-    if (!parsed || typeof parsed !== "object" || (parsed as { type?: unknown }).type !== "ack") {
+    if (!parsed || typeof parsed !== "object") {
+      return;
+    }
+    const rec = parsed as Record<string, unknown>;
+    if (rec.type === "input") {
+      const event = parseTakeoverMotionEvent(rec.event);
+      if (!event) return;
+      const liveDaemons = this.getLiveDaemonSockets();
+      const daemonSocket = liveDaemons[liveDaemons.length - 1];
+      if (!daemonSocket || !this.supportsTakeoverWsInput(daemonSocket)) return;
+      const lockId =
+        typeof rec.lockId === "string" && rec.lockId.length > 0 && rec.lockId.length <= 128
+          ? rec.lockId
+          : undefined;
+      const sessionId =
+        typeof rec.sessionId === "string" && rec.sessionId.length > 0 && rec.sessionId.length <= 128
+          ? rec.sessionId
+          : undefined;
+      try {
+        daemonSocket.send(
+          JSON.stringify({
+            type: "takeover_input",
+            profileId: state.profileId,
+            ...(lockId ? { lockId } : {}),
+            ...(sessionId ? { sessionId } : {}),
+            event,
+          }),
+        );
+      } catch {
+        // Ignore send failure on disconnecting daemon socket.
+      }
+      return;
+    }
+    if (rec.type !== "ack") {
       return;
     }
     const now = this.now();
@@ -916,6 +951,10 @@ export class NodeRelayDO {
 
   private supportsTakeoverWs(ws: RelayDurableSocket): boolean {
     return this.getSocketProtocolInfo(ws).capabilities.includes(RELAY_TAKEOVER_WS_CAPABILITY);
+  }
+
+  private supportsTakeoverWsInput(ws: RelayDurableSocket): boolean {
+    return this.getSocketProtocolInfo(ws).capabilities.includes(RELAY_TAKEOVER_WS_INPUT_CAPABILITY);
   }
 
   private async handleBinaryWebSocketMessage(
@@ -1852,6 +1891,7 @@ export class NodeRelayDO {
               ...responseRecord,
               streamTicket: this.issueViewerStreamTicket(frame.profileId),
               streamPath: `/nodes/${encodeURIComponent(nodeIdHeader)}/takeover/stream`,
+              ...(this.supportsTakeoverWsInput(daemonSocket) ? { wsInput: true } : {}),
             }
           : response.data ?? { ok: true };
       return jsonSecurityResponse(

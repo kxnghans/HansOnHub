@@ -191,6 +191,7 @@ export function Recovery({
   const frameKickRef = useRef<(() => void) | null>(null);
   const streamWsRef = useRef<WebSocket | null>(null);
   const streamWsActiveRef = useRef(false);
+  const streamWsInputRef = useRef(false);
   const [painter] = useState(createPreviewPainter);
   const [streamTicketState, setStreamTicketState] = useState<{ ticket: string; path: string; seq: number } | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
@@ -274,6 +275,7 @@ export function Recovery({
 
   const closeStreamSocket = useCallback(() => {
     streamWsActiveRef.current = false;
+    streamWsInputRef.current = false;
     const ws = streamWsRef.current;
     streamWsRef.current = null;
     if (ws) {
@@ -318,7 +320,8 @@ export function Recovery({
       if (modeImage && modeImage !== "response") {
         painter.push(modeImage, undefined, () => setStageTransitioning(false));
       } else if (snap.base64 && (!streamWsActiveRef.current || modeImage === "response")) {
-        painter.push(`data:image/jpeg;base64,${snap.base64}`, undefined, () => setStageTransitioning(false));
+        const mime = snap.mimeType === "image/webp" ? "image/webp" : "image/jpeg";
+        painter.push(`data:${mime};base64,${snap.base64}`, undefined, () => setStageTransitioning(false));
       }
       setFrame(snap);
       setConnState("connected");
@@ -732,11 +735,14 @@ export function Recovery({
           typeof (res as { streamTicket?: unknown }).streamTicket === "string" &&
           typeof (res as { streamPath?: unknown }).streamPath === "string"
         ) {
+          streamWsInputRef.current = (res as { wsInput?: unknown }).wsInput === true;
           setStreamTicketState({
             ticket: (res as { streamTicket: string }).streamTicket,
             path: (res as { streamPath: string }).streamPath,
             seq: sessionSeq,
           });
+        } else {
+          streamWsInputRef.current = false;
         }
         takeoverActiveRef.current = true;
         setTakeover(true);
@@ -1062,6 +1068,24 @@ export function Recovery({
     if (!p || !adapter.takeover || !takeover || switchingRef.current || streamModeRef.current !== "control") return Promise.resolve(null);
     const sessionSeq = takeoverSessionSeqRef.current;
     if (event.type === "move" || event.type === "scroll") {
+      // Multiplex fire-and-forget motion over the open Take Over WebSocket when both Relay and Daemon
+      // advertise `takeover_ws_input_v1`: zero HTTP roundtrip overhead and 20x lower DO billing.
+      const ws = streamWsRef.current;
+      if (streamWsActiveRef.current && streamWsInputRef.current && ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "input",
+              ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
+              sessionId: viewerSessionId,
+              event,
+            }),
+          );
+          return Promise.resolve(null);
+        } catch {
+          // Fall back to coalesced HTTP motion dispatch below.
+        }
+      }
       inputQueueRef.current.enqueueMotion(
         event,
         (next) => dispatchSingleInput(next, sessionSeq),

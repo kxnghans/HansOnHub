@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import {
   RELAY_BINARY_DEFLATE_CAPABILITY,
   RELAY_TAKEOVER_WS_CAPABILITY,
+  RELAY_TAKEOVER_WS_INPUT_CAPABILITY,
   RelayPayloadTooLargeError,
   TakeoverFrameWindow,
   decodeBinaryRelayFrame,
@@ -576,5 +577,109 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     );
     expect(unauthRes.status).toBe(401);
     expect(unauthCalls).toBe(1);
+  });
+
+  test("NodeRelayDO takeover_ws_input_v1 advertises wsInput and forwards only allowlisted motion events", async () => {
+    const allSockets: Array<{ ws: ReturnType<typeof createMockWebSocketPair>["serverSocket"]; tags: string[] }> = [];
+    const pairs: Array<ReturnType<typeof createMockWebSocketPair>> = [];
+    const nowMs = 20_000;
+    const relayDo = new NodeRelayDO(
+      {
+        acceptWebSocket(ws, tags = []) {
+          allSockets.push({ ws: ws as ReturnType<typeof createMockWebSocketPair>["serverSocket"], tags });
+        },
+        getWebSockets(tag) {
+          return allSockets
+            .filter((entry) => !tag || entry.tags.includes(tag))
+            .map((entry) => entry.ws);
+        },
+      },
+      {} as never,
+      {
+        now: () => nowMs,
+        createWebSocketPair() {
+          const pair = createMockWebSocketPair();
+          pairs.push(pair);
+          return [pair.clientSocket, pair.serverSocket];
+        },
+        createUpgradeResponse(_client, extraHeaders) {
+          return new Response(null, { status: 200, headers: extraHeaders });
+        },
+      },
+    );
+
+    await relayDo.fetch(
+      new Request("https://node-relay.internal/connect", {
+        headers: {
+          Upgrade: "websocket",
+          [PROTOCOL_VERSION_HEADER]: "1",
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY},${RELAY_TAKEOVER_WS_INPUT_CAPABILITY}`,
+        },
+      }),
+    );
+    const daemonPair = pairs[0]!;
+
+    const startPromise = relayDo.fetch(
+      new Request("https://node-relay.internal/takeover", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hansonhub-node-id": "node-mac" },
+        body: JSON.stringify({ profileId: "work", action: "start", payload: { mode: "control" } }),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const startReqFrame = JSON.parse(String(daemonPair.sentToClient[1])) as { id: string };
+    const startResp = await encodeBinaryRelayFrame(
+      { type: "takeover_response", id: startReqFrame.id, status: 200, ok: true },
+      new TextEncoder().encode(JSON.stringify({ ok: true, mode: "control", lockId: "lock-1" })),
+      { compress: false },
+    );
+    relayDo.webSocketMessage(daemonPair.serverSocket as never, startResp.buffer);
+    const startBody = (await (await startPromise).json()) as { streamTicket?: string; wsInput?: boolean };
+    expect(startBody.streamTicket).toBeTruthy();
+    expect(startBody.wsInput).toBe(true);
+
+    // Upgrade viewer WS using single-use ticket.
+    const upgradeRes = await relayDo.fetch(
+      new Request(`https://node-relay.internal/takeover-stream?ticket=${encodeURIComponent(startBody.streamTicket!)}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    expect(upgradeRes.status).toBe(200);
+    const viewerPair = pairs[1]!;
+    const beforeCount = daemonPair.sentToClient.length;
+
+    // Allowlisted scroll event forwards directly as takeover_input.
+    relayDo.webSocketMessage(
+      viewerPair.serverSocket as never,
+      JSON.stringify({
+        type: "input",
+        lockId: "lock-1",
+        sessionId: "sess-1",
+        event: { type: "scroll", x: 200, y: 400, deltaX: 0, deltaY: 120 },
+      }),
+    );
+    expect(daemonPair.sentToClient.length).toBe(beforeCount + 1);
+    const forwarded = JSON.parse(String(daemonPair.sentToClient[daemonPair.sentToClient.length - 1])) as {
+      type: string;
+      profileId: string;
+      lockId?: string;
+      event: { type: string; deltaY: number };
+    };
+    expect(forwarded.type).toBe("takeover_input");
+    expect(forwarded.profileId).toBe("work");
+    expect(forwarded.lockId).toBe("lock-1");
+    expect(forwarded.event.type).toBe("scroll");
+    expect(forwarded.event.deltaY).toBe(120);
+
+    // Non-motion events (e.g. type/click/sealed_input) MUST be rejected on viewer WS.
+    relayDo.webSocketMessage(
+      viewerPair.serverSocket as never,
+      JSON.stringify({
+        type: "input",
+        lockId: "lock-1",
+        event: { type: "type", text: "secret" },
+      }),
+    );
+    expect(daemonPair.sentToClient.length).toBe(beforeCount + 1);
   });
 });

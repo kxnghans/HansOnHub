@@ -1,5 +1,5 @@
 import { parseVaultRequest } from "../browser/takeover-vault";
-import { TakeoverFrameWindow } from "@hansonhub/contracts/relay-protocol";
+import { TakeoverFrameWindow, parseTakeoverMotionEvent } from "@hansonhub/contracts/relay-protocol";
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
 import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
 import { VaultPluginDecisionSchema } from "../contracts/vault-setup";
@@ -489,7 +489,31 @@ export class DaemonServer implements IDaemonServer {
           } catch {
             return;
           }
-          if (!parsed || typeof parsed !== "object" || (parsed as { type?: unknown }).type !== "ack") {
+          if (!parsed || typeof parsed !== "object") {
+            return;
+          }
+          const rec = parsed as Record<string, unknown>;
+          if (rec.type === "input") {
+            const event = parseTakeoverMotionEvent(rec.event);
+            if (!event || !this.browser.sendTakeoverInput) return;
+            const lockId =
+              typeof rec.lockId === "string" && rec.lockId.length > 0 && rec.lockId.length <= 128
+                ? rec.lockId
+                : undefined;
+            const sessionId =
+              typeof rec.sessionId === "string" && rec.sessionId.length > 0 && rec.sessionId.length <= 128
+                ? rec.sessionId
+                : undefined;
+            const inputEvent = event.type === "move" ? { ...event, buttons: event.buttons ?? 0 } : event;
+            void this.browser
+              .sendTakeoverInput(ws.data.profileId, inputEvent, {
+                ...(lockId ? { lockId } : {}),
+                ...(sessionId ? { sessionId } : {}),
+              })
+              .catch(() => {});
+            return;
+          }
+          if (rec.type !== "ack") {
             return;
           }
           const browserExt = this.browser as typeof this.browser & {
@@ -1239,6 +1263,18 @@ export class DaemonServer implements IDaemonServer {
           browserExt.touchTakeoverViewer?.(profileId);
           browserExt.reportTakeoverViewerRtt?.(profileId, rttMs);
         },
+        onTakeoverWsInput: (profileId, event, ownership) => {
+          if (!this.browser.sendTakeoverInput || this.store.getSettings().paused) return;
+          const profile = this.store.getProfile(profileId);
+          if (!profile || profile.isProtected) return;
+          const inputEvent = event.type === "move" ? { ...event, buttons: event.buttons ?? 0 } : event;
+          void this.browser
+            .sendTakeoverInput(profileId, inputEvent, {
+              ...(ownership.lockId ? { lockId: ownership.lockId } : {}),
+              ...(ownership.sessionId ? { sessionId: ownership.sessionId } : {}),
+            })
+            .catch(() => {});
+        },
       });
       this.relayClient.start();
     }
@@ -1536,7 +1572,7 @@ export class DaemonServer implements IDaemonServer {
     }
   }
 
-  private issueTakeoverStreamTicket(profileId: string): { streamTicket: string; streamPath: string } {
+  private issueTakeoverStreamTicket(profileId: string): { streamTicket: string; streamPath: string; wsInput: true } {
     const now = Date.now();
     const browserExt = this.browser as typeof this.browser & {
       getTakeoverSessionGeneration?: (id: string) => number | null;
@@ -1557,6 +1593,7 @@ export class DaemonServer implements IDaemonServer {
     return {
       streamTicket,
       streamPath: `/api/profiles/${encodeURIComponent(profileId)}/takeover/stream`,
+      wsInput: true,
     };
   }
 

@@ -13,6 +13,7 @@ import {
   RELAY_RESPONSE_HEADER_ALLOWLIST,
   RELAY_SECRET_HEADER,
   RELAY_TAKEOVER_WS_CAPABILITY,
+  RELAY_TAKEOVER_WS_INPUT_CAPABILITY,
   RelayFrameSchema,
   buildRelayWebSocketUrl,
   buildRemoteMcpUrl,
@@ -25,6 +26,7 @@ import {
   type RelayConnectionState,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
+  type RelayTakeoverMotionEvent,
   type RelayTakeoverRequestWireFrame,
   type RelayTakeoverResponseFrame,
   type RelayStatusSummary,
@@ -147,6 +149,11 @@ export interface NodeRelayClientOptions {
     onClose?: () => void,
   ) => () => void;
   onTakeoverViewerRtt?: (profileId: string, rttMs: number) => void;
+  onTakeoverWsInput?: (
+    profileId: string,
+    event: RelayTakeoverMotionEvent,
+    ownership: { lockId?: string; sessionId?: string },
+  ) => void;
   onStatusChange?: (status: RelayStatusSummary) => void;
   connectTimeoutMs?: number;
   pingIntervalMs?: number;
@@ -321,6 +328,7 @@ export class NodeRelayClient {
   private readonly dispatchTakeover?: RelayTakeoverDispatcher;
   private readonly subscribeTakeoverStream?: NodeRelayClientOptions["subscribeTakeoverStream"];
   private readonly onTakeoverViewerRtt?: NodeRelayClientOptions["onTakeoverViewerRtt"];
+  private readonly onTakeoverWsInput?: NodeRelayClientOptions["onTakeoverWsInput"];
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly takeoverStreamUnsubs = new Map<string, () => void>();
   private readonly pingIntervalMs: number;
@@ -377,6 +385,7 @@ export class NodeRelayClient {
     this.dispatchTakeover = options.dispatchTakeover;
     this.subscribeTakeoverStream = options.subscribeTakeoverStream;
     this.onTakeoverViewerRtt = options.onTakeoverViewerRtt;
+    this.onTakeoverWsInput = options.onTakeoverWsInput;
     this.onStatusChange = options.onStatusChange;
     this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
@@ -558,7 +567,7 @@ export class NodeRelayClient {
           [RELAY_SECRET_HEADER]: this.relaySecret,
           [RELAY_CATALOG_CAPABILITY_HEADER]: "1",
           [PROTOCOL_VERSION_HEADER]: String(PROTOCOL_VERSION),
-          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY}`,
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY},${RELAY_TAKEOVER_WS_INPUT_CAPABILITY}`,
         },
       });
     } catch (err) {
@@ -776,6 +785,7 @@ export class NodeRelayClient {
         if (frame.capabilities?.includes("catalog_listen")) caps.push("catalog_listen");
         if (this.wsBinaryDeflate.has(ws)) caps.push(RELAY_BINARY_DEFLATE_CAPABILITY);
         if (frame.capabilities?.includes(RELAY_TAKEOVER_WS_CAPABILITY)) caps.push(RELAY_TAKEOVER_WS_CAPABILITY);
+        if (frame.capabilities?.includes(RELAY_TAKEOVER_WS_INPUT_CAPABILITY)) caps.push(RELAY_TAKEOVER_WS_INPUT_CAPABILITY);
         this.confirmed.set(ws, caps);
       }
       if (this.pendingPingTs === frame.ts) {
@@ -837,6 +847,18 @@ export class NodeRelayClient {
         handleStreamClosed,
       );
       this.takeoverStreamUnsubs.set(frame.profileId, unsub);
+      return;
+    }
+
+    if (frame.type === "takeover_input") {
+      try {
+        this.onTakeoverWsInput?.(frame.profileId, frame.event, {
+          ...(frame.lockId ? { lockId: frame.lockId } : {}),
+          ...(frame.sessionId ? { sessionId: frame.sessionId } : {}),
+        });
+      } catch {
+        // Isolate fire-and-forget motion dispatch errors.
+      }
       return;
     }
 

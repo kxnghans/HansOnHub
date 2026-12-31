@@ -951,4 +951,46 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       fs.rmSync(homeDir, { recursive: true, force: true });
     }
   });
+
+  test("defaults screencast to WebP and falls back seamlessly to JPEG if CDP rejects webp format", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    const webpSnap = await manager.start("webp-ok", mock.page as never, { operatorId: "op-1" });
+    expect(webpSnap.mimeType).toBe("image/webp");
+    const firstStart = mock.cdpCalls.find((c) => c.method === "Page.startScreencast");
+    expect(firstStart?.params?.format).toBe("webp");
+
+    // Simulate an older CDP peer rejecting `format: "webp"`.
+    const fallbackCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const fallbackPage = {
+      isClosed: () => false,
+      once: () => {},
+      off: () => {},
+      url: () => "https://example.com/fallback",
+      title: async () => "Fallback",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      evaluate: async () => ({ text: "", url: "https://example.com/fallback", hasWebAuthnInput: false }),
+      context: () => ({
+        newCDPSession: async () => ({
+          on: () => {},
+          detach: async () => {},
+          send: async (method: string, params?: Record<string, unknown>) => {
+            fallbackCalls.push({ method, params });
+            if (method === "Page.startScreencast" && params?.format === "webp") {
+              throw new Error("Invalid parameters: unsupported screencast format webp");
+            }
+            if (method === "Page.captureScreenshot") {
+              return { data: "fallback-jpeg" };
+            }
+            return {};
+          },
+        }),
+      }),
+    };
+    const jpegSnap = await manager.start("jpeg-fallback", fallbackPage as never, { operatorId: "op-1" });
+    expect(jpegSnap.mimeType).toBe("image/jpeg");
+    const startCalls = fallbackCalls.filter((c) => c.method === "Page.startScreencast");
+    expect(startCalls.map((c) => c.params?.format)).toEqual(["webp", "jpeg"]);
+    await manager.stopAll();
+  });
 });

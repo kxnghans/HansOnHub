@@ -174,7 +174,7 @@ export interface AdminApiOptions {
   }>;
   lifecycleGate?: ProfileLifecycleGate;
   eventBus?: LocalNotificationEventBus;
-  issueTakeoverStreamTicket?: (profileId: string) => { streamTicket: string; streamPath: string };
+  issueTakeoverStreamTicket?: (profileId: string) => { streamTicket: string; streamPath: string; wsInput?: boolean };
   onKeepAwakeChange?: () => void;
   onPauseChange?: () => void;
   onPendingRequestCreated?: () => void;

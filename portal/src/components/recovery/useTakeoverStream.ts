@@ -329,6 +329,7 @@ export function useTakeoverStream({
         streamWsActiveRef.current = true;
       }
       const hdr = decoded.header;
+      const mimeType: "image/jpeg" | "image/webp" = hdr.mimeType === "image/webp" ? "image/webp" : "image/jpeg";
       // A visible viewer can acknowledge immediately. Withhold credits
       // while backgrounded so a hidden tab doesn't consume a live stream.
       if (document.hidden) deferredAcks++;
@@ -337,7 +338,7 @@ export function useTakeoverStream({
       if (closed || (!switchingRef.current && hdr.mode && hdr.mode !== streamModeRef.current)) return;
       const nextSnap: TakeoverFrameSnapshot = {
         profileId: typeof hdr.profileId === "string" ? hdr.profileId : activeProfileId,
-        mimeType: "image/jpeg",
+        mimeType,
         base64: "",
         width: typeof hdr.width === "number" ? hdr.width : 1280,
         height: typeof hdr.height === "number" ? hdr.height : 800,
@@ -364,15 +365,15 @@ export function useTakeoverStream({
         ...(Array.isArray(hdr.openPages) ? { openPages: hdr.openPages as TakeoverOpenPageSummary[] } : {}),
       };
       if (switchingRef.current) {
-        // A quiet page may send its only resized JPEG before the mode request returns.
+        // A quiet page may send its only resized frame before the mode request returns.
         if (nextSnap.mode && nextSnap.mode !== streamModeRef.current && decoded.imageBytes.byteLength) {
-          switchingFrame.current = { snap: nextSnap, image: new Blob([decoded.imageBytes], { type: "image/jpeg" }) };
+          switchingFrame.current = { snap: nextSnap, image: new Blob([decoded.imageBytes], { type: mimeType }) };
         }
         return;
       }
       if (decoded.imageBytes.byteLength) {
         painter.push(
-          new Blob([decoded.imageBytes], { type: "image/jpeg" }),
+          new Blob([decoded.imageBytes], { type: mimeType }),
           () => {
             if (closed) return;
             lastFrameHashRef.current = undefined;

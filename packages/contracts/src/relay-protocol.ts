@@ -88,6 +88,7 @@ export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE", "GET"]);
 export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
 export const RELAY_BINARY_DEFLATE_CAPABILITY = "binary_deflate_v1";
 export const RELAY_TAKEOVER_WS_CAPABILITY = "takeover_ws_v1";
+export const RELAY_TAKEOVER_WS_INPUT_CAPABILITY = "takeover_ws_input_v1";
 export const RELAY_BINARY_COMPRESS_THRESHOLD_BYTES = 1024;
 const RELAY_BINARY_MAGIC_0 = 0x48; // 'H'
 const RELAY_BINARY_MAGIC_1 = 0x48; // 'H'
@@ -241,6 +242,50 @@ export interface RelayTakeoverStreamEndedFrame {
   reason?: string;
 }
 
+export type RelayTakeoverMotionEvent =
+  | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "move"; x: number; y: number; buttons?: number };
+
+export interface RelayTakeoverInputFrame {
+  type: "takeover_input";
+  profileId: string;
+  lockId?: string;
+  sessionId?: string;
+  event: RelayTakeoverMotionEvent;
+}
+
+/** Validate a low-latency non-secret motion event (`scroll` or `move`) safe for WebSocket multiplexing. */
+export function parseTakeoverMotionEvent(raw: unknown): RelayTakeoverMotionEvent | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const x = typeof rec.x === "number" && Number.isFinite(rec.x) && rec.x >= 0 && rec.x <= 16_384 ? rec.x : null;
+  const y = typeof rec.y === "number" && Number.isFinite(rec.y) && rec.y >= 0 && rec.y <= 16_384 ? rec.y : null;
+  if (x === null || y === null) return null;
+  if (rec.type === "scroll") {
+    const deltaX =
+      typeof rec.deltaX === "number" && Number.isFinite(rec.deltaX) && rec.deltaX >= -10_000 && rec.deltaX <= 10_000
+        ? rec.deltaX
+        : null;
+    const deltaY =
+      typeof rec.deltaY === "number" && Number.isFinite(rec.deltaY) && rec.deltaY >= -10_000 && rec.deltaY <= 10_000
+        ? rec.deltaY
+        : null;
+    if (deltaX === null || deltaY === null) return null;
+    return { type: "scroll", x, y, deltaX, deltaY };
+  }
+  if (rec.type === "move") {
+    const buttons =
+      rec.buttons === undefined
+        ? undefined
+        : typeof rec.buttons === "number" && Number.isInteger(rec.buttons) && rec.buttons >= 0 && rec.buttons <= 7
+          ? rec.buttons
+          : null;
+    if (buttons === null) return null;
+    return buttons !== undefined ? { type: "move", x, y, buttons } : { type: "move", x, y };
+  }
+  return null;
+}
+
 export type RelayFrame =
   | RelayMcpRequestFrame
   | RelayMcpResponseFrame
@@ -248,6 +293,7 @@ export type RelayFrame =
   | RelayTakeoverResponseFrame
   | RelayTakeoverSubscribeFrame
   | RelayTakeoverStreamEndedFrame
+  | RelayTakeoverInputFrame
   | RelayPingFrame
   | RelayPongFrame;
 
@@ -742,6 +788,29 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
       type: "takeover_stream_ended",
       profileId: record.profileId,
       ...(reason ? { reason } : {}),
+    };
+  }
+
+  if (frameType === "takeover_input") {
+    if (typeof record.profileId !== "string" || record.profileId.length === 0 || record.profileId.length > 128) {
+      return null;
+    }
+    const event = parseTakeoverMotionEvent(record.event);
+    if (!event) return null;
+    const lockId =
+      typeof record.lockId === "string" && record.lockId.length > 0 && record.lockId.length <= 128
+        ? record.lockId
+        : undefined;
+    const sessionId =
+      typeof record.sessionId === "string" && record.sessionId.length > 0 && record.sessionId.length <= 128
+        ? record.sessionId
+        : undefined;
+    return {
+      type: "takeover_input",
+      profileId: record.profileId,
+      ...(lockId ? { lockId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      event,
     };
   }
 

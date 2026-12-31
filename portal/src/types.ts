@@ -551,7 +551,7 @@ export interface TakeoverVaultAccount {
 
 export interface TakeoverFrameSnapshot {
   profileId: string;
-  mimeType: "image/jpeg";
+  mimeType: "image/jpeg" | "image/webp";
   base64: string;
   width: number;
   height: number;
@@ -664,6 +664,7 @@ export type TakeoverCallResult =
       redacted?: boolean;
       streamTicket?: string;
       streamPath?: string;
+      wsInput?: boolean;
       ok?: boolean;
     }
   | void;

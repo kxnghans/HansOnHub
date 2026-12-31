@@ -5,7 +5,7 @@ import path from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { PlaywrightBrowserRuntime } from "../../../src/browser/runtime";
 import { isSignInRoute } from "../../../src/browser/page/auth-observation";
-import { TakeoverSessionManager } from "../../../src/browser/takeover-session";
+import { TAKEOVER_BANDWIDTH_PRESETS, TakeoverSessionManager } from "../../../src/browser/takeover-session";
 import {
   buildCloudApprovalSummary,
   normalizeCloudActionType,
@@ -140,7 +140,12 @@ describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
       expect(cdpCalls.some((c) => c.method === "Emulation.setDeviceMetricsOverride")).toBe(true);
       await manager.setBandwidthProfile("work", "low", { sessionId: "tab-a", lockId: switched.lockId });
       const lastStart = [...cdpCalls].reverse().find((c) => c.method === "Page.startScreencast");
-      expect(lastStart?.params).toMatchObject({ quality: 65, maxWidth: 1280, maxHeight: 800 });
+      expect(lastStart?.params).toMatchObject({
+        quality: TAKEOVER_BANDWIDTH_PRESETS.low.quality,
+        maxWidth: TAKEOVER_BANDWIDTH_PRESETS.low.maxWidth,
+        maxHeight: TAKEOVER_BANDWIDTH_PRESETS.low.maxHeight,
+        everyNthFrame: 1,
+      });
 
       const afterClick = await manager.dispatchInput(
         "work",
