@@ -377,7 +377,7 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
     </button>
     {compact && menuOpen && (
       <div role="menu" aria-label={`${profile.name} session actions`} className="session-context-menu"
-        style={{ position: "absolute", top: "100%", right: 0, zIndex: 40, marginTop: 6, minWidth: 152, padding: 4, borderRadius: 10, background: "var(--surface-elevated)", border: "1px solid var(--border)", boxShadow: "var(--shadow-lg, 0 8px 24px rgba(0,0,0,0.45))" }}>
+        style={{ position: "absolute", top: "100%", right: 0, zIndex: 40, marginTop: 6, minWidth: 152, padding: 4, borderRadius: 10, background: "var(--surface-elevated)", border: "1px solid var(--border)", boxShadow: "var(--shadow-lg)" }}>
         <button type="button" role="menuitem" className="btn-ghost" style={{ width: "100%", justifyContent: "flex-start" }}
           onClick={() => { setMenuOpen(false); watch.open(key, controlled ? "control" : "watch"); }}>
           Open session

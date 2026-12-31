@@ -1673,45 +1673,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return false;
   }
 
-  private isOriginAllowedForProfile(id: string, origin: string): boolean {
-    const profile = this.store?.getProfile(id);
-    if (!profile) return false;
-    const controls = this.store?.controls?.read().controls;
-    const resolved = controls && resolveControls(controls, { profileId: id, origin });
-    const optOutAllowed = !profile.isProtected && (resolved
-      ? resolved.read && !resolved.strictMode
-      : profile.browseMode === "open_browsing");
-    if (optOutAllowed) return true;
-    return (
-      this.store?.listPolicies({ profileId: id, activeOnly: true }).some(
-        (p) => p.readAllowed && (p.origin === origin || this.policy.evaluateNavigation(p.clientId, id, origin).allowed),
-      ) ?? false
-    );
-  }
-
-  private isPostLoginRedirectAllowed(id: string, fromOrigin: string, toOrigin: string | null): boolean {
-    if (!toOrigin || !toOrigin.startsWith("https://")) return false;
-    if (fromOrigin === toOrigin) return true;
-    try {
-      const fromHost = new URL(fromOrigin).hostname.toLowerCase();
-      const toHost = new URL(toOrigin).hostname.toLowerCase();
-      const isIdpHost =
-        AUTH_SUBDOMAIN_PATTERN.test(fromHost) ||
-        fromHost === "appleid.apple.com";
-      const fromParts = fromHost.split(".");
-      const toParts = toHost.split(".");
-      const sameRegistrableSite =
-        fromParts.length >= 2 &&
-        toParts.length >= 2 &&
-        fromParts.slice(-2).join(".") === toParts.slice(-2).join(".");
-      if (sameRegistrableSite) return true;
-      if (isIdpHost && this.isOriginAllowedForProfile(id, toOrigin)) return true;
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
   public async takeoverVault(id: string, request: TakeoverVaultRequest) {
     const authorize = () => {
       this.assertTakeoverAllowed(id);
