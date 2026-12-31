@@ -44,6 +44,7 @@ import { registerNavigationTools } from "./mcp-tools/navigation-tools";
 import { registerInteractTool } from "./mcp-tools/interact-tool";
 import { registerPolicyAdminTools, registerReadDaemonLogsTool } from "./mcp-tools/policy-admin-tools";
 import { registerVaultPaymentTools } from "./mcp-tools/vault-payment-tools";
+import { registerSkillsTool } from "./mcp-tools/skills-tool";
 
 export type { McpDiagnosticsContext, McpToolsOptions };
 
@@ -557,6 +558,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   registerPolicyAdminTools(ctx);
   registerVaultPaymentTools(ctx);
   registerReadDaemonLogsTool(ctx);
+  registerSkillsTool(ctx);
 
   // Memoize the 4 public MCP tool catalog variants (filesEnabled x advancedEnabled)
   // so tools/list and control updates avoid recompiling Zod schemas and hashing identical descriptors.
