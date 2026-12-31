@@ -375,6 +375,7 @@ describe("Worker guard security & compatibility", () => {
 
       // Explicitly Blocked sites are still stopped at the Document navigation layer in normal mode.
       await expect(normalPage.goto(deniedHttpOrigin)).rejects.toThrow();
+      await normalPage.waitForURL("chrome-error://chromewebdata/", { timeout: 500 }).catch(() => {});
 
       // 2. Protected profile (and Strict Mode): full lockdown engages cleanly.
       expect(policy.requiresStrictIsolation(client.id, "locked")).toBe(true);
@@ -416,26 +417,76 @@ describe("Worker guard security & compatibility", () => {
       expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("function");
       expect(await normalPage.evaluate(() => Object.getOwnPropertyDescriptor(globalThis, "Worker")?.configurable)).toBe(true);
       await expect(normalPage.goto(deniedHttpOrigin)).rejects.toThrow();
+      await normalPage.waitForURL("chrome-error://chromewebdata/", { timeout: 500 }).catch(() => {});
 
-      // 4. Site-level strictMode: true override engages strict isolation only for that origin.
-      store.upsertPolicy({
-        clientId: client.id,
-        profileId: "normal",
-        origin: allowedOrigin,
-        readAllowed: true,
-        interactMode: "allow",
+      // 4. Site-level strictMode: true override engages strict isolation only for that origin,
+      // blocks ungranted third-party subresources, engages across 302 redirects, and restores
+      // native JS APIs when navigating back to an opt-out origin.
+      const thirdPartySrv = Bun.serve({
+        port: 0,
+        fetch(req) {
+          const { pathname } = new URL(req.url);
+          if (pathname === "/redirect-strict") {
+            return new Response(null, { status: 302, headers: { location: allowedOrigin } });
+          }
+          return new Response("<!doctype html><html><body>opt-out</body></html>", {
+            headers: { "content-type": "text/html" },
+          });
+        },
       });
-      const optOut = store.controls.read();
-      store.controls.save(optOut.revision, {
-        ...optOut.controls,
-        sites: { ...optOut.controls.sites, [allowedOrigin]: { strictMode: true } },
-      });
-      expect(policy.requiresStrictIsolation(client.id, "normal")).toBe(false);
-      expect(policy.requiresStrictIsolation(client.id, "normal", allowedOrigin)).toBe(true);
-      await normalInterceptor.ensureAttached(allowedOrigin);
-      expect(normalInterceptor.isStrictIsolationActive()).toBe(true);
-      await normalPage.goto(allowedOrigin);
-      expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("undefined");
+      const thirdPartyOrigin = `http://127.0.0.1:${thirdPartySrv.port}`;
+      try {
+        store.upsertPolicy({
+          clientId: client.id,
+          profileId: "normal",
+          origin: allowedOrigin,
+          readAllowed: true,
+          interactMode: "allow",
+        });
+        const optOut = store.controls.read();
+        store.controls.save(optOut.revision, {
+          ...optOut.controls,
+          sites: { ...optOut.controls.sites, [allowedOrigin]: { strictMode: true } },
+        });
+        expect(policy.requiresStrictIsolation(client.id, "normal")).toBe(false);
+        expect(policy.requiresStrictIsolation(client.id, "normal", allowedOrigin)).toBe(true);
+
+        // Strict-site parent must NOT receive implicit opt-out authorization for third-party subresources.
+        const subresourceDecision = policy.evaluateNetworkRequest(
+          client.id,
+          "normal",
+          `${thirdPartyOrigin}/script.js`,
+          "script",
+          allowedOrigin,
+        );
+        expect(subresourceDecision.allowed).toBe(false);
+
+        // Navigating to an opt-out origin first keeps native APIs.
+        await normalInterceptor.ensureAttached(thirdPartyOrigin);
+        expect(normalInterceptor.isStrictIsolationActive()).toBe(false);
+        await normalPage.goto(thirdPartyOrigin);
+        expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("function");
+
+        // Server-side 302 redirect from opt-out origin -> strictMode: true origin fails closed
+        // before any unguarded document bytes load, then arms strict isolation cleanly for replay.
+        await expect(normalPage.goto(`${thirdPartyOrigin}/redirect-strict`)).rejects.toThrow();
+        const upgradedUrl = await normalInterceptor.consumePendingStrictUpgrade();
+        expect(upgradedUrl?.startsWith(allowedOrigin)).toBe(true);
+        expect(normalInterceptor.isStrictIsolationActive()).toBe(true);
+        await normalPage.waitForURL("chrome-error://chromewebdata/", { timeout: 500 }).catch(() => {});
+        await normalPage.goto(upgradedUrl!);
+        expect(normalPage.url().startsWith(allowedOrigin)).toBe(true);
+        expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("undefined");
+
+        // Navigating from a strictMode: true site back to an opt-out site restores native SharedWorker/Worker.
+        await normalInterceptor.ensureAttached(thirdPartyOrigin);
+        expect(normalInterceptor.isStrictIsolationActive()).toBe(false);
+        await normalPage.goto(thirdPartyOrigin);
+        expect(await normalPage.evaluate(() => typeof SharedWorker)).toBe("function");
+        expect(await normalPage.evaluate(() => Object.getOwnPropertyDescriptor(globalThis, "Worker")?.configurable)).toBe(true);
+      } finally {
+        thirdPartySrv.stop(true);
+      }
     } finally {
       await normalInterceptor.detach().catch(() => {});
       await lockedInterceptor.detach().catch(() => {});

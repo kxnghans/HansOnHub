@@ -330,9 +330,10 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
 
     // Resolve subresources: in Opt-Out mode (strictMode === false), auto-allow non-tracker third-party
-    // subresources whenever the parent document is authorized. In Strict Mode (strictMode === true),
-    // enforce explicit companion presets (`hasCompanion`) only.
+    // subresources whenever the parent document is authorized. In Strict Mode (including a site-level
+    // strictMode: true override on the parent document), enforce explicit grants or companion presets only.
     const isStrictMode = resolved?.strictMode ?? false;
+    let parentStrictMode = false;
     const isSubresource =
       options?.resource !== undefined &&
       options.resource !== "document" &&
@@ -340,7 +341,10 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     if (options?.resource && options.parentUrl && !profile.isProtected && globalDefaults.read !== "block") {
       const parent = this.resolveAuthorizedReadPolicy(clientId, profileId, options.parentUrl);
       if (parent.ok) {
-        if (!isStrictMode && isSubresource && !isSilentTrackerOrigin(origin)) {
+        if (options.resource !== "document") {
+          parentStrictMode = parent.resolved?.strictMode ?? false;
+        }
+        if (!isStrictMode && !parentStrictMode && isSubresource && !isSilentTrackerOrigin(origin)) {
           return { ok: true, origin, policy: null, grantKind: "scope" };
         }
         if (parent.policy && parent.policy.origin === parent.origin &&
@@ -359,14 +363,13 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     // Protected profiles never fall back to opt-out, client-wide, or open-browsing read access.
     if (profile.isProtected !== true && globalDefaults.read !== "block") {
       // Opt-out default (strictMode === false): sites are accessible unless explicitly denied,
-      // locked by guardrails, or read is disabled at this scope. Evaluate opt-out BEFORE legacy
-      // open_browsing so Write/Files/Submit toggles remain effective on open_browsing profiles too.
-      if (resolved && !resolved.strictMode) {
+      // locked by guardrails, parent document enforces strictMode, or read is disabled at this scope.
+      if (resolved && !resolved.strictMode && !parentStrictMode) {
         return { ok: true, origin, policy: null, resolved, grantKind: "opt_out" };
       }
 
       // Legacy fallback when controls store is absent on open_browsing profiles.
-      if (!resolved?.strictMode && profile.browseMode === "open_browsing") {
+      if (!resolved?.strictMode && !parentStrictMode && profile.browseMode === "open_browsing") {
         const profilePolicies = this.store.listPolicies({
           clientId,
           profileId: profile.id,

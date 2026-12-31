@@ -471,48 +471,65 @@ export async function navigatePage(params: {
         );
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : "";
-      let blocked = interceptor.getLastBlockedDocument();
-
-      // Synchronous JS redirects can interrupt page.goto milliseconds before CDP reports the blocked hop.
-      if (
-        !blocked &&
-        (message.includes("interrupted by another navigation") ||
-          message.includes("ERR_ABORTED") ||
-          message.includes("ERR_FAILED"))
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 80));
-        blocked = interceptor.getLastBlockedDocument();
-      }
-
-      // Also inspect an interrupted navigation's target URL directly against live policy.
-      const interruptedMatch = /interrupted by another navigation to "([^"]+)"/.exec(message);
-      const interruptedUrl = interruptedMatch?.[1];
-      const interruptedDecision = interruptedUrl
-        ? policy.evaluateNavigation(clientId, profileId, interruptedUrl)
-        : null;
-
-      if (
-        blocked ||
-        message.includes("ERR_BLOCKED_BY_CLIENT") ||
-        (interruptedDecision !== null && !interruptedDecision.allowed)
-      ) {
-        // Drain the aborted navigation back to about:blank so prior page scripts fully tear down.
-        await resetPageToBlank(page);
-        tab.lastHttpStatus = null;
-        interceptor.clearLastBlocked();
-        throw buildBlockedRedirectError({
-          message: "Navigation or redirect blocked by origin policy",
-          blockedOrigin: blocked?.origin ?? interruptedDecision?.origin ?? null,
-          fallbackReasonCode:
-            blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
-          redirectUrl: interruptedUrl ?? lastRedirectLocation,
+      // If an opt-out tab redirected into a site-level strictMode origin, the interceptor failed
+      // the unguarded hop closed and armed Strict Mode. Replay the navigation once under lockdown.
+      const strictUpgradeUrl =
+        typeof interceptor.consumePendingStrictUpgrade === "function"
+          ? await interceptor.consumePendingStrictUpgrade()
+          : null;
+      if (strictUpgradeUrl) {
+        const upgradedResponse = await page.goto(strictUpgradeUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: NAVIGATE_TIMEOUT_MS,
         });
+        httpStatus = upgradedResponse
+          ? upgradedResponse.status()
+          : (latestMainFrameStatus ?? tab.lastHttpStatus);
+        tab.lastHttpStatus = httpStatus;
+      } else {
+        const message = err instanceof Error ? err.message : "";
+        let blocked = interceptor.getLastBlockedDocument();
+
+        // Synchronous JS redirects can interrupt page.goto milliseconds before CDP reports the blocked hop.
+        if (
+          !blocked &&
+          (message.includes("interrupted by another navigation") ||
+            message.includes("ERR_ABORTED") ||
+            message.includes("ERR_FAILED"))
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          blocked = interceptor.getLastBlockedDocument();
+        }
+
+        // Also inspect an interrupted navigation's target URL directly against live policy.
+        const interruptedMatch = /interrupted by another navigation to "([^"]+)"/.exec(message);
+        const interruptedUrl = interruptedMatch?.[1];
+        const interruptedDecision = interruptedUrl
+          ? policy.evaluateNavigation(clientId, profileId, interruptedUrl)
+          : null;
+
+        if (
+          blocked ||
+          message.includes("ERR_BLOCKED_BY_CLIENT") ||
+          (interruptedDecision !== null && !interruptedDecision.allowed)
+        ) {
+          // Drain the aborted navigation back to about:blank so prior page scripts fully tear down.
+          await resetPageToBlank(page);
+          tab.lastHttpStatus = null;
+          interceptor.clearLastBlocked();
+          throw buildBlockedRedirectError({
+            message: "Navigation or redirect blocked by origin policy",
+            blockedOrigin: blocked?.origin ?? interruptedDecision?.origin ?? null,
+            fallbackReasonCode:
+              blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
+            redirectUrl: interruptedUrl ?? lastRedirectLocation,
+          });
+        }
+        if (isHansonError(err)) {
+          throw err;
+        }
+        throw navigationFailure(tab, destination);
       }
-      if (isHansonError(err)) {
-        throw err;
-      }
-      throw navigationFailure(tab, destination);
     }
 
     // Catch immediate client-side redirects blocked right as domcontentloaded settled.

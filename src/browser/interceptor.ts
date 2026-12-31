@@ -1105,7 +1105,10 @@ export class PagePolicyInterceptor {
 
   private workerGuardHandle: WorkerTargetGuardHandle | null = null;
   private readonly popupWorkerGuards = new Map<CDPSession, WorkerTargetGuardHandle>();
+  private readonly popupStrictStates = new WeakMap<CDPSession, boolean>();
   private strictIsolation = false;
+  private strictSyncChain: Promise<void> = Promise.resolve();
+  private pendingStrictUpgradeUrl: string | null = null;
   private readonly routedWebSockets = new WeakSet<Page>();
 
   private resolveStrictIsolation(targetUrl?: string): boolean {
@@ -1132,8 +1135,23 @@ export class PagePolicyInterceptor {
     return this.strictIsolation;
   }
 
-  private activeFetchPatterns() {
-    if (this.strictIsolation) return STRICT_AGENT_FETCH_PATTERNS;
+  /**
+   * When an opt-out tab redirects into a site-level `strictMode: true` origin, `handleCdpRequestPaused`
+   * fails the unguarded request closed (Chromium blocks `Page.addScriptToEvaluateOnNewDocument` while a
+   * main-frame Fetch request is paused) and schedules strict guard installation. Callers can await this
+   * to complete the upgrade and safely replay the navigation under full Strict Mode lockdown.
+   */
+  public async consumePendingStrictUpgrade(): Promise<string | null> {
+    const url = this.pendingStrictUpgradeUrl;
+    if (!url) return null;
+    this.pendingStrictUpgradeUrl = null;
+    await this.strictSyncChain;
+    await this.ensureAttached(url);
+    return url;
+  }
+
+  private activeFetchPatterns(strict = this.strictIsolation) {
+    if (strict) return STRICT_AGENT_FETCH_PATTERNS;
     return this.downloadCaptureArmed ? DOWNLOAD_ARMED_FETCH_PATTERNS : STANDARD_AGENT_FETCH_PATTERNS;
   }
 
@@ -1167,7 +1185,8 @@ export class PagePolicyInterceptor {
     // callback across toggles instead of stacking handlers on every upgrade.
     if (this.routedWebSockets.has(page)) return;
     const wsHandler = (ws: WebSocketRoute) => {
-      const check = this.evaluateRequest(ws.url(), "websocket");
+      const parentUrl = page.isClosed() ? undefined : page.url();
+      const check = this.evaluateRequest(ws.url(), "websocket", parentUrl);
       if (!check.allowed) {
         void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
         return;
@@ -1179,38 +1198,60 @@ export class PagePolicyInterceptor {
   }
 
   private async syncStrictIsolation(targetUrl?: string): Promise<void> {
-    const desired = this.resolveStrictIsolation(targetUrl);
-    if (desired === this.strictIsolation || !this.cdpSession || !this.attached) {
-      return;
-    }
-    this.strictIsolation = desired;
-    const patterns = this.activeFetchPatterns();
-    await this.cdpSession.send("Fetch.enable", { patterns }).catch(() => {});
-    for (const popupSession of this.popupSessions.keys()) {
-      await popupSession.send("Fetch.enable", { patterns }).catch(() => {});
-    }
-
-    if (desired) {
-      if (!this.workerGuardHandle) {
-        await this.attachStrictPageGuards(this.page, this.cdpSession, false).catch(() => {});
+    const run = async (): Promise<void> => {
+      const desired = this.resolveStrictIsolation(targetUrl);
+      if (desired === this.strictIsolation || !this.cdpSession || !this.attached) {
+        return;
       }
-      for (const entry of this.frameSessions.values()) {
-        if (entry.page !== this.page && !entry.page.isClosed() && !this.popupWorkerGuards.has(entry.session)) {
-          await this.attachStrictPageGuards(entry.page, entry.session, true).catch(() => {});
+      const patterns = this.activeFetchPatterns(desired);
+      if (desired) {
+        // Install guards and enable strict Fetch before recording strictIsolation=true; fail closed on error.
+        if (!this.workerGuardHandle) {
+          await this.attachStrictPageGuards(this.page, this.cdpSession, false);
         }
+        await this.cdpSession.send("Fetch.enable", { patterns });
+        this.strictIsolation = true;
+      } else {
+        await this.cdpSession.send("Fetch.enable", { patterns }).catch(() => {});
+        const rootGuard = this.workerGuardHandle;
+        this.workerGuardHandle = null;
+        if (rootGuard) await rootGuard.cleanup().catch(() => {});
+        await this.cdpSession.send("Network.setBypassServiceWorker", { bypass: false }).catch(() => {});
+        this.strictIsolation = false;
       }
-    } else {
-      const rootGuard = this.workerGuardHandle;
-      this.workerGuardHandle = null;
-      if (rootGuard) await rootGuard.cleanup().catch(() => {});
-      await this.cdpSession.send("Network.setBypassServiceWorker", { bypass: false }).catch(() => {});
-      for (const [popupSession, guard] of this.popupWorkerGuards.entries()) {
+      await this.coordinator.syncContextRoute();
+    };
+    const next = this.strictSyncChain.then(run, run);
+    this.strictSyncChain = next.catch(() => {});
+    return next;
+  }
+
+  private async syncPopupStrictIsolation(popup: Page, popupSession: CDPSession, targetUrl?: string): Promise<void> {
+    const run = async (): Promise<void> => {
+      if (!this.attached || popup.isClosed()) return;
+      const desired = this.resolveStrictIsolation(targetUrl ?? popup.url());
+      const current = this.popupStrictStates.get(popupSession) ?? false;
+      if (desired === current) return;
+      const patterns = this.activeFetchPatterns(desired);
+      if (desired) {
+        if (!this.popupWorkerGuards.has(popupSession)) {
+          await this.attachStrictPageGuards(popup, popupSession, true);
+        }
+        await popupSession.send("Fetch.enable", { patterns });
+        this.popupStrictStates.set(popupSession, true);
+      } else {
+        await popupSession.send("Fetch.enable", { patterns }).catch(() => {});
+        const guard = this.popupWorkerGuards.get(popupSession);
         this.popupWorkerGuards.delete(popupSession);
-        await guard.cleanup().catch(() => {});
+        if (guard) await guard.cleanup().catch(() => {});
         await popupSession.send("Network.setBypassServiceWorker", { bypass: false }).catch(() => {});
+        this.popupStrictStates.set(popupSession, false);
       }
-    }
-    await this.coordinator.syncContextRoute();
+      await this.coordinator.syncContextRoute();
+    };
+    const next = this.strictSyncChain.then(run, run);
+    this.strictSyncChain = next.catch(() => {});
+    return next;
   }
 
   constructor(params: {
@@ -1693,13 +1734,16 @@ export class PagePolicyInterceptor {
       });
 
       await popupSession.send("Page.enable").catch(() => {});
-      await popupSession.send("Fetch.enable", { patterns: this.activeFetchPatterns() });
-      if (this.strictIsolation) {
+      const initialPopupUrl = popup.url();
+      const popupStrict = this.resolveStrictIsolation(isBlankUrl(initialPopupUrl) ? undefined : initialPopupUrl);
+      await popupSession.send("Fetch.enable", { patterns: this.activeFetchPatterns(popupStrict) });
+      if (popupStrict) {
         await this.attachStrictPageGuards(popup, popupSession, true);
+        this.popupStrictStates.set(popupSession, true);
       } else {
+        this.popupStrictStates.set(popupSession, false);
         // Without context.route in standard mode, verify the popup's initial URL against Document policy
         // (blocking SSRF loopback/LAN or explicitly Blocked sites immediately).
-        const initialPopupUrl = popup.url();
         if (!isBlankUrl(initialPopupUrl) && !this.evaluateRequest(initialPopupUrl, "document").allowed) {
           throw new Error("Popup initial origin blocked by policy");
         }
@@ -1954,9 +1998,43 @@ export class PagePolicyInterceptor {
 
     try {
       if (check.allowed) {
-        await session.send("Fetch.continueRequest", { requestId: event.requestId });
-        if (resourceType === "document" && !isSubFrame && !closeOnBlockPage) {
-          void this.syncStrictIsolation(event.request.url).catch(() => {});
+        if (resourceType === "document" && !isSubFrame) {
+          const isPopup = Boolean(closeOnBlockPage);
+          const targetPage = closeOnBlockPage ?? this.page;
+          const currentStrict = isPopup ? (this.popupStrictStates.get(session) ?? false) : this.strictIsolation;
+          const desiredStrict = this.resolveStrictIsolation(event.request.url);
+          if (desiredStrict && !currentStrict) {
+            // Fail closed before any unguarded document bytes reach the renderer: Chromium deadlocks
+            // renderer CDP commands (`Page.addScriptToEvaluateOnNewDocument`) while a main-frame Fetch
+            // request is paused. Arm strict isolation immediately after failing so the caller can retry
+            // cleanly under full Strict Mode lockdown.
+            await session.send("Fetch.failRequest", {
+              requestId: event.requestId,
+              errorReason: "BlockedByClient",
+            });
+            if (isPopup) {
+              void this.syncPopupStrictIsolation(targetPage, session, event.request.url).catch(() => {});
+              if (closeOnBlockPage && !closeOnBlockPage.isClosed()) {
+                await closeOnBlockPage.close().catch(() => {});
+              }
+            } else {
+              this.pendingStrictUpgradeUrl = event.request.url;
+              void this.syncStrictIsolation(event.request.url).catch(() => {});
+            }
+            return;
+          }
+          await session.send("Fetch.continueRequest", { requestId: event.requestId });
+          if (!desiredStrict && currentStrict) {
+            // Schedule downgrade after the navigation unwinds (failing safe/strict during the hop
+            // without deadlocking Chromium's paused Fetch queue).
+            if (isPopup) {
+              void this.syncPopupStrictIsolation(targetPage, session, event.request.url).catch(() => {});
+            } else {
+              void this.syncStrictIsolation(event.request.url).catch(() => {});
+            }
+          }
+        } else {
+          await session.send("Fetch.continueRequest", { requestId: event.requestId });
         }
       } else {
         await session.send("Fetch.failRequest", {

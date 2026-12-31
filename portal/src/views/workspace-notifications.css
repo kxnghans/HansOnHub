@@ -4,10 +4,16 @@
   min-width: 0;
 }
 
-.workspace-notifications > .session-icons {
-  margin: 0 16px 14px;
+.workspace-notifications > .session-icons,
+.workspace-notifications > .session-icons-collapse {
+  margin: 0 16px 0;
   max-width: calc(100% - 32px);
   align-self: stretch;
+}
+
+.workspace-notifications > .session-icons,
+.workspace-notifications > .session-icons-collapse.is-open {
+  margin-bottom: 14px;
 }
 
 .notif-advisory-body {

@@ -1066,21 +1066,19 @@ summary:focus-visible {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transform: translateY(-4px);
-  filter: blur(3px);
+  filter: blur(2px);
   pointer-events: none;
   margin: 0;
   transition:
     grid-template-rows 280ms var(--ease-silk),
+    margin-bottom 280ms var(--ease-silk),
     opacity 220ms var(--ease-silk),
-    transform 280ms var(--ease-silk),
     filter 220ms var(--ease-silk);
 }
 
 .session-icons-collapse.is-open {
   grid-template-rows: 1fr;
   opacity: 1;
-  transform: translateY(0);
   filter: blur(0);
   pointer-events: auto;
 }
