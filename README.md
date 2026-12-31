@@ -10,7 +10,7 @@
 
 <h1 align="center">HansOnHub</h1>
 
-<p align="center">Give AI clients scoped access to your signed-in browser sessions. Cookies and vault secrets stay on your device.</p>
+<p align="center">Give AI clients scoped access to your signed-in browser sessions. Browser profiles, cookies, and vault secrets stay on your device.</p>
 
 <p align="center">
   <a href="https://hansonhub.dev"><strong>Website</strong></a> ·
@@ -19,8 +19,6 @@
   <a href="./docs/README.md">Developer Docs</a> ·
   <a href="https://github.com/kxnghans/HansOnHub/releases">Releases</a>
 </p>
-
-HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect locally or remotely. The daemon enforces permissions on the browser host, where browser profiles, cookies, and vault credentials stay.
 
 <p align="center">
   <picture>
@@ -32,13 +30,13 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Quick start
 
-1. **Start Hub on the browser host.** Install Node.js 18+, Bun 1.2+, and Chromium, Chrome, Brave, or Edge. The npm launcher uses Bun when a native platform binary is unavailable. Run:
+1. **Start Hub on the browser host.** Install Node.js 18+ and Chrome, Chromium, Brave, or Edge. Supported platforms use prebuilt native binaries with no Bun install required (Bun 1.2+ is used as fallback or from source). Run:
 
    ```bash
    npx @hansonhub/cli init --auto
    ```
 
-   For the Beta lane, use `npx @hansonhub/cli@beta init --auto`. The CLI sets up a default profile and local client, then prints the local Control Portal link and client snippets. Prebuilt release binaries run without Bun. Guest Mode needs no HansOnHub account, hosted Relay, or control-plane sync.
+   For the Beta lane, use `npx @hansonhub/cli@beta init --auto`. The CLI creates a default profile and local client, then prints the local Control Portal link and client snippets. Guest Mode needs no account, hosted Relay, or cloud sync.
 
 2. **Connect your MCP client.** Choose a transport supported by your client.
 
@@ -52,10 +50,10 @@ HansOnHub gives AI clients scoped access to signed-in Chromium sessions. Connect
 
 ## Controls and data
 
-- **Permissions follow the connection and site.** Hub resolves Global → Device → Profile → Site / Client controls. Read and Write start on, Files and Submit & delete start off, and Secrets & sign-in and Payments default to Ask. Once Files is enabled, transfers up to 5 GiB run automatically while larger files request Portal approval. Actions requiring approval wait, blocked actions never run, and Strict Mode enforces per-origin allowlisting.
-- **The browser runs on the Hub host.** Relay forwards permitted MCP traffic without storing browser payloads. Permitted page results reach the AI client. Paired devices sync limited metadata to the hosted Control Portal. See [data boundaries](docs/architecture.md#data-and-permissions).
-- **You control sign-in.** Bound local vaults can fill credentials without exposing them to agents. Use the Control Portal for human challenges such as a passkey or CAPTCHA. Remote Takeover encrypts typed and pasted input to the browser host.
-- **The tool catalog follows scope.** Discover the connected client's tools. Files and advanced diagnostics depend on profile and client controls. HansOn Cloud and HansOn Teams are waitlist offerings.
+- **Permissions follow the connection and site.** Hub resolves Global → Device → Profile → Site / Client controls. Read and Write start on in standard Chrome, Files and Submit & delete start off, and Secrets & sign-in and Payments default to Ask. Once Files is on, transfers up to 5 GiB run automatically and larger files request Portal approval. Ask actions pause, blocked actions never run, and Strict Mode enforces per-origin allowlists and worker isolation.
+- **The browser runs on the Hub host.** Relay forwards permitted MCP traffic in memory without storing browser payloads. Permitted page results reach the client; paired devices sync only non-secret control-plane metadata. See [data boundaries](docs/architecture.md#data-and-permissions).
+- **You control sign-in.** Bound local vaults fill credentials without exposing them to agents. Use 60 FPS WebP Take Over in the Control Portal for 2FA, passkeys, or anti-bot walls (typed and pasted input is end-to-end encrypted to the host).
+- **The tool catalog follows scope.** Query `tools/list` for a client's active tools. Files and Advanced tools depend on profile and client controls. HansOn Cloud and HansOn Teams remain waitlist offerings.
 
 ## Documentation
 

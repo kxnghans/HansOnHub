@@ -8,7 +8,7 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 ## Review a live session
 
-In Workspace, select a globe under Notifications to watch that browser. The row stays visible when notifications collapse, shows a site favicon for the active agent tab or open popup when available, and flashes a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
+In Workspace, select a globe under Notifications to watch that browser. The active-sessions row collapses smoothly when no sessions are running and stays visible while at least one session is active, showing a site favicon for the active tab or open popup and a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
 
 The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
 

@@ -342,6 +342,9 @@ export async function showAgentVisualAction(
         }
       };
 
+      const hasTravel = hasCoords && (Math.abs(endX - startX) > 6 || Math.abs(endY - startY) > 6);
+      const arrivalDelayMs = hasTravel ? 140 : 0;
+
       if (p.box) {
         const highlight = document.createElement("div");
         highlight.className = p.blind ? "hh-highlight blind" : "hh-highlight";
@@ -349,19 +352,20 @@ export async function showAgentVisualAction(
           boxSizing: "border-box",
           position: "fixed",
           pointerEvents: "none",
-          left: `${Math.max(0, p.box.x - 3)}px`,
-          top: `${Math.max(0, p.box.y - 3)}px`,
+          left: `${p.box.x - 3}px`,
+          top: `${p.box.y - 3}px`,
           width: `${p.box.width + 6}px`,
           height: `${p.box.height + 6}px`,
           borderRadius: "7px",
           border: p.blind ? "1.5px solid rgba(245, 158, 11, 0.88)" : "1.5px solid rgba(16, 185, 129, 0.85)",
           background: p.blind ? "rgba(245, 158, 11, 0.08)" : "rgba(16, 185, 129, 0.08)",
           boxShadow: p.blind ? "0 0 0 3px rgba(245, 158, 11, 0.14)" : "0 0 0 3px rgba(16, 185, 129, 0.14)",
+          opacity: "0",
         });
         animateSafe(
           highlight,
-          [{ opacity: 0 }, { opacity: 1, offset: 0.15 }, { opacity: 1, offset: 0.75 }, { opacity: 0 }],
-          { duration: 760, easing: "ease", fill: "forwards" },
+          [{ opacity: 0 }, { opacity: 1, offset: 0.14 }, { opacity: 1, offset: 0.78 }, { opacity: 0 }],
+          { duration: 760, delay: Math.max(0, arrivalDelayMs - 30), easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
         );
         shadow.appendChild(highlight);
       }
@@ -443,9 +447,9 @@ export async function showAgentVisualAction(
           );
           shadow.appendChild(el);
         };
-        addRipple(0);
+        addRipple(arrivalDelayMs);
         if (p.type === "double_click") {
-          addRipple(110, "ring-2");
+          addRipple(arrivalDelayMs + 110, "ring-2");
         }
       }
 
@@ -460,7 +464,7 @@ export async function showAgentVisualAction(
           left: "0",
           width: "24px",
           height: "24px",
-          margin: "-2px 0 0 -2px",
+          margin: "-3px 0 0 -4px",
           willChange: "transform, opacity",
           filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.38))",
         });
@@ -484,20 +488,20 @@ export async function showAgentVisualAction(
         const cursorFrames: Keyframe[] = isDrag
           ? [
               { opacity: 0.95, transform: `translate3d(${startX}px, ${startY}px, 0)` },
-              { opacity: 1, transform: `translate3d(${p.x}px, ${p.y}px, 0)`, offset: 0.12 },
-              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.36 },
+              { opacity: 1, transform: `translate3d(${p.x}px, ${p.y}px, 0)`, offset: 0.08 },
+              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.34 },
               { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.86 },
               { opacity: 0, transform: `translate3d(${endX}px, ${endY}px, 0)` },
             ]
           : [
               { opacity: 0.95, transform: `translate3d(${startX}px, ${startY}px, 0)` },
-              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.14 },
+              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.08 },
               { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.86 },
               { opacity: 0, transform: `translate3d(${endX}px, ${endY}px, 0)` },
             ];
         animateSafe(cursor, cursorFrames, {
-          duration: 2400,
-          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          duration: 1900,
+          easing: "cubic-bezier(0.16, 1, 0.3, 1)",
           fill: "forwards",
         });
         shadow.appendChild(cursor);

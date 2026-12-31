@@ -911,3 +911,145 @@ test("Control dock adapts to input/selection/login context, barrier pill dismiss
     expect(searchAttempts).toBe(2);
     expect(doc.querySelectorAll(".takeover-vault-row")).toHaveLength(1);
   }));
+
+test("a roaming viewer resumes with a fresh ticket, preserves ownership and ignores old sockets", () =>
+  withPortal(async (win, root) => {
+    const actions: string[] = [];
+    const tickets: string[] = [];
+    let owner = "";
+    let renewal;
+    const sockets: Viewer[] = [];
+    class Viewer {
+      static OPEN = 1;
+      readyState = 1;
+      sent: string[] = [];
+      constructor() { sockets.push(this); }
+      send(raw: string) { this.sent.push(raw); }
+      close() { this.readyState = 3; }
+      onmessage?: (evt: { data: ArrayBuffer | string }) => void;
+      onclose?: () => void;
+    }
+    const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+    const bitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+    Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, value: async () =>
+      ({ width: 100, height: 80, close() {} }) });
+    Object.assign(win.HTMLCanvasElement.prototype, { getContext: () => ({ drawImage() {} }) });
+    Object.defineProperty(globalThis, "WebSocket", { value: Viewer, configurable: true });
+    const frame = (socket: Viewer, origin: string) => socket.onmessage!({
+      data: encodeTakeoverStreamPacket({
+        type: "takeover_frame_push", profileId: "work", mode: "watch", origin, lockId: "lock", frameHash: "v1",
+      }, new Uint8Array([1])).buffer,
+    });
+    const network = async (online: boolean) => act(async () => {
+      Object.defineProperty(win.navigator, "onLine", { value: online, configurable: true });
+      win.dispatchEvent(new win.Event(online ? "online" : "offline"));
+    });
+    try {
+      await act(async () => root.render(h(Recovery, {
+        studioOnly: true, initialMode: "watch", focus: "work", clients: [], nodes: [], policies: [],
+        profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown" }],
+        adapter: { mode: "cloud", takeover: async (_, action, input) => {
+          actions.push(action);
+          if (action === "start") owner = input.sessionId;
+          if (action === "frame") renewal = input;
+          return { lockId: "lock", streamTicket: action, streamPath: "/stream", wsProbe: true,
+            ...(action === "frame" ? { unchanged: true, frameHash: "v1" } : {}) };
+        }, resolveTakeoverStreamUrl: (_, ticket) => {
+          tickets.push(ticket);
+          return "wss://example.com/stream";
+        } },
+        refresh() {},
+      })));
+      await act(async () => frame(sockets[0]!, "https://first.example"));
+      await network(false);
+      expect(sockets[0]!.readyState).toBe(3);
+      expect(actions).toEqual(["start"]);
+      await network(true);
+      expect(renewal).toMatchObject({ renewStream: true, sessionId: owner, lockId: "lock", ifNoneMatch: "v1" });
+      expect(tickets).toEqual(["start", "frame"]);
+      await act(async () => {
+        frame(sockets[1]!, "https://live.example");
+        sockets[0]!.onclose!();
+        frame(sockets[0]!, "https://old.example");
+      });
+      expect(win.document.querySelector(".takeover-pill-host")?.textContent).toBe("live.example");
+      expect(sockets[1]!.sent).toEqual(['{"type":"ack"}']);
+      await network(true);
+      expect(sockets[1]!.sent.at(-1)).toBe("ping");
+      await act(async () => sockets[1]!.onmessage!({ data: "pong" }));
+      await Bun.sleep(550);
+      expect(actions).toEqual(["start", "frame"]);
+      expect(sockets[1]!.sent).toHaveLength(2);
+    } finally {
+      if (bitmap) Object.defineProperty(globalThis, "createImageBitmap", bitmap);
+      else Reflect.deleteProperty(globalThis, "createImageBitmap");
+      if (original) Object.defineProperty(globalThis, "WebSocket", original);
+      else Reflect.deleteProperty(globalThis, "WebSocket");
+    }
+  }));
+
+test("motion waits for mouse-down and a single ordered echo precedes handback", () =>
+  withPortal(async () => {
+    const { createViewerLink } = await import("../../portal/src/components/recovery/viewer-link");
+    const sent: string[] = [];
+    const ws = { readyState: 1, bufferedAmount: 0, send: (s: string) => sent.push(s === "ping" ? s : JSON.parse(s).event.type) };
+    const link = createViewerLink(ws as never, { seq: 1, ticket: "t", path: "/", input: true, probe: true }, () => {});
+    const queue = createSerialInputQueue(() => link.beforeCommand());
+    let release!: () => void;
+    const down = queue.enqueue(async () => new Promise<void>(done => { release = done; }));
+    for (const x of [10, 20]) queue.enqueueMotion({ type: "move", x, y: 10, buttons: 1 },
+      async event => link.sendMotion(event, "session", "lock"), () => true);
+    const up = queue.enqueue(async () => sent.push("up"));
+    await Bun.sleep(0);
+    expect(sent).toEqual([]);
+    release();
+    await down;
+    await Bun.sleep(0);
+    expect(sent).toEqual(["move", "ping"]);
+    link.pong();
+    await up;
+    expect(sent).toEqual(["move", "ping", "up"]);
+    link.dispose();
+  }));
+
+test("viewer probes are bounded, shared, and disabled for legacy endpoints", () =>
+  withPortal(async (win) => {
+    const { createViewerLink } = await import("../../portal/src/components/recovery/viewer-link");
+    const calls: string[] = [];
+    const ws = { send: (s: string) => calls.push(s), readyState: 1, bufferedAmount: 0 };
+    const ticket = { seq: 1, ticket: "t", path: "/", input: true, probe: false };
+    const legacy = createViewerLink(ws as never, ticket, () => calls.push("dropped"));
+    legacy.activity();
+    legacy.probe();
+    expect(calls).toEqual([]);
+    legacy.dispose();
+
+    const timers = new Map<number, () => void>();
+    const originalSet = win.setTimeout;
+    const originalClear = win.clearTimeout;
+    let id = 0;
+    try {
+      Object.assign(win, {
+        setTimeout(cb: () => void) { timers.set(++id, cb); return id; },
+        clearTimeout(timer: number) { timers.delete(timer); },
+      });
+      const link = createViewerLink(ws as never, { ...ticket, probe: true }, () => {
+        calls.push("dropped");
+        link.dispose();
+      });
+      expect(timers.size).toBe(0);
+      link.activity();
+      link.received();
+      expect(timers.size).toBe(0);
+      const first = link.probe();
+      expect(link.probe()).toBe(first);
+      expect(calls).toEqual(["ping"]);
+      timers.get(id)!();
+      await first;
+      expect(calls).toEqual(["ping", "dropped"]);
+      expect(timers.size).toBe(0);
+    } finally {
+      win.setTimeout = originalSet;
+      win.clearTimeout = originalClear;
+    }
+  }));

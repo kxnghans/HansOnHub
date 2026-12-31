@@ -338,9 +338,9 @@ describe("ContextPolicyCoordinator mock context fallback", () => {
     const policy = new MockPolicyEvaluator();
     const coordinator = new ContextPolicyCoordinator(fakeContext, policy);
     await coordinator.ensureInstalled();
-    expect(installedRoute).not.toBeNull();
+    expect(installedRoute).toBeNull();
 
-    // Register one active owned agent page so unattributed routes fail closed without CDP.
+    // Register one active strict-mode owned agent page so unattributed routes fail closed without CDP.
     const ownedPage = {
       url: () => "https://allowed.example/",
       isClosed: () => false,
@@ -354,6 +354,8 @@ describe("ContextPolicyCoordinator mock context fallback", () => {
       coordinator,
     });
     coordinator.registerOwnedPage(ownedPage, ownerInterceptor);
+    await coordinator.syncContextRoute();
+    expect(installedRoute).not.toBeNull();
 
     let aborted = false;
     let continued = false;

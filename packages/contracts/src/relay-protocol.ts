@@ -88,6 +88,7 @@ export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE", "GET"]);
 export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
 export const RELAY_BINARY_DEFLATE_CAPABILITY = "binary_deflate_v1";
 export const RELAY_TAKEOVER_WS_CAPABILITY = "takeover_ws_v1";
+export const RELAY_TAKEOVER_WS_INPUT_CAPABILITY = "takeover_ws_input_v1";
 export const RELAY_BINARY_COMPRESS_THRESHOLD_BYTES = 1024;
 const RELAY_BINARY_MAGIC_0 = 0x48; // 'H'
 const RELAY_BINARY_MAGIC_1 = 0x48; // 'H'
@@ -241,6 +242,50 @@ export interface RelayTakeoverStreamEndedFrame {
   reason?: string;
 }
 
+export type RelayTakeoverMotionEvent =
+  | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "move"; x: number; y: number; buttons?: number };
+
+export interface RelayTakeoverInputFrame {
+  type: "takeover_input";
+  profileId: string;
+  lockId?: string;
+  sessionId?: string;
+  event: RelayTakeoverMotionEvent;
+}
+
+/** Validate a low-latency non-secret motion event (`scroll` or `move`) safe for WebSocket multiplexing. */
+export function parseTakeoverMotionEvent(raw: unknown): RelayTakeoverMotionEvent | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const x = typeof rec.x === "number" && Number.isFinite(rec.x) && rec.x >= 0 && rec.x <= 16_384 ? rec.x : null;
+  const y = typeof rec.y === "number" && Number.isFinite(rec.y) && rec.y >= 0 && rec.y <= 16_384 ? rec.y : null;
+  if (x === null || y === null) return null;
+  if (rec.type === "scroll") {
+    const deltaX =
+      typeof rec.deltaX === "number" && Number.isFinite(rec.deltaX) && rec.deltaX >= -10_000 && rec.deltaX <= 10_000
+        ? rec.deltaX
+        : null;
+    const deltaY =
+      typeof rec.deltaY === "number" && Number.isFinite(rec.deltaY) && rec.deltaY >= -10_000 && rec.deltaY <= 10_000
+        ? rec.deltaY
+        : null;
+    if (deltaX === null || deltaY === null) return null;
+    return { type: "scroll", x, y, deltaX, deltaY };
+  }
+  if (rec.type === "move") {
+    const buttons =
+      rec.buttons === undefined
+        ? undefined
+        : typeof rec.buttons === "number" && Number.isInteger(rec.buttons) && rec.buttons >= 0 && rec.buttons <= 7
+          ? rec.buttons
+          : null;
+    if (buttons === null) return null;
+    return buttons !== undefined ? { type: "move", x, y, buttons } : { type: "move", x, y };
+  }
+  return null;
+}
+
 export type RelayFrame =
   | RelayMcpRequestFrame
   | RelayMcpResponseFrame
@@ -248,6 +293,7 @@ export type RelayFrame =
   | RelayTakeoverResponseFrame
   | RelayTakeoverSubscribeFrame
   | RelayTakeoverStreamEndedFrame
+  | RelayTakeoverInputFrame
   | RelayPingFrame
   | RelayPongFrame;
 
@@ -745,6 +791,29 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
     };
   }
 
+  if (frameType === "takeover_input") {
+    if (typeof record.profileId !== "string" || record.profileId.length === 0 || record.profileId.length > 128) {
+      return null;
+    }
+    const event = parseTakeoverMotionEvent(record.event);
+    if (!event) return null;
+    const lockId =
+      typeof record.lockId === "string" && record.lockId.length > 0 && record.lockId.length <= 128
+        ? record.lockId
+        : undefined;
+    const sessionId =
+      typeof record.sessionId === "string" && record.sessionId.length > 0 && record.sessionId.length <= 128
+        ? record.sessionId
+        : undefined;
+    return {
+      type: "takeover_input",
+      profileId: record.profileId,
+      ...(lockId ? { lockId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      event,
+    };
+  }
+
   return null;
 }
 
@@ -902,22 +971,53 @@ export class TakeoverFrameWindow {
   private readonly sent: number[] = [];
   private pending: ArrayBuffer | null = null;
   private rtt = Infinity;
+  private readonly recentRtts: number[] = [];
   private lastAck = 0;
+  private lastSent = 0;
   private burst = false;
+
+  /**
+   * Paced BDP credit window: sustains 60 FPS (16.67 ms/frame) across 15–350 ms RTTs
+   * without bufferbloat (`ceil(rtt / 16.67)` capped at 18 paced slots up to 350 ms and
+   * 12 slots up to 500 ms, paced at 15 ms intervals beyond the initial burst), and
+   * tightens back to 1–2 slots on severe >500 ms stalls while coalescing unsent frames.
+   */
+  private maxSlots(now: number): number {
+    if (!Number.isFinite(this.rtt) || this.rtt > 500) {
+      return this.burst ? 2 : 1;
+    }
+    let effectiveRtt = this.rtt;
+    for (let i = 0; i < this.recentRtts.length; i += 1) {
+      const sample = this.recentRtts[i]!;
+      if (sample <= 500 && sample > effectiveRtt) effectiveRtt = sample;
+    }
+    const cap = effectiveRtt <= 350 ? 18 : 12;
+    const bdp = Math.min(cap, Math.max(2, Math.ceil(effectiveRtt / 16.67)));
+    // Beyond 2 immediate slots, require 15 ms pacing so same-millisecond bursts still coalesce cleanly.
+    if (this.sent.length >= 2 && now - this.lastSent < 15) {
+      return 2;
+    }
+    return bdp;
+  }
 
   push(packet: ArrayBuffer, now: number, send: (packet: ArrayBuffer) => void): void {
     if (!this.sent.length) {
       this.burst = now - this.lastAck >= this.rtt;
-    } else if (this.sent.length >= 2 || (!this.burst && now - this.sent[0]! < this.rtt)) {
-      this.pending = packet;
-      return;
     } else {
-      this.burst = false;
+      const limit = this.maxSlots(now);
+      if (this.sent.length >= limit) {
+        this.pending = packet;
+        return;
+      }
+      if (this.burst && this.sent.length >= 1 && (!Number.isFinite(this.rtt) || this.rtt > 500)) {
+        this.burst = false;
+      }
     }
     this.pending = null;
     try {
       send(packet);
       this.sent.push(now);
+      this.lastSent = now;
     } catch {
       // Socket teardown owns cleanup.
     }
@@ -929,6 +1029,8 @@ export class TakeoverFrameWindow {
     this.lastAck = now;
     const sample = Math.max(0, now - sentAt);
     this.rtt = Math.max(1, sample);
+    this.recentRtts.push(this.rtt);
+    if (this.recentRtts.length > 6) this.recentRtts.shift();
     if (this.pending) this.push(this.pending, now, send);
     return sample;
   }
@@ -936,6 +1038,10 @@ export class TakeoverFrameWindow {
   clear(): void {
     this.pending = null;
     this.sent.length = 0;
+    this.recentRtts.length = 0;
+    this.rtt = Infinity;
+    this.lastAck = this.lastSent = 0;
+    this.burst = false;
   }
 }
 

@@ -1097,6 +1097,9 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       });
 
       const firstHandle = resolvedFields[0]!.handle;
+      if (typeof firstHandle.scrollIntoViewIfNeeded === "function") {
+        await firstHandle.scrollIntoViewIfNeeded({ timeout: Math.min(timeoutMs, 2000) }).catch(() => {});
+      }
       const firstBox =
         typeof firstHandle.boundingBox === "function"
           ? await firstHandle.boundingBox().catch(() => null)
@@ -2589,6 +2592,44 @@ async function authorizeAndDispatch(params: {
     return tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
   };
 
+  const openedPendingDialogRef: { current: { dialogType: string; message: string } | null } = { current: null };
+  const runAgentInputAllowingDialog = async (fn: () => Promise<unknown>): Promise<void> => {
+    if (typeof targetPage.on !== "function" || typeof targetPage.off !== "function") {
+      await runAgentInput(fn);
+      return;
+    }
+    let resolveDialog!: () => void;
+    const dialogOpened = new Promise<void>((resolve) => {
+      resolveDialog = resolve;
+    });
+    const onDialog = (dlg: { type?: () => string; message?: () => string }) => {
+      // Allow tab-manager's dialog listener to auto-handle armedDialog or store pendingDialog first.
+      queueMicrotask(() => {
+        if (tab.pendingDialog) {
+          openedPendingDialogRef.current = {
+            dialogType: typeof dlg.type === "function" ? dlg.type() : "dialog",
+            message: typeof dlg.message === "function" ? dlg.message().slice(0, 240) : "",
+          };
+          resolveDialog();
+        }
+      });
+    };
+    targetPage.on("dialog", onDialog);
+    try {
+      const actionPromise = runAgentInput(fn);
+      // Prevent unhandled rejection if the click resolves/fails after we yield on an open JS dialog.
+      actionPromise.catch(() => {});
+      await Promise.race([actionPromise, dialogOpened]);
+    } finally {
+      targetPage.off("dialog", onDialog);
+    }
+  };
+
+  // Scroll the target into view BEFORE measuring boundingBox so the visual highlight box and
+  // cursor land on the exact post-scroll viewport coordinates instead of stale off-screen coordinates.
+  if (typeof handle.scrollIntoViewIfNeeded === "function") {
+    await handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeoutMs, 2000) }).catch(() => {});
+  }
   const targetBox =
     typeof handle.boundingBox === "function"
       ? await handle.boundingBox().catch(() => null)
@@ -2631,7 +2672,7 @@ async function authorizeAndDispatch(params: {
 
     switch (effectiveAction.type) {
       case "click":
-        await runAgentInput(() =>
+        await runAgentInputAllowingDialog(() =>
           handle.click({
             timeout: timeoutMs,
             ...(effectiveAction.button ? { button: effectiveAction.button } : {}),
@@ -2640,7 +2681,7 @@ async function authorizeAndDispatch(params: {
         );
         break;
       case "double_click":
-        await runAgentInput(() =>
+        await runAgentInputAllowingDialog(() =>
           handle.dblclick({
             timeout: timeoutMs,
             ...(effectiveAction.button ? { button: effectiveAction.button } : {}),
@@ -2709,7 +2750,7 @@ async function authorizeAndDispatch(params: {
           effectiveAction.key ?? effectiveAction.value ?? "Enter",
           effectiveAction.modifiers,
         );
-        await runAgentInput(() => handle.press(pressKey, { timeout: timeoutMs }));
+        await runAgentInputAllowingDialog(() => handle.press(pressKey, { timeout: timeoutMs }));
         break;
       }
       case "submit": {
@@ -2728,7 +2769,7 @@ async function authorizeAndDispatch(params: {
           })
         );
         if (!submitted) {
-          await runAgentInput(() => handle.click({ timeout: timeoutMs }));
+          await runAgentInputAllowingDialog(() => handle.click({ timeout: timeoutMs }));
         }
         break;
       }
@@ -2835,7 +2876,8 @@ async function authorizeAndDispatch(params: {
     });
   }
 
-  const openPopups = await summarizeOpenPopups(tab);
+  const openedPendingDialog = openedPendingDialogRef.current;
+  const openPopups = openedPendingDialog ? [] : await summarizeOpenPopups(tab);
   const dialogReceipt =
     tab.lastHandledDialog !== null
       ? {
@@ -2855,18 +2897,20 @@ async function authorizeAndDispatch(params: {
     url: finalUrl,
     origin: finalOrigin,
     reasonCode,
-    message: copiedTextResult !== undefined
-      ? copiedTextResult
-      : downloadReceipt
-        ? `Captured download '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`
-        : uploadReceipt
-          ? (() => {
-              const count = uploadReceipt.totalFiles ?? uploadReceipt.files.length;
-              return `Uploaded ${count} staged ${count === 1 ? "file" : "files"} via ${uploadReceipt.method}`;
-            })()
-          : effectiveAction.redact
-            ? "Redacted interaction executed successfully"
-            : "Interaction executed successfully",
+    message: openedPendingDialog
+      ? `Opened native ${openedPendingDialog.dialogType} dialog ("${openedPendingDialog.message}"). Call interact(type: "dialog", dialogAction: "accept" | "dismiss") to handle it.`
+      : copiedTextResult !== undefined
+        ? copiedTextResult
+        : downloadReceipt
+          ? `Captured download '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`
+          : uploadReceipt
+            ? (() => {
+                const count = uploadReceipt.totalFiles ?? uploadReceipt.files.length;
+                return `Uploaded ${count} staged ${count === 1 ? "file" : "files"} via ${uploadReceipt.method}`;
+              })()
+            : effectiveAction.redact
+              ? "Redacted interaction executed successfully"
+              : "Interaction executed successfully",
     ...(downloadReceipt ? { downloadReceipt } : {}),
     ...(uploadReceipt ? { uploadReceipt } : {}),
     ...(dialogReceipt ? { dialogReceipt } : {}),

@@ -132,7 +132,9 @@ export const RelayStatusSummarySchema = z.object({
   state: RelayConnectionStateSchema,
   relayOrigin: z.string().nullable(),
   /** Absent before a pong or on older daemons. An empty list means JSON fallback. */
-  negotiatedRelayCapabilities: z.array(z.enum(["catalog_listen", "binary_deflate_v1", "takeover_ws_v1"])).optional(),
+  negotiatedRelayCapabilities: z
+    .array(z.enum(["catalog_listen", "binary_deflate_v1", "takeover_ws_v1", "takeover_ws_input_v1"]))
+    .optional(),
   nodeId: z.string().nullable(),
   remoteMcpUrl: z.string().nullable(),
   lastConnectedAt: z.string().nullable(),
@@ -206,6 +208,30 @@ export const RelayTakeoverSubscribeFrameSchema = z.object({
   rttMs: z.number().finite().min(0).max(60_000).optional(),
 });
 
+export const RelayTakeoverMotionEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("scroll"),
+    x: z.number().finite().min(0).max(16_384),
+    y: z.number().finite().min(0).max(16_384),
+    deltaX: z.number().finite().min(-10_000).max(10_000),
+    deltaY: z.number().finite().min(-10_000).max(10_000),
+  }),
+  z.object({
+    type: z.literal("move"),
+    x: z.number().finite().min(0).max(16_384),
+    y: z.number().finite().min(0).max(16_384),
+    buttons: z.number().int().min(0).max(7).optional(),
+  }),
+]);
+
+export const RelayTakeoverInputFrameSchema = z.object({
+  type: z.literal("takeover_input"),
+  profileId: z.string().min(1).max(128),
+  lockId: z.string().min(1).max(128).optional(),
+  sessionId: z.string().min(1).max(128).optional(),
+  event: RelayTakeoverMotionEventSchema,
+});
+
 /** Discriminated union of every valid framed WebSocket control/data message. */
 export const RelayFrameSchema = z.discriminatedUnion("type", [
   RelayMcpRequestFrameSchema,
@@ -213,6 +239,7 @@ export const RelayFrameSchema = z.discriminatedUnion("type", [
   RelayTakeoverRequestFrameSchema,
   RelayTakeoverResponseFrameSchema,
   RelayTakeoverSubscribeFrameSchema,
+  RelayTakeoverInputFrameSchema,
   RelayPingFrameSchema,
   RelayPongFrameSchema,
 ]);
