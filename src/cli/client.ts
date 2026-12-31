@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { ProfileRuntimeState } from "../contracts";
 import type { Controls } from "../contracts/controls";
 import type { GrantPolicyParams } from "../contracts/interfaces";
 import {
@@ -113,7 +114,7 @@ export interface CompanionPresetSummary {
 }
 
 export interface ProfileRuntimeStatusResponse {
-  runtimeState?: import("@hansonhub/contracts/profile-runtime-state").ProfileRuntimeState;
+  runtimeState?: ProfileRuntimeState;
   running: boolean;
   attached: boolean;
   runtime: BrowserRuntimeState | null;
