@@ -75,6 +75,7 @@ export interface ProfileWatcherSummary {
 
 export interface ProfileRuntimeState {
   schemaVersion: 1;
+  activePageId?: string;
   profileId: string;
   revision: number;
   globalPause: {
@@ -132,6 +133,7 @@ export const AuthObservationFactsSchema = z.object({
 
 export const ProfileRuntimeStateSchema = z.object({
   schemaVersion: z.literal(1),
+  activePageId: z.string().uuid().optional(),
   profileId: z.string().min(1).max(128),
   revision: z.number().int().nonnegative(),
   globalPause: z.object({

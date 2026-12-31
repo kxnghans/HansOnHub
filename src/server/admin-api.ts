@@ -535,6 +535,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
               fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
                 runtimeStatus.runtime?.browserKind === "playwright-chromium",
               recovery: store.recovery?.state(profile.id),
+              runtimeState: browser.getProfileRuntimeState?.(profile.id),
               streamMode: browser.getTakeoverStreamMode?.(profile.id) ?? null,
               loginOrigin: store
                 .listPolicies({ profileId: profile.id, activeOnly: true })
@@ -943,11 +944,26 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      const remoteTakeoverMatch = /^\/api\/profiles\/([^/]+)\/takeover\/(frame|input|stop|mode|bandwidth|list_vault_accounts|reveal_vault_secret)$/.exec(pathname);
+      const remoteTakeoverMatch = /^\/api\/profiles\/([^/]+)\/takeover\/(frame|input|stop|close_session|ack_fence|mode|bandwidth|list_vault_accounts|reveal_vault_secret)$/.exec(pathname);
       if (remoteTakeoverMatch) {
         const rawProfileId = safeDecodePathParam(remoteTakeoverMatch[1], "profileId");
         const takeoverOp = remoteTakeoverMatch[2];
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
+
+        if ((takeoverOp === "close_session" || takeoverOp === "ack_fence") && method === "POST") {
+          const { targetId } = parseInput(z.object({ targetId: z.string().uuid() }), await readJsonBody(request));
+          await lifecycleGate.runForProfile(profileId, async () => {
+            if (takeoverOp === "close_session") {
+              if (!browser.closeActiveSession) throw new HansonError("BROWSER_UNAVAILABLE", "Close unavailable.");
+              await browser.closeActiveSession(profileId, targetId);
+            } else if (!store.recovery?.ackFencedOp(profileId, targetId)) {
+              throw new HansonError("SESSION_EXPIRED", "This operation has already been reviewed.");
+            }
+          });
+          store.appendAudit({ profileId, action: "admin.profile." + takeoverOp, decision: "allow", reasonCode: "OK" });
+          notifyChange("takeover");
+          return jsonResponse({ ok: true });
+        }
 
         if ((takeoverOp === "list_vault_accounts" || takeoverOp === "reveal_vault_secret") && method === "POST") {
           const payload = parseInput(z.record(z.string(), z.unknown()), await readJsonBody(request));

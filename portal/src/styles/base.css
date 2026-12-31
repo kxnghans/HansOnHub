@@ -998,6 +998,21 @@ summary:focus-visible {
   transition: transform var(--dur-spring) var(--ease-spring);
 }
 
+@media (max-width: 640px) {
+  .seg-pill-track.is-equal:is(.keep-awake-seg, .vault-method-seg, .vault-import-seg) .seg-pill-btn {
+    flex: 1 1 auto;
+    padding-inline: 5px;
+    min-height: 36px;
+    height: auto;
+  }
+
+  .seg-pill-track.is-equal:is(.keep-awake-seg, .vault-method-seg, .vault-import-seg) .seg-pill-label {
+    white-space: normal;
+    flex-shrink: 1;
+    overflow-wrap: anywhere;
+  }
+}
+
 .seg-pill-count {
   font-size: 11px;
   padding: 1px 6px;

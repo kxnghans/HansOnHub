@@ -39,7 +39,7 @@ export interface RuntimeVaultChallengesHost {
   keepAlive: SessionKeepAlive;
   tabs?: ClientTabManager;
   buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
-  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean; tabId?: string }): Promise<T>;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { profileManagement?: boolean; tabId?: string }): Promise<T>;
   requireExistingClientTab(clientId: string, profileId: string, tabId?: string): Promise<OwnedClientTab>;
   resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null;
   resolveBoundChallengeTabAndPage?(clientId: string, profileId: string, pageId?: string): { tab: OwnedClientTab; page: Page } | null;

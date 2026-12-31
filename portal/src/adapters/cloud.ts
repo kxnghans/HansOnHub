@@ -1,3 +1,4 @@
+import { ProfileRuntimeStateSchema } from "@hansonhub/contracts/profile-runtime-state";
 import { pendingRecoveryDetails, type PendingRecoveryDetails } from "@hansonhub/contracts/relay-protocol";
 import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
@@ -844,7 +845,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const sessionKey = `${input.nodeId}::${id}`;
     const effectiveLockId = input.lockId ?? this.takeoverE2eeKeys.get(sessionKey)?.lockId;
     let payload: Record<string, unknown> | undefined;
-    if (action === "start") {
+    if (action === "close_session" || action === "ack_fence") {
+      payload = { targetId: input.targetId };
+    } else if (action === "start") {
       payload = {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
@@ -1985,6 +1988,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc",
       ];
       const profilePaths = [
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,runtime_state,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
         "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,browser_kind,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
         "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc",
         "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc",
@@ -2693,6 +2697,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       profiles: profiles.filter(p => pairedIds.has(String(p.node_id))).map((p) => {
         const nodeId = String(p.node_id);
         const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
+        const state = ProfileRuntimeStateSchema.safeParse(p.runtime_state);
         const healthStatus = String(p.health_status || "unknown");
         // Heartbeat data may outlive a disconnected browser. Only active devices can be live.
         const browserRunning = nodeOnline && (typeof p.browser_running === "boolean"
@@ -2704,6 +2709,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           id: String(p.profile_id),
           nodeId,
           name: String(p.display_name || p.profile_id),
+          ...(state.success && state.data.profileId === p.profile_id ? { runtimeState: state.data } : {}),
           healthStatus,
           browserRunning,
           ...(!nodeOnline && p.browser_running === true ? { lastReportedRunning: true } : {}),

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { PortalAdapter, PortalProfile, PortalSnapshot, TakeoverMode } from "../types";
 import { makeProfileKey } from "../utils/workspace";
@@ -34,6 +35,7 @@ export function sessionAvailability(snapshot: PortalSnapshot, offline = false, t
 const WatchContext = createContext<(ReturnType<typeof sessionAvailability> & {
   mode: PortalAdapter["mode"];
   recentlyStopped: ReadonlySet<string>;
+  close: (profile: PortalProfile, targetId: string) => void;
   open: (key: string, initialMode?: TakeoverMode) => void;
 }) | null>(null);
 
@@ -106,9 +108,35 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
   }, []);
 
   const recentlyStopped = new Set(Object.keys(stoppedKeys));
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  async function act(profile: PortalProfile, targetId: string, action: "close_session" | "ack_fence") {
+    if (!adapter.takeover || busy) return;
+    setBusy(targetId);
+    setError("");
+    try {
+      await adapter.takeover(profile.id, action, { nodeId: profile.nodeId, targetId });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to update session.");
+    } finally {
+      setBusy(null);
+      refresh();
+    }
+  }
 
   return (
-    <WatchContext.Provider value={{ mode: adapter.mode, sessions, unavailable, recentlyStopped, open: openSession }}>
+    <WatchContext.Provider value={{ mode: adapter.mode, sessions, unavailable, recentlyStopped, open: openSession,
+      close: (profile, pageId) => void act(profile, pageId, "close_session") }}>
+      {error && <div role="alert" className="toast-bar">{error}<button type="button" onClick={() => setError("")}>Dismiss</button></div>}
+      {snapshot.profiles.flatMap(profile => profile.runtimeState?.fencedOps.map(op => (
+        <div className="session-review" key={makeProfileKey(profile.nodeId, profile.id) + op.opId}>
+          <strong>Review interrupted {op.action ?? "write"} · {profile.name}</strong>
+          <span>{op.origin} · {new Date(op.recordedAt).toLocaleString()}</span>
+          <span>Check the site first. Clearing this notice won’t repeat the action.</span>
+          <button type="button" className="btn-ghost" disabled={offline || !adapter.takeover || !!busy}
+            onClick={() => void act(profile, op.opId, "ack_fence")}>Confirm and clear</button>
+        </div>
+      )) ?? [])}
       {children}
       {active && selected && (
         <Suspense fallback={<div role="status" className="toast-bar">Opening live view…</div>}>
@@ -318,9 +346,24 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   const tabsNote = profile.tabCount && profile.tabCount > 1 ? ` · ${profile.tabCount} tabs` : "";
   const action = controlled ? `${profile.name} · Reopen Take Over` : `Watch ${profile.name} live`;
   const label = `${action}${tabsNote} · ${resolveBrowserIdentity(kind).label} on ${device}${mode ? " · " + mode : ""}${host ? " · " + host : ""}`;
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number; pageId?: string } | null>(null);
+  const showMenu = (button: HTMLButtonElement) => {
+    const rect = button.getBoundingClientRect();
+    setMenu({ x: Math.max(8, Math.min(rect.left, window.innerWidth - 180)),
+      y: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 116)), pageId: profile.runtimeState?.activePageId });
+  };
   const longPressTimerRef = useRef<number | null>(null);
   const longPressedRef = useRef(false);
+
+  useEffect(() => () => {
+    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+  }, []);
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setMenu(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menu]);
 
   const clearLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -336,15 +379,17 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       onContextMenu={(e) => {
         if (!compact) return;
         e.preventDefault();
-        setMenuOpen((v) => !v);
+        clearLongPress();
+        showMenu(e.currentTarget);
       }}
-      onPointerDown={() => {
-        if (!compact) return;
+      onPointerDown={(e) => {
+        if (!compact || e.button !== 0) return;
+        const button = e.currentTarget;
         longPressedRef.current = false;
         clearLongPress();
         longPressTimerRef.current = window.setTimeout(() => {
           longPressedRef.current = true;
-          setMenuOpen(true);
+          showMenu(button);
         }, 480);
       }}
       onPointerUp={clearLongPress}
@@ -355,7 +400,7 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
           longPressedRef.current = false;
           return;
         }
-        setMenuOpen(false);
+        setMenu(null);
         watch.open(key, controlled ? "control" : "watch");
       }}>
       <span className="session-icon-media" aria-hidden="true">
@@ -375,19 +420,17 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       </span>
       {!compact && (controlled ? "Open Take Over" : "Watch live")}
     </button>
-    {compact && menuOpen && (
-      <div role="menu" aria-label={`${profile.name} session actions`} className="session-context-menu"
-        style={{ position: "absolute", top: "100%", right: 0, zIndex: 40, marginTop: 6, minWidth: 152, padding: 4, borderRadius: 10, background: "var(--surface-elevated)", border: "1px solid var(--border)", boxShadow: "var(--shadow-lg)" }}>
-        <button type="button" role="menuitem" className="btn-ghost" style={{ width: "100%", justifyContent: "flex-start" }}
-          onClick={() => { setMenuOpen(false); watch.open(key, controlled ? "control" : "watch"); }}>
-          Open session
-        </button>
-        <button type="button" role="menuitem" className="btn-ghost" style={{ width: "100%", justifyContent: "flex-start", color: "var(--danger)" }}
-          onClick={() => { setMenuOpen(false); watch.open(key, "control"); }}>
-          Close session
-        </button>
-      </div>
-    )}
+    {compact && menu && createPortal(
+      <div className="session-menu-layer" onPointerDown={e => { if (e.target === e.currentTarget) setMenu(null); }}>
+        <div role="group" aria-label={profile.name + " session actions"} className="session-context-menu"
+          style={{ left: menu.x, top: menu.y }}>
+          <button type="button" className="btn-ghost"
+            onClick={() => { setMenu(null); watch.open(key, controlled ? "control" : "watch"); }}>Open session</button>
+          <button type="button" className="btn-ghost" disabled={!menu.pageId}
+            title={menu.pageId ? "Close only this tab" : "Refresh or update the device to close this tab"}
+            onClick={() => { setMenu(null); if (menu.pageId) watch.close(profile, menu.pageId); }}>Close session</button>
+        </div>
+      </div>, document.body)}
     </span>
   );
 }

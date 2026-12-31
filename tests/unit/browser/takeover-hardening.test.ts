@@ -852,10 +852,10 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       store.recovery.pause("busy", "https://secure.chase.com");
 
       const cleared = store.recovery.clearOrphanedPauses();
-      expect(cleared).toEqual(["mac"]);
+      expect(cleared.sort()).toEqual(["busy", "mac"]);
       expect(store.recovery.state("mac").paused).toBe(false);
-      // Interrupted write pause must NOT be auto-cleared.
-      expect(store.recovery.state("busy").paused).toBe(true);
+      // Losing the session releases its pause without confirming or replaying the write.
+      expect(store.recovery.state("busy").paused).toBe(false);
       expect(store.recovery.state("busy").pending).toBe(pendingKey);
 
       const mock = createMockTakeoverPage();
@@ -931,7 +931,7 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     }
   });
 
-  test("restartProfileForClient(mode: 'recover') self-heals orphaned pauses while refusing active Take Over, pending writes, Protected, and global pause", async () => {
+  test("restartProfileForClient(mode: 'recover') releases stale pauses while respecting live Control, in-flight writes, Protected and global pause", async () => {
     const { SqliteStateStore } = await import("../../../src/core/store");
     const { PolicyEvaluator } = await import("../../../src/core/policy");
     const { PlaywrightBrowserRuntime } = await import("../../../src/browser/runtime");
@@ -946,6 +946,10 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       const policy = new PolicyEvaluator(store);
       const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, store });
       try {
+        const controls = store.controls.read();
+        store.controls.save(controls.revision, {
+          ...controls.controls, hub: { ...controls.controls.hub, systemManagement: "allow" },
+        });
         // 1. Orphaned pause (no active session, no pending write) self-heals cleanly.
         store.recovery.pause("mac", "https://dashboard.everlance.com");
         const healed = await runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" });
@@ -965,14 +969,30 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
           .rejects.toMatchObject({ details: { reasonCode: "TAKEOVER_ACTIVE" } });
         await manager.stopAll();
 
-        // 2. Pending interrupted write MUST NOT be cleared by self-recovery.
-        store.recovery.begin("mac", "cli_1", "https://secure.chase.com", { action: "submit" });
-        store.recovery.pause("mac", "https://secure.chase.com");
-        await expect(runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" })).rejects.toThrow(
-          /unresolved interrupted write/,
-        );
+        // 2. An in-flight write must finish first. After interruption keep it as an advisory.
+        const token = store.recovery.begin("mac", "cli_1", "https://example.org", { action: "submit" });
+        store.recovery.pause("mac");
+        await expect(runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" }))
+          .rejects.toThrow(/still in progress/);
         expect(store.recovery.state("mac").paused).toBe(true);
-        store.recovery.resume("mac", store.recovery.state("mac").pending);
+        store.recovery.interrupted("mac", token);
+        const restored = await runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" });
+        expect(restored.message).toContain("Do not repeat");
+        expect(store.recovery.state("mac")).toMatchObject({ paused: false, pending: token, origin: "https://example.org" });
+        expect(store.recovery.advisory("mac")?.operationId).toBe(token);
+        // Expiry and explicit close must also release Control without losing the journal.
+        for (const expired of [true, false]) {
+          store.recovery.pause("mac");
+          const session = await manager.start("mac", page as never, { mode: "control", sessionId: "viewer", idleTimeoutMs: 1000 });
+          if (expired) {
+            const internal = manager as unknown as { sessions: Map<string, { lastActivityAt: number }> };
+            internal.sessions.get("mac")!.lastActivityAt -= 2000;
+            manager.sweepExpiredSessions();
+          } else {
+            await runtime.stopTakeoverStream("mac", { lockId: session.lockId, sessionId: "viewer", releasePause: true });
+          }
+          expect(store.recovery.state("mac")).toMatchObject({ paused: false, pending: token });
+        }
 
         // 3. Protected profile is refused.
         await expect(runtime.restartProfileForClient("cli_1", "prot", { mode: "recover" })).rejects.toThrow(

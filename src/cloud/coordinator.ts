@@ -1395,7 +1395,7 @@ export class CloudSyncCoordinator {
       const recovery = this.store.recovery?.state(profile.id);
       const isRunning = activeIds.has(profile.id);
       // Do not keep broadcasting needs_reauth on every heartbeat for a stopped browser with no pending write.
-      const hasLiveReauth = Boolean(recovery?.pending) || (isRunning && Boolean(recovery?.paused));
+      const hasLiveReauth = isRunning && Boolean(recovery?.paused);
       return {
         profileId: profile.id,
         displayName: profile.name,
@@ -1411,17 +1411,7 @@ export class CloudSyncCoordinator {
         browserRunning: isRunning,
         browserKind: isRunning ? this.browser.getAttachedBrowserKind?.(profile.id) ?? profile.browserKind : undefined,
         streamMode: this.browser.getTakeoverStreamMode?.(profile.id) ?? null,
-        ...(this.store.recovery
-          ? {
-              runtimeState: this.store.recovery.getRuntimeState(profile.id, {
-                globalPause: {
-                  local: this.store.getPaused?.() ?? false,
-                  remote: false,
-                  pausedAt: recovery?.pausedAt ?? null,
-                },
-              }),
-            }
-          : {}),
+        runtimeState: this.browser.getProfileRuntimeState?.(profile.id),
       };
     });
 

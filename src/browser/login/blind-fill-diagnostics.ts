@@ -1,3 +1,5 @@
+import type { Page } from "playwright-core";
+
 export type BlindFillReasonCode =
   | "shadow_dom_input"
   | "cross_origin_iframe"
@@ -38,7 +40,7 @@ export function classifyBlindFillFailure(obs: BlindFillDomObservation): {
       reasonCode: "shadow_dom_input",
       retryable: true,
       guidance:
-        "Sign-in input is encapsulated inside Shadow DOM (common on bank portals like Chase). Use deep shadow piercing or Take Over if closed shadow root blocks fill.",
+        "Sign-in input is encapsulated inside Shadow DOM. Use deep shadow piercing or Take Over if closed shadow root blocks fill.",
     };
   }
   if (obs.hasCrossOriginAuthIframe) {
@@ -46,7 +48,7 @@ export function classifyBlindFillFailure(obs: BlindFillDomObservation): {
       reasonCode: "cross_origin_iframe",
       retryable: false,
       guidance:
-        "Sign-in input is hosted inside a cross-origin iframe not on the trusted first-party auth allowlist. Complete sign-in in Take Over.",
+        "A cross-origin sign-in frame is present. Verify its origin. Complete sign-in in Take Over.",
     };
   }
   return {
@@ -118,4 +120,27 @@ export function build2faGuidance(input: TwoFactorGuidanceInput): TwoFactorGuidan
     waitForNextTotpWindow,
     suggestVaultSeedBackup: input.method === "totp" && input.hasVaultSeedBackup === false,
   };
+}
+
+/** Probe structural facts only. Never read fields, frame content, or markup into an error. */
+export async function diagnoseMissingPassword(page: Page, origin: string): Promise<string> {
+  const facts = await page.evaluate(expected => {
+    if (location.origin !== expected) return null;
+    const visible = (el: Element) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+    const hasPassword = (root: Document | ShadowRoot): boolean =>
+      Array.from(root.querySelectorAll('input[type="password"]')).some(visible);
+    return {
+      hasVisibleTopLevelInput: hasPassword(document),
+      hasShadowDomInput: Array.from(document.querySelectorAll("*")).some(el => el.shadowRoot && hasPassword(el.shadowRoot)),
+      hasCrossOriginAuthIframe: Array.from(document.querySelectorAll("iframe")).some(el => {
+        try {
+          return visible(el) && /auth|login|sign.?in/i.test(el.src) && new URL(el.src).origin !== expected;
+        } catch { return false; }
+      }),
+      timedOutWaitingForRender: true,
+    };
+  }, origin).catch(() => null);
+  if (!facts) return "Inspect the current sign-in step and verify the origin before continuing.";
+  const result = classifyBlindFillFailure(facts);
+  return `[${result.reasonCode}] ${result.guidance}`;
 }

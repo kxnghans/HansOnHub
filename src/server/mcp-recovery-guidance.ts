@@ -177,6 +177,25 @@ export function authOutcomeGuidance(
   return {};
 }
 
+export function verificationFollowUp(
+  profileId: string, id: string, delayMs: number | undefined, steps: string[] = [],
+  target?: { tabId?: string; popupIndex?: number },
+) {
+  if (delayMs === undefined) return {
+    recommended_next_steps: ["Automatic checks have stopped. Leave the challenge available to the operator. Do not resubmit."],
+  };
+  return {
+    verificationWait: {
+      tool: "session_status", delayMs,
+      arguments: { profileId, waitForChallenge: id, tabId: target?.tabId, popupIndex: target?.popupIndex },
+    },
+    recommended_next_steps: [
+      ...steps.slice(0, 1),
+      "Notify the operator once. Immediately call session_status with verificationWait.arguments without waiting for a chat reply. The tool waits for you. Follow only returned waits, then verify the same tab with read_page before continuing. Never replay a submission.",
+    ],
+  };
+}
+
 export function activeChallengeSteps(
   challenge: { id: string; kind: "otp" | "phone_push" | "qr_link" | "qr_opaque"; status: "otp_required" | "push_approval_required" | "qr_required" },
   canSubmitOtp: boolean,
@@ -352,7 +371,7 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
     case "UNKNOWN_OUTCOME":
       return [
         "Inspect live page state with read_page and structured diagnostics with read_daemon_logs before deciding whether to retry.",
-        "On Allow-tier writes the profile is never fenced or paused; on Ask-tier writes with an active opId fence, share resumeUrl so the operator can verify and reconcile (or pass --force --ack-pending <opId> locally).",
+        "Allow leaves the agent free to inspect and continue. For Ask, share the Portal review card for that operation. Never replay it automatically.",
       ];
     default:
       return undefined;

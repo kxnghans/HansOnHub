@@ -88,7 +88,7 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
   try {
     const parsed = JSON.parse(new TextDecoder().decode(decodedBody)) as {
       method?: unknown;
-      params?: { name?: unknown; arguments?: { action?: unknown } };
+      params?: { name?: unknown; arguments?: { action?: unknown; waitForChallenge?: unknown } };
     };
     const method = typeof parsed?.method === "string" ? parsed.method : "";
     if (CONTROL_PLANE_RPC_METHODS.has(method)) {
@@ -96,7 +96,10 @@ function classifyMcpRequestBody(decodedBody?: Uint8Array): {
     }
     if (method === "tools/call") {
       const toolName = typeof parsed?.params?.name === "string" ? parsed.params.name : "";
-      if (toolName === "session_status") return { lane: "probe", isMutatingWrite: false };
+      if (toolName === "session_status") return {
+        lane: "probe", isMutatingWrite: false,
+        extendedTimeout: typeof parsed.params?.arguments?.waitForChallenge === "string",
+      };
       if (toolName === "manage_tabs") {
         const action = typeof parsed?.params?.arguments?.action === "string" ? parsed.params.arguments.action : "";
         if (action === "list") {
@@ -537,6 +540,11 @@ export class NodeRelayClient {
     for (const item of this.waitingControl.splice(0)) clearTimeout(item.timer);
     for (const controller of this.activeDispatches) controller.abort();
     this.activeDispatches.clear();
+    // A disconnected handler may ignore abort until its deadline. Its slots belong
+    // to the retired socket, never to the replacement or its queues.
+    this.inFlightMcpRequests = 0;
+    this.inFlightControlRequests = 0;
+    this.inFlightProbes = 0;
     this.pendingPingTs = null;
     clearTimeout(this.pongDeadline);
     if (this.connectTimer !== null) {
@@ -704,6 +712,7 @@ export class NodeRelayClient {
       ws.send(payload instanceof Uint8Array ? payload : JSON.stringify(payload));
       return true;
     } catch {
+      this.retireSocket(ws, "Relay send failed");
       return false;
     }
   }
@@ -1156,7 +1165,11 @@ export class NodeRelayClient {
           sent = this.safeSend(ws, responseFrame);
         }
         if (sent) for (const finish of delivered) finish();
+        else controller.abort();
       } catch (err) {
+        // A failed response read/encode is a lost delivery even if the socket is still open.
+        const wasAborted = controller.signal.aborted;
+        controller.abort();
         if (err instanceof RelayBodyLimitError) {
           this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
           return;
@@ -1183,7 +1196,7 @@ export class NodeRelayClient {
           return;
         }
         const socketDropped = this.socket !== ws || ws.readyState !== WebSocket.OPEN;
-        if (socketDropped || controller.signal.aborted) {
+        if (socketDropped || wasAborted || isMutatingWrite) {
           if (!socketDropped) {
             this.safeSend(
               ws,
@@ -1208,16 +1221,23 @@ export class NodeRelayClient {
       }
     } finally {
       if (timeoutTimer !== null) clearTimeout(timeoutTimer);
-      this.activeDispatches.delete(controller);
-      if (probe) this.inFlightProbes -= 1;
-      else if (isControlLane) this.inFlightControlRequests -= 1;
-      else this.inFlightMcpRequests -= 1;
-      const next = queue.shift();
-      if (next) {
-        clearTimeout(next.timer);
-        if (this.socket === next.ws && !this.stopped) {
-          void this.handleMcpRequest(next.ws, next.frame, next.preDecodedBody);
-        }
+      if (this.activeDispatches.delete(controller)) this.releaseDispatchSlot(ws, lane);
+    }
+  }
+
+  private releaseDispatchSlot(ws: WebSocket, lane: "control" | "probe" | "browser"): void {
+    if (this.socket !== ws || this.stopped) return;
+    const probe = lane === "probe";
+    const isControlLane = lane === "control";
+    const queue = probe ? this.waitingProbes : isControlLane ? this.waitingControl : this.waiting;
+    if (probe) this.inFlightProbes -= 1;
+    else if (isControlLane) this.inFlightControlRequests -= 1;
+    else this.inFlightMcpRequests -= 1;
+    const next = queue.shift();
+    if (next) {
+      clearTimeout(next.timer);
+      if (this.socket === next.ws && !this.stopped) {
+        void this.handleMcpRequest(next.ws, next.frame, next.preDecodedBody);
       }
     }
   }

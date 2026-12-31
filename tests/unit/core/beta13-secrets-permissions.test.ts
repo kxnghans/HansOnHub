@@ -482,7 +482,7 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     });
   });
 
-  test("enforces origin mismatch guardrail, 1-try circuit breaker, and vault_locked detection", async () => {
+  test("enforces origin mismatch guardrail, rate-limit circuit breaker, and vault_locked detection", async () => {
     const challenges = new SignInChallengeRegistry();
     const breaker = new SignInCircuitBreaker();
     const binding = {
@@ -664,8 +664,10 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     expect(breaker.isTripped("work", "https://app.example")).toBe(false);
     expect(breaker.getAttemptCount("work", "https://app.example")).toBe(0);
 
-    // Explicit IdP credential rejection DOES trip the guard and blocks retries without re-reading the vault.
+    // Credential rejections are advisory. Explicit provider rate limits prevent vault re-reads.
     breaker.recordFailure("work", "https://app.example", "invalid_credentials");
+    expect(breaker.isTripped("work", "https://app.example")).toBe(false);
+    breaker.recordFailure("work", "https://app.example", "rate_limited");
     expect(breaker.isTripped("work", "https://app.example")).toBe(true);
 
     let vaultReads = 0;
@@ -692,7 +694,7 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     breaker.reset("work");
 
     // Agent-driven retry: attempt #1 without explicit rejection does NOT hard-lock attempt #2,
-    // while a runaway 3-attempt loop still hits the safety cap.
+    // and the count stays factual after three attempts.
     expect(breaker.tryReserve("work", "https://app.example")).toBe(true);
     breaker.releaseInFlight("work", "https://app.example");
     expect(breaker.isTripped("work", "https://app.example")).toBe(false);
@@ -701,8 +703,8 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     expect(breaker.isTripped("work", "https://app.example")).toBe(false);
     expect(breaker.tryReserve("work", "https://app.example")).toBe(true);
     breaker.releaseInFlight("work", "https://app.example");
-    expect(breaker.isTripped("work", "https://app.example")).toBe(true);
-    expect(breaker.tryReserve("work", "https://app.example")).toBe(false);
+    expect(breaker.getAttemptCount("work", "https://app.example")).toBe(3);
+    expect(breaker.tryReserve("work", "https://app.example")).toBe(true);
     breaker.reset("work");
 
     // Subprocess vault_locked detection never leaks stderr (cross-platform via Bun/Node executable)

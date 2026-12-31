@@ -14,4 +14,3 @@ export * from "./vault-setup";
 export * from "./vault-search";
 export * from "./mcp-guidance";
 export * from "./profile-runtime-state";
-export * from "./form-input-handoff";

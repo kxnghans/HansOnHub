@@ -1,6 +1,6 @@
 {
   "name": "@hansonhub/cli",
-  "version": "0.1.2-beta.1",
+  "version": "0.1.2-beta.2",
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
@@ -31,6 +31,7 @@
   "files": [
     "bin/hansonhub.cjs",
     "dist/cli.js",
+    "skills/**/*.md",
     "README.md",
     "LICENSE"
   ],

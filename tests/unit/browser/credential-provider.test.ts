@@ -1,3 +1,5 @@
+import { toAuthObservationFacts } from "../../../src/browser/page/auth-observation";
+import { verifiedAccount } from "../../../src/browser/login/form-login";
 import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -145,7 +147,8 @@ test("takeover reconnects to its own tab, ignores unrelated tabs and cleans up o
     await runtime.stopTakeoverStream("work");
     expect(dedicated.isClosed()).toBe(true);
     expect(other.isClosed()).toBe(false);
-    await expect(runtime.resumeProfile("work", null, origin)).rejects.toThrow(/signed-in site/);
+    await runtime.resumeProfile("work", null, origin);
+    expect(store.recovery.state("work").paused).toBe(false);
     await start();
     await runtime.resumeProfile("work", null, origin);
     expect(context.pages()).toHaveLength(1);
@@ -251,7 +254,11 @@ test("localLogin completes 2-step login walls and fills configured local TOTP co
       },
     };
 
-    expect(await localLogin(page, site, true, vault)).toBe(true);
+    const matched = await localLogin(page, site, true, vault);
+    expect(matched).toBe(true);
+    expect(toAuthObservationFacts({ status: "authenticated" }, undefined, matched).identityVerified).toBe(true);
+    await page.locator(site.accountSelector).evaluate(el => { el.textContent = "guest@example.test"; });
+    expect(await verifiedAccount(page, site, vault)).toBe(false);
     expect(capturedUser).toBe("operator@example.test");
     expect(capturedPass).toBe("s3cr3t-pass");
     expect(capturedOtp).toBe("654321");

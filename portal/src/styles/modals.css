@@ -684,7 +684,7 @@
   }
 
   .seg-pill-track.byo-tunnel-seg .seg-pill-btn {
-    flex: 1 1 auto;
+    flex: 1 0 auto;
     min-width: 0;
     padding: 0 7px;
     font-size: 12px;

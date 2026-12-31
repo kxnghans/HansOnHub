@@ -671,10 +671,11 @@ export async function resetPageToBlank(page: Page): Promise<void> {
 export function toAuthObservationFacts(
   obs: AuthObservation,
   observedAt: string = new Date().toISOString(),
+  accountMatched = false,
 ): AuthObservationFacts {
   const authRequired = obs.status === "needs_reauth";
-  const identityVerified = obs.status === "authenticated";
-  const pageReadable = obs.status !== "browser_stopped" && !authRequired;
+  const identityVerified = accountMatched && obs.status === "authenticated";
+  const pageReadable = obs.status !== "browser_stopped";
   return {
     pageReadable,
     authRequired,

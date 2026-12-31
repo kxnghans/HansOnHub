@@ -1,3 +1,4 @@
+import type { ProfileRuntimeState } from "../../packages/contracts/src/profile-runtime-state";
 import type { TakeoverVaultRequest, TakeoverVaultResult } from "../browser/takeover-vault";
 import type { ResolvedVaultBinding } from "../browser/vault/bindings";
 import type { ControlStore } from "../core/controls";
@@ -403,6 +404,8 @@ export interface IBrowserRuntime {
     },
   ): Promise<TakeoverFrameSnapshot | undefined | void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
+  getProfileRuntimeState?(profileId: string): ProfileRuntimeState | undefined;
+  closeActiveSession?(profileId: string, pageId: string): Promise<void>;
   getWatchStatus?(profileId: string): { host?: string; headless: boolean; tabCount: number } | undefined;
   getAttachedBrowserKind?(profileId: string): BrowserKind | undefined;
   getTakeoverStreamMode?(profileId: string): TakeoverMode | null;
@@ -625,6 +628,8 @@ export interface IBrowserRuntime {
     options?: { dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
   /** Hard-terminate a live sign-in/secret challenge so it can never be resumed or replayed. */
+  nextVerificationWait?(clientId: string, profileId: string, id: string): number | undefined;
+  waitForVerification?(clientId: string, profileId: string, id: string, signal: AbortSignal): Promise<"check" | "stopped">;
   listAuthChallenges?(): ReadonlyArray<Record<string, unknown>>;
   respondAuthChallenge?(
     challengeId: string,

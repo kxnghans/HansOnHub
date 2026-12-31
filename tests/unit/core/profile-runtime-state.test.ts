@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { Recovery } from "../../../src/core/recovery";
+import { Recovery, relayCompletion, mcpRequestSignal } from "../../../src/core/recovery";
 import { LOGIN_PATH_PATTERN } from "../../../src/browser/page/common";
 import { toAuthObservationFacts } from "../../../src/browser/page/auth-observation";
 import {
@@ -55,22 +55,54 @@ describe("Step 2: ProfileRuntimeState, Policy-Driven Recovery & Auth Facts", () 
       const afterAck = recovery.getRuntimeState("work");
       expect(afterAck.fencedOps.map((o) => o.opId)).toEqual([op2.opId]);
       expect(afterAck.revision).toBeGreaterThan(parsed.revision);
+      const restarted = new Recovery(db);
+      expect(restarted.getRuntimeState("work")).toEqual(afterAck);
+      expect(restarted.getRuntimeState("work", { activePageId: "new-page" }).revision).toBeGreaterThan(afterAck.revision);
+      expect(restarted.ackFencedOp("work", op1.opId)).toBe(false);
     } finally {
       db.close();
     }
+  });
+
+  test("Ask survives a dropped relay response and a crash, delivered writes do not create reviews", () => {
+    const { db, recovery } = createRecoveryDb();
+    try {
+      const dispatch = () => recovery.begin("work", "client", "https://example.com", { ask: true, action: "click" });
+      const delivered: Array<() => void> = [];
+      relayCompletion.run(delivered, () => recovery.finish("work", dispatch()));
+      delivered.forEach(done => done());
+      expect(recovery.listFencedOps("work")).toEqual([]);
+      const signal = new AbortController();
+      const lost = dispatch();
+      mcpRequestSignal.run(signal.signal, () =>
+        relayCompletion.run([], () => recovery.finish("work", lost)));
+      signal.abort();
+      expect(recovery.listFencedOps("work").map(op => op.opId)).toEqual([lost]);
+      const auto = recovery.begin("work", "client", "https://example.com", { ask: false, action: "click" });
+      const aborted = AbortSignal.abort();
+      mcpRequestSignal.run(aborted, () => recovery.finish("work", auto));
+      expect(recovery.state("work").pending).toBeNull();
+      expect(recovery.getLastInterruptedAction("work")?.opId).toBe(auto);
+      expect(recovery.listFencedOps("work").map(op => op.opId)).toEqual([lost]);
+      const crash = dispatch();
+      const reopened = new Recovery(db);
+      expect(reopened.listFencedOps("work").map(op => op.opId)).toEqual([lost, crash]);
+      expect(reopened.state("work")).toMatchObject({ paused: false, pending: null });
+    } finally { db.close(); }
   });
 
   test("toAuthObservationFacts separates pageReadable, authRequired, and identityVerified", () => {
     const authed = toAuthObservationFacts({ status: "authenticated" });
     expect(authed.pageReadable).toBe(true);
     expect(authed.authRequired).toBe(false);
-    expect(authed.identityVerified).toBe(true);
+    expect(authed.identityVerified).toBe(false);
+    expect(toAuthObservationFacts({status: "authenticated"}, undefined, true).identityVerified).toBe(true);
 
     const needsReauth = toAuthObservationFacts({
       status: "needs_reauth",
       advisory: { auth_signal: "possible_sign_in_wall", signal_reason: "visible_login_form" },
     });
-    expect(needsReauth.pageReadable).toBe(false);
+    expect(needsReauth.pageReadable).toBe(true);
     expect(needsReauth.authRequired).toBe(true);
     expect(needsReauth.identityVerified).toBe(false);
     expect(needsReauth.signalReason).toBe("visible_login_form");

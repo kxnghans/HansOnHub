@@ -1087,7 +1087,8 @@ export async function runCliCommand(
           if (!target) {
             throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found.`);
           }
-          if (target.recovery && !target.recovery.paused) {
+          if (parsed.ackPending && !parsed.force) throw new HansonError("VALIDATION_ERROR", "--ack-pending requires --force.");
+          if (target.recovery && !target.recovery.paused && !parsed.ackPending) {
             writeOut(
               parsed.json
                 ? formatJson({ profileId: target.id, paused: false, resumed: false })
@@ -1095,7 +1096,7 @@ export async function runCliCommand(
             );
             return 0;
           }
-          if (target.recovery?.pending && !(parsed.force && parsed.ackPending === target.recovery.pending)) {
+          if (target.recovery?.pending && !parsed.ackPending) {
             throw new HansonError(
               "UNKNOWN_OUTCOME",
               `Profile "${target.id}" has an interrupted write (${target.recovery.origin ?? "unknown origin"}, opId: ${target.recovery.pending}). Inspect the site and resume from the Control Portal, or pass --force --ack-pending ${target.recovery.pending}.`,
@@ -1111,7 +1112,7 @@ export async function runCliCommand(
           writeOut(
             parsed.json
               ? formatJson({ ...result, resumed: true })
-              : `Resumed profile "${target.id}". Agents can now access this profile again.`
+              : parsed.ackPending ? "Acknowledged interrupted write." : `Resumed profile "${target.id}". Agents can now access this profile again.`
           );
           return 0;
         }

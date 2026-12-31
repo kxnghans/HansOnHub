@@ -1,3 +1,4 @@
+import { createDefaultProfileRuntimeState } from "../../../packages/contracts/src/profile-runtime-state";
 import { afterEach, describe, expect, test } from "bun:test";
 import { SupabaseControlPlaneClient } from "../../../src/cloud/sync";
 import { ApprovalActionTypeSchema, CLOUD_APPROVAL_ACTION_SUMMARIES, type CloudConfig } from "../../../src/contracts/cloud";
@@ -91,7 +92,7 @@ describe("SupabaseControlPlaneClient", () => {
         const { p_operation, p_data } = JSON.parse(String(init.body));
         batches.set(p_operation, p_data);
         if (p_operation === "GET/operator_accounts") {
-          return Response.json([{ nodes_paused: false, portal_metadata: upgraded, runtime_stream_metadata: upgraded }]);
+          return Response.json([{ nodes_paused: false, portal_metadata: upgraded, runtime_stream_metadata: upgraded, profile_runtime_state: upgraded }]);
         }
         return Response.json([{ id: "node-alpha", status: "online" }]);
       }) as unknown as typeof fetch;
@@ -102,12 +103,13 @@ describe("SupabaseControlPlaneClient", () => {
       await client.pullAccountSyncState(token);
       await client.pushMetadataSnapshot(token, {
         nodeId: "node-alpha", nodeName: "Work", platform: "win32", daemonVersion: "test",
-        profiles: [{ profileId: "work", isProtected: true, browserRunning: true, browserKind: "edge", streamMode: null }],
+        profiles: [{ profileId: "work", isProtected: true, browserRunning: true, browserKind: "edge", streamMode: null, runtimeState: createDefaultProfileRuntimeState("work") }],
         auditEvents: [{ id: "event1", ts: new Date().toISOString(), action: "mcp.interact",
           decision: "pending_approval", reasonCode: "APPROVAL_REQUIRED" }],
       });
       expect(batches.get("POST/audit_events")).toMatchObject([{ decision: upgraded ? "pending_approval" : "deny" }]);
       const [profile] = batches.get("POST/node_profiles") as Record<string, unknown>[];
+      expect(profile?.runtime_state).toEqual(upgraded ? createDefaultProfileRuntimeState("work") : undefined);
       if (upgraded) expect(profile).toMatchObject({ browser_running: true, browser_kind: "edge", stream_mode: null });
       else for (const key of ["browser_running", "browser_kind", "stream_mode"]) expect(profile).not.toHaveProperty(key);
       expect(JSON.stringify(batches.get("POST/node_profiles")).includes('"is_protected":true')).toBe(upgraded);

@@ -634,3 +634,24 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
     }
   });
 });
+
+test("reviewing an Ask operation leaves Control and other same-client operations intact", () => {
+  const store = new SqliteStateStore(":memory:");
+  try {
+    store.createProfile({ id: "work", name: "Work", userDataDir: "work" });
+    const journal = store.recovery;
+    const interrupt = () => {
+      const opId = journal.begin("work", "client", "https://example.org", { action: "click" });
+      return journal.fenceOperation("work", { opId, clientId: "client", origin: "https://example.org",
+        action: "click", targetSummary: null, subcode: "post_dispatch_timeout", dispatchOutcome: "possibly_dispatched" });
+    };
+    const first = interrupt();
+    const second = interrupt();
+    journal.pause("work");
+    expect(journal.ackFencedOp("work", first.opId)).toBe(true);
+    expect(journal.ackFencedOp("work", first.opId)).toBe(false);
+    expect(journal.state("work").paused).toBe(true);
+    journal.releasePause("work");
+    expect(journal.listFencedOps("work")).toEqual([second]);
+  } finally { store.close(); }
+});

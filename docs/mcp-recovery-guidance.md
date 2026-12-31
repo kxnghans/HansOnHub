@@ -6,13 +6,19 @@ Discover the current catalog (`tools/list` when exposed), then list visible prof
 
 For a low-risk exploratory target on an already loaded page, start with `interact.timeoutMs` of 250–1000 ms. On timeout, refresh with `read_page` and inspect the current state before deciding whether to act again. Use a longer bounded wait for a known slow transition. `settleMs` is a separate post-action delay. Never replay an uncertain write.
 
+## Follow verification without another chat reply
+
+For OTP, phone approval and QR challenges, notify the operator once. Call `session_status` immediately with `verificationWait.arguments` and follow each returned wait. The node waits 5, 10 and 15 seconds at most, waking earlier on a challenge change. Each wait runs outside the browser queue. Ordinary status calls stay immediate. Repeated observations share the original challenge budget. A host that ends its turn must resume it itself.
+
+Verify the same tab with `read_page` before continuing. A redirect, submitted code or dismissed card alone cannot confirm sign-in or transaction success. When the host loses a tool response, try a fresh read and check `read_daemon_logs` on the same device. Report only errors actually returned. A healthy stream and an unavailable tool connection can coexist.
+
 ## Review a live session
 
 In Workspace, select a globe under Notifications to watch that browser. The active-sessions row collapses smoothly when no sessions are running and stays visible while at least one session is active, showing a site favicon for the active tab or open popup and a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
 
 Watch leaves the agent running. Taking control pauses the profile until you hand it back. If an interrupted write needs review, check the result on the original site and tap **Resume** in the same viewer. This releases control without repeating the action.
 
-When an agent sees `PENDING_RECOVERY_REQUIRES_CONFIRM`, share `resumeUrl` with the operator. The CLI cannot confirm an interrupted write. For a stale pause with no active operator or pending write, use `restart_profile(mode: "recover")` once.
+While a person controls the browser, wait for handback. For a stale pause use `restart_profile(mode: "recover")` once. System management follows Allow, Ask or Block. Inspect the current page before repeating any interrupted action. Reviewing a write never restarts the browser or ends someone else’s active viewer.
 
 The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
 

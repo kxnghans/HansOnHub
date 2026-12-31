@@ -15,6 +15,7 @@ import {
   type InteractResult,
   type IPolicyEvaluator,
   type IStateStore,
+  type InterruptedActionSubcode,
   type KeyModifier,
   type ScrollReceipt,
 } from "../../contracts";
@@ -824,6 +825,36 @@ export async function executeInteraction(params: InteractionParams): Promise<Int
   return result;
 }
 
+function consumedApproval(reasonCode: string) {
+  return reasonCode === "APPROVAL_CONSUMED" || reasonCode.endsWith("_APPROVED");
+}
+
+function recordInterruption(
+  store: IStateStore | undefined, tab: OwnedClientTab, opId: string | undefined,
+  origin: string, action: string, reasonCode: string, subcode: InterruptedActionSubcode,
+  startedAt: number,
+) {
+  const { profileId, clientId } = tab;
+  const preDispatch = subcode === "pre_dispatch_timeout";
+  const dispatchOutcome: "definitely_not_dispatched" | "possibly_dispatched" = preDispatch ? "definitely_not_dispatched" : "possibly_dispatched";
+  const elapsedMs = Math.round(performance.now() - startedAt);
+  const recordedAt = new Date().toISOString();
+  const fact = { clientId, origin, action, targetSummary: null, subcode,
+    dispatchOutcome, recordedAt, elapsedMs } as const;
+  const recovery = store?.recovery;
+  recordStructuredDiagnostic({ profileId, clientId, reasonSubcode: subcode, dispatchOutcome,
+    opId: opId ?? null, origin, action, controlActive: recovery?.state(profileId).paused === true, elapsedMs });
+  const ask = consumedApproval(reasonCode);
+  const fenced = !preDispatch && ask && !!opId;
+  if (fenced && opId) {
+    recovery?.fenceOperation(profileId, { ...fact, tabId: tab.tabId, opId });
+  } else {
+    recovery?.recordInterruptedAction(profileId, { ...fact, opId: opId ?? null });
+    if (opId) recovery?.settleInterruption(profileId, opId);
+  }
+  return { opId: opId ?? null, reasonSubcode: subcode, dispatchOutcome, recordedAt, elapsedMs, advisory: !fenced };
+}
+
 async function executeInteractionOnPage(params: InteractionParams, targetPage: Page): Promise<InteractResult> {
   const { tab, policy, store, homeDir, action, dashboardBaseUrl, beforeDispatch, onVisualAction } = params;
   const { interceptor, clientId, profileId } = tab;
@@ -1117,8 +1148,10 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
           : {}),
       });
 
+      const startedAt = performance.now();
       const formTargetSummary = summarizeActionTarget(action);
       const dispatch = store?.recovery?.begin(profileId, clientId, primaryOrigin, {
+        ask: consumedApproval(reasonCode), tabId: tab.tabId,
         action: "fill_form",
         targetSummary: formTargetSummary,
       });
@@ -1155,6 +1188,9 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
           targetPage.isClosed() ||
           /disconnected|target closed|browser has been closed|timeout/i.test(String(err))
         ) {
+          const interruption = recordInterruption(store, tab, dispatch, primaryOrigin, "fill_form", reasonCode,
+            targetPage.isClosed() ? "target_closed" : /aborted/i.test(String(err)) ? "request_aborted" :
+              /disconnected/i.test(String(err)) ? "disconnected" : "post_dispatch_timeout", startedAt);
           throw new HansonError(
             "UNKNOWN_OUTCOME",
             mutatedCount > 0
@@ -1167,8 +1203,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
               targetSummary: formTargetSummary,
               mutatedFields: mutatedCount,
               totalFields: resolvedFields.length,
-              recordedAt: new Date().toISOString(),
-              advisory: true,
+              ...interruption,
             },
           );
         }
@@ -1380,8 +1415,10 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       return evaluated;
     };
 
+    const startedAt = performance.now();
     const evalTargetSummary = summarizeActionTarget(action);
     const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+      ask: consumedApproval(reasonCode), tabId: tab.tabId,
       action: "evaluate",
       targetSummary: evalTargetSummary,
     });
@@ -1404,6 +1441,9 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
         /disconnected|target closed|browser has been closed|timeout|execution context|aborted/i.test(String(err)) ||
         (isHansonError(err) && (err.code === "REQUEST_ABORTED" || err.code === "UNKNOWN_OUTCOME"))
       ) {
+        const interruption = recordInterruption(store, tab, dispatch, pageOrigin, "evaluate", reasonCode,
+          targetPage.isClosed() ? "target_closed" : /aborted/i.test(String(err)) ? "request_aborted" :
+            /disconnected/i.test(String(err)) ? "disconnected" : "post_dispatch_timeout", startedAt);
         throw new HansonError(
           "UNKNOWN_OUTCOME",
           "Page evaluation was interrupted before completion. Inspect the live page before retrying.",
@@ -1412,8 +1452,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
             origin: pageOrigin,
             action: "evaluate",
             targetSummary: evalTargetSummary,
-            recordedAt: new Date().toISOString(),
-            advisory: true,
+            ...interruption,
           },
         );
       }
@@ -1791,6 +1830,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       label: buildSafeAgentActionLabel({ type: "press", key }),
     });
     const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+      ask: consumedApproval(reasonCode), tabId: tab.tabId,
       action: "press",
       targetSummary: summarizeActionTarget(action),
     });
@@ -1905,6 +1945,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
         : {}),
     });
     const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+      ask: consumedApproval(reasonCode), tabId: tab.tabId,
       action: "paste",
       targetSummary: summarizeActionTarget(action),
     });
@@ -2072,6 +2113,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       if (action.type === "paste") {
         const pasteText = action.value ?? "";
         const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+          ask: consumedApproval(reasonCode), tabId: tab.tabId,
           action: "paste",
           targetSummary: summarizeActionTarget({ ...action, redact: true }),
         });
@@ -2120,6 +2162,7 @@ async function executeInteractionOnPage(params: InteractionParams, targetPage: P
       const dispatch = isReadOnlyPointer
         ? undefined
         : store?.recovery?.begin(profileId, clientId, pageOrigin, {
+            ask: consumedApproval(reasonCode), tabId: tab.tabId,
             action: action.type,
             targetSummary: summarizeActionTarget(action),
           });
@@ -2416,7 +2459,7 @@ async function authorizeAndDispatch(params: {
         .catch(() => false)));
   const sensitiveCategory = detectSensitiveActionCategory(
     effectiveAction.type,
-    effectiveAction.selector + " " + target
+    rawTarget?.activationLabel || target || effectiveAction.selector
   );
   // Preflight validation BEFORE approval consumption or recovery journal entry so invalid
   // secret targets, oversized pastes, or invalid drag destinations never burn one-use approvals.
@@ -2579,17 +2622,21 @@ async function authorizeAndDispatch(params: {
   let downloadReceipt: InteractResult["downloadReceipt"];
   let uploadReceipt: InteractResult["uploadReceipt"];
 
-  const targetSummary = `${effectiveAction.type}(${effectiveAction.selector ?? ""})`.slice(0, 120);
+  const startedAt = performance.now();
+  const targetSummary = effectiveAction.type;
   const isReadOnlyDispatch = effectiveAction.type === "hover" || effectiveAction.type === "copy";
-  const dispatch = isReadOnlyDispatch
-    ? undefined
-    : store?.recovery?.begin(profileId, clientId, currentOrigin, {
+  let dispatch: string | undefined;
+  const complete = () => { if (dispatch) store?.recovery?.finish(profileId, dispatch); };
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> => {
+    assertRequestNotAborted("browser input");
+    // Scrolling, measuring and highlighting can be cancelled before any input is sent.
+    if (!isReadOnlyDispatch && !dispatch) {
+      dispatch = store?.recovery?.begin(profileId, clientId, currentOrigin, {
+        ask: consumedApproval(reasonCode), tabId: tab.tabId,
         action: effectiveAction.type,
         targetSummary,
       });
-  const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
-  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> => {
-    assertRequestNotAborted("browser input");
+    }
     return tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
   };
 
@@ -2832,7 +2879,8 @@ async function authorizeAndDispatch(params: {
     }
   } catch (err) {
     if (isHansonError(err)) {
-      if (err.code!=="UNKNOWN_OUTCOME") complete();
+      if (err.code !== "UNKNOWN_OUTCOME") complete();
+      else if (dispatch) recordInterruption(store, tab, dispatch, currentOrigin, effectiveAction.type, reasonCode, "post_dispatch_timeout", startedAt);
       throw err;
     }
     const blocked = interceptor.getLastBlocked();
@@ -2843,10 +2891,11 @@ async function authorizeAndDispatch(params: {
         reasonCode: blocked.reasonCode,
       });
     }
-    if (targetPage.isClosed() || /disconnected|target closed|browser has been closed|timeout/i.test(String(err))) {
+    if (targetPage.isClosed() || /disconnected|target closed|browser has been closed|timeout|intercepts? pointer events|not attached to the DOM/i.test(String(err))) {
       const errText = String(err);
       const isPreDispatchTimeout =
-        /waiting for (?:locator|selector|element)/i.test(errText) && !targetPage.isClosed();
+        !targetPage.isClosed() && !/disconnected|browser has been closed|click action done|waiting for .*navigation|navigating to/i.test(errText) &&
+        (!dispatch || /waiting for (?:locator|selector|element)|intercepts? pointer events|element is not (?:visible|enabled|stable|attached)|retrying click action|outside of the viewport|not attached to the DOM/i.test(errText));
       const subcode = targetPage.isClosed()
         ? "target_closed"
         : /disconnected|browser has been closed/i.test(errText)
@@ -2854,68 +2903,17 @@ async function authorizeAndDispatch(params: {
           : isPreDispatchTimeout
             ? "pre_dispatch_timeout"
             : "post_dispatch_timeout";
-      const dispatchOutcome = isPreDispatchTimeout ? "definitely_not_dispatched" : "possibly_dispatched";
-      const recordedAt = new Date().toISOString();
-      store?.recovery?.recordInterruptedAction(profileId, {
-        opId: dispatch ?? null,
-        clientId,
-        origin: currentOrigin,
-        action: effectiveAction.type,
-        targetSummary,
-        subcode,
-        dispatchOutcome,
-        recordedAt,
-      });
-      recordStructuredDiagnostic({
-        profileId,
-        reasonSubcode: subcode,
-        dispatchOutcome,
-        opId: dispatch ?? null,
-        origin: currentOrigin,
-        action: effectiveAction.type,
-        controlActive: false,
-      });
-      if (isPreDispatchTimeout) {
-        complete();
-        throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
-      }
-      const askEval = policy.evaluateInteraction({
-        clientId,
-        profileId,
-        currentUrl,
-        actionType: effectiveAction.type,
-        targetHash: policy.hashActionTarget(effectiveAction.type, effectiveAction.selector ?? "", effectiveAction.value),
-        actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
-      });
-      const requiresAskFence = Boolean(largeFileApprovalConsumed || forceSecretPasteApproval || askEval.requiresApproval);
-      if (requiresAskFence && dispatch) {
-        store?.recovery?.fenceOperation(profileId, {
-          opId: dispatch,
-          clientId,
-          origin: currentOrigin,
-          action: effectiveAction.type,
-          targetSummary,
-          subcode,
-          dispatchOutcome,
-          recordedAt,
-        });
-      } else {
-        // Allow tier: return facts and never lock/fence/pause the profile.
-        complete();
-      }
+      const interruption = recordInterruption(store, tab, dispatch, currentOrigin, effectiveAction.type,
+        largeFileApprovalConsumed || forceSecretPasteApproval ? "APPROVAL_CONSUMED" : reasonCode, subcode, startedAt);
+      if (isPreDispatchTimeout) throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
       throw new HansonError(
         "UNKNOWN_OUTCOME",
         "The prior write was interrupted before confirmation. Inspect the live page state before deciding whether to retry.",
         {
           operationId: dispatch ?? null,
-          opId: dispatch ?? null,
           origin: currentOrigin,
           action: effectiveAction.type,
-          targetSummary,
-          reasonSubcode: subcode,
-          dispatchOutcome,
-          recordedAt,
-          advisory: true,
+          ...interruption,
         },
       );
     }

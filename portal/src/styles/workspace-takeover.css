@@ -1286,3 +1286,28 @@
     word-break: break-word;
   }
 }
+
+.session-menu-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+}
+
+.session-context-menu, .session-review {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.session-context-menu {
+  position: absolute;
+  width: 172px;
+  box-shadow: var(--shadow-lg);
+}
+
+.session-context-menu button { min-height: 44px; }
+.session-context-menu button:last-child { color: var(--danger); }

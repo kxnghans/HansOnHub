@@ -157,9 +157,9 @@ export class ClientTabManager {
    */
   public assertTabOwnership(page: Page, profileId: string, clientId: string): void {
     const owner = this.ownerByPage.get(page);
-    if (!owner) {
+    if (!owner || page.isClosed()) {
       throw new HansonError(
-        "TAB_OWNERSHIP_VIOLATION",
+        "STALE_REF",
         "Requested browser tab is not owned by this client",
         { profileId, clientId }
       );
@@ -302,7 +302,7 @@ export class ClientTabManager {
     const tab = this.tabsById.get(tabId);
     if (!tab || tab.page.isClosed()) {
       throw new HansonError(
-        "TAB_OWNERSHIP_VIOLATION",
+        "STALE_REF",
         "Requested tab is no longer open (closed or retired). Call manage_tabs(action: 'list') to inspect active tabs, or navigate(action: 'goto') to open a fresh tab.",
       );
     }

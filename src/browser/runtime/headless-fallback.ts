@@ -94,8 +94,8 @@ export interface RuntimeHeadlessFallbackHost {
   isContextReconciled(context: BrowserContext): boolean;
   ensureContextReconciled(profileId: string, handle: AttachedBrowserHandle): Promise<boolean>;
   attachExistingProfile?(profileId: string): Promise<AttachedBrowserHandle | null>;
-  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
-  getDedicatedTakeoverPage(profileId: string): Page | undefined;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { profileManagement?: boolean }): Promise<T>;
+  assertProfileIdleForManagement(profileId: string): void;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
   requireClientTab(clientId: string, profileId: string, options?: { allowAutoLaunch?: boolean; origin?: string }): Promise<OwnedClientTab>;
   resolveRunInBackgroundMode(
@@ -112,6 +112,90 @@ export interface RuntimeHeadlessFallbackHost {
   ): Promise<ModeSwitchRestoreSummary>;
   markAutoEscalated?(profileId: string, clientId: string, origin?: string): void;
   clearAutoEscalated?(profileId: string): void;
+}
+
+// Prepare without consuming so a failed second gate cannot spend an approval.
+export function prepareSystemManagementApproval(
+  host: Pick<RuntimeHeadlessFallbackHost, "authChallenges" | "store">,
+  safeId: string,
+  clientId: string,
+  requestedMode: "headed" | "headless" | "restart" | "stop" | "recover",
+): () => void {
+  const restartControlsSnapshot = host.store?.controls?.read().controls;
+  const systemManagementMode = restartControlsSnapshot
+    ? resolveControls(restartControlsSnapshot, { profileId: safeId, clientId }).systemManagement
+    : "ask";
+  if (systemManagementMode === "block") {
+    throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
+  }
+  if (systemManagementMode !== "ask") {
+    return () => {};
+  }
+  const restartOrigin = "https://localhost";
+  const operationHandle = `system:${requestedMode}`;
+  const promptByMode: Record<string, string> = {
+    stop: "Approve stopping this browser profile",
+    recover: "Approve recovery of this browser profile without repeating any interrupted action",
+    headed: "Approve restarting this browser profile in a visible window",
+    headless: "Approve restarting this browser profile in the background",
+    restart: "Approve restarting this browser profile",
+  };
+  const promptText = promptByMode[requestedMode] ?? "Approve restarting this browser profile";
+  const approvedRestart =
+    host.authChallenges.findApproved({
+      clientId,
+      profileId: safeId,
+      kind: "auto_launch",
+      origin: restartOrigin,
+      expectedHandle: operationHandle,
+    }) ??
+    ((requestedMode === "headed" || requestedMode === "headless")
+      ? host.authChallenges.findApproved({
+          clientId,
+          profileId: safeId,
+          kind: "auto_launch",
+          origin: restartOrigin,
+          expectedHandle: "system:restart",
+        })
+      : null);
+  if (!approvedRestart) {
+    const restartChallenge = host.authChallenges.create({
+      clientId,
+      profileId: safeId,
+      origin: restartOrigin,
+      kind: "auto_launch",
+      portalKind: "auto_launch",
+      accountHandle: operationHandle,
+      promptText,
+    });
+    throw new HansonError(
+      "APPROVAL_REQUIRED",
+      `${promptText} in the Control Portal.`,
+      {
+        profileId: safeId,
+        origin: restartOrigin,
+        challengeId: restartChallenge.challengeId,
+        reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED",
+      },
+    );
+  }
+  const approvedHandle = approvedRestart.selectedHandle ?? approvedRestart.accountHandle ?? operationHandle;
+  return () => {
+    const consumed = host.authChallenges.consume(approvedRestart.challengeId, {
+      clientId,
+      profileId: safeId,
+      origin: restartOrigin,
+      kind: "auto_launch",
+      expectedHandle: approvedHandle,
+    });
+    if (!consumed.ok) {
+      throw new HansonError(
+        "APPROVAL_REQUIRED",
+        `${promptText} in the Control Portal.`,
+        { profileId: safeId, reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED" },
+      );
+    }
+  };
 }
 
 export async function runtimeRestartProfileForClient(
@@ -157,27 +241,9 @@ export async function runtimeRestartProfileForClient(
         if (!handle && host.attachExistingProfile) {
           handle = await host.attachExistingProfile(safeId).catch(() => null);
         }
-        const recoveryState = host.store?.recovery?.state(safeId);
-        if (recoveryState?.pending) {
-          throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before restarting.");
-        }
-        if (host.takeoverSessions.isActive(safeId) || host.getDedicatedTakeoverPage(safeId)) {
-          throw new HansonError(
-            "PROFILE_PAUSED",
-            `Profile "${safeId}" is in active operator takeover. Finish takeover or run \`hansonhub profile resume ${safeId}\`.`,
-          );
-        }
-        // Avoid a headed-reopen catch-22: allow switching a headless paused profile to visible when no active takeover or pending write exists.
-        const allowPausedHeadedSwitch =
-          requestedMode === "headed" && Boolean(handle?.state.headless) && !recoveryState?.pending;
-        if (recoveryState?.paused && !allowPausedHeadedSwitch) {
-          throw new HansonError(
-            "PROFILE_PAUSED",
-            `Profile "${safeId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${safeId}\`.`,
-          );
-        }
+        host.assertProfileIdleForManagement(safeId);
         if (host.profileRestarts.has(safeId)) {
-          throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Profile restart is already in progress.");
+          throw new HansonError("BROWSER_UNAVAILABLE", "Profile restart is already in progress.");
         }
 
       // Enforce sole-ownership: never disrupt another client, queued work, live popups, or an operator's manual tab.
@@ -191,7 +257,7 @@ export async function runtimeRestartProfileForClient(
       }
       const ownQueueKey = `${safeId}:${clientId}`;
       for (const key of host.opQueues.keys()) {
-        if (key.startsWith(`${safeId}:`) && key !== ownQueueKey) {
+        if (key.startsWith(`${safeId}:`) && key !== ownQueueKey && !key.startsWith(ownQueueKey + ":")) {
           const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages(), handle?.startupPage);
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
@@ -206,7 +272,7 @@ export async function runtimeRestartProfileForClient(
         const reconciled = await host.ensureContextReconciled(safeId, handle);
         if (!reconciled) {
           throw new HansonError(
-            "TAB_OWNERSHIP_VIOLATION",
+            "BROWSER_UNAVAILABLE",
             "Persisted tab ownership reconciliation is incomplete; refusing to restart this browser profile.",
           );
         }
@@ -279,85 +345,8 @@ export async function runtimeRestartProfileForClient(
         }
       }
 
-      // Prepare (verify without consuming) systemManagement approval so callers that need multiple
-      // approvals (e.g., auto_launch + systemManagement) never burn one approval before checking the next.
-      const prepareSystemManagementApproval = (): (() => void) => {
-        const restartControlsSnapshot = host.store?.controls?.read().controls;
-        const systemManagementMode = restartControlsSnapshot
-          ? resolveControls(restartControlsSnapshot, { profileId: safeId, clientId }).systemManagement
-          : "ask";
-        if (systemManagementMode === "block") {
-          throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
-        }
-        if (systemManagementMode !== "ask") {
-          return () => {};
-        }
-        const restartOrigin = "https://localhost";
-        const operationHandle = `system:${requestedMode}`;
-        const promptByMode: Record<string, string> = {
-          stop: "Approve stopping this browser profile",
-          headed: "Approve restarting this browser profile in a visible window",
-          headless: "Approve restarting this browser profile in the background",
-          restart: "Approve restarting this browser profile",
-        };
-        const promptText = promptByMode[requestedMode] ?? "Approve restarting this browser profile";
-        const approvedRestart =
-          host.authChallenges.findApproved({
-            clientId,
-            profileId: safeId,
-            kind: "auto_launch",
-            origin: restartOrigin,
-            expectedHandle: operationHandle,
-          }) ??
-          (requestedMode !== "stop" && operationHandle !== "system:restart"
-            ? host.authChallenges.findApproved({
-                clientId,
-                profileId: safeId,
-                kind: "auto_launch",
-                origin: restartOrigin,
-                expectedHandle: "system:restart",
-              })
-            : null);
-        if (!approvedRestart) {
-          const restartChallenge = host.authChallenges.create({
-            clientId,
-            profileId: safeId,
-            origin: restartOrigin,
-            kind: "auto_launch",
-            portalKind: "auto_launch",
-            accountHandle: operationHandle,
-            promptText,
-          });
-          throw new HansonError(
-            "APPROVAL_REQUIRED",
-            `${promptText} in the Control Portal.`,
-            {
-              profileId: safeId,
-              origin: restartOrigin,
-              challengeId: restartChallenge.challengeId,
-              reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED",
-            },
-          );
-        }
-        const approvedHandle = approvedRestart.selectedHandle ?? approvedRestart.accountHandle ?? operationHandle;
-        return () => {
-          const consumed = host.authChallenges.consume(approvedRestart.challengeId, {
-            clientId,
-            profileId: safeId,
-            origin: restartOrigin,
-            kind: "auto_launch",
-            expectedHandle: approvedHandle,
-          });
-          if (!consumed.ok) {
-            throw new HansonError(
-              "APPROVAL_REQUIRED",
-              `${promptText} in the Control Portal.`,
-              { profileId: safeId, reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED" },
-            );
-          }
-        };
-      };
-
+      // Tab reconciliation above can yield while a viewer takes control or the user starts typing.
+      host.assertProfileIdleForManagement(safeId);
       if (requestedMode === "stop") {
         if (!handle) {
           return {
@@ -368,8 +357,9 @@ export async function runtimeRestartProfileForClient(
             message: `Profile "${safeId}" is already stopped.`,
           };
         }
-        const consumeStopApproval = prepareSystemManagementApproval();
+        const consumeStopApproval = prepareSystemManagementApproval(host, safeId, clientId, requestedMode);
         consumeStopApproval();
+        host.store?.recovery?.releasePause(safeId);
         let releaseStop!: () => void;
         const stopBarrier = new Promise<void>((resolve) => {
           releaseStop = resolve;
@@ -446,6 +436,10 @@ export async function runtimeRestartProfileForClient(
 
       // Already running in the exact requested mode (unless explicit "restart" was asked).
       if (handle && requestedMode !== "restart" && handle.state.headless === targetHeadless) {
+        if (host.store?.recovery?.state(safeId).paused) {
+          prepareSystemManagementApproval(host, safeId, clientId, requestedMode)();
+          host.store.recovery.releasePause(safeId);
+        }
         return {
           profileId: safeId,
           mode: targetHeadless ? "headless" : "headed",
@@ -505,9 +499,10 @@ export async function runtimeRestartProfileForClient(
         };
       }
 
-      const consumeSystemApproval = prepareSystemManagementApproval();
+      const consumeSystemApproval = prepareSystemManagementApproval(host, safeId, clientId, requestedMode);
       consumeLaunchApproval?.();
       consumeSystemApproval();
+      host.store?.recovery?.releasePause(safeId);
 
       let releaseRestart!: () => void;
       const restartBarrier = new Promise<void>((resolve) => {
@@ -570,7 +565,7 @@ export async function runtimeRestartProfileForClient(
         releaseRestart();
       }
       },
-      { allowPausedHeadedRecovery: requestedMode === "headed" },
+      { profileManagement: true },
     );
   }
 
@@ -668,7 +663,7 @@ export async function runtimeTryAutoHeadedFallback(
       systemManagementMode === "block" ||
       host.store?.getPaused() ||
       recovery?.paused ||
-      recovery?.pending ||
+      host.store?.recovery?.isInFlight(profileId) ||
       host.takeoverSessions.isActive(profileId) ||
       host.profileRestarts.has(profileId)
     ) {

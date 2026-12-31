@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { mcpRequestSignal } from "../../../src/core/recovery";
 import type { CDPSession, Page } from "playwright-core";
 import {
   executeInteraction,
@@ -800,6 +801,34 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
       });
       expect(clickRes.executed).toBe(true);
       expect(store.listApprovals({ status: "pending" })).toHaveLength(0);
+      const controller = new AbortController();
+      Object.assign(fakeTextInputHandle, { scrollIntoViewIfNeeded: async () => controller.abort() });
+      const click = () => executeInteraction({ tab, policy: realPolicy, store, action: { type: "click", selector: "#search" } });
+      await expect(mcpRequestSignal.run(controller.signal, click)).rejects.toMatchObject({ code: "REQUEST_ABORTED" });
+      expect(store.recovery.state(profile.id).pending).toBeNull();
+      fakeTextInputHandle.click = async () => { throw new Error("Timeout 5000ms exceeded: overlay intercepts pointer events"); };
+      await expect(click()).rejects.toThrow();
+      expect(store.recovery.getLastInterruptedAction(profile.id)).toMatchObject({
+        dispatchOutcome: "definitely_not_dispatched", subcode: "pre_dispatch_timeout",
+      });
+      expect(store.recovery.state(profile.id).pending).toBeNull();
+      fakeTextInputHandle.click = async () => { throw new Error("Timeout 5000ms exceeded: click action done, waiting for navigation"); };
+      await expect(click()).rejects.toMatchObject({ code: "UNKNOWN_OUTCOME" });
+      expect(store.recovery.isInFlight(profile.id)).toBe(false);
+      expect(store.recovery.getLastInterruptedAction(profile.id)?.action).toBe("click");
+      expect(store.recovery.state(profile.id).pending).toBeNull();
+      expect(store.recovery.listFencedOps(profile.id)).toEqual([]);
+      const askPolicy = Object.create(realPolicy) as typeof realPolicy;
+      askPolicy.evaluateInteraction = input => ({ ...realPolicy.evaluateInteraction(input), reasonCode: "APPROVAL_CONSUMED" });
+      await expect(executeInteraction({ tab, policy: askPolicy, store, action: { type: "click", selector: "#search" } }))
+        .rejects.toMatchObject({ code: "UNKNOWN_OUTCOME", details: { advisory: false } });
+      expect(store.recovery.state(profile.id).pending).toBeNull();
+      const [fence] = store.recovery.listFencedOps(profile.id);
+      if (!fence) throw new Error("Missing Ask fence");
+      expect(fence.subcode).toBe("post_dispatch_timeout");
+      fakeTextInputHandle.click = async () => {};
+      await click();
+      expect(store.recovery.listFencedOps(profile.id)).toEqual([fence]);
     } finally {
       store.close();
     }
@@ -989,7 +1018,7 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
       expect(advEval.allowed).toBe(false);
       expect(advEval.requiresApproval).toBe(true);
 
-      // 2. P1 fill_form: mid-batch failure after field 1 throws UNKNOWN_OUTCOME and leaves recovery pending!
+      // 2. P1 fill_form: mid-batch failure after field 1 returns UNKNOWN_OUTCOME without a profile lock.
       let fillAttempts = 0;
       const makeFieldHandle = (shouldFail: boolean) => ({
         isVisible: async () => true,
@@ -1051,10 +1080,10 @@ describe("Playwright CDP parity: navigate history, viewport CDP emulation, scree
         }),
       ).rejects.toMatchObject({ code: "UNKNOWN_OUTCOME", details: { mutatedFields: 1 } });
       expect(fillAttempts).toBe(2);
-      expect(store.recovery.state("work").pending).not.toBeNull();
-      // Clear pending recovery for next checks
-      store.recovery.pause("work");
-      store.recovery.resume("work", store.recovery.state("work").pending);
+      expect(store.recovery.state("work").pending).toBeNull();
+      expect(store.recovery.getLastInterruptedAction("work")).toMatchObject({
+        action: "fill_form", dispatchOutcome: "possibly_dispatched", targetSummary: null,
+      });
 
       // 3. P1 Preflight ordering: oversized paste fails BEFORE consuming a single-use approval!
       const pasteTargetHash = realPolicy.hashActionTarget("paste", "#bio", "x".repeat(20_000));

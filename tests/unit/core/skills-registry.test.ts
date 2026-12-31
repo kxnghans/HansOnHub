@@ -40,6 +40,8 @@ describe("Progressive-Disclosure Skills & 5-Scope Registry (including vault:<pro
     expect(Buffer.byteLength(routerRaw, "utf8")).toBeLessThan(2048);
 
     const listed = listVisibleSkills({ builtinRootDir: builtinRoot, version: "0.1.2-beta.2" });
+    const bundled = listVisibleSkills({ version: "0.1.2-beta.2" });
+    expect(bundled.map(s => s.revision).sort()).toEqual(listed.map(s => s.revision).sort());
     const names = listed.map((s) => s.name);
     for (const required of [
       "hansonhub",

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { builtins } from "./builtin-skills";
 import packageJson from "../../package.json";
 import { HansonError } from "../contracts/index.ts";
 
@@ -52,12 +53,7 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
 
 interface LoadedSkillEntry {
   summary: SkillSummary;
-  dirPath: string;
   fileMap: Map<string, string>;
-}
-
-function defaultBuiltinRootDir(): string {
-  return path.resolve(import.meta.dir, "../../skills");
 }
 
 function normalizeHost(originOrHost: string): string | null {
@@ -132,7 +128,9 @@ function loadSkillDirectory(params: {
 
   let stat: fs.Stats;
   try {
-    stat = fs.statSync(skillMdPath);
+    if (fs.lstatSync(params.dirPath).isSymbolicLink() ||
+        fs.lstatSync(path.dirname(params.dirPath)).isSymbolicLink()) return null;
+    stat = fs.lstatSync(skillMdPath);
   } catch {
     return null;
   }
@@ -146,7 +144,8 @@ function loadSkillDirectory(params: {
   }
 
   const { name: fmName, description: fmDesc } = parseSkillFrontmatter(skillMdRaw);
-  const name = fmName && fmName.length > 0 ? fmName : params.fallbackName;
+  const name = params.trustLabel === "[USER-AUTHORED PLAYBOOK]"
+    ? params.fallbackName : fmName || params.fallbackName;
   const description = fmDesc && fmDesc.length > 0 ? fmDesc : `Operational skill for ${name}`;
 
   const fileMap = new Map<string, string>();
@@ -198,7 +197,6 @@ function loadSkillDirectory(params: {
       trustLabel: params.trustLabel,
       files: ["SKILL.md", ...siblingNames],
     },
-    dirPath: resolvedDir,
     fileMap,
   };
 }
@@ -217,34 +215,47 @@ function listSubdirs(root: string): string[] {
 }
 
 function loadScopedSkills(scope: SkillCatalogScope): Map<string, LoadedSkillEntry> {
-  const builtinRoot = scope.builtinRootDir ?? defaultBuiltinRootDir();
+  const builtinRoot = scope.builtinRootDir;
   const version = scope.version ?? packageJson.version;
   const byName = new Map<string, LoadedSkillEntry>();
 
-  // 1. Built-in skills: skills/<name>/SKILL.md (excluding skills/vaults)
-  for (const dir of listSubdirs(builtinRoot)) {
-    if (dir === "vaults") continue;
-    const loaded = loadSkillDirectory({
-      dirPath: path.join(builtinRoot, dir),
-      fallbackName: dir,
-      scope: "builtin",
-      trustLabel: "[TRUSTED HANSONHUB SKILL]",
-      version,
-    });
-    if (loaded) byName.set(loaded.summary.name, loaded);
-  }
+  if (!builtinRoot) {
+    for (const content of builtins) {
+      const { name, description } = parseSkillFrontmatter(content);
+      if (!name || !description) throw new Error("Missing built-in skill metadata");
+      const scope = name.startsWith("vault:") ? name : "builtin";
+      const revision = createHash("sha256").update(`${scope}\n${version}\nSKILL.md\n${content}`).digest("hex");
+      byName.set(name, {
+        summary: { name, description, scope, revision, version, files: ["SKILL.md"], trustLabel: "[TRUSTED HANSONHUB SKILL]" },
+        fileMap: new Map([["SKILL.md", content]]),
+      });
+    }
+  } else {
+    // 1. Built-in skills: skills/<name>/SKILL.md (excluding skills/vaults)
+    for (const dir of listSubdirs(builtinRoot)) {
+      if (dir === "vaults") continue;
+      const loaded = loadSkillDirectory({
+        dirPath: path.join(builtinRoot, dir),
+        fallbackName: dir,
+        scope: "builtin",
+        trustLabel: "[TRUSTED HANSONHUB SKILL]",
+        version,
+      });
+      if (loaded) byName.set(loaded.summary.name, loaded);
+    }
 
-  // 2. Built-in vault defaults: skills/vaults/<provider>/SKILL.md
-  const builtinVaultsRoot = path.join(builtinRoot, "vaults");
-  for (const provider of listSubdirs(builtinVaultsRoot)) {
-    const loaded = loadSkillDirectory({
-      dirPath: path.join(builtinVaultsRoot, provider),
-      fallbackName: `vault:${provider}`,
-      scope: `vault:${provider}`,
-      trustLabel: "[TRUSTED HANSONHUB SKILL]",
-      version,
-    });
-    if (loaded) byName.set(loaded.summary.name, loaded);
+    // 2. Built-in vault defaults: skills/vaults/<provider>/SKILL.md
+    const builtinVaultsRoot = path.join(builtinRoot, "vaults");
+    for (const provider of listSubdirs(builtinVaultsRoot)) {
+      const loaded = loadSkillDirectory({
+        dirPath: path.join(builtinVaultsRoot, provider),
+        fallbackName: `vault:${provider}`,
+        scope: `vault:${provider}`,
+        trustLabel: "[TRUSTED HANSONHUB SKILL]",
+        version,
+      });
+      if (loaded) byName.set(loaded.summary.name, loaded);
+    }
   }
 
   // 3. Node-local user-authored playbooks under <HANSONHUB_HOME>/skills/

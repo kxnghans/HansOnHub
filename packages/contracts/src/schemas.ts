@@ -530,6 +530,7 @@ export const ResetGuestDataInputSchema = z.object({
 // --- Lean MCP Tool Input Schemas ---
 
 export const SessionStatusInputSchema = z.object({
+  waitForChallenge: SafeIdentifierSchema.optional(),
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema.optional(),
   tabId: SafeIdentifierSchema.optional(),
@@ -648,7 +649,6 @@ export const InteractToolInputShape = {
     "upload_file",
     "capture_download",
     "cleanup_staged_file",
-    "request_form_input",
   ]),
   ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().max(512).optional(),

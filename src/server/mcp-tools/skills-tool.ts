@@ -32,11 +32,11 @@ export function registerSkillsTool(ctx: McpToolRegistrationContext): void {
     async (args) => {
       try {
         assertActiveClient();
-        const visibleProfileIds = store.listProfiles().map((p) => p.id);
-        const grantedOrigins = store
-          .listPolicies({ clientId, activeOnly: true })
-          .filter((p) => p.readAllowed)
-          .map((p) => p.origin);
+        const grants = ctx.visiblePolicies().filter(p => p.readAllowed);
+        const visibleProfileIds = store.listProfiles()
+          .filter(p => ctx.hasOptOutAccess(p) || grants.some(grant => grant.profileId === p.id))
+          .map(p => p.id);
+        const grantedOrigins = grants.filter(p => visibleProfileIds.includes(p.profileId)).map(p => p.origin);
         const nodeId = getDiagnosticsContext?.()?.nodeId ?? null;
         const scope = {
           homeDir,

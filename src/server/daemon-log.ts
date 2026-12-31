@@ -223,9 +223,9 @@ export interface StructuredDiagnosticEvent {
 }
 
 const MAX_STRUCTURED_DIAGNOSTICS = 50;
-const structuredDiagnosticsRing: StructuredDiagnosticEvent[] = [];
+const structuredDiagnosticsRing: { clientId?: string; event: StructuredDiagnosticEvent }[] = [];
 
-export function recordStructuredDiagnostic(entry: Omit<StructuredDiagnosticEvent, "timestamp">): void {
+export function recordStructuredDiagnostic(entry: Omit<StructuredDiagnosticEvent, "timestamp"> & { clientId?: string }): void {
   const safe: StructuredDiagnosticEvent = {
     timestamp: new Date().toISOString(),
     ...(entry.profileId !== undefined ? { profileId: sanitizeShortToken(entry.profileId, 64) ?? null } : {}),
@@ -241,13 +241,13 @@ export function recordStructuredDiagnostic(entry: Omit<StructuredDiagnosticEvent
     ...(entry.action ? { action: sanitizeShortToken(entry.action, 64) } : {}),
     ...(typeof entry.controlActive === "boolean" ? { controlActive: entry.controlActive } : {}),
   };
-  structuredDiagnosticsRing.push(safe);
+  structuredDiagnosticsRing.push({ clientId: entry.clientId, event: safe });
   if (structuredDiagnosticsRing.length > MAX_STRUCTURED_DIAGNOSTICS) {
     structuredDiagnosticsRing.splice(0, structuredDiagnosticsRing.length - MAX_STRUCTURED_DIAGNOSTICS);
   }
 }
 
-export function getRecentStructuredDiagnostics(limit = 20): StructuredDiagnosticEvent[] {
+export function getRecentStructuredDiagnostics(limit = 20, clientId?: string): StructuredDiagnosticEvent[] {
   const bounded = Math.max(1, Math.min(MAX_STRUCTURED_DIAGNOSTICS, Math.floor(limit)));
-  return structuredDiagnosticsRing.slice(-bounded);
+  return structuredDiagnosticsRing.filter(row => !clientId || row.clientId === clientId).slice(-bounded).map(row => row.event);
 }

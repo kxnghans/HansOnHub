@@ -1,3 +1,4 @@
+import { diagnoseMissingPassword } from "./blind-fill-diagnostics";
 import { discoverCombinedForm } from "./combined-form";
 import { getActiveRequestSignal } from "../../core/recovery";
 import type { Frame, Page } from "playwright-core";
@@ -56,7 +57,7 @@ export const defaultHeuristicVaultReader: HeuristicVaultReader = {
  * Verifies exact canonical origin before reading or filling any credential,
  * supports combined and 2-step Next -> Password walls, detects blockers (CAPTCHA, Passkey,
  * QR with vetted/unvetted trust label, Push approval, OTP, vault_locked),
- * and enforces the bounded sign-in circuit breaker (concurrency guard, explicit rejection lock, and 3-attempt/5-min runaway cap).
+ * and serializes sign-in attempts while respecting provider rate limits.
  */
 export async function executeHeuristicSignIn(params: {
   page: Page;
@@ -137,16 +138,14 @@ export async function executeHeuristicSignIn(params: {
     const summary =
       rejection === "rate_limited"
         ? "Sign-in was paused because the identity provider rate-limited attempts. No credentials were resubmitted."
-        : rejection === "invalid_credentials"
-          ? "Sign-in was paused after an explicit credential rejection from the site. No credentials were resubmitted."
-          : "Sign-in paused after reaching the consecutive retry safety cap for this site and profile. No credentials were resubmitted.";
+        : "A sign-in attempt is already in progress. No credentials were resubmitted.";
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
       summary,
       next_action:
-        "Inspect the tab with read_page and confirm with the operator before trying again, or hand off via Take Over.",
+        "Inspect the tab with read_page. Wait for the current attempt or provider rate limit to clear.",
       takeover_url: takeoverUrl,
     };
   };
@@ -1612,7 +1611,7 @@ export async function executeHeuristicSignIn(params: {
         challenge_id: null,
         origin: expectedOrigin,
         summary: "Two-step sign-in did not reveal a password input on the bound origin.",
-        next_action: "Inspect available sign-in options or ask the operator to take over.",
+        next_action: await diagnoseMissingPassword(page, hostOrigin),
         takeover_url: takeoverUrl,
         ...(step1Post?.originMatches && step1Post.availableAuthOptions?.length
           ? { available_auth_options: step1Post.availableAuthOptions } : {}),

@@ -12,6 +12,7 @@ import { PolicyEvaluator } from "../../../src/core/policy.ts";
 import { SqliteStateStore } from "../../../src/core/store.ts";
 import { DaemonServer, startStdioMcpServer } from "../../../src/server/index.ts";
 import { createMcpHttpHandler } from "../../../src/server/mcp-http.ts";
+import { SignInChallengeRegistry } from "../../../src/browser/login/challenge-registry";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "./fakes.ts";
 
 function extractFirstTextJson(result: unknown): Record<string, unknown> {
@@ -136,6 +137,80 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("offers three scoped verification waits over MCP and stops without replaying sign-in", async () => {
+    const origin = "https://portal.example.test";
+    const profileId = "work";
+    store.createProfile({ id: profileId, name: "Work", userDataDir: path.join(homeDir, profileId) });
+    const { client: created, token } = store.createClient("Verification");
+    store.upsertPolicy({ clientId: created.id, profileId, origin, readAllowed: true, interactMode: "approve" });
+    const registry = new SignInChallengeRegistry([1, 2, 3]);
+    const { challengeId } = registry.create({ clientId: created.id, profileId, origin, kind: "phone_push" });
+    let submissions = 0;
+    let probes = 0;
+    Object.assign(browser, {
+      nextVerificationWait: registry.nextVerificationWait.bind(registry),
+      waitForVerification: registry.waitForVerification.bind(registry),
+      signInWithVault: async () => {
+        submissions++;
+        return { status: "push_approval_required", challenge_id: challengeId, origin, summary: "Challenge",
+          next_action: "Wait", takeover_url: origin };
+      },
+      sessionStatus: async () => {
+        probes++;
+        return { profileId, status: "needs_reauth", activeOrigin: origin, challengeDetected: true,
+          activeChallenge: { id: challengeId, kind: "phone_push", status: "push_approval_required" } };
+      },
+    });
+    const client = new Client({ name: "verification", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }));
+    try {
+      const args = { profileId, tabId: "tab-1", waitForChallenge: challengeId };
+      let response = extractFirstTextJson(await client.callTool({ name: "sign_in", arguments: { profileId, origin, tabId: "tab-1" } }));
+      for (const delayMs of [1, 2, 3]) {
+        expect(response.verificationWait).toEqual({ tool: "session_status", arguments: args, delayMs });
+        response = extractFirstTextJson(await client.callTool({ name: "session_status", arguments: args }));
+      }
+      expect(response.verificationWait).toBeUndefined();
+      expect(extractFirstTextJson(await client.callTool({ name: "session_status", arguments: args })).verificationWaitStopped).toBe(true);
+      expect(probes).toBe(3);
+      expect(submissions).toBe(1);
+      expect(registry.get(challengeId)?.status).toBe("pending");
+      expect(registry.cancel(challengeId)).toBe(true);
+      expect(registry.nextVerificationWait(created.id, profileId, challengeId)).toBeUndefined();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("wakes pending verification on completion, expiry, cancel and disconnect without cross-client waits", async () => {
+    const registry = new SignInChallengeRegistry();
+    const owner = { clientId: "a", profileId: "work", origin: "https://example.test", pageId: "page-1", kind: "otp" as const };
+    const { challengeId: id } = registry.create(owner);
+    const controller = new AbortController();
+    const wait = (challengeId = id) => registry.waitForVerification("a", "work", challengeId, controller.signal);
+    expect(registry.nextVerificationWait("b", "work", id)).toBeUndefined();
+    expect(registry.nextVerificationWait("a", "other", id)).toBeUndefined();
+    expect(registry.nextVerificationWait("a", "work", id)).toBe(5000);
+    const pending = wait();
+    expect(await wait()).toBe("stopped");
+    expect(registry.consume(id, owner).ok).toBe(true);
+    expect(await pending).toBe("check");
+    const canceled = registry.create({ ...owner, kind: "qr_opaque" }).challengeId;
+    const cancelWait = wait(canceled);
+    registry.cancel(canceled);
+    expect(await cancelWait).toBe("stopped");
+    const expired = registry.create({ ...owner, ttlMs: 10 }).challengeId;
+    expect(await wait(expired)).toBe("stopped");
+    const disconnected = registry.create({ ...owner, kind: "qr_link" }).challengeId;
+    const aborted = wait(disconnected);
+    controller.abort();
+    expect(await aborted).toBe("stopped");
+    expect(registry.get(disconnected)?.status).toBe("pending");
+    expect(registry.nextVerificationWait("a", "work", registry.create({ ...owner, kind: "sign_in" }).challengeId)).toBeUndefined();
   });
 
   it("returns fixed daemon health without releasing unstructured provider logs", async () => {
@@ -361,6 +436,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
         "session_status",
         "set_viewport",
         "sign_in",
+        "skills",
         "submit_otp",
       ]);
 

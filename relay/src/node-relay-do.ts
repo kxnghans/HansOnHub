@@ -208,6 +208,8 @@ const TAKEOVER_CONTROL_ACTIONS = new Set<RelayTakeoverAction>([
   "set_mode",
   "take_control",
   "release_control",
+  "close_session",
+  "ack_fence",
 ]);
 
 const NON_MUTATING_JSONRPC_METHODS = new Set([
@@ -323,7 +325,7 @@ function isMutatingJsonRpcMessage(message: unknown): boolean {
     const toolName = typeof params?.name === "string" ? params.name.trim() : "";
     if (
       toolName.length > 0 &&
-      READ_ONLY_TOOL_NAME_PATTERN.test(toolName) &&
+      (toolName === "session_status" || READ_ONLY_TOOL_NAME_PATTERN.test(toolName)) &&
       !MUTATING_TOOL_NAME_PATTERN.test(toolName)
     ) {
       return false;

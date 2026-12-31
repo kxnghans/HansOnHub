@@ -1,5 +1,16 @@
 # HansOnHub: Execution & Context Tracker
 
+## Next Proposal · Beta.2 drafts
+
+- [x] All three workflow gates rejected a newer failed run in offline checks. Native probe loaded nine embedded skills.
+- [x] Durable recovery, permission checks, diagnostics and identity evidence passed local unit and Chromium checks. Full suite 948 passed, one optional Infisical check skipped.
+- [x] Exact session close and independent Portal operation review passed in Chromium with a second tab and a one-hour-old fence
+- [ ] Complete form follow-up with bound encrypted delivery, redaction and synthetic negative tests
+- [x] Synthetic two-step vault login and mismatched identity checks
+- [ ] Vault Stitch comparison, remote vault setup parity and mobile acceptance
+- [ ] Matched Beta stack after QA approval and publication
+
+
 Canonical gap analysis and proposed mitigations live in [project review and open gaps](review.md); current implemented boundaries live in [architecture](architecture.md); full target-state product requirements, scope guardrails, and pricing live in [PRD](PRD.md). Commercial site, Control Portal hosting, Supabase schema (`0001` through `0039`), Stripe billing, and **HansOn Cloud** / **HansOn Teams** work live in private `kxnghans/hansonhub-cloud/docs/checklist.md`.
 
 ## Summary of All Completed Milestones

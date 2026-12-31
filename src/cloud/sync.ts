@@ -314,6 +314,7 @@ export class SupabaseControlPlaneClient {
   private supportsAccountVaultBindings = false;
   private supportsAccountVaultBindingsV2 = false;
   private supportsNotificationsV2 = false;
+  private supportsProfileRuntimeState = false;
   private supportsRuntimeStreamMetadata = false;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
@@ -701,6 +702,7 @@ export class SupabaseControlPlaneClient {
         auto_launch: profile.autoLaunch === true,
         staging_enabled: profile.stagingEnabled === true,
         ...(this.supportsPortalMetadata ? { is_protected: profile.isProtected ?? null } : {}),
+        ...(this.supportsProfileRuntimeState && profile.runtimeState ? { runtime_state: profile.runtimeState } : {}),
         ...(this.supportsRuntimeStreamMetadata
           ? {
               ...(typeof profile.browserRunning === "boolean"
@@ -1670,6 +1672,7 @@ export class SupabaseControlPlaneClient {
       isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings_v2 === true;
     this.supportsNotificationsV2 =
       isPairingToken(trimmedToken) && firstRaw?.notifications_v2 === true;
+    this.supportsProfileRuntimeState = isPairingToken(trimmedToken) && firstRaw?.profile_runtime_state === true;
     this.supportsRuntimeStreamMetadata =
       isPairingToken(trimmedToken) && firstRaw?.runtime_stream_metadata === true;
     const profileSyncSeq =

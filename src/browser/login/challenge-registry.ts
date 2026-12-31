@@ -17,9 +17,7 @@ interface SignInAttemptEntry {
 
 /**
  * Agent-driven sign-in attempt guard per `(profileId, origin)`.
- * Serializes concurrent in-flight fills, blocks immediately after explicit IdP credential/rate-limit
- * rejections, and caps runaway retry loops (max 3 submissions in 5 min) without hair-trigger 1-try
- * locks that break normal 2FA, SSO, or multi-step flows.
+ * Serializes fills and respects explicit provider rate limits. Counts are advisory.
  */
 export class SignInCircuitBreaker {
   private readonly entries = new Map<string, SignInAttemptEntry>();
@@ -243,10 +241,49 @@ function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
  * and bounded tombstoning so terminal records never accumulate metadata in memory.
  */
 export class SignInChallengeRegistry {
+  private readonly waits = new Map<string, { count: number; wake?: (result: "check" | "stopped") => void }>();
+
+  // One budget per live challenge, shared across repeated observations and MCP sessions.
+  constructor(private readonly delays: readonly [number, number, number] = [5000, 10000, 15000]) {}
+
+  public nextVerificationWait(clientId: string, profileId: string, id: string): number | undefined {
+    const challenge = this.get(id);
+    if (!challenge || challenge.status !== "pending" || challenge.clientId !== clientId ||
+        challenge.profileId !== profileId || !["otp", "phone_push", "qr_link", "qr_opaque"].includes(challenge.kind)) return;
+    const wait = this.waits.get(id);
+    if (!wait?.wake) return this.delays[wait?.count ?? 0];
+  }
+
+  public async waitForVerification(clientId: string, profileId: string, id: string, signal: AbortSignal): Promise<"check" | "stopped"> {
+    const delay = this.nextVerificationWait(clientId, profileId, id);
+    const challenge = this.challenges.get(id);
+    if (signal.aborted || delay === undefined || !challenge) return "stopped";
+    const wait = this.waits.get(id) ?? { count: 0 };
+    this.waits.set(id, wait);
+    wait.count++;
+    return new Promise(resolve => {
+      const finish = (result: "check" | "stopped") => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        delete wait.wake;
+        resolve(result);
+      };
+      const abort = () => finish("stopped");
+      const timer = setTimeout(() => {
+        if (Date.now() >= challenge.expiresAt) this.retire(id, "expired");
+        else finish("check");
+      }, Math.min(delay, challenge.expiresAt - Date.now()));
+      wait.wake = finish;
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
   private readonly challenges = new Map<string, AuthChallengeRecord>();
   private readonly tombstones = new Map<string, "canceled" | "revoked" | "consumed" | "expired">();
 
   private retire(challengeId: string, state: "canceled" | "revoked" | "consumed" | "expired"): void {
+    this.waits.get(challengeId)?.wake?.(state === "consumed" ? "check" : "stopped");
+    this.waits.delete(challengeId);
     this.challenges.delete(challengeId);
     this.tombstones.set(challengeId, state);
     if (this.tombstones.size > MAX_TOMBSTONE_IDS) {

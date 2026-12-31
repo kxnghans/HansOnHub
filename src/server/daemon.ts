@@ -1168,6 +1168,24 @@ export class DaemonServer implements IDaemonServer {
                   return { status: 200, ok: true, data: { ok: true, profileId } };
                 });
               }
+              if (action === "close_session" || action === "ack_fence") {
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const stale = checkFresh();
+                  if (stale) return expiredResponse(stale);
+                  const target = input.data.targetId;
+                  if (!target) throw new HansonError("VALIDATION_ERROR", "Missing review or page ID.");
+                  if (action === "close_session") {
+                    if (!this.browser.closeActiveSession) throw new HansonError("BROWSER_UNAVAILABLE", "Close unavailable.");
+                    await this.browser.closeActiveSession(profileId, target);
+                  } else if (!this.store.recovery?.ackFencedOp(profileId, target)) {
+                    throw new HansonError("SESSION_EXPIRED", "This operation has already been reviewed.");
+                  }
+                  this.store.appendAudit({ profileId, action: "relay.profile." + action, decision: "allow", reasonCode: "OK" });
+                  this.eventBus.publish("takeover");
+                  this.cloudSyncCoordinator?.nudgeSync();
+                  return { status: 200, ok: true, data: { ok: true, profileId } };
+                });
+              }
               if (action === "resume") {
                 if (!this.browser.resumeProfile) {
                   return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };

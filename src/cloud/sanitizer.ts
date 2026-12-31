@@ -575,7 +575,22 @@ export function sanitizeControlPlaneSnapshot(
         : {}),
       ...(profile.browserKind ? { browserKind: profile.browserKind } : {}),
       ...(profile.streamMode !== undefined ? { streamMode: profile.streamMode } : {}),
-      ...(profile.runtimeState ? { runtimeState: profile.runtimeState } : {}),
+      ...(profile.runtimeState ? { runtimeState: {
+        ...profile.runtimeState,
+        control: profile.runtimeState.control ? {
+          ...profile.runtimeState.control, lockId: "redacted", viewerId: "operator",
+          origin: profile.runtimeState.control.origin ? parseCanonicalOrigin(profile.runtimeState.control.origin) : null,
+        } : null,
+        watchers: profile.runtimeState.watchers.map(w => ({ ...w, viewerId: "operator" })),
+        fencedOps: profile.runtimeState.fencedOps.map(op => ({
+          ...op, targetSummary: null, origin: op.origin ? parseCanonicalOrigin(op.origin) : null,
+        })),
+        lastInterruptedAction: profile.runtimeState.lastInterruptedAction ? {
+          ...profile.runtimeState.lastInterruptedAction, targetSummary: null,
+          origin: profile.runtimeState.lastInterruptedAction.origin
+            ? parseCanonicalOrigin(profile.runtimeState.lastInterruptedAction.origin) : null,
+        } : null,
+      } } : {}),
     };
   });
 

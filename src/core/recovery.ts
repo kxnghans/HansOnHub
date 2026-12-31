@@ -52,9 +52,6 @@ export interface UnknownOutcomeAdvisory {
 export class Recovery {
   // Track in-flight operations running in this live process so concurrent clients wait instead of seeing false UNKNOWN_OUTCOME.
   private readonly active = new Map<string, string>();
-  private readonly revisions = new Map<string, number>();
-  private readonly lastInterrupted = new Map<string, InterruptedActionFact>();
-
   constructor(private readonly db: Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS recovery (
       profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
@@ -71,18 +68,44 @@ export class Recovery {
       subcode TEXT NOT NULL,
       dispatch_outcome TEXT NOT NULL,
       recorded_at TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS recovery_runtime (
+      profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL DEFAULT 0, last_fact TEXT, projection TEXT)`);
     reconcileLegacyRecoveryTable(db);
+    // Record the policy applied before dispatch so a lost delivery
+    // cannot be overwritten by the next operation, even from the same client.
+    db.exec(`CREATE TABLE IF NOT EXISTS recovery_dispatch (
+      op_id TEXT PRIMARY KEY, profile TEXT NOT NULL COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
+      client_id TEXT NOT NULL, tab_id TEXT, origin TEXT, action TEXT, recorded_at TEXT NOT NULL, ask INTEGER NOT NULL)`);
+    for (const row of db.query<{ profile: string; op_id: string }, []>(
+      "SELECT profile, op_id FROM recovery_dispatch",
+    ).all()) this.deliveryLost(row.profile, row.op_id);
   }
 
-  private bumpRevision(id: string): number {
-    const key = id.toLowerCase();
-    const next = (this.revisions.get(key) ?? 0) + 1;
-    this.revisions.set(key, next);
-    return next;
+  private deliveryLost(id: string, key: string) {
+    const row = this.db.query<{ ask: number; client_id: string; tab_id: string | null; origin: string; action: string; recorded_at: string }, [string, string]>(
+      "SELECT * FROM recovery_dispatch WHERE profile=? AND op_id=?",
+    ).get(id, key);
+    if (!row) return;
+    const fact = { opId: key, clientId: row.client_id,
+      origin: row.origin, action: row.action, recordedAt: row.recorded_at, targetSummary: null,
+      subcode: "disconnected", dispatchOutcome: "possibly_dispatched" } as const;
+    if (row.ask) this.fenceOperation(id, { ...fact, tabId: row.tab_id });
+    else {
+      this.recordInterruptedAction(id, fact);
+      this.settleInterruption(id, key);
+    }
+  }
+
+  private bumpRevision(id: string): void {
+    this.db.run(`INSERT INTO recovery_runtime(profile, revision) VALUES (?,1)
+      ON CONFLICT(profile) DO UPDATE SET revision=revision+1`, [id]);
   }
 
   public getRevision(id: string): number {
-    return this.revisions.get(id.toLowerCase()) ?? 0;
+    return this.db.query<{revision: number}, [string]>(
+      "SELECT revision FROM recovery_runtime WHERE profile=?",
+    ).get(id)?.revision ?? 0;
   }
 
   /**
@@ -101,12 +124,13 @@ export class Recovery {
       subcode: InterruptedActionSubcode;
       dispatchOutcome: DispatchOutcome;
       recordedAt?: string;
+      elapsedMs?: number;
     },
   ): FencedOperation {
     const opId = op.opId || crypto.randomUUID();
     const recordedAt = op.recordedAt ?? new Date().toISOString();
     const safeAction = op.action ? op.action.slice(0, 48) : null;
-    const safeTarget = op.targetSummary ? op.targetSummary.slice(0, 120) : null;
+    const safeTarget = null;
     this.db.run(
       `INSERT OR IGNORE INTO recovery_fenced_ops
         (op_id, profile, client_id, tab_id, origin, action, target, subcode, dispatch_outcome, recorded_at)
@@ -125,6 +149,7 @@ export class Recovery {
       recordedAt,
     };
     this.recordInterruptedAction(id, {
+      elapsedMs: op.elapsedMs,
       opId,
       clientId: op.clientId,
       origin: op.origin,
@@ -134,7 +159,7 @@ export class Recovery {
       dispatchOutcome: op.dispatchOutcome,
       recordedAt,
     });
-    this.bumpRevision(id);
+    this.settleInterruption(id, opId);
     return fenced;
   }
 
@@ -187,49 +212,52 @@ export class Recovery {
   }
 
   public recordInterruptedAction(id: string, fact: InterruptedActionFact): void {
-    this.lastInterrupted.set(id.toLowerCase(), fact);
-    this.bumpRevision(id);
+    this.db.run(`INSERT INTO recovery_runtime(profile,revision,last_fact) VALUES (?,1,?)
+      ON CONFLICT(profile) DO UPDATE SET revision=revision+1,last_fact=excluded.last_fact`,
+      [id, JSON.stringify({ ...fact, targetSummary: null })]);
   }
 
   public getLastInterruptedAction(id: string): InterruptedActionFact | null {
-    return this.lastInterrupted.get(id.toLowerCase()) ?? null;
+    const row = this.db.query<{last_fact: string | null}, [string]>(
+      "SELECT last_fact FROM recovery_runtime WHERE profile=?",
+    ).get(id);
+    return row?.last_fact ? JSON.parse(row.last_fact) : null;
+  }
+
+  settleInterruption(id: string, opId: string) {
+    this.interrupted(id, opId);
+    this.db.run("DELETE FROM recovery_dispatch WHERE profile=? AND op_id=?", [id, opId]);
+    this.db.run(`UPDATE recovery SET pending=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL,
+      origin=CASE WHEN paused=1 THEN origin ELSE NULL END WHERE profile=? AND pending=?`, [id, opId]);
   }
 
   public getRuntimeState(
     id: string,
     context?: {
+      activePageId?: string;
       globalPause?: { local: boolean; remote: boolean; pausedAt: string | null };
       control?: ProfileControlLock | null;
       watchers?: ProfileWatcherSummary[];
       authFacts?: AuthObservationFacts;
     },
   ): ProfileRuntimeState {
-    const st = this.state(id);
-    const fencedOps = this.listFencedOps(id);
-    // Include legacy unresolved pending op in fencedOps view if not already present.
-    if (st.pending && !fencedOps.some((op) => op.opId === st.pending) && this.active.get(id.toLowerCase()) !== st.pending) {
-      fencedOps.push({
-        opId: st.pending,
-        clientId: st.owner ?? "unknown",
-        origin: st.origin,
-        action: st.action,
-        targetSummary: st.targetSummary,
-        subcode: "post_dispatch_timeout",
-        dispatchOutcome: "possibly_dispatched",
-        recordedAt: st.recordedAt ?? new Date().toISOString(),
-      });
-    }
-    return {
-      schemaVersion: 1,
+    const fencedOps = this.listFencedOps(id).map(op => ({ ...op, targetSummary: null }));
+    const snapshot = {
+      schemaVersion: 1 as const,
       profileId: id,
-      revision: this.getRevision(id),
-      globalPause: context?.globalPause ?? { local: false, remote: false, pausedAt: st.pausedAt },
+      ...(context?.activePageId ? { activePageId: context.activePageId } : {}),
+      globalPause: context?.globalPause ?? { local: false, remote: false, pausedAt: null },
       control: context?.control ?? null,
       watchers: context?.watchers ?? [],
       fencedOps,
       lastInterruptedAction: this.getLastInterruptedAction(id),
       ...(context?.authFacts ? { authFacts: context.authFacts } : {}),
     };
+    // Watch, control and global pause can change without a journal write.
+    this.db.run(`INSERT INTO recovery_runtime(profile,revision,projection) VALUES (?,1,?)
+      ON CONFLICT(profile) DO UPDATE SET revision=revision+1,projection=excluded.projection
+      WHERE projection IS NOT excluded.projection`, [id, JSON.stringify(snapshot)]);
+    return { ...snapshot, revision: this.getRevision(id) };
   }
 
   state(id: string) {
@@ -304,21 +332,29 @@ export class Recovery {
     this.active.delete(id.toLowerCase());
   }
 
-  /**
-   * Clear orphaned operator-takeover pauses (`paused = 1` with `pending IS NULL`) when no live
-   * session can survive (e.g. daemon restart). Never clears pending interrupted-write rows.
-   */
+  /** Control ended without confirmation. Keep the journal available for inspection. */
+  releasePause(id: string): boolean {
+    return this.db.query(
+      `UPDATE recovery SET paused=0,paused_at=NULL,
+        origin=CASE WHEN pending IS NULL THEN NULL ELSE origin END
+        WHERE profile=? AND paused=1`,
+    ).run(id).changes > 0;
+  }
+
+  /** Called on daemon startup, when no former Control session can still own a pause. */
   clearOrphanedPauses(): string[] {
-    const rows = this.db
-      .query<{ profile: string }, []>(
-        "SELECT profile FROM recovery WHERE paused=1 AND pending IS NULL",
-      )
-      .all();
-    if (rows.length === 0) return [];
-    this.db.run(
-      "UPDATE recovery SET paused=0,origin=NULL,owner=NULL,paused_at=NULL WHERE paused=1 AND pending IS NULL",
-    );
-    return rows.map((row) => row.profile);
+    return this.db.query<{ profile: string }, []>("SELECT profile FROM recovery WHERE paused=1")
+      .all().map(row => row.profile).filter(id => this.releasePause(id));
+  }
+
+  isInFlight(id: string): boolean {
+    return this.active.has(id.toLowerCase());
+  }
+
+  /** Browser work has ended but its outcome is unknown. Never acknowledge it as successful. */
+  interrupted(id: string, key: string) {
+    const k = id.toLowerCase();
+    if (this.active.get(k) === key) this.active.delete(k);
   }
 
   /**
@@ -330,46 +366,55 @@ export class Recovery {
     id: string,
     owner: string,
     origin: string,
-    meta?: { action?: string; targetSummary?: string },
+    meta?: { action?: string; targetSummary?: string; ask?: boolean; tabId?: string },
   ) {
+    if (this.isInFlight(id)) throw new HansonError("UNKNOWN_OUTCOME", "Another write is still in progress.");
     const key = crypto.randomUUID();
     const safeAction = meta?.action ? meta.action.slice(0, 48) : null;
     const safeTarget = meta?.targetSummary ? meta.targetSummary.slice(0, 120) : null;
     const recordedAt = new Date().toISOString();
-    const result = this.db
-      .query(
-        `INSERT INTO recovery(profile,pending,owner,origin,action,target,recorded_at) VALUES (?,?,?,?,?,?,?)
-      ON CONFLICT(profile) DO UPDATE SET pending=excluded.pending,owner=excluded.owner,origin=excluded.origin,
-        action=excluded.action,target=excluded.target,recorded_at=excluded.recorded_at
-      WHERE paused=0 AND pending IS NULL`,
-      )
-      .run(id, key, owner, origin, safeAction, safeTarget, recordedAt);
-    if (!result.changes) {
-      const st = this.state(id);
-      if (st.paused) {
-        throw new HansonError(
-          "PROFILE_PAUSED",
-          `Profile "${id}" is paused for operator takeover. Resume from the Control Portal or run \`hansonhub profile resume ${id}\`.`,
-        );
+    this.db.transaction(() => {
+      const result = this.db
+        .query(
+          `INSERT INTO recovery(profile,pending,owner,origin,action,target,recorded_at) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(profile) DO UPDATE SET pending=excluded.pending,owner=excluded.owner,origin=excluded.origin,
+          action=excluded.action,target=excluded.target,recorded_at=excluded.recorded_at
+        WHERE paused=0 AND (pending IS NULL OR owner=excluded.owner)`,
+        )
+        .run(id, key, owner, origin, safeAction, safeTarget, recordedAt);
+      if (!result.changes) {
+        const st = this.state(id);
+        if (st.paused) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${id}" is paused for operator takeover. Resume from the Control Portal or run \`hansonhub profile resume ${id}\`.`,
+          );
+        }
+        throw new HansonError("UNKNOWN_OUTCOME", "Check the previous write before continuing.");
       }
-      throw new HansonError("UNKNOWN_OUTCOME", "Check the previous write before continuing.");
-    }
+      if (meta?.ask !== undefined) {
+        this.db.run("INSERT INTO recovery_dispatch VALUES (?,?,?,?,?,?,?,?)",
+          [key, id, owner, meta.tabId ?? null, origin, safeAction, recordedAt, meta.ask ? 1 : 0]);
+      }
+    })();
     this.active.set(id.toLowerCase(), key);
     return key;
   }
 
   finish(id: string, key: string) {
-    const k = id.toLowerCase();
-    if (this.active.get(k) === key) this.active.delete(k);
+    this.interrupted(id, key);
     // A late browser acknowledgement cannot prove delivery to an aborted caller.
-    if (getActiveRequestSignal()?.aborted) return;
-    const commit = () =>
-      this.db.run(
-        "UPDATE recovery SET pending=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL,origin=CASE WHEN paused=1 THEN origin ELSE NULL END WHERE profile=? AND pending=?",
-        [id, key],
-      );
+    const signal = getActiveRequestSignal();
+    const lost = () => this.deliveryLost(id, key);
+    if (signal?.aborted) return lost();
+    const commit = () => {
+      signal?.removeEventListener("abort", lost);
+      this.settleInterruption(id, key);
+    };
     const deferred = relayCompletion.getStore();
-    if (deferred) deferred.push(commit);
-    else commit();
+    if (deferred) {
+      signal?.addEventListener("abort", lost, { once: true });
+      deferred.push(commit);
+    } else commit();
   }
 }

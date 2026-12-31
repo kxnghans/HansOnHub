@@ -658,7 +658,7 @@ export function registerPolicyAdminTools(ctx: McpToolRegistrationContext): void 
     {
       title: "Restart or Recover Profile Browser",
       description:
-        "Restart, stop, switch visibility (headed/headless), or self-heal (`mode: 'recover'`) ONE managed profile when Hub Controls allow it. `mode: 'recover'` safely clears stale/orphaned pauses (when no live operator Take Over or interrupted write is pending), cleans stale Chromium locks, and resets transient sign-in breakers without restarting a healthy browser. Leaves other profiles untouched, gracefully flushes cookies on restarts/mode switches, and restores safe owned tabs. Never restart mid-OTP/CAPTCHA or steal another client's tab.",
+        "Restart, stop, switch visibility (headed/headless), or self-heal (`mode: 'recover'`) ONE managed profile when Hub Controls allow it. `mode: 'recover'` safely clears stale/orphaned pauses (when no human is controlling the browser and no write is in flight), cleans stale Chromium locks, and resets transient sign-in breakers without restarting a healthy browser. Leaves other profiles untouched, gracefully flushes cookies on restarts/mode switches, and restores safe owned tabs. Never restart mid-OTP/CAPTCHA or steal another client's tab.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
@@ -674,7 +674,7 @@ export function registerPolicyAdminTools(ctx: McpToolRegistrationContext): void 
         const { profile } = assertProfileVisible(targetProfile, false);
         const mode = args.mode ?? "restart";
         const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }) : null;
-        if (mode !== "recover" && effControls?.systemManagement === "block") {
+        if (effControls?.systemManagement === "block") {
           throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
         }
         if (!browser.restartProfileForClient) {
@@ -799,7 +799,7 @@ export function registerReadDaemonLogsTool(ctx: McpToolRegistrationContext): voi
           nodeHealth,
           ...memoryDiagnostics(),
           ...diag?.runtimeHealth?.(),
-          diagnostics: getRecentStructuredDiagnostics(25),
+          diagnostics: getRecentStructuredDiagnostics(25, clientId),
           lineCount: 0,
           lines: [],
         });

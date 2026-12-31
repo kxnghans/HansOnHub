@@ -39,7 +39,7 @@ export interface RuntimeVaultSignInHost {
   tabs: ClientTabManager;
   buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
   clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void;
-  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean; tabId?: string }): Promise<T>;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { profileManagement?: boolean; tabId?: string }): Promise<T>;
   rememberTakeoverTarget(tab: OwnedClientTab, page?: Page): string | undefined;
   requireExistingClientTab(clientId: string, profileId: string, tabId?: string): Promise<OwnedClientTab>;
   surfacePageAuthChallenge(clientId: string, profileId: string, page: Page, origin: string): Promise<{

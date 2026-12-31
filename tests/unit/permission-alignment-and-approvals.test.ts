@@ -88,6 +88,54 @@ describe("Global permission alignment and approval registration", () => {
     expect(registry.listPending()).toHaveLength(2);
   });
 
+  test("stale recovery and stop respect Block, Ask, Allow, local input and the interrupted-write journal", async () => {
+    const home = createTempHome();
+    const store = new SqliteStateStore(":memory:");
+    const runtime = new PlaywrightBrowserRuntime({ homeDir: home, policy: new PolicyEvaluator(store), store });
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: home });
+      const setMode = (systemManagement: "block" | "ask" | "allow") => {
+        const current = store.controls.read();
+        store.controls.save(current.revision, { ...current.controls, hub: { ...current.controls.hub, systemManagement } });
+      };
+      const token = store.recovery.begin("work", "client-a", "https://app.example");
+      store.recovery.interrupted("work", token);
+      store.recovery.pause("work");
+      const run = (mode: "recover" | "stop") => runtime.restartProfileForClient("client-a", "work", { mode });
+      setMode("block");
+      await expect(run("recover")).rejects.toMatchObject({ code: "FEATURE_DISABLED" });
+      expect(runtime.listAuthChallenges()).toHaveLength(0);
+      setMode("ask");
+      await expect(run("recover")).rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+      const request = runtime.listAuthChallenges().find(item => item.operation === "system:recover")!;
+      expect(store.recovery.state("work").paused).toBe(true);
+      expect((await runtime.respondAuthChallenge(String(request.id), { action: "approve" })).ok).toBe(true);
+      await run("recover");
+      expect(store.recovery.state("work")).toMatchObject({ paused: false, pending: token });
+      const internals = runtime as unknown as { launcher: object; tabs: object };
+      Object.assign(internals.launcher, { getAttachedHandle: () => ({ context: { pages: () => [] }, state: { headless: true } }) });
+      let stopped = 0;
+      Object.assign(runtime, { stopProfileBrowser: async () => { stopped++; return true; } });
+      await expect(run("stop")).rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+      expect(runtime.listAuthChallenges().some(item => item.operation === "system:stop")).toBe(true);
+      setMode("block");
+      await expect(run("stop")).rejects.toMatchObject({ code: "FEATURE_DISABLED" });
+      setMode("allow");
+      Object.assign(internals.tabs, { isAnyHumanActiveOnProfile: () => true });
+      await expect(run("stop")).rejects.toMatchObject({ code: "HUMAN_ACTIVE" });
+      await expect(run("recover")).rejects.toMatchObject({ code: "HUMAN_ACTIVE" });
+      expect(stopped).toBe(0);
+      Object.assign(internals.tabs, { isAnyHumanActiveOnProfile: () => false });
+      expect((await run("stop")).mode).toBe("stopped");
+      expect(stopped).toBe(1);
+      expect(store.recovery.unresolved("work")).toBe(token);
+    } finally {
+      await runtime.detachAll();
+      store.close();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("restart_profile on stopped profile avoids approval ping-pong when both autoLaunchBrowser and systemManagement are ask", async () => {
     const home = createTempHome();
     const store = new SqliteStateStore(path.join(home, "state.db"));

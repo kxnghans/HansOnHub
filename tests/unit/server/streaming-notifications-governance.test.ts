@@ -648,7 +648,7 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       await expect(runtime.takeOver("work", true, undefined, { remote: true, mode: "watch" }))
         .rejects.toMatchObject({ code: "BROWSER_UNAVAILABLE" });
 
-      // Pending interrupted write MUST refuse Control -> Watch handback (never silently unpause or lie paused: false)!
+      // A still-running dispatch must drain before handback. A stale journal is advisory.
       const { page } = createFakeTakeoverPage("https://app.example.com/checkout");
       const sessions = (runtime as unknown as { takeoverSessions: TakeoverSessionManager }).takeoverSessions;
       const snap = await sessions.start("work", page, { mode: "watch", sessionId: "tab-a" });
@@ -669,9 +669,14 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       expect(store.recovery.state("work").paused).toBe(true);
       expect(sessions.getMode("work")).toBe("control");
       store.recovery.finish("work", pending);
-      expect(await runtime.setTakeoverMode("work", "watch", owner)).toMatchObject({
-        mode: "watch", paused: false, pending: null, origin: undefined,
-      });
+      const watch = await runtime.setTakeoverMode("work", "watch", owner);
+      expect(watch).toMatchObject({ mode: "watch", paused: false, pending: null, origin: undefined });
+      const stale = store.recovery.begin("work", "cli_1", origin, { action: "submit" });
+      store.recovery.interrupted("work", stale);
+      const again = await runtime.setTakeoverMode("work", "control", { sessionId: "tab-a", lockId: watch.lockId });
+      expect(await runtime.setTakeoverMode("work", "watch", { sessionId: "tab-a", lockId: again.lockId }))
+        .toMatchObject({ mode: "watch", paused: false, pending: stale, origin });
+      expect(store.recovery.advisory("work")?.operationId).toBe(stale);
       await sessions.stopAll();
     } finally {
       store.close();

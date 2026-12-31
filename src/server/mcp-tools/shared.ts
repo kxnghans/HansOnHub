@@ -399,6 +399,7 @@ export interface McpToolRegistrationContext {
     challengeDetected?: boolean,
     headless?: boolean | null,
     signal?: ReadPageResult["signal_reason"],
+    target?: { tabId?: string; popupIndex?: number },
   ) => AuthReadGuidanceResult;
   advanced: () => boolean;
   disabled: (feature: string) => HansonError;
