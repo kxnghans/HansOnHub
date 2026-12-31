@@ -20,7 +20,6 @@ import type {
   TakeoverInputEvent,
   TakeoverMode,
   TakeoverOpenPageSummary,
-  TakeoverViewportSpec,
 } from "../types";
 import { createPreviewPainter } from "./preview-painter";
 import { PortalIcon } from "./Icons";
@@ -36,6 +35,7 @@ import {
 import {
   ACCESSORY_HEIGHT,
   computeDesiredViewport,
+  viewportKey,
   isNarrowViewport,
   keyboardShift,
   mapPointerToRemoteCoords,
@@ -61,6 +61,7 @@ import {
   type TakeoverConnectionState,
 } from "./recovery/protocol";
 import { TakeoverOverlayHud } from "./recovery/TakeoverOverlayHud";
+import { readStreamTicket, type StreamTicket, type ViewerLink } from "./recovery/viewer-link";
 import { useTakeoverStream } from "./recovery/useTakeoverStream";
 import { useTakeoverViewport } from "./recovery/useTakeoverViewport";
 
@@ -185,21 +186,20 @@ export function Recovery({
   const viewportRevRef = useRef(0);
   const takeoverActiveRef = useRef(false);
   const frameGateRef = useRef(createFrameRevisionGate());
-  const inputQueueRef = useRef(createSerialInputQueue());
+  const viewerLinkRef = useRef<ViewerLink | null>(null);
+  const inputQueueRef = useRef(createSerialInputQueue(() => viewerLinkRef.current?.beforeCommand()));
   const inputInFlightCountRef = useRef(0);
   const lastFrameHashRef = useRef<string | undefined>(undefined);
   const frameKickRef = useRef<(() => void) | null>(null);
   const streamWsRef = useRef<WebSocket | null>(null);
   const streamWsActiveRef = useRef(false);
-  const streamWsInputRef = useRef(false);
   const [painter] = useState(createPreviewPainter);
-  const [streamTicketState, setStreamTicketState] = useState<{ ticket: string; path: string; seq: number } | null>(null);
+  const [streamTicketState, setStreamTicketState] = useState<StreamTicket | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const lastViewportRef = useRef<string>("");
   const resizeInFlightKeyRef = useRef<string>("");
   const lastAckFitViewportRef = useRef(false);
-  const precomputedViewportRef = useRef<TakeoverViewportSpec | null>(null);
   const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -275,7 +275,8 @@ export function Recovery({
 
   const closeStreamSocket = useCallback(() => {
     streamWsActiveRef.current = false;
-    streamWsInputRef.current = false;
+    viewerLinkRef.current?.dispose();
+    viewerLinkRef.current = null;
     const ws = streamWsRef.current;
     streamWsRef.current = null;
     if (ws) {
@@ -491,7 +492,6 @@ export function Recovery({
     lastViewportRef,
     resizeInFlightKeyRef,
     lastAckFitViewportRef,
-    precomputedViewportRef,
     onStudioCloseRef,
     dispatchStop,
     clearInputRefreshTimer,
@@ -516,6 +516,9 @@ export function Recovery({
     adapter,
     painter,
     streamTicketState,
+    setStreamTicketState,
+    viewerSessionId,
+    viewerLinkRef,
     takeoverSessionSeqRef,
     viewportRevRef,
     streamModeRef,
@@ -721,7 +724,7 @@ export function Recovery({
         setStreamMode(resMode);
         if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
         if (initialViewport) {
-          lastViewportRef.current = `${initialViewport.width}x${initialViewport.height}:${initialViewport.isMobile ? 1 : 0}`;
+          lastViewportRef.current = viewportKey(initialViewport);
           lastAckFitViewportRef.current = true;
         } else {
           lastViewportRef.current = "";
@@ -730,20 +733,7 @@ export function Recovery({
         if (res && !("base64" in res)) {
           setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
         }
-        if (
-          res &&
-          typeof (res as { streamTicket?: unknown }).streamTicket === "string" &&
-          typeof (res as { streamPath?: unknown }).streamPath === "string"
-        ) {
-          streamWsInputRef.current = (res as { wsInput?: unknown }).wsInput === true;
-          setStreamTicketState({
-            ticket: (res as { streamTicket: string }).streamTicket,
-            path: (res as { streamPath: string }).streamPath,
-            seq: sessionSeq,
-          });
-        } else {
-          streamWsInputRef.current = false;
-        }
+        setStreamTicketState(readStreamTicket(res, sessionSeq));
         takeoverActiveRef.current = true;
         setTakeover(true);
         setConnState(snap ? "connected" : "connecting");
@@ -848,12 +838,11 @@ export function Recovery({
       const action = nextMode === "control" ? "take_control" : "release_control";
       const precomputedViewport =
         nextMode === "control" && fitViewport
-          ? (precomputedViewportRef.current ?? computeDesiredViewport(stageRef.current))
+          ? computeDesiredViewport(stageRef.current)
           : undefined;
       const res = await adapter.takeover(p.id, action, {
         nodeId: p.nodeId,
         mode: nextMode,
-        ...(nextMode === "watch" && !pending ? { force: true } : {}),
         ...(precomputedViewport ? { viewport: precomputedViewport } : {}),
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
         sessionId: viewerSessionId,
@@ -867,7 +856,7 @@ export function Recovery({
         resizeInFlightKeyRef.current = "";
         lastAckFitViewportRef.current = false;
       } else if (confirmedMode === "control" && precomputedViewport) {
-        lastViewportRef.current = `${precomputedViewport.width}x${precomputedViewport.height}:${precomputedViewport.isMobile ? 1 : 0}`;
+        lastViewportRef.current = viewportKey(precomputedViewport);
         resizeInFlightKeyRef.current = "";
         lastAckFitViewportRef.current = true;
       }
@@ -985,6 +974,7 @@ export function Recovery({
     const reqSeq = frameGateRef.current.next();
     inputInFlightCountRef.current += 1;
     try {
+      viewerLinkRef.current?.activity();
       const res = await adapter.takeover(p.id, "input", {
         nodeId: p.nodeId,
         ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
@@ -1029,14 +1019,10 @@ export function Recovery({
         return null;
       }
       if (failure === "reconnecting") {
-        const status =
-          err && typeof err === "object" && "status" in err && typeof err.status === "number"
-            ? err.status
-            : undefined;
         setStatusNote("Reconnecting…");
         // 503 NODE_OFFLINE means the Relay rejected before the daemon received the input.
         // Wait briefly for the daemon's ~1.4s auto-reconnect and retry once without dropping the view.
-        if (!retried && (status === 503 || code === "NODE_OFFLINE")) {
+        if (!retried && code === "NODE_OFFLINE") {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 1600));
           if (takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control") {
             return dispatchSingleInput(event, sessionSeq, true);
@@ -1049,7 +1035,7 @@ export function Recovery({
       setError("Failed to forward input.");
       return null;
     } finally {
-      inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
+      if (takeoverSessionSeqRef.current === sessionSeq) inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
     }
   };
 
@@ -1068,27 +1054,13 @@ export function Recovery({
     if (!p || !adapter.takeover || !takeover || switchingRef.current || streamModeRef.current !== "control") return Promise.resolve(null);
     const sessionSeq = takeoverSessionSeqRef.current;
     if (event.type === "move" || event.type === "scroll") {
-      // Multiplex fire-and-forget motion over the open Take Over WebSocket when both Relay and Daemon
-      // advertise `takeover_ws_input_v1`: zero HTTP roundtrip overhead and 20x lower DO billing.
-      const ws = streamWsRef.current;
-      if (streamWsActiveRef.current && streamWsInputRef.current && ws && ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(
-            JSON.stringify({
-              type: "input",
-              ...(lockIdRef.current ? { lockId: lockIdRef.current } : {}),
-              sessionId: viewerSessionId,
-              event,
-            }),
-          );
-          return Promise.resolve(null);
-        } catch {
-          // Fall back to coalesced HTTP motion dispatch below.
-        }
-      }
+      // Keep motion behind pending HTTP presses, typing, resize and clipboard work.
       inputQueueRef.current.enqueueMotion(
         event,
-        (next) => dispatchSingleInput(next, sessionSeq),
+        async (next) => {
+          if (streamWsActiveRef.current && viewerLinkRef.current?.sendMotion(next, viewerSessionId, lockIdRef.current)) return;
+          await dispatchSingleInput(next, sessionSeq);
+        },
         () => takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control",
       );
       return Promise.resolve(null);

@@ -3,9 +3,8 @@ import type {
   PortalAdapter,
   TakeoverFrameSnapshot,
   TakeoverMode,
-  TakeoverViewportSpec,
 } from "../../types";
-import { computeDesiredViewport } from "./geometry";
+import { computeDesiredViewport, viewportKey } from "./geometry";
 import {
   extractFrame,
   getFocusableElements,
@@ -49,7 +48,6 @@ export interface UseTakeoverViewportOptions {
   lastViewportRef: MutableRefObject<string>;
   resizeInFlightKeyRef: MutableRefObject<string>;
   lastAckFitViewportRef: MutableRefObject<boolean>;
-  precomputedViewportRef: MutableRefObject<TakeoverViewportSpec | null>;
   onStudioCloseRef: MutableRefObject<(() => void) | undefined>;
   dispatchStop: (leaving?: boolean) => void;
   clearInputRefreshTimer: () => void;
@@ -108,7 +106,6 @@ export function useTakeoverViewport({
   lastViewportRef,
   resizeInFlightKeyRef,
   lastAckFitViewportRef,
-  precomputedViewportRef,
   onStudioCloseRef,
   dispatchStop,
   clearInputRefreshTimer,
@@ -251,24 +248,6 @@ export function useTakeoverViewport({
     };
   }, [open, dispatchStop]);
 
-  // Precompute the viewer's device viewport as soon as Studio opens (even in Watch mode)
-  // so tapping Take Over sends the exact target screen size atomically in a single roundtrip.
-  useEffect(() => {
-    if (!open) {
-      precomputedViewportRef.current = null;
-      return;
-    }
-    const updateSpec = () => {
-      precomputedViewportRef.current = computeDesiredViewport(stageRef.current);
-    };
-    updateSpec();
-    const el = stageRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(updateSpec);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [open, fullscreen]);
-
   // Fit is on by default in Control. Watch always preserves the remote viewport.
   useEffect(() => {
     if (!open || !takeover || touchKeyboardOpen || streamMode !== "control" || !activeProfileId || !adapter.takeover) return;
@@ -316,7 +295,7 @@ export function useTakeoverViewport({
             setError("Could not restore browser viewport.");
             return null;
           } finally {
-            inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
+            if (takeoverSessionSeqRef.current === sessionSeq) inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
           }
         },
         () => takeoverSessionSeqRef.current === sessionSeq,
@@ -346,7 +325,7 @@ export function useTakeoverViewport({
           return;
         }
         const spec = computeDesiredViewport(stageRef.current);
-        const key = `${spec.width}x${spec.height}:${spec.isMobile ? 1 : 0}`;
+        const key = viewportKey(spec);
         if (lastViewportRef.current === key || resizeInFlightKeyRef.current === key) return;
         resizeInFlightKeyRef.current = key;
         void inputQueueRef.current.enqueue(
@@ -411,7 +390,7 @@ export function useTakeoverViewport({
               setError("Could not resize remote viewport.");
               return null;
             } finally {
-              inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
+              if (takeoverSessionSeqRef.current === sessionSeq) inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
             }
           },
           () => takeoverSessionSeqRef.current === sessionSeq,
@@ -420,15 +399,13 @@ export function useTakeoverViewport({
     };
     scheduleResize();
     const el = stageRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
-      return () => {
-        if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
-      };
-    }
-    const ro = new ResizeObserver(() => scheduleResize());
-    ro.observe(el);
+    const ro = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleResize) : null;
+    if (el) ro?.observe(el);
+    // A display switch can change DPR without changing the stage's CSS dimensions.
+    window.addEventListener("resize", scheduleResize);
     return () => {
-      ro.disconnect();
+      window.removeEventListener("resize", scheduleResize);
+      ro?.disconnect();
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
     };
   }, [

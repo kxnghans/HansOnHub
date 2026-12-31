@@ -1005,7 +1005,7 @@ export class TakeoverFrameWindow {
       this.burst = now - this.lastAck >= this.rtt;
     } else {
       const limit = this.maxSlots(now);
-      if (this.sent.length >= limit || (limit === 1 && now - this.sent[0]! < this.rtt)) {
+      if (this.sent.length >= limit) {
         this.pending = packet;
         return;
       }
@@ -1039,6 +1039,9 @@ export class TakeoverFrameWindow {
     this.pending = null;
     this.sent.length = 0;
     this.recentRtts.length = 0;
+    this.rtt = Infinity;
+    this.lastAck = this.lastSent = 0;
+    this.burst = false;
   }
 }
 

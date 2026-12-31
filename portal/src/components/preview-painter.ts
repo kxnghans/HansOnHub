@@ -1,4 +1,4 @@
-// Keep the previous pixels visible until the next JPEG has fully decoded.
+// Keep the previous pixels visible until the next image has fully decoded.
 // At most one decode runs, only the newest waiting frame is retained, and live
 // blits align to requestAnimationFrame for tear-free 60/120 Hz pacing with 1-bitmap VRAM.
 export function createPreviewPainter() {
@@ -48,6 +48,7 @@ export function createPreviewPainter() {
         rafId = window.requestAnimationFrame(flushFrame);
       }
     } else {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       flushFrame();
     }
   }
@@ -65,7 +66,14 @@ export function createPreviewPainter() {
     try {
       let image: ImageBitmap | HTMLImageElement;
       if (typeof source !== "string" && typeof createImageBitmap === "function") {
-        bitmap = await createImageBitmap(source);
+        try {
+          bitmap = await createImageBitmap(source);
+        } catch {
+          // Some WebKit versions can render a Blob via <img> but reject the bitmap decoder.
+          if (generation !== current || pending) return;
+        }
+      }
+      if (bitmap) {
         image = bitmap;
       } else {
         image = new Image();

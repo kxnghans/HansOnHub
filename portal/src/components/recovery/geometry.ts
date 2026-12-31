@@ -6,6 +6,10 @@ export function isNarrowViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth <= 768;
 }
 
+export function viewportKey(spec: TakeoverViewportSpec): string {
+  return `${spec.width}x${spec.height}:${spec.isMobile ? 1 : 0}@${spec.deviceScaleFactor}`;
+}
+
 export function computeDesiredViewport(
   stageEl: HTMLElement | null,
 ): TakeoverViewportSpec {

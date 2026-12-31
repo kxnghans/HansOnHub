@@ -457,7 +457,7 @@ export function createFrameRevisionGate() {
 type Motion = Extract<TakeoverInputEvent, { type: "move" | "scroll" }>;
 
 /** Per-session FIFO promise queue so rapid typing and multiline pastes execute strictly in order (HH-58). */
-export function createSerialInputQueue() {
+export function createSerialInputQueue(beforeCommand?: () => Promise<void> | undefined) {
   let tail: Promise<unknown> = Promise.resolve();
   let generation = 0;
   let motion: Motion | null = null;
@@ -481,16 +481,20 @@ export function createSerialInputQueue() {
       void this.enqueue(async () => {
         if (motion === queued) motion = null;
         if (isActive()) await dispatch(queued);
-      });
+      }, undefined, true);
       motion = queued;
     },
-    enqueue<T>(fn: () => Promise<T>, isActive?: () => boolean): Promise<T | null> {
+    enqueue<T>(fn: () => Promise<T>, isActive?: () => boolean, isMotion = false): Promise<T | null> {
       motion = null;
       const gen = generation;
       const run = tail
         .catch(() => {})
         .then(async () => {
           if (generation !== gen || (isActive && !isActive())) return null;
+          if (!isMotion && beforeCommand) {
+            await beforeCommand();
+            if (generation !== gen || (isActive && !isActive())) return null;
+          }
           return fn();
         });
       tail = run;

@@ -621,6 +621,8 @@ export interface TakeoverCallInput {
   lockId?: string;
   sessionId?: string;
   ifNoneMatch?: string;
+  renewStream?: boolean;
+  signal?: AbortSignal;
   viewport?: TakeoverViewportSpec;
   event?: TakeoverInputEvent;
 }
@@ -665,6 +667,7 @@ export type TakeoverCallResult =
       streamTicket?: string;
       streamPath?: string;
       wsInput?: boolean;
+      wsProbe?: boolean;
       ok?: boolean;
     }
   | void;

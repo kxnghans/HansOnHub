@@ -1047,8 +1047,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return null;
     }
     this.assertTakeoverAllowed(id);
+    const owner = options?.streamOwner;
+    if (owner) this.takeoverSessions.assertOwnership(id, owner, "restore this stream");
     const frame = await this.takeoverSessions.getLatestFrame(id, options);
     this.assertTakeoverAllowed(id);
+    // A passive read can race a replacement while CDP is collecting page metadata.
+    if (owner) this.takeoverSessions.assertOwnership(id, owner, "restore this stream");
     return frame;
   }
 

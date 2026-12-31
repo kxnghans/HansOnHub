@@ -357,6 +357,7 @@ export class NodeRelayClient {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPingTs: number | null = null;
+  private pongDeadline?: ReturnType<typeof setTimeout>;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private inFlightMcpRequests = 0;
@@ -537,6 +538,7 @@ export class NodeRelayClient {
     for (const controller of this.activeDispatches) controller.abort();
     this.activeDispatches.clear();
     this.pendingPingTs = null;
+    clearTimeout(this.pongDeadline);
     if (this.connectTimer !== null) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
@@ -661,6 +663,13 @@ export class NodeRelayClient {
       this.pendingPingTs = Date.now();
       if (!this.safeSend(ws, { type: "ping", ts: this.pendingPingTs })) {
         this.retireSocket(ws, "Relay heartbeat send failed");
+      } else if (this.takeoverStreamUnsubs.size && this.pingIntervalMs > 6000) {
+        // Existing heartbeat cadence, shorter response deadline while streaming.
+        const ping = this.pendingPingTs;
+        this.pongDeadline = setTimeout(() => {
+          if (this.pendingPingTs === ping) this.retireSocket(ws, "Relay heartbeat timed out");
+        }, 6000);
+        this.pongDeadline.unref?.();
       }
     }, this.pingIntervalMs);
     this.pingTimer.unref?.();
@@ -789,6 +798,7 @@ export class NodeRelayClient {
         this.confirmed.set(ws, caps);
       }
       if (this.pendingPingTs === frame.ts) {
+        clearTimeout(this.pongDeadline);
         this.pendingPingTs = null;
       }
       return;
@@ -822,31 +832,58 @@ export class NodeRelayClient {
         this.takeoverStreamUnsubs.delete(frame.profileId);
         try { existing(); } catch { /* ignore */ }
       }
-      let unsub: () => void = () => {};
-      const handleStreamClosed = () => {
+      // Share the tunnel with control replies without accumulating a FIFO of
+      // obsolete screen images. Keep one trailing repaint until TCP drains.
+      let latest: Uint8Array | null = null;
+      let drain: ReturnType<typeof setTimeout> | undefined;
+      let detach: (() => void) | undefined;
+      let disposed = false;
+      const unsub = () => {
+        if (disposed) return;
+        disposed = true;
+        clearTimeout(drain);
+        latest = null;
         if (this.takeoverStreamUnsubs.get(frame.profileId) === unsub) {
           this.takeoverStreamUnsubs.delete(frame.profileId);
         }
-        this.safeSend(ws, {
-          type: "takeover_stream_ended",
-          profileId: frame.profileId,
-          reason: "session_ended",
-        });
+        detach?.();
       };
-      unsub = this.subscribeTakeoverStream(
-        frame.profileId,
-        (packet) => {
-          if (!this.safeSend(ws, packet)) {
-            const current = this.takeoverStreamUnsubs.get(frame.profileId);
-            if (current === unsub) {
-              this.takeoverStreamUnsubs.delete(frame.profileId);
-              try { unsub(); } catch { /* ignore */ }
-            }
-          }
-        },
-        handleStreamClosed,
-      );
+      const flush = () => {
+        drain = undefined;
+        if (!latest || disposed) return;
+        if (ws.bufferedAmount > 512 * 1024) {
+          drain = setTimeout(flush, 50);
+          drain.unref?.();
+          return;
+        }
+        const packet = latest;
+        latest = null;
+        if (!this.safeSend(ws, packet)) unsub();
+      };
       this.takeoverStreamUnsubs.set(frame.profileId, unsub);
+      try {
+        detach = this.subscribeTakeoverStream(
+          frame.profileId,
+          packet => {
+            if (disposed) return;
+            latest = packet;
+            if (!drain) flush();
+          },
+          () => {
+            if (disposed) return;
+            unsub();
+            this.safeSend(ws, {
+              type: "takeover_stream_ended",
+              profileId: frame.profileId,
+              reason: "session_ended",
+            });
+          },
+        );
+        // A missing or expired session may close during subscribe itself.
+        if (disposed) detach();
+      } catch {
+        unsub();
+      }
       return;
     }
 

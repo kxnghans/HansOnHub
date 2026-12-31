@@ -473,6 +473,21 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(unsubMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: false });
   });
 
+  test("a stalled frame window retains the final repaint and resets credits on teardown", () => {
+    const win = new TakeoverFrameWindow();
+    const sent: number[] = [];
+    const emit = (packet: ArrayBuffer) => { sent.push(new Uint8Array(packet)[0]!); };
+    for (let i = 0; i < 50; i++) win.push(Uint8Array.of(i).buffer, i * 16, emit);
+    expect(sent).toEqual([0]);
+    expect(win.ack(2000, emit)).toBe(2000);
+    expect(sent).toEqual([0, 49]);
+    win.ack(2010, emit);
+    win.clear();
+    win.push(Uint8Array.of(50).buffer, 2100, emit);
+    win.push(Uint8Array.of(51).buffer, 2116, emit);
+    expect(sent).toEqual([0, 49, 50]);
+  });
+
   test("TakeoverFrameWindow sustains 60 FPS across 15ms–150ms RTTs without burst storms and throttles congested links", () => {
     const measureFps = (rttMs: number) => {
       const win = new TakeoverFrameWindow();
@@ -555,6 +570,20 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(userCalls).toBe(1);
     expect(nodesCalls).toBe(2); // absorbed single transient 503!
     expect(stubFetchCalls).toHaveLength(1);
+
+    const frameRequest = (renewStream: boolean) => worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-1/takeover", {
+        method: "POST",
+        headers: { Authorization: "Bearer valid-operator-jwt", "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: "work", action: "frame", payload: { renewStream } }),
+      }), env,
+    );
+    await frameRequest(false);
+    const afterFirstRead = userCalls;
+    await frameRequest(false);
+    expect(userCalls).toBe(afterFirstRead);
+    await frameRequest(true);
+    expect(userCalls).toBe(afterFirstRead + 1);
 
     // 401 from /auth/v1/user must fail closed immediately without retrying!
     let unauthCalls = 0;
@@ -681,5 +710,36 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
       }),
     );
     expect(daemonPair.sentToClient.length).toBe(beforeCount + 1);
+
+    relayDo.webSocketMessage(viewerPair.serverSocket, "ping");
+    expect(viewerPair.sentToClient.at(-1)).toBe("pong");
+    expect(daemonPair.sentToClient.length).toBe(beforeCount + 1);
+    const renew = async (verified: boolean) => {
+      const result = relayDo.fetch(new Request("https://node-relay.internal/takeover", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hansonhub-node-id": "node-mac" },
+        body: JSON.stringify({ profileId: "work", action: "frame",
+          payload: { lockId: "lock-1", sessionId: "sess-1", renewStream: true } }),
+      }));
+      await Bun.sleep(0);
+      const req = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+      relayDo.webSocketMessage(daemonPair.serverSocket, JSON.stringify({
+        type: "takeover_response", id: req.id, status: 200, ok: true,
+        data: { unchanged: true, lockId: "lock-1", streamRenewed: verified },
+      }));
+      return await (await result).json() as { streamTicket?: string; wsProbe?: boolean };
+    };
+    expect((await renew(false)).streamTicket).toBeUndefined();
+    const renewed = await renew(true);
+    expect(renewed.wsProbe).toBe(true);
+    expect(renewed.streamTicket).toBeTruthy();
+    expect(renewed.streamTicket).not.toBe(startBody.streamTicket);
+    expect(viewerPair.serverSocket.readyState).toBe(1);
+    const reopen = () => relayDo.fetch(new Request(
+      "https://node-relay.internal/takeover-stream?ticket=" + renewed.streamTicket, { headers: { Upgrade: "websocket" } },
+    ));
+    expect((await reopen()).status).toBe(200);
+    expect((await reopen()).status).toBe(401);
+
   });
 });

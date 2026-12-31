@@ -177,6 +177,24 @@ describe("PA-06 TakeoverSessionManager — exclusivity, suspension, reconnect & 
     }
   });
 
+  test("interrupts interpolated motion at handback, even after immediate reacquisition", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    try {
+      await manager.start("work", mock.page as never);
+      const scroll = manager.dispatchInput("work", { type: "scroll", x: 30, y: 50, deltaX: 0, deltaY: 300 });
+      await Bun.sleep(0);
+      const steps = () => mock.cdpCalls.filter(c => c.params?.type === "mouseWheel").length;
+      expect(steps()).toBe(1);
+      manager.setMode("work", "watch");
+      manager.setMode("work", "control");
+      await scroll;
+      expect(steps()).toBe(1);
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
   test("throttles screencast listener fanout on mobile presets while immediately ACKing every CDP frame", async () => {
     const mock = createMockTakeoverPage();
     const manager = new TakeoverSessionManager();
@@ -797,6 +815,9 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     expect(JSON.stringify(decoded!.header)).not.toContain("access_token");
     expect(JSON.stringify(decoded!.header)).not.toContain("publicKeyPem");
 
+    const oversized = snapshotToStreamPacket({ ...started, base64: "a".repeat(1_500_000) });
+    expect(decodeTakeoverStreamPacket(oversized)?.imageBytes.byteLength).toBe(0);
+
     // Replacing a watch session fires onClose on prior subscribers and advances sessionGeneration.
     let closedCount = 0;
     manager.subscribe("work", () => {}, {
@@ -879,8 +900,15 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
         for (const reason of ["timeout", "close"]) {
           store.recovery.pause("mac");
           const { page } = createMockTakeoverPage();
-          await manager.start("mac", page as never, { mode, idleTimeoutMs: 1000 });
+          const start = await manager.start("mac", page as never, { mode, idleTimeoutMs: 1000, sessionId: "owner" });
           const session = sessions.get("mac")!;
+          const beforeRead = session.lastActivityAt;
+          const streamOwner = { lockId: start.lockId!, sessionId: "owner" };
+          await expect(runtime.getTakeoverFrame("mac", {
+            streamOwner: { ...streamOwner, sessionId: "other" },
+          })).rejects.toThrow(/owns this stream/);
+          expect((await runtime.getTakeoverFrame("mac", { streamOwner }))?.lockId).toBe(start.lockId);
+          expect(session.lastActivityAt).toBe(beforeRead);
           if (reason === "timeout") {
             session.lastActivityAt = Date.now() - 2000;
             expect(manager.sweepExpiredSessions()).toEqual(["mac"]);

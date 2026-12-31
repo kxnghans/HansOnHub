@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { decodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
 import type {
   PortalAdapter,
@@ -9,10 +9,12 @@ import type {
   TakeoverMode,
   TakeoverOpenPageSummary,
 } from "../../types";
+import { createViewerLink, readStreamTicket, type StreamTicket, type ViewerLink } from "./viewer-link";
 import type { createPreviewPainter } from "../preview-painter";
 import {
   classifyTakeoverFailure,
   extractFrame,
+  extractResponseLockId,
   extractUnchangedMetadata,
   isUnchangedFrameResponse,
   mergeUnchangedFrameMetadata,
@@ -28,7 +30,10 @@ export interface UseTakeoverStreamOptions {
   activeNodeId: string | undefined;
   adapter: PortalAdapter;
   painter: ReturnType<typeof createPreviewPainter>;
-  streamTicketState: { ticket: string; path: string; seq: number } | null;
+  streamTicketState: StreamTicket | null;
+  setStreamTicketState: Dispatch<SetStateAction<StreamTicket | null>>;
+  viewerSessionId: string;
+  viewerLinkRef: MutableRefObject<ViewerLink | null>;
   takeoverSessionSeqRef: MutableRefObject<number>;
   viewportRevRef: MutableRefObject<number>;
   streamModeRef: MutableRefObject<TakeoverMode>;
@@ -64,6 +69,9 @@ export function useTakeoverStream({
   adapter,
   painter,
   streamTicketState,
+  setStreamTicketState,
+  viewerSessionId,
+  viewerLinkRef,
   takeoverSessionSeqRef,
   viewportRevRef,
   streamModeRef,
@@ -84,11 +92,17 @@ export function useTakeoverStream({
   setStageTransitioning,
   setStatusNote,
 }: UseTakeoverStreamOptions): void {
+  // Request a fresh single-use ticket on a fallback read. No extra HTTP loop,
+  // repeated start, or extension of the host's operator idle timeout.
+  const retry = useRef({ attempts: 0, due: Infinity });
+  const frameRequest = useRef<AbortController | null>(null);
   // Adaptive frame polling: fast smooth cadence when frames change / in watch mode, gentle backoff when idle.
   useEffect(() => {
     if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
+    retry.current = { attempts: 0, due: Infinity };
     let cancelled = false;
+    const unavailable = () => document.hidden || window.navigator.onLine === false;
     let inFlight = false;
     let consecutiveFailures = 0;
     let unchangedStreak = 0;
@@ -112,7 +126,7 @@ export function useTakeoverStream({
 
     const scheduleNext = (delayOverride?: number) => {
       clearTimer();
-      if (cancelled || streamWsActiveRef.current || document.hidden || takeoverSessionSeqRef.current !== sessionSeq) return;
+      if (cancelled || streamWsActiveRef.current || unavailable() || takeoverSessionSeqRef.current !== sessionSeq) return;
       timer = window.setTimeout(() => {
         timer = null;
         void poll();
@@ -124,22 +138,39 @@ export function useTakeoverStream({
         cancelled ||
         inFlight ||
         streamWsActiveRef.current ||
-        switchingRef.current || inputInFlightCountRef.current > 0 ||
-        document.hidden ||
+        switchingRef.current || (inputInFlightCountRef.current > 0 && Date.now() < retry.current.due) ||
+        unavailable() ||
         !adapter.takeover
       ) {
-        if (!cancelled && !document.hidden && !streamWsActiveRef.current) scheduleNext(300);
+        if (!cancelled && !unavailable() && !streamWsActiveRef.current) scheduleNext(300);
         return;
       }
       inFlight = true;
       const viewportRev = viewportRevRef.current;
       const reqSeq = frameGateRef.current.next();
+      const controller = new AbortController();
+      frameRequest.current = controller;
+      const deadline = window.setTimeout(() => controller.abort(), 8000);
       try {
-        const frameInput = lastFrameHashRef.current
-          ? { nodeId: activeNodeId, ifNoneMatch: lastFrameHashRef.current }
-          : { nodeId: activeNodeId };
-        const res = await adapter.takeover(activeProfileId, "frame", frameInput);
-        if (cancelled || streamWsActiveRef.current || takeoverSessionSeqRef.current !== sessionSeq) return;
+        const lockId = lockIdRef.current;
+        const renewStream = !!lockId && !streamWsRef.current && Date.now() >= retry.current.due;
+        const res = await adapter.takeover(activeProfileId, "frame", {
+          nodeId: activeNodeId,
+          signal: controller.signal,
+          ...(lastFrameHashRef.current ? { ifNoneMatch: lastFrameHashRef.current } : {}),
+          ...(renewStream ? { renewStream, lockId, sessionId: viewerSessionId } : {}),
+        });
+        if (cancelled || streamWsActiveRef.current || takeoverSessionSeqRef.current !== sessionSeq || unavailable()) return;
+        const responseLock = extractResponseLockId(res);
+        if (responseLock && lockIdRef.current && responseLock !== lockIdRef.current) {
+          handleTerminalFailure("disconnected");
+          return;
+        }
+        if (renewStream) {
+          retry.current.due = Infinity;
+          const ticket = readStreamTicket(res, sessionSeq);
+          if (ticket) setStreamTicketState(ticket);
+        }
         if (consecutiveFailures > 0) setStatusNote?.("");
         consecutiveFailures = 0;
         if (viewportRevRef.current !== viewportRev) {
@@ -173,7 +204,11 @@ export function useTakeoverStream({
         }
         scheduleNext();
       } catch (err) {
-        if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
+        if (cancelled || streamWsActiveRef.current || unavailable() || takeoverSessionSeqRef.current !== sessionSeq) return;
+        if (switchingRef.current || viewportRevRef.current !== viewportRev) {
+          scheduleNext(300);
+          return;
+        }
         const failure = classifyTakeoverFailure(err);
         if (failure === "expired" || failure === "disconnected") {
           handleTerminalFailure(failure);
@@ -192,20 +227,27 @@ export function useTakeoverStream({
         }
         scheduleNext(1000);
       } finally {
+        window.clearTimeout(deadline);
+        if (frameRequest.current === controller) frameRequest.current = null;
         inFlight = false;
       }
     };
 
     const onVisibilityChange = () => {
-      if (document.hidden) {
-        clearTimer();
-      } else {
+      clearTimer();
+      if (unavailable()) {
+        frameRequest.current?.abort();
+      } else if (!streamWsActiveRef.current) {
         unchangedStreak = 0;
+        consecutiveFailures = 0;
+        if (retry.current.attempts > 0) retry.current = { attempts: 0, due: 0 };
         void poll();
       }
     };
     scheduleNext(adapter.mode === "local" ? 320 : 500);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("online", onVisibilityChange);
+    window.addEventListener("offline", onVisibilityChange);
     frameKickRef.current = () => {
       unchangedStreak = 0;
       clearTimer();
@@ -215,7 +257,10 @@ export function useTakeoverStream({
       cancelled = true;
       frameKickRef.current = null;
       clearTimer();
+      frameRequest.current?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("online", onVisibilityChange);
+      window.removeEventListener("offline", onVisibilityChange);
     };
   }, [open, takeover, activeProfileId, activeNodeId, adapter, applyFrameIfFresh, handleTerminalFailure]);
 
@@ -233,6 +278,10 @@ export function useTakeoverStream({
     }
     const { ticket, path, seq } = streamTicketState;
     if (takeoverSessionSeqRef.current !== seq) return;
+    if (window.navigator.onLine === false || document.hidden) {
+      retry.current.due = 0;
+      return;
+    }
     const wsUrl = adapter.resolveTakeoverStreamUrl(path, ticket);
     if (!wsUrl) return;
     try {
@@ -244,6 +293,7 @@ export function useTakeoverStream({
 
     let closed = false;
     let firstFrameSeen = false;
+    let connectedAt = 0;
     let firstFrameTimer: number | null = null;
     let lastMetadata: TakeoverFrameSnapshot | null = null;
     let ws: WebSocket;
@@ -266,17 +316,33 @@ export function useTakeoverStream({
       if (closed) return;
       closed = true;
       clearTimers();
+      link.dispose();
+      if (streamWsRef.current !== ws) return;
+      viewerLinkRef.current = null;
       streamWsActiveRef.current = false;
-      if (streamWsRef.current === ws) streamWsRef.current = null;
+      streamWsRef.current = null;
       try {
         ws.close(1000, reason);
       } catch {
         // Ignore already-closed WebSocket.
       }
       if (takeoverSessionSeqRef.current === seq) {
+        const state = retry.current;
+        if (connectedAt && Date.now() - connectedAt > 10_000) state.attempts = 0;
+        const delay = [0, 1500, 4000, 10_000, 30_000][state.attempts++];
+        state.due = delay === undefined ? Infinity : Date.now() + delay;
         frameKickRef.current?.();
       }
     };
+    const link = createViewerLink(ws, streamTicketState, fallbackToHttp);
+    const onOffline = () => fallbackToHttp("Network offline");
+    const probeViewer = () => {
+      if (!closed && !document.hidden && firstFrameSeen) void link.probe();
+    };
+    const connection = (window.navigator as Navigator & { connection?: EventTarget }).connection;
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", probeViewer);
+    connection?.addEventListener("change", probeViewer);
 
     let deferredAcks = 0;
     const acknowledge = () => {
@@ -288,7 +354,8 @@ export function useTakeoverStream({
       }
     };
     const resumeViewer = () => {
-      if (document.hidden) return;
+      if (closed || document.hidden) return;
+      probeViewer();
       while (deferredAcks > 0) {
         deferredAcks--;
         acknowledge();
@@ -296,7 +363,10 @@ export function useTakeoverStream({
     };
     document.addEventListener("visibilitychange", resumeViewer);
 
+    // A half-open TCP handshake may never produce an open or close event.
+    firstFrameTimer = window.setTimeout(() => fallbackToHttp("Upgrade timeout"), 6000);
     ws.onopen = () => {
+      clearTimers();
       if (closed || takeoverSessionSeqRef.current !== seq) {
         ws.close(1000, "Stale session");
         return;
@@ -311,6 +381,10 @@ export function useTakeoverStream({
 
     ws.onmessage = (evt) => {
       if (closed || streamWsRef.current !== ws || takeoverSessionSeqRef.current !== seq) return;
+      if (evt.data === "pong" && streamTicketState.probe) {
+        link.pong();
+        return;
+      }
       if (!(evt.data instanceof ArrayBuffer)) {
         fallbackToHttp("Unexpected frame type");
         return;
@@ -320,8 +394,17 @@ export function useTakeoverStream({
         fallbackToHttp("Frame decode error");
         return;
       }
+      if ((decoded.header.profileId && decoded.header.profileId !== activeProfileId) ||
+          (decoded.header.lockId && lockIdRef.current && decoded.header.lockId !== lockIdRef.current)) {
+        fallbackToHttp("Stale stream");
+        return;
+      }
+      link.received();
       if (!firstFrameSeen) {
         firstFrameSeen = true;
+        connectedAt = Date.now();
+        viewerLinkRef.current = link;
+        frameRequest.current?.abort();
         if (firstFrameTimer !== null) {
           window.clearTimeout(firstFrameTimer);
           firstFrameTimer = null;
@@ -400,6 +483,11 @@ export function useTakeoverStream({
 
     return () => {
       document.removeEventListener("visibilitychange", resumeViewer);
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", probeViewer);
+      connection?.removeEventListener("change", probeViewer);
+      link.dispose();
+      if (viewerLinkRef.current === link) viewerLinkRef.current = null;
       closed = true;
       clearTimers();
       streamWsActiveRef.current = false;

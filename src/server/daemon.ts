@@ -482,6 +482,11 @@ export class DaemonServer implements IDaemonServer {
           }
         },
         message: (ws, message) => {
+          if ((typeof message === "string" ? message.length : message.byteLength) > 512) return;
+          if (message === "ping") {
+            ws.send("pong");
+            return;
+          }
           const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
           let parsed: unknown;
           try {
@@ -975,14 +980,19 @@ export class DaemonServer implements IDaemonServer {
                   typeof payload?.ifNoneMatch === "string" ? payload.ifNoneMatch : undefined;
                 const lastFrameHash =
                   typeof payload?.lastFrameHash === "string" ? payload.lastFrameHash : undefined;
-                const frameOpts =
-                  ifNoneMatch || lastFrameHash ? { ifNoneMatch, lastFrameHash } : undefined;
+                const { lockId, sessionId } = input.data;
+                const streamOwner = payload?.renewStream === true && lockId && sessionId
+                  ? { lockId, sessionId } : undefined;
+                const frameOpts = streamOwner || ifNoneMatch || lastFrameHash
+                  ? { ifNoneMatch, lastFrameHash, ...(streamOwner ? { streamOwner } : {}) } : undefined;
                 // Passive frame reads bypass lifecycleGate so live streaming never stalls behind profile mutations.
                 const snapshot = await browserExt.getTakeoverFrame?.(profileId, frameOpts);
                 if (!snapshot) {
                   return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
                 }
-                return { status: 200, ok: true, data: snapshot };
+                const data = streamOwner && snapshot.lockId === streamOwner.lockId
+                  ? { ...snapshot, streamRenewed: true } : snapshot;
+                return { status: 200, ok: true, data };
               }
               if (action === "set_mode" || action === "take_control" || action === "release_control") {
                 if (!this.browser.setTakeoverMode) {
@@ -1572,7 +1582,7 @@ export class DaemonServer implements IDaemonServer {
     }
   }
 
-  private issueTakeoverStreamTicket(profileId: string): { streamTicket: string; streamPath: string; wsInput: true } {
+  private issueTakeoverStreamTicket(profileId: string): { streamTicket: string; streamPath: string; wsInput: true; wsProbe: true } {
     const now = Date.now();
     const browserExt = this.browser as typeof this.browser & {
       getTakeoverSessionGeneration?: (id: string) => number | null;
@@ -1594,6 +1604,7 @@ export class DaemonServer implements IDaemonServer {
       streamTicket,
       streamPath: `/api/profiles/${encodeURIComponent(profileId)}/takeover/stream`,
       wsInput: true,
+      wsProbe: true,
     };
   }
 

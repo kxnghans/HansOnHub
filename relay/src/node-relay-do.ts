@@ -679,9 +679,8 @@ export class NodeRelayDO {
     return next;
   }
 
-  private issueViewerStreamTicket(profileId: string): string {
+  private issueViewerStreamTicket(profileId: string, streamGen: number): string {
     const now = this.now();
-    const streamGen = this.advanceViewerStreamGeneration(profileId);
     for (const [key, entry] of this.viewerStreamTickets.entries()) {
       if (entry.expiresAt <= now) this.viewerStreamTickets.delete(key);
     }
@@ -784,8 +783,13 @@ export class NodeRelayDO {
   }
 
   private handleViewerMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
+    if (this.closingSockets.has(ws)) return;
     const state = this.getViewerState(ws);
     if (!state) return;
+    if (message === "ping") {
+      try { ws.send("pong"); } catch { /* The viewer bounds its own probe. */ }
+      return;
+    }
     if ((typeof message === "string" ? message.length : message.byteLength) > 512) return;
     const raw = typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
     let parsed: unknown;
@@ -1105,7 +1109,8 @@ export class NodeRelayDO {
       }
       return;
     }
-    this.closeViewerSockets(undefined, 1012, "Node disconnected");
+    // A delayed close from the superseded tunnel must not disconnect its replacement's viewers.
+    if (!this.getLiveDaemonSockets().length) this.closeViewerSockets(undefined, 1012, "Node disconnected");
     this.failPendingForSocket(ws, "Local HansOnHub node disconnected mid-request");
     const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
     try {
@@ -1131,7 +1136,7 @@ export class NodeRelayDO {
       }
       return;
     }
-    this.closeViewerSockets(undefined, 1011, "Node socket error");
+    if (!this.getLiveDaemonSockets().length) this.closeViewerSockets(undefined, 1011, "Node socket error");
     this.failPendingForSocket(ws, "Local HansOnHub node socket error mid-request");
   }
 
@@ -1350,6 +1355,7 @@ export class NodeRelayDO {
     const nextGeneration = highestGeneration + 1;
     this.currentGeneration = nextGeneration;
 
+    this.viewerStreamTickets.clear();
     // Close any superseded daemon connection cleanly before registering the new tunnel.
     for (const existing of existingSockets) {
       this.closingSockets.add(existing);
@@ -1764,6 +1770,7 @@ export class NodeRelayDO {
     }
 
     const requestId = crypto.randomUUID();
+    const viewerGeneration = this.viewerStreamGenerations.get(rec.profileId.trim()) ?? 0;
     const isMutating = !NON_MUTATING_TAKEOVER_ACTIONS.has(rec.action);
     const isControlAction = TAKEOVER_CONTROL_ACTIONS.has(rec.action);
     const isChallengesPoll = rec.action === "challenges_list";
@@ -1876,20 +1883,30 @@ export class NodeRelayDO {
         this.closeViewerSockets(frame.profileId, 1000, "Takeover stopped");
         this.notifyNodeTakeoverSubscribe(frame.profileId, false);
       }
+      let streamGen: number | undefined;
       if (rec.action === "start" && response.ok) {
+        streamGen = this.advanceViewerStreamGeneration(frame.profileId);
         // Close any viewer sockets bound to a previous session generation before issuing the new ticket.
         this.closeViewerSockets(frame.profileId, 1000, "Session replaced");
+      } else if (
+        rec.action === "frame" && payload?.renewStream === true &&
+        responseRecord?.streamRenewed === true && responseRecord.lockId === payload.lockId &&
+        viewerGeneration === (this.viewerStreamGenerations.get(frame.profileId) ?? 0)
+      ) {
+        // A daemon-verified owner can reattach without replacing the host session.
+        streamGen = viewerGeneration;
       }
       const nodeIdHeader = request.headers.get("x-hansonhub-node-id")?.trim() ?? "";
       const withStreamTicket =
         response.ok &&
-        rec.action === "start" &&
+        streamGen !== undefined &&
         nodeIdHeader.length > 0 &&
         this.supportsTakeoverWs(daemonSocket) &&
         responseRecord
           ? {
               ...responseRecord,
-              streamTicket: this.issueViewerStreamTicket(frame.profileId),
+              streamTicket: this.issueViewerStreamTicket(frame.profileId, streamGen),
+              wsProbe: true,
               streamPath: `/nodes/${encodeURIComponent(nodeIdHeader)}/takeover/stream`,
               ...(this.supportsTakeoverWsInput(daemonSocket) ? { wsInput: true } : {}),
             }

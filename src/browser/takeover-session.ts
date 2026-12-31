@@ -337,6 +337,8 @@ export interface TakeoverUnchangedFrame {
 }
 
 export interface TakeoverFrameQueryOptions {
+  /** Renew only the viewer transport, without extending the operator idle timeout. */
+  streamOwner?: { lockId: string; sessionId: string };
   ifNoneMatch?: string;
   lastFrameHash?: string;
 }
@@ -486,6 +488,7 @@ interface ActiveTakeoverSession {
   captureInFlight: Promise<TakeoverFrameSnapshot> | null;
   pageSwitchInFlight: boolean;
   viewportVersion: number;
+  motionEpoch: number;
   viewportOverridden: boolean;
   overrideWidth: number | null;
   overrideHeight: number | null;
@@ -1063,6 +1066,7 @@ export class TakeoverSessionManager {
       return;
     }
     const targetRevision = session.frameRevision;
+    const viewportVersion = session.viewportVersion;
     if (session.lastSettledRevision === targetRevision) return;
     const boundCdp = session.cdp;
     const boundPageSwitchVersion = session.pageSwitchVersion;
@@ -1077,6 +1081,7 @@ export class TakeoverSessionManager {
         session.streamSubscribers <= 0 ||
         session.listeners.size === 0 ||
         session.captureInFlight ||
+        session.viewportVersion !== viewportVersion ||
         session.frameRevision !== targetRevision ||
         session.lastSettledRevision === targetRevision
       ) {
@@ -1104,6 +1109,8 @@ export class TakeoverSessionManager {
             session.cdp !== boundCdp ||
             session.pageSwitchVersion !== boundPageSwitchVersion ||
             session.page.isClosed() ||
+            session.viewportVersion !== viewportVersion ||
+            session.streamSubscribers <= 0 ||
             session.frameRevision !== targetRevision ||
             !session.latestFrame
           ) {
@@ -1335,6 +1342,7 @@ export class TakeoverSessionManager {
       return false;
     }
     session.pageSwitchInFlight = true;
+    session.captureInFlight = null;
     this.clearPendingPaint(session);
     session.pageSwitchVersion += 1;
     try {
@@ -1455,7 +1463,10 @@ export class TakeoverSessionManager {
       session.mode === "control",
     );
     const now = Date.now();
-    if (mode !== session.mode) this.clearPendingPaint(session);
+    if (mode !== session.mode) {
+      session.motionEpoch++;
+      this.clearPendingPaint(session);
+    }
     if (mode === "watch") {
       void this.releasePressedMouseButton(session);
       if (session.viewportOverridden) {
@@ -1468,6 +1479,7 @@ export class TakeoverSessionManager {
         session.maxHeight = preset.maxHeight;
         session.latestFrame = null;
         session.viewportVersion += 1;
+        session.captureInFlight = null;
         const ver = session.viewportVersion;
         const boundCdp = session.cdp;
         void (async () => {
@@ -1909,6 +1921,7 @@ export class TakeoverSessionManager {
           .catch(() => {});
       }
       const frameHash = hashFrameData(payload.data);
+      const freshAgentAction = this.getFreshAgentAction(session, now);
       const prevScreencastHash = session.lastScreencastHash;
       const hashChanged = frameHash !== prevScreencastHash && frameHash !== session.frameHash;
       session.lastScreencastHash = frameHash;
@@ -1917,6 +1930,8 @@ export class TakeoverSessionManager {
         session.frameRevision += 1;
       }
       const prevSnap = session.latestFrame;
+      const width = session.overrideWidth ?? payload.metadata?.deviceWidth ?? session.maxWidth;
+      const height = session.overrideHeight ?? payload.metadata?.deviceHeight ?? session.maxHeight;
       // Never downgrade an already-settled HiDPI keyframe with an unchanged 1x screencast duplicate.
       if (
         !hashChanged &&
@@ -1924,17 +1939,20 @@ export class TakeoverSessionManager {
         prevSnap.mode === session.mode &&
         prevSnap.bandwidthProfile === session.bandwidthProfile &&
         prevSnap.url === url &&
+        prevSnap.agentAction?.ts === freshAgentAction?.ts &&
+        prevSnap.width === width &&
+        prevSnap.height === height &&
         prevSnap.barrier?.barrierKind === session.lastBarrier?.barrierKind
       ) {
         return;
       }
-      const freshAgentAction = this.getFreshAgentAction(session, now);
+      const keepSettled = !hashChanged && prevSnap?.width === width && prevSnap.height === height;
       const snapshot: TakeoverFrameSnapshot = {
         profileId: session.profileId,
-        mimeType: session.screencastFormat === "webp" ? "image/webp" : "image/jpeg",
-        base64: payload.data,
-        width: session.overrideWidth ?? payload.metadata?.deviceWidth ?? session.maxWidth,
-        height: session.overrideHeight ?? payload.metadata?.deviceHeight ?? session.maxHeight,
+        mimeType: keepSettled ? prevSnap.mimeType : session.screencastFormat === "webp" ? "image/webp" : "image/jpeg",
+        base64: keepSettled ? prevSnap.base64 : payload.data,
+        width,
+        height,
         url,
         origin: safeOrigin(url),
         title: session.lastKnownTitle || session.latestFrame?.title || "",
@@ -1943,7 +1961,7 @@ export class TakeoverSessionManager {
         mode: session.mode,
         suspendedAgents: session.mode === "control",
         agentAction: freshAgentAction,
-        frameHash,
+        frameHash: keepSettled ? prevSnap.frameHash : frameHash,
         frameRevision: session.frameRevision,
         publicKeyPem: session.publicKeyPem,
         lockId: session.lockId,
@@ -1955,20 +1973,6 @@ export class TakeoverSessionManager {
       };
       session.latestFrame = snapshot;
       session.lastFanoutAt = now;
-
-      // Skip fanning out identical unchanged frames on idle static pages (saves ~99% idle WS bandwidth
-      // and Cloudflare DO message billing) while still emitting on any hash, mode, URL, or HUD change.
-      if (
-        !hashChanged &&
-        prevSnap !== null &&
-        prevSnap.mode === snapshot.mode &&
-        prevSnap.bandwidthProfile === snapshot.bandwidthProfile &&
-        prevSnap.url === snapshot.url &&
-        prevSnap.agentAction?.ts === snapshot.agentAction?.ts &&
-        prevSnap.barrier?.barrierKind === snapshot.barrier?.barrierKind
-      ) {
-        return;
-      }
 
       for (const listener of session.listeners) {
         try {
@@ -2071,6 +2075,7 @@ export class TakeoverSessionManager {
       captureInFlight: null,
       pageSwitchInFlight: false,
       viewportVersion: 0,
+      motionEpoch: 0,
       viewportOverridden: false,
       overrideWidth: null,
       overrideHeight: null,
@@ -2337,6 +2342,7 @@ export class TakeoverSessionManager {
       session.lastKnownTitle = title;
       session.lastKnownUrl = url;
       const openPages = await this.collectOpenPages(session, false);
+      if (!session.latestFrame || this.sessions.get(profileId) !== session) return null;
       session.latestFrame = {
         ...session.latestFrame,
         url,
@@ -2610,13 +2616,22 @@ export class TakeoverSessionManager {
       return this.captureSnapshot(session, session.maxWidth, session.maxHeight, false).catch(() => session.latestFrame);
     }
 
+    // Motion can arrive on a different transport from presses, clicks and
+    // handback. Stop outstanding interpolation at the next ordering boundary.
+    const motion = event.type === "move" || event.type === "scroll";
+    if (!motion) session.motionEpoch++;
+    const epoch = session.motionEpoch;
+    const { cdp } = session;
+    const motionIsStale = () =>
+      session.motionEpoch !== epoch || this.sessions.get(profileId) !== session ||
+      session.cdp !== cdp || session.pageSwitchInFlight || session.page.isClosed();
     // Avoid starting screencast right before `resize`/`reset_viewport` stops & restarts it.
     if (event.type !== "resize" && event.type !== "reset_viewport") {
       await this.ensureScreencastActive(session);
     } else {
       session.lastClientAccessAt = Date.now();
     }
-    const { cdp } = session;
+    if (motion && motionIsStale()) return null;
     const preInputFrame = session.latestFrame;
     const preInputUrl = session.page.url();
 
@@ -2703,6 +2718,7 @@ export class TakeoverSessionManager {
           let sentX = 0;
           let sentY = 0;
           for (let i = 0; i < weights.length; i += 1) {
+            if (motionIsStale()) return null;
             const isLast = i === weights.length - 1;
             const stepX = isLast ? Math.round(event.deltaX - sentX) : Math.round(event.deltaX * weights[i]!);
             const stepY = isLast ? Math.round(event.deltaY - sentY) : Math.round(event.deltaY * weights[i]!);
@@ -2796,6 +2812,8 @@ export class TakeoverSessionManager {
         const dpr = Math.min(3, Math.max(1, event.deviceScaleFactor ?? 2));
         const mobile = Boolean(event.isMobile);
         const version = ++session.viewportVersion;
+        this.clearPendingPaint(session);
+        session.captureInFlight = null;
         await cdp.send("Emulation.setDeviceMetricsOverride", {
           width: vw,
           height: vh,
@@ -2840,6 +2858,8 @@ export class TakeoverSessionManager {
           break;
         }
         const version = ++session.viewportVersion;
+        this.clearPendingPaint(session);
+        session.captureInFlight = null;
         await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
         const configuredVp = session.page.viewportSize?.();
         if (configuredVp && typeof session.page.setViewportSize === "function") {
@@ -2890,6 +2910,7 @@ export class TakeoverSessionManager {
       }
     }
 
+    if (motion && motionIsStale()) return null;
     // Leave the live cache intact for motion. Invalidating it on every move
     // bypasses both preset pacing and idle dedupe.
     if (!session.streamSubscribers) session.latestFrame = null;
@@ -3119,6 +3140,10 @@ export class TakeoverSessionManager {
   ): Promise<TakeoverFrameSnapshot> {
     const boundCdp = session.cdp;
     const boundPageSwitchVersion = session.pageSwitchVersion;
+    const viewportVersion = session.viewportVersion;
+    const stale = () =>
+      session.cdp !== boundCdp || session.pageSwitchVersion !== boundPageSwitchVersion ||
+      session.viewportVersion !== viewportVersion || this.sessions.get(session.profileId) !== session;
     // Retry brief Chromium compositor paint races on freshly opened tabs (notably macOS).
     const priorFrame = session.latestFrame;
     const priorPending = session.pendingPaint;
@@ -3142,18 +3167,14 @@ export class TakeoverSessionManager {
           !/Unable to capture screenshot/i.test(msg) ||
           attempt === 4 ||
           session.page.isClosed() ||
-          session.cdp !== boundCdp ||
-          session.pageSwitchVersion !== boundPageSwitchVersion ||
-          this.sessions.get(session.profileId) !== session
+          stale()
         ) {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, 150));
         if (
           session.page.isClosed() ||
-          session.cdp !== boundCdp ||
-          session.pageSwitchVersion !== boundPageSwitchVersion ||
-          this.sessions.get(session.profileId) !== session
+          stale()
         ) {
           throw lastError;
         }
@@ -3165,11 +3186,7 @@ export class TakeoverSessionManager {
     if (!result) {
       throw lastError ?? new Error("Unable to capture takeover screenshot");
     }
-    if (
-      session.cdp !== boundCdp ||
-      session.pageSwitchVersion !== boundPageSwitchVersion ||
-      this.sessions.get(session.profileId) !== session
-    ) {
+    if (stale()) {
       if (session.latestFrame) return session.latestFrame;
       throw new HansonError("BROWSER_UNAVAILABLE", "Active stream switched tabs during capture.");
     }
@@ -3189,12 +3206,12 @@ export class TakeoverSessionManager {
       inspectActiveInput(session.page),
       this.collectOpenPages(session, refreshMetadata),
     ]);
+    if (stale()) {
+      if (session.latestFrame) return session.latestFrame;
+      throw new HansonError("BROWSER_UNAVAILABLE", "Active stream changed during capture.");
+    }
     session.lastKnownUrl = url;
     session.lastKnownTitle = title;
-    if (session.cdp !== boundCdp || session.pageSwitchVersion !== boundPageSwitchVersion ||
-        this.sessions.get(session.profileId) !== session) {
-      throw new HansonError("BROWSER_UNAVAILABLE", "Active stream switched tabs during capture.");
-    }
     // A newer compositor frame wins over a slow screenshot. Still return the
     // fresh editability probe to the operator who just tapped a field.
     if (session.latestFrame && session.latestFrame !== priorFrame) {
@@ -3285,7 +3302,8 @@ export function sanitizeTakeoverStreamUrl(rawUrl: string): string {
  * with allowlisted metadata, stripped query/fragment URLs, and a strict producer payload cap below 1 MiB.
  */
 export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Array<ArrayBuffer> {
-  const decodedBytes = snapshot.base64
+  // Reject oversized CDP images before allocating a second multi-megabyte buffer.
+  const decodedBytes = snapshot.base64 && snapshot.base64.length <= Math.ceil(MAX_STREAM_IMAGE_BYTES / 3) * 4
     ? Buffer.from(snapshot.base64, "base64")
     : new Uint8Array(0);
   // Keep every frame strictly below the 1 MiB Relay limit so mailboxes never stall on oversized JPEGs.
