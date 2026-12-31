@@ -1,4 +1,8 @@
+import crypto from "node:crypto";
 import { mcpRequestSignal } from "../../core/recovery";
+import { FormInputHandoffRegistry } from "../form-input-handoff";
+
+const sharedFormInputRegistry = new FormInputHandoffRegistry();
 import { logDaemonEvent } from "../daemon-log";
 import { fileTransferSteps, frictionSteps } from "../mcp-recovery-guidance";
 import {
@@ -53,6 +57,61 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
       inputSchema: InteractToolInputShape,
     },
     async (args) => {
+      if (args.type === "request_form_input") {
+        try {
+          assertProfileVisible(args.profileId, false);
+          const requestedFields = (args.fields ?? [])
+            .map((f) => ({ ref: (f.ref ?? f.selector ?? "").trim() }))
+            .filter((f) => f.ref.length > 0);
+          if (requestedFields.length === 0) {
+            throw new HansonError("VALIDATION_ERROR", "request_form_input requires at least one field ref in fields[].");
+          }
+          const tabId = args.tabId ?? "active";
+          const origin = args.url && /^https?:\/\//i.test(args.url) ? new URL(args.url).origin : "https://localhost";
+          const now = Date.now();
+          const req = sharedFormInputRegistry.register({
+            requestId: crypto.randomUUID(),
+            profileId: args.profileId,
+            tabId,
+            origin,
+            fields: requestedFields,
+            nonce: crypto.randomBytes(24).toString("hex"),
+            fillOnly: true,
+            createdAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 10 * 60 * 1000).toISOString(),
+          });
+          store.appendAudit({
+            clientId,
+            profileId: args.profileId,
+            action: "mcp.interact.request_form_input",
+            origin,
+            decision: "allow",
+            reasonCode: "PENDING_FORM_INPUT",
+          });
+          return jsonTextResult({
+            status: "pending_form_input",
+            requestId: req.requestId,
+            profileId: req.profileId,
+            tabId: req.tabId,
+            origin: req.origin,
+            fields: req.fields,
+            fillOnly: true,
+            expiresAt: req.expiresAt,
+            portalUrl: portalUrl(),
+            message:
+              "Ask the operator to submit the requested missing fields in the Control Portal. Fill-only: never implies form submission and never request secrets in chat.",
+          });
+        } catch (err) {
+          return handleToolError({
+            err,
+            store,
+            clientId,
+            profileId: args.profileId,
+            action: "mcp.interact.request_form_input",
+            origin: null,
+          });
+        }
+      }
       const normalizedType = normalizeInteractType(args.type);
       const startedAtMs = Date.now();
       try {

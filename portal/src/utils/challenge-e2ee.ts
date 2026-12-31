@@ -19,7 +19,7 @@ export async function encryptChallengeSecret(
   if (!publicKeyJwk || typeof globalThis.crypto?.subtle?.importKey !== "function") {
     return null;
   }
-  const encoded = new TextEncoder().encode(plaintext);
+  const encoded = new Uint8Array(new TextEncoder().encode(plaintext));
   if (encoded.length === 0 || encoded.length > 190) {
     return null;
   }
