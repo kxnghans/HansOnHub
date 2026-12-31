@@ -4,6 +4,7 @@ import {
   RELAY_MIN_SECRET_LENGTH,
   RELAY_NODE_ID_PATTERN,
   RELAY_TAKEOVER_ACTIONS,
+  parseTakeoverError,
 } from "./relay-protocol";
 import { HansonError } from "./schemas";
 
@@ -197,7 +198,9 @@ export const RelayTakeoverResponseFrameSchema = z.object({
     .object({
       code: z.string().min(1),
       message: z.string().min(1),
+      details: z.unknown().optional(),
     })
+    .transform(parseTakeoverError)
     .optional(),
 });
 

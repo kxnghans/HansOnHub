@@ -445,6 +445,52 @@ test("Take Over waits for confirmation, ignores repeated taps and stale watch po
     expect(stage.classList.contains("is-interactive")).toBe(true);
   }));
 
+for (const blocked of [false, true]) {
+  test(`Studio resumes the owned session when ${blocked ? "Hand back is blocked" : "Take control finds a pending write"}`, () =>
+    withPortal(async (win, root) => {
+      const pending = crypto.randomUUID();
+      const origin = "https://review.example";
+      const code = "PENDING_RECOVERY_REQUIRES_CONFIRM";
+      let closed = 0;
+      let refreshes = 0;
+      const calls = [];
+      const adapter = { mode: "cloud", takeover: async (_, action, options) => {
+        calls.push({ action, options });
+        if (action === "start") return { mode: "watch", pending: null, origin: "https://stale.example" };
+        if (action === "take_control") return { mode: "control", lockId: "owned", ...(blocked
+          ? { pending: null, origin: "https://stale.example" } : { pending, origin }) };
+        if (action === "release_control") throw Object.assign(new Error("Review the interrupted write."), {
+          status: 409, code, details: { reasonCode: code, paused: true, pending, origin },
+        });
+        return {};
+      } };
+      await act(async () => root.render(h(Recovery, {
+        adapter, studioOnly: true, initialMode: "watch", focus: "work", clients: [], policies: [], nodes: [],
+        profiles: [{ id: "work", name: "Work", nodeId: "one", healthStatus: "unknown",
+          recovery: { paused: false, pending: null } }],
+        refresh() { refreshes++; }, onStudioClose() { closed++; },
+      })));
+      const button = (label: string) => win.document.querySelector(`[aria-label="${label}"]`);
+      await act(async () => button("Take over browser control")!.click());
+      if (blocked) {
+        const before = refreshes;
+        await act(async () => button("Hand back control to agent")!.click());
+        expect(refreshes).toBeGreaterThan(before);
+        expect(win.document.querySelector(".takeover-toast.is-error")?.textContent).toContain("interrupted write");
+      }
+      expect(button("Hand back control to agent")).toBeNull();
+      expect(closed).toBe(0);
+      await act(async () => button("Resume agent")!.click());
+      const resume = calls.filter(call => call.action === "resume");
+      expect(resume).toHaveLength(1);
+      expect(resume[0].options).toMatchObject({ pending, origin, lockId: "owned", sessionId: calls[0].options.sessionId });
+      expect(resume[0].options.force).toBeUndefined();
+      expect(calls.some(call => call.action === "stop")).toBe(false);
+      expect(closed).toBe(1);
+      expect(win.document.querySelector(".takeover-overlay")).toBeNull();
+    }));
+}
+
 test("closing during a delayed switch allows the same profile to reconnect and switch again", () =>
   withPortal(async (win, root) => {
     let finish;

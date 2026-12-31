@@ -33,6 +33,7 @@ import {
   jsonSecurityResponse,
   normalizeRelayTier,
   parseRelayFrame,
+  parseTakeoverError,
   parseTakeoverMotionEvent,
   peekBinaryRelayHeader,
   readBoundedBodyBytes,
@@ -1062,17 +1063,7 @@ export class NodeRelayDO {
           return;
         }
       }
-      const errObj =
-        typeof header.error === "object" &&
-        header.error !== null &&
-        !Array.isArray(header.error) &&
-        typeof (header.error as Record<string, unknown>).code === "string" &&
-        typeof (header.error as Record<string, unknown>).message === "string"
-          ? {
-              code: (header.error as { code: string }).code,
-              message: (header.error as { message: string }).message,
-            }
-          : undefined;
+      const errObj = parseTakeoverError(header.error);
       clearTimeout(pendingEntry.timer);
       this.pendingTakeover.delete(id);
       pendingEntry.resolve({

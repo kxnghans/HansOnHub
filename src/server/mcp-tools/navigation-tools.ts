@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { resolveControls } from "../../contracts/controls";
 import { summarizeNodeHealth } from "../node-health";
-import { fileTransferSteps } from "../mcp-recovery-guidance";
+import { fileTransferSteps, frictionSteps } from "../mcp-recovery-guidance";
 import {
   HansonError,
   InspectPageInputSchema,
@@ -231,10 +231,13 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           : portalUrl("takeover", args.profileId);
         if (recovery?.paused) return jsonTextResult({
           connection: connection(), runtimeStateReason: "paused", canRequestAccess:false,
-          status:"waiting_for_login", takeoverUrl,
+          status: recovery.pending ? "unknown" : "waiting_for_login", takeoverUrl,
           ...(pausedHandoffId ? { takeoverHandoffId: pausedHandoffId } : {}),
-          resumeUrl:takeoverUrl, retry:false, nodeHealth,
-          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
+          resumeUrl: takeoverUrl, retry: false, nodeHealth,
+          ...(recovery.pending ? {
+            reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
+            recommended_next_steps: frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
+          } : {}),
         });
         const status = args.tabId !== undefined || args.popupIndex !== undefined
           ? await browser.sessionStatus(clientId, args.profileId, args.origin, { tabId: args.tabId, popupIndex: args.popupIndex })

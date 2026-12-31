@@ -10,6 +10,10 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 In Workspace, select a globe under Notifications to watch that browser. The active-sessions row collapses smoothly when no sessions are running and stays visible while at least one session is active, showing a site favicon for the active tab or open popup and a brief glint on activity while respecting reduced motion. Sessions under Take Over show a hand indicator so another viewer does not interrupt the operator. To resume one specific sign-in tab or OAuth popup, use the handoff card (`?focus=takeover:["<node>","<profile>","<handoffId>"]`) instead.
 
+Watch leaves the agent running. Taking control pauses the profile until you hand it back. If an interrupted write needs review, check the result on the original site and tap **Resume** in the same viewer. This releases control without repeating the action.
+
+When an agent sees `PENDING_RECOVERY_REQUIRES_CONFIRM`, share `resumeUrl` with the operator. The CLI cannot confirm an interrupted write. For a stale pause with no active operator or pending write, use `restart_profile(mode: "recover")` once.
+
 The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
 
 If another session prevents a restart, review `details.blockingTabs` and share `portalUrl` with the operator. The link selects the matching profile without taking control. An approval links to its own card. Never close another session to change modes.

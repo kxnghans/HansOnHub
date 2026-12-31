@@ -84,6 +84,7 @@ describe("PA-06 TakeoverSessionManager — exclusivity, suspension, reconnect & 
     expect(agentErr).toBeInstanceOf(HansonError);
     expect((agentErr as HansonError).code).toBe("PROFILE_PAUSED");
     expect((agentErr as HansonError).details?.reasonCode).toBe("TAKEOVER_ACTIVE");
+    expect((agentErr as HansonError).details?.lockId).toBeUndefined();
 
     // A second operator cannot hijack the active takeover lock without forceTakeover.
     let hijackErr: unknown = null;
@@ -94,6 +95,7 @@ describe("PA-06 TakeoverSessionManager — exclusivity, suspension, reconnect & 
     }
     expect(hijackErr).toBeInstanceOf(HansonError);
     expect((hijackErr as HansonError).details?.reasonCode).toBe("TAKEOVER_ACTIVE");
+    expect((hijackErr as HansonError).details?.lockId).toBeUndefined();
 
     // Wrong operator/token cannot hand back control.
     await expect(
@@ -950,6 +952,18 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
         expect(healed.mode).toBe("recovered");
         expect(healed.healed).toContain("orphaned_pause");
         expect(store.recovery.state("mac").paused).toBe(false);
+
+        // A passive live view is not an exclusive operator lock.
+        const { page } = createMockTakeoverPage();
+        const manager = (runtime as unknown as { takeoverSessions: TakeoverSessionManager }).takeoverSessions;
+        await manager.start("mac", page as never, { mode: "watch", sessionId: "viewer" });
+        Object.assign(runtime, { getDedicatedTakeoverPage: () => manager.getActivePage("mac") });
+        expect((await runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" })).mode).toBe("recovered");
+        expect(manager.getMode("mac")).toBe("watch");
+        manager.setMode("mac", "control", { sessionId: "viewer" });
+        await expect(runtime.restartProfileForClient("cli_1", "mac", { mode: "recover" }))
+          .rejects.toMatchObject({ details: { reasonCode: "TAKEOVER_ACTIVE" } });
+        await manager.stopAll();
 
         // 2. Pending interrupted write MUST NOT be cleared by self-recovery.
         store.recovery.begin("mac", "cli_1", "https://secure.chase.com", { action: "submit" });
