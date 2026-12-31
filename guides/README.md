@@ -8,17 +8,17 @@ Commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli
 
 Follow the [three-step quick start](../README.md#quick-start) on the device that runs Chromium. Guest Mode uses no HansOnHub account, hosted Relay, or control-plane sync. Installation, site visits, and operator-enabled services can use the network.
 
-- Use the detected Claude Code, Cursor, or Codex entry, or paste the printed HTTP or stdio snippet into a compatible local client.
-- Open the CLI-reported Control Portal URL (or click **Continue as guest** on the hosted Portal sign-in screen to point directly at `http://127.0.0.1:4321` or your Tailscale/tunnel console URL) to review devices, profiles, vaults, site policies, and client access without a cloud account. The first-run URL carries a token that establishes a local `HttpOnly` session cookie. Treat it as private.
-- Track additional off-the-grid computers (Tailscale, custom tunnel, or local loopback peers) persistently from **Account & Devices → Devices → + Add device** or via `hansonhub peer add "Office PC" --url https://office-pc.tailnet.ts.net --token-stdin` (pipe the peer's admin token over stdin so it stays out of shell history and process lists, storing it in your OS keychain to show live vaults, profile counts, and client counts alongside this machine; offline peers stay listed with their last-seen metadata). Name this device with `hansonhub config set nodeName "Mac Studio"`.
-- A public first read needs no site login. For signed-in browsing, launch the dedicated Chromium profile and sign in yourself, or configure a supported vault as described below.
-- Install the [agent skill](../skills/hansonhub/SKILL.md) with `npx skills add kxnghans/HansOnHub` to teach agents discovery, sign-in, and approval handoffs.
+- Use the detected Claude Code, Cursor, or Codex entry, or paste the printed HTTP or stdio snippet into a local client.
+- Open the CLI-reported Control Portal URL (or select **Continue as guest** on the hosted Portal sign-in screen to point at `http://127.0.0.1:4321` or your Tailscale/tunnel URL) to manage devices, profiles, vaults, policies, and clients without a cloud account. The first-run URL carries a token that sets a local `HttpOnly` session cookie; treat it as private.
+- Track extra off-the-grid machines (Tailscale, custom tunnel, or loopback peers) from **Account & Devices → Devices → + Add device** or `hansonhub peer add "Office PC" --url https://office-pc.tailnet.ts.net --token-stdin`. Piping the token over stdin keeps it out of shell history and stores it in your OS keychain. Name this device with `hansonhub config set nodeName "Mac Studio"`.
+- A public first read needs no login. For signed-in browsing, sign in directly in the Chromium profile or bind a supported vault below.
+- Install the [agent skill](../skills/hansonhub/SKILL.md) with `npx skills add kxnghans/HansOnHub` for discovery, sign-in, and approval handoffs.
 
-Run `hansonhub doctor --fix` to verify Chromium discovery, clear stale locks, check configured relay and cloud sync, inspect keychain and vault CLI availability, and repair HansOnHub MCP config entries.
+Run `hansonhub doctor --fix` to verify Chromium, clear stale locks, check Relay and cloud sync, inspect keychain and vault CLIs, and repair local MCP config entries.
 
 ### CLI reference
 
-Use `hansonhub up` for startup with printed client snippets, and `hansonhub status` to check the daemon. The default port is `4321`; override it with `--port <n>` or `HANSONHUB_PORT=<n>` and use the reported endpoint. To build from source, use Bun 1.2 or later, run `bun install`, then `bun run cli -- init --auto`. On Windows, `bun run build:exe` also produces `dist/hansonhub.exe`.
+Use `hansonhub up` to start with printed client snippets and `hansonhub status` to check health. Default port is `4321` (override with `--port <n>` or `HANSONHUB_PORT=<n>`). To build from source, use Bun 1.2+ (`bun install && bun run cli -- init --auto`, or `bun run build:exe` on Windows).
 
 ## Client IDs, bearer tokens, and rotation
 
@@ -57,8 +57,8 @@ Use the [remote client guide](remote-client-setup.md) for device pairing, client
 Relay forwards permitted traffic without storing browser payloads. Paired control-plane sync persists limited account, device, policy, usage, billing, and approval metadata. Local audit history stays on the node. AI clients and their providers may retain permitted results under their own policies. See [data and permissions](../docs/architecture.md#data-and-permissions).
 
 - **SSRF and read-only boundaries:** Non-web schemes (`file://`, `chrome://`) and loopback or private LAN origins are hard-blocked (`SSRF_BLOCKED`) by default (exact blocked ranges in [architecture](../docs/architecture.md#runtime-boundaries)). Read-only policies block MCP clicks, typing, and form submits, so grant access only to origins you trust.
-- **Local storage and single-user scope:** Cookies and site storage stay under `HANSONHUB_HOME` (`%LOCALAPPDATA%\HansOnHub` on Windows, `~/Library/Application Support/HansOnHub` on macOS, `~/.local/share/hansonhub` on Linux), and metadata lives in `hansonhub.db`. Detached Chromium exposes a loopback debugging port so the daemon can reattach after restarts, so run HansOnHub on a single-user device.
-- **Client visibility:** Connected MCP clients receive only bounded page text, accessibility snapshots, viewport screenshots, or local staging receipts from allowed origins. They never receive raw cookies or vault passwords.
+- **Local storage and single-user scope:** Cookies and site storage stay under `HANSONHUB_HOME` (`%LOCALAPPDATA%\HansOnHub` on Windows, `~/Library/Application Support/HansOnHub` on macOS, `~/.local/share/hansonhub` on Linux), and metadata lives in `hansonhub.db`. Detached Chromium binds a loopback debug port for restart reattachment, so run HansOnHub on a single-user device.
+- **Client visibility:** Connected clients receive only bounded page text, accessibility snapshots, screenshots, or staging receipts from allowed origins, never raw cookies or vault passwords.
 - **Inspect, export, or delete:** Open **Data & Privacy** in the local or hosted Control Portal to inspect stored metadata, export JSON or CSV, toggle telemetry, or wipe cloud control-plane data.
 
 ## Additional guides

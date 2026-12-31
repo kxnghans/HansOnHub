@@ -10,9 +10,9 @@ npx @hansonhub/cli login
 
 For Beta, run `npx @hansonhub/cli@beta login --console-url https://beta.hansonhub.dev` and connect your client to `https://beta-relay.hansonhub.dev/mcp`.
 
-Pairing uses an RFC 8628 device code (use `hansonhub pair` for headless setup). The node stores a revocable pairing token in the OS credential store and rotates it near expiration. The daemon opens an outbound Relay WebSocket and syncs limited status, policy, and approval metadata.
+Pairing uses an RFC 8628 device code (`hansonhub pair` for headless setup). The node stores a revocable pairing token in the OS keychain and rotates it near expiration, opening an outbound Relay WebSocket and syncing only non-secret status, policy, and approval metadata.
 
-Open the [Control Portal](https://hansonhub.dev/portal/) to confirm your device is online. The examples below point your client at the public HansOn Relay endpoint, `https://relay.hansonhub.dev/mcp` (remote clients cannot reach your local `127.0.0.1:4321` address directly).
+Open the [Control Portal](https://hansonhub.dev/portal/) to confirm your device is online. The examples below point your client at `https://relay.hansonhub.dev/mcp` (remote clients cannot reach `127.0.0.1:4321` directly).
 
 ## Choose your client
 
@@ -38,7 +38,7 @@ Generic MCP JSON config (merge only the `hansonhub` entry into your existing fil
 }
 ```
 
-The Cursor installer link encodes only the public relay URL. Installing config adds the server entry; it never signs you in, picks a device, or grants site permissions. Never paste a daemon bearer token, pairing secret, or credential into a shared link or issue.
+The Cursor link encodes only the public Relay URL; it never signs you in, selects a device, or grants permissions. Never share daemon bearer tokens, pairing secrets, or credentials.
 
 ## Verify and test revocation
 
