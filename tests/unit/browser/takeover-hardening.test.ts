@@ -578,6 +578,29 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     await manager.stopAll();
   });
 
+  test("keeps CDP screencast active while a live WS stream subscriber is attached, then idles after unsubscribe", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager({ screencastIdlePauseMs: 90 });
+    await manager.start("work", mock.page as never, {
+      operatorId: "ws-viewer",
+      headless: false,
+      screencastIdlePauseMs: 90,
+    });
+    const received: number[] = [];
+    const unsub = manager.subscribe("work", (f) => received.push(f.frameRevision ?? 0), { emitLatest: true });
+    await Bun.sleep(160);
+    // Screencast must stay active while the WS viewer is watching a static screen (e.g. awaiting passkey/redirect).
+    expect(mock.cdpCalls.some((c) => c.method === "Page.stopScreencast")).toBe(false);
+    // A sudden post-login repaint arrives immediately without needing a manual tap.
+    mock.emitFrame("post-login-frame", 1);
+    expect(received.length).toBeGreaterThanOrEqual(2);
+    // Once the last WS subscriber disconnects, the idle timer stops screencast cleanly.
+    unsub();
+    await Bun.sleep(160);
+    expect(mock.cdpCalls.some((c) => c.method === "Page.stopScreencast")).toBe(true);
+    await manager.stopAll();
+  });
+
   test("automatically releases a held trackpad drag on hand-back (setMode watch) and stop", async () => {
     const mock = createMockTakeoverPage();
     const manager = new TakeoverSessionManager();

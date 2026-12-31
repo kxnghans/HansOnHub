@@ -1130,7 +1130,8 @@ export class TakeoverSessionManager {
     if (
       this.sessions.get(session.profileId) !== session ||
       session.page.isClosed() ||
-      session.screencastPaused
+      session.screencastPaused ||
+      session.streamSubscribers > 0
     ) {
       return;
     }
@@ -1153,6 +1154,12 @@ export class TakeoverSessionManager {
     if (session.screencastPaused) {
       this.clearScreencastIdleTimer(session);
       return true;
+    }
+    // Never stop CDP screencast while an active WebSocket push viewer is subscribed;
+    // Chromium emits zero frames on static pages and immediately pushes pixels on login/navigation.
+    if (session.streamSubscribers > 0) {
+      this.clearScreencastIdleTimer(session);
+      return false;
     }
     if (now - session.lastClientAccessAt < session.screencastIdlePauseMs) {
       return false;
@@ -1633,6 +1640,7 @@ export class TakeoverSessionManager {
     if (isStreamSub) {
       session.streamSubscribers += 1;
       session.lastClientAccessAt = Date.now();
+      this.clearScreencastIdleTimer(session);
       void this.ensureScreencastActive(session).catch(() => {});
       this.ensureStreamQuietWatchdog(session);
       if (session.latestFrame) {
@@ -1655,6 +1663,8 @@ export class TakeoverSessionManager {
         session.streamSubscribers = Math.max(0, session.streamSubscribers - 1);
         if (session.streamSubscribers === 0) {
           this.clearStreamQuietWatchdog(session);
+          session.lastClientAccessAt = Date.now();
+          this.scheduleScreencastIdlePause(session);
         }
       }
     };
