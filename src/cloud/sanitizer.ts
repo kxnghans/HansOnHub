@@ -28,6 +28,7 @@ import type {
   SettingChangeTarget,
 } from "../contracts/policy-cascade";
 import { HansonError, SafeIdentifierSchema, parseCanonicalOrigin } from "../contracts/schemas";
+import type { ProfileRuntimeState } from "../../packages/contracts/src/profile-runtime-state";
 import { parsePolicyOrigin } from "../contracts/origin-scope";
 import type {
   ActionCategory,
@@ -72,6 +73,7 @@ export interface RawCloudProfileInput {
   browserRunning?: boolean;
   browserKind?: CloudNodeProfileSnapshot["browserKind"];
   streamMode?: "watch" | "control" | null;
+  runtimeState?: ProfileRuntimeState;
 }
 
 export interface RawCloudPolicyInput {
@@ -573,6 +575,7 @@ export function sanitizeControlPlaneSnapshot(
         : {}),
       ...(profile.browserKind ? { browserKind: profile.browserKind } : {}),
       ...(profile.streamMode !== undefined ? { streamMode: profile.streamMode } : {}),
+      ...(profile.runtimeState ? { runtimeState: profile.runtimeState } : {}),
     };
   });
 

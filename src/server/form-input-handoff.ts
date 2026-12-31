@@ -53,7 +53,7 @@ export class FormInputHandoffRegistry {
     const req = this.get(params.requestId);
     if (!req) {
       throw new HansonError(
-        "NOT_FOUND",
+        "SESSION_EXPIRED",
         "Form input handoff request was not found or has expired.",
         { reasonCode: "FORM_INPUT_NOT_FOUND", status: 404 },
       );
