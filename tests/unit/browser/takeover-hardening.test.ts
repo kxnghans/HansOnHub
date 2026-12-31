@@ -554,10 +554,27 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
       { type: "mouseMoved", x: 260, y: 240, buttons: 1 },
       { type: "mouseReleased", x: 260, y: 240, button: "left", buttons: 0, clickCount: 1 },
       { type: "mouseMoved", x: 260, y: 240 },
-      { type: "mousePressed", x: 260, y: 240, button: "right", clickCount: 1 },
-      { type: "mouseReleased", x: 260, y: 240, button: "right", clickCount: 1 },
+      { type: "mousePressed", x: 260, y: 240, button: "right", buttons: 2, clickCount: 1 },
+      { type: "mouseReleased", x: 260, y: 240, button: "right", buttons: 0, clickCount: 1 },
     ]);
 
+    await manager.stopAll();
+  });
+
+  test("skips periodic quiet-repaint captureScreenshot polling on headed browsers to avoid host compositor flicker", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", mock.page as never, {
+      operatorId: "mobile-headed",
+      headless: false,
+      viewport: { width: 430, height: 873, deviceScaleFactor: 3, isMobile: true },
+    });
+    const shotsBefore = mock.cdpCalls.filter((c) => c.method === "Page.captureScreenshot").length;
+    const unsub = manager.subscribe("work", () => {}, { emitLatest: true });
+    await Bun.sleep(1050);
+    const shotsAfter = mock.cdpCalls.filter((c) => c.method === "Page.captureScreenshot").length;
+    expect(shotsAfter).toBe(shotsBefore);
+    unsub();
     await manager.stopAll();
   });
 

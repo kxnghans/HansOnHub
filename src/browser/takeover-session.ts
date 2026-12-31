@@ -261,6 +261,8 @@ export interface TakeoverStreamOptions {
   forceTakeover?: boolean;
   /** Optional initial viewport metrics (applied strictly in `"control"` mode, ignored in `"watch"` mode). */
   viewport?: TakeoverViewportOverride;
+  /** Whether the underlying Chromium instance is headless (default true). Headed Chrome compositors stream natively without periodic screenshot polling. */
+  headless?: boolean;
 }
 
 export interface TakeoverOpenPageSummary {
@@ -456,6 +458,7 @@ interface ActiveTakeoverSession {
   pendingPaint: ScreencastFramePayload | null;
   paintTimer: ReturnType<typeof setTimeout> | null;
   hasVaultEntry: boolean;
+  isHeadless: boolean;
   idleTimeoutMs: number;
   lastActivityAt: number;
   lastClientAccessAt: number;
@@ -1023,6 +1026,7 @@ export class TakeoverSessionManager {
   private scheduleRetinaSettle(session: ActiveTakeoverSession): void {
     this.clearRetinaSettleTimer(session);
     if (
+      !session.isHeadless ||
       session.streamSubscribers <= 0 ||
       session.listeners.size === 0 ||
       session.screencastPaused ||
@@ -1670,7 +1674,10 @@ export class TakeoverSessionManager {
    * on static pages, guaranteed repaint delivery on headless DOM mutations).
    */
   private ensureStreamQuietWatchdog(session: ActiveTakeoverSession): void {
-    if (session.streamQuietTimer !== null) return;
+    // Headed Chromium's GPU compositor fires Page.screencastFrame natively on every repaint;
+    // periodic Page.captureScreenshot calls on headed macOS windows with mobile device emulation
+    // force compositor re-layout flashes on the host desktop window.
+    if (!session.isHeadless || session.streamQuietTimer !== null) return;
     session.streamQuietTimer = setInterval(() => {
       if (
         this.sessions.get(session.profileId) !== session ||
@@ -1989,6 +1996,7 @@ export class TakeoverSessionManager {
       pendingPaint: null,
       paintTimer: null,
       hasVaultEntry,
+      isHeadless: options?.headless !== false,
       idleTimeoutMs,
       lastActivityAt: now,
       lastClientAccessAt: now,
@@ -2602,31 +2610,32 @@ export class TakeoverSessionManager {
         });
         break;
 
-      case "click":
+      case "click": {
         session.pressedMouseButton = null;
-        // Pipeline ordered CDP mouse events in one IPC batch (CDP guarantees FIFO execution).
-        await Promise.all([
-          cdp.send("Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x: event.x,
-            y: event.y,
-          }),
-          cdp.send("Input.dispatchMouseEvent", {
-            type: "mousePressed",
-            x: event.x,
-            y: event.y,
-            button: event.button,
-            clickCount: event.clickCount,
-          }),
-          cdp.send("Input.dispatchMouseEvent", {
-            type: "mouseReleased",
-            x: event.x,
-            y: event.y,
-            button: event.button,
-            clickCount: event.clickCount,
-          }),
-        ]);
+        const buttonsMask = event.button === "right" ? 2 : event.button === "middle" ? 4 : 1;
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: event.x,
+          y: event.y,
+        });
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: event.x,
+          y: event.y,
+          button: event.button,
+          buttons: buttonsMask,
+          clickCount: event.clickCount,
+        });
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: event.x,
+          y: event.y,
+          button: event.button,
+          buttons: 0,
+          clickCount: event.clickCount,
+        });
         break;
+      }
 
       case "scroll":
         await cdp.send("Input.dispatchMouseEvent", {

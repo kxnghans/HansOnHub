@@ -581,6 +581,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return await this.takeoverSessions.start(id, page, {
         mode: "control",
         hasVaultEntry: Boolean(currentOrigin && this.hasTakeoverVaultEntry(id, currentOrigin)),
+        headless: this.launcher.getAttachedHandle(id)?.state.headless ?? true,
         ...options,
       });
     } catch {
@@ -664,6 +665,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const snap = await this.takeoverSessions.start(id, page, {
         mode: "watch",
         hasVaultEntry,
+        headless: this.launcher.getAttachedHandle(id)?.state.headless ?? true,
         ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
         ...(options?.lockId ? { lockId: options.lockId } : {}),
         ...(options?.force ? { forceTakeover: true } : {}),
@@ -714,6 +716,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return await this.takeoverSessions.start(id, page, {
         mode: "control",
         hasVaultEntry,
+        headless: this.launcher.getAttachedHandle(id)?.state.headless ?? true,
         ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
         ...(options?.lockId ? { lockId: options.lockId } : {}),
         ...(options?.force ? { forceTakeover: true } : {}),
@@ -1018,7 +1021,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const origin = this.policy.normalizeOrigin(page.url()) ?? this.store?.recovery?.state(id).origin ?? undefined;
     const hasVaultEntry =
       options?.hasVaultEntry ?? Boolean(origin && this.hasTakeoverVaultEntry(id, origin));
-    return this.takeoverSessions.start(id, page, { ...options, mode, hasVaultEntry });
+    return this.takeoverSessions.start(id, page, {
+      headless: this.launcher.getAttachedHandle(id)?.state.headless ?? true,
+      ...options,
+      mode,
+      hasVaultEntry,
+    });
   }
 
   public getTakeoverPublicKeyPem(id: string): string | null {

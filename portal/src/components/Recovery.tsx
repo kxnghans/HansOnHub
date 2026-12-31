@@ -219,6 +219,7 @@ export function Recovery({
     lastY: number;
     accX: number;
     accY: number;
+    lastScrollSentAt: number;
     moved: boolean;
   } | null>(null);
   const cursorPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -1207,6 +1208,7 @@ export function Recovery({
   };
 
   const handleViewportClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
     if (pagesExpanded) { setPagesExpanded(false); e.preventDefault(); return; }
     if (switchingRef.current) return;
     if (!takeover) return;
@@ -1236,6 +1238,7 @@ export function Recovery({
   };
 
   const handleViewportTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
     if (pagesExpanded) { setPagesExpanded(false); e.preventDefault(); return; }
     if (!takeover || switchingRef.current || isWatchMode) return;
     if (trackpadMode) {
@@ -1301,6 +1304,7 @@ export function Recovery({
       lastY: t.clientY,
       accX: 0,
       accY: 0,
+      lastScrollSentAt: 0,
       moved: false,
     };
   };
@@ -1381,10 +1385,29 @@ export function Recovery({
     drag.lastX = t.clientX;
     drag.lastY = t.clientY;
     const totalDist = Math.hypot(t.clientX - drag.startX, t.clientY - drag.startY);
-    if (totalDist > 14) {
+    if (drag.moved || totalDist > 14) {
       drag.moved = true;
       drag.accX += dx;
       drag.accY += dy;
+      const now = Date.now();
+      if (now - drag.lastScrollSentAt >= 65) {
+        const deltaX = Math.round(drag.accX * 1.4);
+        const deltaY = Math.round(drag.accY * 1.4);
+        drag.accX = 0;
+        drag.accY = 0;
+        drag.lastScrollSentAt = now;
+        if (deltaX !== 0 || deltaY !== 0) {
+          const rect = previewRect(e.currentTarget);
+          const { x, y } = mapPointerToRemoteCoords(
+            rect,
+            frame?.width ?? 1280,
+            frame?.height ?? 800,
+            t.clientX,
+            t.clientY,
+          );
+          void sendInput({ type: "scroll", x, y, deltaX, deltaY });
+        }
+      }
     }
   };
 
