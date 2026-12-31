@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   RELAY_MAX_BODY_BYTES,
   RelayFrameSchema,
+  parseRelayFrame,
   RelayNodeIdSchema,
   RelayStatusSummarySchema,
   buildRelayWebSocketUrl,
@@ -10,9 +11,27 @@ import {
   parseRelayConfig,
   parseRelayOrigin,
 } from "../../../src/contracts/relay";
+import { relayTakeoverFailure } from "../../../src/server/takeover-guard";
 import { HansonError } from "../../../src/contracts/schemas";
 
 describe("relay contracts and config parsing", () => {
+  test("daemon and Relay preserve only the operator recovery fields on blocked handback", () => {
+    const code = "PENDING_RECOVERY_REQUIRES_CONFIRM";
+    const details = { reasonCode: code, pending: crypto.randomUUID(), paused: true, origin: "https://example.org" } as const;
+    const raw = { ...details, owner: "private", targetSummary: "private", lockId: "private" };
+    const result = relayTakeoverFailure(new HansonError("UNKNOWN_OUTCOME", "Review", raw));
+    const error = { code, message: "Review", details };
+    expect(result).toEqual({ status: 409, ok: false, error });
+    const frame = { type: "takeover_response", id: "op", ...result } as const;
+    const untrusted = { ...frame, error: { ...error, details: raw } };
+    expect(parseRelayFrame(JSON.stringify(untrusted))).toEqual(frame);
+    expect(RelayFrameSchema.parse(untrusted)).toEqual(frame);
+    for (const invalid of [{ origin: "https://example.org/?private" }, { pending: "private" }, { reasonCode: "TAKEOVER_ACTIVE" }]) {
+      const failure = relayTakeoverFailure(new HansonError("UNKNOWN_OUTCOME", "Review", { ...raw, ...invalid }));
+      expect(failure.error.details).toBeUndefined();
+    }
+  });
+
   test("returns null in Guest Mode when HANSONHUB_RELAY_URL is unset or blank", () => {
     expect(parseRelayConfig({})).toBeNull();
     expect(parseRelayConfig({ HANSONHUB_RELAY_URL: "   " })).toBeNull();

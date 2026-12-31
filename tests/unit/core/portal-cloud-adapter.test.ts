@@ -849,6 +849,24 @@ describe("CloudSupabaseAdapter", () => {
     });
   });
 
+  test("both adapters preserve recovery conflicts and send the viewer ownership with Resume", async () => {
+    installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
+    const code = "PENDING_RECOVERY_REQUIRES_CONFIRM";
+    const details = { reasonCode: code, pending: crypto.randomUUID(), origin: "https://example.org", paused: true };
+    const fields = { pending: details.pending, origin: details.origin, lockId: "owned", sessionId: "viewer" };
+    for (const adapter of [new LocalDaemonAdapter(), new CloudSupabaseAdapter()]) {
+      setMockFetch(async () => jsonRes({ error: { code, message: "Review", details } }, 409));
+      await expect(adapter.takeover("work", "release_control", { nodeId: "node-1" }))
+        .rejects.toMatchObject({ status: 409, code, details });
+      setMockFetch(async (_, init) => {
+        const body = JSON.parse(String(init?.body));
+        expect(body.payload ?? body).toEqual(fields);
+        return jsonRes({ ok: true });
+      });
+      await adapter.takeover("work", "resume", { ...fields, nodeId: "node-1" });
+    }
+  });
+
   test("local and cloud vault requests preserve the selected account and both owner tokens only", async () => {
     installMockWindow({ sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) } });
     const calls: Array<{ url: string; body: Record<string, unknown> }> = [];

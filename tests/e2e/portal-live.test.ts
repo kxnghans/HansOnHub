@@ -240,6 +240,37 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       expect(target.isClosed()).toBe(false);
       expect(errors).toEqual([]);
       expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
+
+      // A viewer can miss the pending token on acquisition. Exercise the real 409 and owned Resume.
+      const origin = "https://review.example";
+      await target.route(origin + "/**", route => route.fulfill({
+        contentType: "text/html", body: "<main>Review your activity</main>",
+      }));
+      await target.goto(origin + "/activity");
+      await viewer.setViewportSize({ width: 320, height: 740 });
+      await icon.tap();
+      await image.waitFor();
+      const journal = hub.runtime.store.recovery!;
+      const token = journal.begin(profile.id, "test-agent", origin);
+      await viewer.route("**/takeover/mode", async route => {
+        const response = await route.fetch();
+        const body = await response.json();
+        expect(body.pending).toBe(token);
+        await route.fulfill({ response, json: { ...body, pending: null, origin: undefined } });
+      }, { times: 1 });
+      await viewer.getByRole("button", { name: "Take over browser control" }).tap();
+      await viewer.getByRole("button", { name: "Hand back control to agent" }).tap();
+      const toast = viewer.locator(".takeover-toast.is-error .takeover-toast-text");
+      await toast.waitFor();
+      expect(await toast.textContent()).toContain("before releasing Control mode.");
+      expect(await toast.evaluate(el => el.scrollWidth <= el.clientWidth &&
+        el.clientHeight > parseFloat(getComputedStyle(el).lineHeight))).toBe(true);
+      expect(journal.state(profile.id).pending).toBe(token);
+      await viewer.getByRole("button", { name: "Resume agent" }).tap();
+      await viewer.locator(".takeover-overlay").waitFor({ state: "hidden" });
+      expect(journal.state(profile.id)).toMatchObject({ paused: false, pending: null });
+      expect(hub.runtime.browser.getTakeoverStreamMode(profile.id)).toBeNull();
+      expect(target.isClosed()).toBe(false);
     } finally {
       await browser.close();
       await session.close();

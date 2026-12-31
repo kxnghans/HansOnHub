@@ -651,21 +651,27 @@ describe("Local Notifications SSE, Admin API Contract & Governance Fixes", () =>
       // Pending interrupted write MUST refuse Control -> Watch handback (never silently unpause or lie paused: false)!
       const { page } = createFakeTakeoverPage("https://app.example.com/checkout");
       const sessions = (runtime as unknown as { takeoverSessions: TakeoverSessionManager }).takeoverSessions;
-      const snap = await sessions.start("work", page, { mode: "control", sessionId: "tab-a" });
+      const snap = await sessions.start("work", page, { mode: "watch", sessionId: "tab-a" });
       store.setPaused(true);
       await expect(runtime.getTakeoverFrame("work")).rejects.toMatchObject({ code: "PROFILE_PAUSED" });
       store.setPaused(false);
-      store.recovery.begin("work", "cli_1", "https://app.example.com", { action: "submit", targetSummary: "submit(#pay)" });
-      store.recovery.pause("work", "https://app.example.com");
-
+      const origin = "https://original.example.com";
+      const pending = store.recovery.begin("work", "cli_1", origin, { action: "submit", targetSummary: "submit(#pay)" });
+      const control = await runtime.setTakeoverMode("work", "control", { sessionId: "tab-a", lockId: snap.lockId });
+      expect(control).toMatchObject({ mode: "control", paused: true, pending, origin });
+      const owner = { sessionId: "tab-a", lockId: control.lockId };
       await expect(
-        runtime.setTakeoverMode("work", "watch", { sessionId: "tab-a", lockId: snap.lockId }),
+        runtime.setTakeoverMode("work", "watch", owner),
       ).rejects.toMatchObject({
         code: "UNKNOWN_OUTCOME",
-        details: { reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM", paused: true },
+        details: { reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM", paused: true, pending, origin },
       });
       expect(store.recovery.state("work").paused).toBe(true);
       expect(sessions.getMode("work")).toBe("control");
+      store.recovery.finish("work", pending);
+      expect(await runtime.setTakeoverMode("work", "watch", owner)).toMatchObject({
+        mode: "watch", paused: false, pending: null, origin: undefined,
+      });
       await sessions.stopAll();
     } finally {
       store.close();

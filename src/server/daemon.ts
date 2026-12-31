@@ -73,6 +73,7 @@ import { IdleAutoUpdater, daemonUpdateGuidance } from "./idle-updater.ts";
 import {
   ProfileLifecycleGate,
   checkTakeoverDispatchFreshness,
+  relayTakeoverFailure,
   takeoverOptionsSchema,
   validateTakeoverOrigin,
 } from "./takeover-guard.ts";
@@ -1176,9 +1177,7 @@ export class DaemonServer implements IDaemonServer {
                   if (gateCheck) return expiredResponse(gateCheck);
                   const pending = input.data.pending ?? null;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "resume");
-                  await this.browser.resumeProfile!(profileId, pending, origin, {
-                    force: input.data.force === true,
-                  });
+                  await this.browser.resumeProfile!(profileId, pending, origin, ownershipOpts);
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
                   this.eventBus.publish("takeover");
                   this.cloudSyncCoordinator?.nudgeSync();
@@ -1210,34 +1209,7 @@ export class DaemonServer implements IDaemonServer {
               }
               return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
             } catch (err) {
-              const details =
-                err && typeof err === "object" && "details" in err
-                  ? (err as { details?: Record<string, unknown> }).details
-                  : undefined;
-              const reasonCode = typeof details?.reasonCode === "string" ? details.reasonCode : undefined;
-              const isConflictReason =
-                reasonCode === "WATCH_MODE_READ_ONLY" ||
-                reasonCode === "TAKEOVER_ACTIVE" ||
-                reasonCode === "PENDING_RECOVERY_REQUIRES_CONFIRM";
-              const code =
-                isConflictReason || reasonCode === "NODES_PAUSED" || reasonCode === "PROFILE_PROTECTED"
-                  ? reasonCode
-                  : err && typeof err === "object" && "code" in err && typeof err.code === "string"
-                    ? err.code
-                    : "TAKEOVER_ERROR";
-              const message = err instanceof Error ? err.message : "Remote takeover operation failed";
-              const status = isConflictReason
-                ? 409
-                : reasonCode === "NODES_PAUSED"
-                  ? 503
-                  : reasonCode === "PROFILE_PROTECTED" || code === "FORBIDDEN"
-                    ? 403
-                    : code === "SESSION_EXPIRED"
-                      ? 410
-                      : code === "BROWSER_UNAVAILABLE"
-                        ? 503
-                        : 400;
-              return { status, ok: false, error: { code, message } };
+              return relayTakeoverFailure(err);
             }
           }, { countsAsActivity: frame.action !== "challenges_list" }),
         subscribeTakeoverStream: (profileId, onPacket, onClose) => {

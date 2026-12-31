@@ -225,7 +225,39 @@ export interface RelayTakeoverResponseFrame {
   status: number;
   ok: boolean;
   data?: unknown;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; details?: PendingRecoveryDetails };
+}
+
+export interface PendingRecoveryDetails {
+  reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM";
+  pending: string;
+  origin: string | null;
+  paused: boolean;
+}
+
+// The journal also contains owner and target metadata. Never forward arbitrary error details.
+export function pendingRecoveryDetails(code: unknown, value: unknown): PendingRecoveryDetails | undefined {
+  if (code !== "PENDING_RECOVERY_REQUIRES_CONFIRM" || !value || typeof value !== "object") return;
+  const { reasonCode, pending, origin, paused } = value as Record<string, unknown>;
+  if (reasonCode !== code || typeof paused !== "boolean" || typeof pending !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(pending)) return;
+  if (origin != null) {
+    if (typeof origin !== "string" || !/^https?:\/\//.test(origin)) return;
+    try {
+      if (new URL(origin).origin !== origin) return;
+    } catch {
+      return;
+    }
+  }
+  return { reasonCode: code, pending, origin: origin ?? null, paused };
+}
+
+export function parseTakeoverError(value: unknown): RelayTakeoverResponseFrame["error"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { code, message, details } = value as Record<string, unknown>;
+  if (typeof code !== "string" || typeof message !== "string") return;
+  const safe = pendingRecoveryDetails(code, details);
+  return { code, message, ...(safe ? { details: safe } : {}) };
 }
 
 export interface RelayTakeoverSubscribeFrame {
@@ -734,17 +766,7 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
     ) {
       return null;
     }
-    const errObj =
-      typeof record.error === "object" &&
-      record.error !== null &&
-      !Array.isArray(record.error) &&
-      typeof (record.error as Record<string, unknown>).code === "string" &&
-      typeof (record.error as Record<string, unknown>).message === "string"
-        ? {
-            code: (record.error as { code: string }).code,
-            message: (record.error as { message: string }).message,
-          }
-        : undefined;
+    const errObj = parseTakeoverError(record.error);
     return {
       type: "takeover_response",
       id: record.id,

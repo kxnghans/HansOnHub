@@ -1,3 +1,4 @@
+import { pendingRecoveryDetails } from "@hansonhub/contracts/relay-protocol";
 import { NotificationAge } from "./NotificationAge";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -553,7 +554,8 @@ export function Recovery({
     };
   }, [dispatchStop, activeProfileKey]);
 
-  const pending = remoteRecovery?.pending ?? p?.recovery?.pending;
+  // Treat an explicit null as authoritative and keep the operation paired with its own origin.
+  const pending = remoteRecovery ? remoteRecovery.pending : p?.recovery?.pending;
   const optional =
     !handoffId && !pending && !p?.recovery?.paused && !["waiting_for_login", "needs_reauth"].includes(p?.healthStatus ?? "");
   const { readable, sites, wildcard } = useMemo(() => {
@@ -575,7 +577,9 @@ export function Recovery({
     };
   }, [policies, p?.id, p?.nodeId]);
   const needsHost = wildcard || sites.length === 0;
-  const fixedOrigin = remoteRecovery?.origin ?? (pending || p?.recovery?.paused ? p?.recovery?.origin : undefined);
+  const fixedOrigin = remoteRecovery
+    ? remoteRecovery.origin
+    : pending || p?.recovery?.paused ? p?.recovery?.origin : undefined;
   const parsed = normalizeSiteOriginInput(destination);
   const selected =
     parsed.ok && !parsed.isWildcard && parsed.origin.startsWith("https://") &&
@@ -645,6 +649,12 @@ export function Recovery({
     setOpen(false);
     onStudioClose?.();
   };
+
+  function readRemoteRecovery(res: TakeoverCallResult) {
+    return res && "pending" in res && res.pending !== undefined
+      ? { pending: res.pending, origin: res.origin }
+      : null;
+  }
 
   const runAction = async (
     kind: "start" | "autofill" | "resume",
@@ -730,9 +740,7 @@ export function Recovery({
           lastViewportRef.current = "";
           lastAckFitViewportRef.current = false;
         }
-        if (res && !("base64" in res)) {
-          setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
-        }
+        setRemoteRecovery(readRemoteRecovery(res));
         setStreamTicketState(readStreamTicket(res, sessionSeq));
         takeoverActiveRef.current = true;
         setTakeover(true);
@@ -849,6 +857,8 @@ export function Recovery({
       });
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const confirmedMode = extractResponseMode(res) ?? nextMode;
+      const recovery = readRemoteRecovery(res);
+      if (recovery) setRemoteRecovery(recovery);
       const resLockId = extractResponseLockId(res);
       if (resLockId) lockIdRef.current = resLockId;
       if (confirmedMode === "watch") {
@@ -875,13 +885,21 @@ export function Recovery({
       } else {
         frameKickRef.current?.();
       }
-      setStatusNote(confirmedMode === "control" ? "In control" : "Watching live");
+      setStatusNote(confirmedMode === "watch" ? "Watching live" : recovery?.pending
+        ? "Check the interrupted action before tapping Resume."
+        : "In control");
       refresh();
     } catch (err) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       setStageTransitioning(false);
       setStatusNote("");
+      if (err && typeof err === "object" && "code" in err && err.code === "PENDING_RECOVERY_REQUIRES_CONFIRM") {
+        const details = pendingRecoveryDetails(err.code, "details" in err ? err.details : undefined);
+        // Older daemons return just the code. Let a refreshed profile supply the journal in that case.
+        setRemoteRecovery(details ? { pending: details.pending, origin: details.origin ?? undefined } : null);
+      }
       setError(err instanceof Error && err.message ? err.message : "Could not switch stream mode.");
+      refresh();
     } finally {
       if (takeoverSessionSeqRef.current === sessionSeq) {
         resetSwitch();

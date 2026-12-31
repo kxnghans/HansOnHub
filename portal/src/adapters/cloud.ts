@@ -1,3 +1,4 @@
+import { pendingRecoveryDetails, type PendingRecoveryDetails } from "@hansonhub/contracts/relay-protocol";
 import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { RELAY_MAX } from "../data/catalog";
@@ -939,6 +940,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     } else if (action === "resume") {
       payload = {
         pending: input.pending ?? null,
+        lockId: effectiveLockId,
+        sessionId: input.sessionId,
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.force ? { force: true } : {}),
       };
@@ -977,17 +980,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     }
     if (!res.ok) {
-      const errObj = data?.error as { message?: string; code?: string } | string | undefined;
+      const errObj = data?.error as { message?: string; code?: string; details?: unknown } | string | undefined;
       const msg =
         typeof errObj === "string"
           ? errObj
           : typeof errObj?.message === "string"
             ? errObj.message
             : `Remote takeover request failed (${res.status})`;
-      const err = new Error(msg) as Error & { status?: number; code?: string };
+      const err = new Error(msg) as Error & { status?: number; code?: string; details?: PendingRecoveryDetails };
       err.status = res.status;
       if (errObj && typeof errObj === "object" && typeof errObj.code === "string") {
         err.code = errObj.code;
+        err.details = pendingRecoveryDetails(err.code, errObj.details);
       }
       throw err;
     }

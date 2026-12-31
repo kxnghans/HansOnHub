@@ -1178,6 +1178,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             } else {
               await browser.resumeProfile(profileId, input.pending ?? null, origin, {
                 force: input.force === true,
+                lockId: input.lockId,
+                sessionId: input.sessionId,
               });
             }
             store.appendAudit({ profileId, action: "admin.profile." + actionName, decision: "allow", reasonCode: "OK" });

@@ -940,7 +940,6 @@ export class TakeoverSessionManager {
         {
           reasonCode: "TAKEOVER_ACTIVE",
           profileId: session.profileId,
-          lockId: session.lockId,
           lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
         },
       );
@@ -956,7 +955,6 @@ export class TakeoverSessionManager {
         {
           reasonCode: "TAKEOVER_ACTIVE",
           profileId: session.profileId,
-          lockId: session.lockId,
           lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
         },
       );
@@ -970,7 +968,6 @@ export class TakeoverSessionManager {
             {
               reasonCode: "TAKEOVER_ACTIVE",
               profileId: session.profileId,
-              lockId: session.lockId,
               lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
             },
           );
@@ -986,7 +983,6 @@ export class TakeoverSessionManager {
           {
             reasonCode: "TAKEOVER_ACTIVE",
             profileId: session.profileId,
-            lockId: session.lockId,
             lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
           },
         );
@@ -1644,7 +1640,6 @@ export class TakeoverSessionManager {
       {
         reasonCode: "TAKEOVER_ACTIVE",
         profileId,
-        lockId: lock.lockId,
         lockExpiresAt: lock.expiresAt,
       },
     );

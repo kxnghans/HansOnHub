@@ -914,27 +914,34 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       bandwidthProfile?: TakeoverBandwidthProfile;
       viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
     },
-  ): Promise<TakeoverModeSwitchResult & { paused: boolean; frame: TakeoverFrameSnapshot | null }> {
+  ): Promise<TakeoverModeSwitchResult & {
+    paused: boolean;
+    pending: string | null;
+    origin?: string;
+    frame: TakeoverFrameSnapshot | null;
+  }> {
     this.assertTakeoverAllowed(id);
     // Validate ownership BEFORE touching recovery pause/resume state so concurrent tabs cannot hijack or unpause.
     this.takeoverSessions.assertOwnership(id, options, "switch stream mode");
 
     const recovery = this.store?.recovery;
-    if (mode === "watch" && recovery && recovery.state(id).pending !== null) {
+    const before = recovery?.state(id);
+    if (mode === "watch" && before?.pending != null) {
       throw new HansonError(
         "UNKNOWN_OUTCOME",
         "An interrupted write is pending review. Confirm or resume it before releasing Control mode.",
         {
           reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
-          profileId: id,
-          paused: true,
+          pending: before.pending,
+          origin: before.origin ? this.policy.normalizeOrigin(before.origin) : null,
+          paused: before.paused,
         },
       );
     }
 
     if (mode === "control") {
       const info = this.takeoverSessions.getSessionInfo(id);
-      if (recovery && !recovery.state(id).paused) {
+      if (recovery && !before?.paused) {
         recovery.pause(id, info?.origin ?? undefined);
       }
       cancelDownloads((owner) => owner.homeDir === this.homeDir && owner.profileId === id);
@@ -943,9 +950,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         await Promise.allSettled(work.map(([, task]) => task));
       }
     } else if (mode === "watch" && this.takeoverSessions.getMode(id) === "control") {
-      if (recovery && recovery.state(id).paused && recovery.state(id).pending === null) {
-        recovery.resume(id, null);
-      }
+      if (before?.paused) recovery?.resume(id, null);
     }
     const switched = this.takeoverSessions.setMode(id, mode, options);
     if (mode === "watch") this.dismissTakeoverTargets(this.getDedicatedTakeoverPage(id));
@@ -974,9 +979,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.onPendingRequestCreated?.();
     const latest = resizedFrame ?? (await this.takeoverSessions.getLatestFrame(id).catch(() => null));
     const frame = latest && !("unchanged" in latest) ? latest : null;
+    // In-flight writes can finish while Control drains the profile's operation queue.
+    const current = recovery?.state(id);
     return {
       ...switched,
-      paused: recovery?.state(id).paused ?? mode === "control",
+      paused: current?.paused ?? mode === "control",
+      pending: current?.pending ?? null,
+      origin: current?.origin ? this.policy.normalizeOrigin(current.origin) ?? undefined : undefined,
       frame,
     };
   }
@@ -1854,7 +1863,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     id: string,
     pending: string | null,
     origin?: string,
-    options?: { force?: boolean },
+    options?: { force?: boolean; lockId?: string; sessionId?: string },
   ) {
     const recovery = this.store?.recovery;
     if (!recovery || this.store?.getPaused()) throw new HansonError("PROFILE_PAUSED", "Hub paused.");
@@ -1863,6 +1872,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!state.paused || pending !== state.pending) {
       throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
     }
+    // Resume must release the same viewer's lock, even if the request also supplied force.
+    const owner = { lockId: options?.lockId, sessionId: options?.sessionId };
     // Strict reconciliation whenever an interrupted write is pending.
     if (state.pending !== null) {
       const page = this.getDedicatedTakeoverPage(id);
@@ -1884,7 +1895,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           throw new HansonError("SESSION_EXPIRED", "Confirm the configured account before resuming.");
         }
       }
-      await this.stopTakeoverStream(id);
+      await this.stopTakeoverStream(id, owner);
       this.dismissTakeoverTargets(page);
       recovery.resume(id, pending);
       return;
@@ -1918,7 +1929,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         throw new HansonError("SESSION_EXPIRED", "Confirm the configured account before resuming.");
       }
     }
-    await this.stopTakeoverStream(id);
+    await this.stopTakeoverStream(id, owner);
     this.dismissTakeoverTargets(page);
     recovery.resume(id, null);
   }
@@ -3915,7 +3926,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const liveTakeoverPage = this.getDedicatedTakeoverPage(safeId);
     const recovery = this.store?.recovery;
     const state = recovery?.state(safeId);
-    if (activeMode === "control" || (liveTakeoverPage && !liveTakeoverPage.isClosed())) {
+    // Watch borrows a tab without taking control. Preserve independent local sign-in pauses.
+    const passiveViewer = activeMode === "watch" && !state?.paused;
+    if (activeMode === "control" || (!passiveViewer && liveTakeoverPage && !liveTakeoverPage.isClosed())) {
       throw new HansonError(
         "PROFILE_PAUSED",
         `Profile "${safeId}" has an active operator Take Over session in progress. Wait for the operator to finish.`,

@@ -1,3 +1,4 @@
+import { pendingRecoveryDetails, type PendingRecoveryDetails } from "@hansonhub/contracts/relay-protocol";
 import type { VaultSetupPurpose } from "../../../src/contracts/vault-setup";
 import type { ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import type { CompanionPreset } from "../../../src/contracts/presets";
@@ -27,12 +28,14 @@ import { buildAnalyticsFromAudit } from "./cloud";
 class LocalFetchError extends Error {
   public readonly status: number;
   public readonly code?: string;
+  public readonly details?: PendingRecoveryDetails;
 
-  public constructor(message: string, status: number, code?: string) {
+  public constructor(message: string, status: number, code?: string, details?: unknown) {
     super(message);
     this.name = "LocalFetchError";
     this.status = status;
     this.code = code;
+    this.details = pendingRecoveryDetails(code, details);
   }
 }
 
@@ -58,7 +61,7 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    const errObj = data?.error as { message?: string; code?: string } | undefined;
+    const errObj = data?.error as { message?: string; code?: string; details?: unknown } | undefined;
     if (res.status === 401) {
       throw new LocalFetchError(
         "Session cookie required. Run `hansonhub up` on this device and open its printed Dashboard bootstrap URL.",
@@ -69,7 +72,8 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw new LocalFetchError(
       errObj?.message || `Local daemon request failed (${res.status})`,
       res.status,
-      errObj?.code
+      errObj?.code,
+      errObj?.details
     );
   }
   return data as T;
@@ -200,6 +204,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({
         pending: input.pending ?? null,
+        lockId: input.lockId,
+        sessionId: input.sessionId,
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.force ? { force: true } : {}),
       }),

@@ -90,9 +90,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   ): CallToolResult => {
     const { err, profileId } = params;
     if (profileId && isHansonError(err) && err.code === "PROFILE_PAUSED" && err.details?.reasonCode !== "NODES_PAUSED") {
-      const handoff = activeTakeoverHandoffId(profileId, store.recovery?.state(profileId).origin ?? params.origin);
+      const recovery = store.recovery?.state(profileId);
+      const handoff = activeTakeoverHandoffId(profileId, recovery?.origin ?? params.origin);
       const url = handoff ? observedTakeoverUrl(profileId, handoff) : portalUrl("takeover", profileId);
-      return handleToolErrorImpl({ ...params, homeDir, connection: connection(), portalUrl: url });
+      // A paused journal is not necessarily a sign-in. Never give the agent the operator's token.
+      const pause = recovery?.paused && recovery.pending
+        ? new HansonError("PROFILE_PAUSED", "An interrupted write needs operator review in Take Over.", {
+            reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
+          })
+        : err;
+      return handleToolErrorImpl({ ...params, err: pause, homeDir, connection: connection(), portalUrl: url });
     }
     return handleToolErrorImpl({ ...params, homeDir, connection: connection() });
   };

@@ -248,6 +248,9 @@ export function fileTransferSteps(params: {
 }
 
 export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
+  if (reasonCode === "PENDING_RECOVERY_REQUIRES_CONFIRM") {
+    return ["Share resumeUrl so the operator can check the interrupted action and tap Resume. Do not repeat the write."];
+  }
   if (reasonCode === "TAB_RECYCLED_IDLE") {
     return [
       "The profile directory and persistent cookies were retained while the previous tab was cleared during idle memory maintenance.",

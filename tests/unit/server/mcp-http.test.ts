@@ -260,6 +260,19 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(paused).toMatchObject({ code: "PROFILE_PAUSED", retry: false, reasonCode: "TAKEOVER_ACTIVE" });
       expect(paused.takeoverUrl).toContain("takeover");
       expect(paused.resumeUrl).toBe(paused.takeoverUrl);
+      const pending = crypto.randomUUID();
+      Object.assign(store, { recovery: {
+        state: () => ({ paused: true, pending, origin: "https://portal.example.test" }),
+        advisory: () => ({ operationId: pending }),
+      } });
+      const status = extractFirstTextJson(await client.callTool({ name: "session_status", arguments: { profileId: "work" } }));
+      expect(status).toMatchObject({ status: "unknown", reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM" });
+      expect(JSON.stringify(status)).not.toContain(pending);
+      const review = await call({ action: "open", url: "https://portal.example.test/path" });
+      expect(review).toMatchObject({ code: "PROFILE_PAUSED", reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM" });
+      expect(JSON.stringify(review.recommended_next_steps)).toContain("tap Resume");
+      expect(JSON.stringify(review)).not.toContain(pending);
+      expect(JSON.stringify(review)).not.toContain("profile resume");
     } finally {
       await client.close();
     }
