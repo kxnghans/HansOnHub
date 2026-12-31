@@ -994,7 +994,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             streamOwner ? { ifNoneMatch, streamOwner } : ifNoneMatch ? { ifNoneMatch } : undefined,
           );
           if (!frame) throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover session for this profile.");
-          if (streamOwner && frame.lockId === lockId) {
+          if (streamOwner && frame.lockId === lockId && request.headers.get("x-takeover-renew") !== "0") {
             return jsonResponse({ ...frame, ...options.issueTakeoverStreamTicket?.(profileId) });
           }
           return jsonResponse(frame);
@@ -1202,7 +1202,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             store.appendAudit({ profileId, action: "admin.profile." + actionName, decision: "allow", reasonCode: "OK" });
             notifyChange("takeover");
             const recoveryState = store.recovery?.state(profileId);
-            const activeMode = browser.getTakeoverStreamMode?.(profileId) ?? (actionName === "takeover" ? requestedMode : null);
+            const activeMode = requestedMode === "watch" ? "watch" : browser.getTakeoverStreamMode?.(profileId) ?? (actionName === "takeover" ? requestedMode : null);
             const frameLockId =
               initialFrame && typeof initialFrame === "object" && "lockId" in initialFrame && typeof (initialFrame as { lockId?: unknown }).lockId === "string"
                 ? (initialFrame as { lockId: string }).lockId
@@ -1314,6 +1314,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           const runtimeStatus = await browser.getProfileRuntimeStatus(profileId);
           return jsonResponse({
             profileId,
+            runtimeState: browser.getProfileRuntimeState?.(profileId),
             running: runtimeStatus.running,
             attached: runtimeStatus.attached,
             runtime: runtimeStatus.runtime,

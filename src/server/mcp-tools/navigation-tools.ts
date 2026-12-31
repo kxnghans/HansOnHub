@@ -18,6 +18,7 @@ import {
   jsonTextResult,
   safeOriginFromUrl,
   truncateText,
+  scopedRuntimeState,
   type McpToolRegistrationContext,
 } from "./shared";
 
@@ -245,13 +246,18 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           ? observedTakeoverUrl(args.profileId, pausedHandoffId)
           : portalUrl("takeover", args.profileId);
         if (recovery?.paused) return jsonTextResult({
+          runtimeState: scopedRuntimeState(browser, args.profileId, clientId),
+          ...(recovery.owner === clientId && recovery.pending ? { interruptedOperationId: recovery.pending } : {}),
           connection: connection(), runtimeStateReason: "paused", canRequestAccess:false,
           status: recovery.pending ? "unknown" : "waiting_for_login", takeoverUrl,
           ...(pausedHandoffId ? { takeoverHandoffId: pausedHandoffId } : {}),
           resumeUrl: takeoverUrl, retry: false, nodeHealth,
           ...(recovery.pending ? {
             reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
-            recommended_next_steps: frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
+            recommended_next_steps: recovery.owner === clientId && browser.getTakeoverStreamMode?.(args.profileId) !== "control"
+              ? ["Use restart_profile with mode recover to clear an idle pause. Check the same tab before repeating any write.",
+                 "After reconciliation use restart_profile with mode recover and ackPending set to interruptedOperationId. This only clears your review."]
+              : frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
           } : {}),
         });
         const status = args.tabId !== undefined || args.popupIndex !== undefined
@@ -284,7 +290,7 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           } : {}),
           ...(status.signal_reason === "auth_method_selector" ? {} : { takeoverUrl: observedUrl }),
           nodeHealth,
-          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
+          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory, interruptedOperationId: unknownOutcomeAdvisory.operationId } : {}),
           ...(lastInterruptedAction?.clientId === clientId ? { lastInterruptedAction } : {}),
           ...(fencedOps?.length ? { fencedOps, resumeUrl: portalUrl("takeover", args.profileId) } : {}),
           ...(blockingTabs.length > 0 ? { blockingTabs } : {}),

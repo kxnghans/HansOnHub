@@ -65,6 +65,47 @@ function createFakeTakeoverPage(initialUrl = "https://app.example.com/work") {
 }
 
 describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
+  test("three viewers share one capture while an explicit handoff rotates only input ownership", async () => {
+    const manager = new TakeoverSessionManager();
+    const { page, cdpCalls } = createFakeTakeoverPage();
+    const starts = () => cdpCalls.filter(c => c.method === "Page.startScreencast");
+    try {
+      const a = await manager.start("work", page, { mode: "watch", sessionId: "a" });
+      const generation = manager.getSessionGeneration("work");
+      const b = await manager.start("work", page, { mode: "watch", sessionId: "b" });
+      const c = await manager.start("work", page, { mode: "watch", sessionId: "c" });
+      expect(new Set([a.lockId, b.lockId, c.lockId]).size).toBe(3);
+      expect(starts()).toHaveLength(1);
+      expect(starts()[0]?.params).toMatchObject({ everyNthFrame: 3 });
+      const control = manager.setMode("work", "control", { sessionId: "a", lockId: a.lockId });
+      expect(control.lockId).not.toBe(a.lockId);
+      const old = { sessionId: "a", lockId: control.lockId };
+      await Bun.sleep(0);
+      expect(starts().at(-1)?.params).toMatchObject({ everyNthFrame: 1 });
+      const next = manager.setMode("work", "control", { sessionId: "b", lockId: b.lockId, force: true });
+      expect(next.lockId).not.toBe(control.lockId);
+      expect(next.controlGeneration).toBeGreaterThan(control.controlGeneration);
+      expect(manager.getSessionGeneration("work")).toBe(generation);
+      expect(manager.viewerFrame("work", old, (await manager.getLatestFrame("work"))!)).toMatchObject({
+        mode: "watch", lockId: control.lockId,
+      });
+      await expect(manager.dispatchInput("work", { type: "type", text: "late" }, { ...old, force: true }))
+        .rejects.toMatchObject({ details: { reasonCode: "TAKEOVER_ACTIVE" } });
+      expect(() => manager.setMode("work", "watch", { ...old, force: true })).toThrow();
+      await manager.stop("work", old);
+      expect(manager.getMode("work")).toBe("control");
+      await manager.stop("work", { sessionId: "b", lockId: next.lockId });
+      await Bun.sleep(0);
+      expect(manager.getMode("work")).toBe("watch");
+      expect(starts().at(-1)?.params).toMatchObject({ everyNthFrame: 3 });
+      expect(manager.getSessionGeneration("work")).toBe(generation);
+      await manager.stop("work", { sessionId: "c", lockId: c.lockId });
+      expect(manager.getMode("work")).toBeNull();
+    } finally {
+      await manager.stop("work");
+    }
+  });
+
   test("watch mode streams without pausing agents, rejects input with WATCH_MODE_READ_ONLY, and switches live to control", async () => {
     const manager = new TakeoverSessionManager();
     const { page, cdpCalls } = createFakeTakeoverPage();

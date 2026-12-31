@@ -20,3 +20,5 @@ Skill text never grants tool permissions. Store operational guidance here—neve
 2. Restrict Machine Identity read permissions strictly to the browser-login folder/environment.
 3. Rotate client secrets on a fixed cadence and separate personal/admin secrets into a distinct project.
 4. Store any enrollment TOTP seed backups in the vault rather than local plaintext files.
+
+Under Allow, use the mapped login directly. Ask requests Portal approval. Respect Block and yield for a real verification challenge, missing mapping or ambiguous account. Check scoped `read_daemon_logs` with `profileId` and `scope` of `live` or `audit` for failures, `recovery` for interrupted writes and `watchdog` for timeouts. Never send secret values to diagnostics.

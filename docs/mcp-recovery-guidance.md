@@ -62,14 +62,16 @@ For `UNKNOWN_OUTCOME` or a missing dispatch receipt, reconcile with `read_page` 
 `read_daemon_logs` before deciding whether any further action is needed. Never replay
 a batch or an uncertain write automatically.
 
-## Policy-Driven Recovery, Structured Diagnostics & Form-Input Handoff (Beta.2)
+## Beta.2 recovery and diagnostics
 
-- **Unified `ProfileRuntimeState` (`schemaVersion: 1`):** Tracks `globalPause`, `control`, `watchers`, `fencedOps`, `lastInterruptedAction`, and `authFacts` (`pageReadable`, `authRequired`, `identityVerified`) with a monotonic `revision`.
-- **Policy-driven interruption rules:**
-  - `pre_dispatch_timeout` (`definitely_not_dispatched`): never fences or pauses on any tier.
-  - **Allow** + `possibly_dispatched`: returns factual `UNKNOWN_OUTCOME` metadata (`reasonSubcode`, `dispatchOutcome`, `opId`) without fencing or pausing; the agent inspects the live page and decides autonomously.
-  - **Ask** + `possibly_dispatched`: appends a unique `opId` to `fencedOps` (never clobbered by another write); reads and unrelated tabs remain open. Clear via 1-tap Portal Confirm/Clear or CLI `hansonhub profile resume <id> --force --ack-pending <opId>`.
-  - **Control release:** Operator `resumeProfile` releases `control = null` unconditionally without heuristic auth vetoes.
-- **Structured `read_daemon_logs` diagnostics:** Retains `lines: []` (zero raw logs) and exposes bounded non-secret `diagnostics` entries (`reasonSubcode`, `dispatchOutcome`, `elapsedMs`, `opId`, `origin`, `action`, `controlActive`).
-- **Observation screenshots vs. `evidenceMode`:** Observation screenshots with `geometryCheck: "mismatch" | "unverified"` succeed for visual inspection while rejecting unverified captures in `evidenceMode`.
-- **Missing-field handoff (`Complete form`):** Hybrid RSA-OAEP-256 + A256GCM JWE bound to `(requestId, profileId, tabId, origin, fieldRefs, operatorId, nonce)` with fill-only semantics and post-fill redaction.
+The daemon builds one `ProfileRuntimeState` snapshot per profile. The revision survives restarts. SQLite migration 0010 imports earlier journals into `profile_runtime_state` and `profile_ops` transactionally. The second table holds in-flight writes and outstanding Ask reviews. The Cloud snapshot uses schema version 1 and accepts updates with a newer revision. Older nodes can omit this field.
+
+- **Allow** continues after an interruption. Inspect the result of a possibly dispatched write before retrying. A pre-dispatch timeout leaves no review.
+- **Ask** keeps each uncertain write under its own `opId`. Reads and unrelated work remain available. **Block** denies execution.
+- **Recovery** uses `restart_profile({profileId, mode: "recover"})` to release an abandoned pause without relaunching the browser. After verifying an outcome, add `ackPending` with the exact ID to acknowledge your own interrupted operation. System Management controls this action. Ask creates an approval in Portal. Operators can also use Confirm and clear or `hansonhub profile resume <id> --force --ack-pending <opId>`.
+- **Verification** may return `verificationWait`. Notify the operator once, then call `session_status` with the supplied arguments up to three times. Each wait can end early. Check the original tab after verification. The host must keep the agent running to make those calls.
+- **Watch** shares one passive stream across devices. Take over control moves the input lock and returns the previous controller to Watch. Handback releases the lock without certifying identity.
+- **Diagnostics** use `read_daemon_logs` with a visible `profileId`. Select `live` for recent events, `audit` for decisions, `recovery` for outstanding operations or `watchdog` for browser timeouts and the node restart count. Filter events with `reasonCode`, `sinceMinutes` and `limit` (maximum 200). The live ring holds 50 events. Raw logs stay on the node and `lines` is always empty.
+- **Screenshots** report geometry mismatches for inspection. Evidence mode still requires verified geometry.
+
+The proposed Complete form handoff is deferred. No form-input tool is advertised.

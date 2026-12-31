@@ -8,6 +8,7 @@ import {
   timingSafeEqual,
   type KeyObject,
 } from "node:crypto";
+import { ActiveProfileSessions } from "./active-profile-sessions";
 import type { CDPSession, Page } from "playwright-core";
 import { z } from "zod";
 import { encodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
@@ -142,7 +143,7 @@ export interface TakeoverBandwidthPreset {
 }
 
 export const TAKEOVER_BANDWIDTH_PRESETS: Readonly<Record<TakeoverBandwidthProfile, TakeoverBandwidthPreset>> = {
-  // Always prioritize 60 FPS fluid motion (16 ms, everyNthFrame: 1) with 0 idle traffic;
+  // Control targets 60 FPS. A shared passive capture is limited to 12.5 FPS.
   // under degraded/terrible networks, sacrifice pixels and JPEG quality first (~4.5x smaller frames)
   // so frame rate stays smooth without increasing bandwidth or Relay cost.
   high: { quality: 84, maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1, minFrameIntervalMs: 16 },
@@ -179,6 +180,7 @@ export interface TakeoverLockInfo {
 }
 
 export interface TakeoverModeSwitchResult {
+  controlGeneration: number;
   profileId: string;
   mode: TakeoverMode;
   suspendedAgents: boolean;
@@ -278,6 +280,7 @@ export interface TakeoverOpenPageSummary {
 }
 
 export interface TakeoverFrameSnapshot {
+  controlGeneration?: number;
   profileId: string;
   mimeType: "image/jpeg" | "image/webp";
   base64: string;
@@ -444,6 +447,8 @@ interface ScreencastFramePayload {
 interface ActiveTakeoverSession {
   profileId: string;
   sessionGeneration: number;
+  controlGeneration: number;
+  watchers: Array<{ sessionId: string; lockId: string; startedAt: string; viewerId: string }>;
   page: Page;
   cdp: CDPSession;
   lockId: string;
@@ -896,9 +901,10 @@ export interface TakeoverSessionExpiredEvent {
 }
 
 export class TakeoverSessionManager {
-  private readonly sessions = new Map<string, ActiveTakeoverSession>();
+  readonly profiles = new ActiveProfileSessions<ActiveTakeoverSession>();
+  private readonly sessions = this.profiles.streams;
   private nextSessionGeneration = 1;
-  private readonly expiredProfiles = new Set<string>();
+  private readonly expiredProfiles = this.profiles.expired;
   private readonly defaultScreencastIdlePauseMs: number;
   private readonly onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
   private readonly onSessionClosed?: (profileId: string, mode: TakeoverMode) => void;
@@ -926,6 +932,49 @@ export class TakeoverSessionManager {
     return session && !session.page.isClosed() ? session.page : null;
   }
 
+  private rememberWatcher(session: ActiveTakeoverSession, sessionId: string, lockId: string) {
+    const known = session.watchers.find(w => w.sessionId === sessionId);
+    if (known) return known;
+    const viewer = { sessionId, lockId, startedAt: new Date().toISOString(), viewerId: randomUUID() };
+    if (session.watchers.length >= 64) session.watchers.shift();
+    session.watchers.push(viewer);
+    return viewer;
+  }
+
+  public watchers(profileId: string) {
+    const session = this.sessions.get(profileId);
+    if (!session) return [];
+    return [
+      ...(session.mode === "watch" ? [{ viewerId: "operator", startedAt: session.acquiredAt }] : []),
+      ...session.watchers.map(({ viewerId, startedAt }) => ({ viewerId, startedAt })),
+    ];
+  }
+
+  private watcher(session: ActiveTakeoverSession, options?: TakeoverOwnershipOptions) {
+    return session.watchers.find(w => w.sessionId === options?.sessionId && w.lockId === options.lockId);
+  }
+
+  public async joinWatch(profileId: string, sessionId: string): Promise<TakeoverFrameSnapshot> {
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) throw new HansonError("SESSION_EXPIRED", "Stream has ended.");
+    const snap = await this.getLatestFrame(profileId);
+    if (!snap || this.sessions.get(profileId) !== session) throw new HansonError("SESSION_EXPIRED", "Stream changed.");
+    const lockId = session.ownerSessionId === sessionId && session.mode === "watch"
+      ? session.lockId : this.rememberWatcher(session, sessionId, `tkw_${randomUUID()}`).lockId;
+    return { ...snap, lockId, mode: "watch", suspendedAgents: false, resumeToken: undefined,
+      controlGeneration: session.controlGeneration };
+  }
+
+  public viewerFrame<T extends TakeoverFrameSnapshot | TakeoverUnchangedFrame>(
+    profileId: string, owner: { sessionId: string; lockId: string }, frame: T,
+  ): T {
+    const session = this.sessions.get(profileId);
+    if (session && this.watcher(session, owner))
+      return { ...frame, mode: "watch", suspendedAgents: false, lockId: owner.lockId, resumeToken: undefined };
+    this.assertOwnership(profileId, owner);
+    return frame;
+  }
+
   private assertSessionOwnership(
     session: ActiveTakeoverSession,
     options?: TakeoverOwnershipOptions,
@@ -933,6 +982,7 @@ export class TakeoverSessionManager {
     requireOwnerMatch = false,
   ): void {
     if (options?.force === true) return;
+    if (session.mode === "watch" && this.watcher(session, options)) return;
     if (options?.lockId && !tokensEqual(session.lockId, options.lockId)) {
       throw new HansonError(
         "PROFILE_PAUSED",
@@ -1431,7 +1481,7 @@ export class TakeoverSessionManager {
 
   /**
    * Switch an active stream live between `"watch"` (read-only live view, agents unpaused)
-   * and `"control"` (exclusive operator takeover, agents suspended) without restarting CDP.
+   * and `"control"` (exclusive operator takeover, agents suspended) without detaching CDP.
    */
   public setMode(
     profileId: string,
@@ -1454,12 +1504,16 @@ export class TakeoverSessionManager {
     }
     this.assertSessionOwnership(
       session,
-      options,
+      mode === "control" ? options : { ...options, force: false },
       "change stream control mode",
       session.mode === "control",
     );
     const now = Date.now();
-    if (mode !== session.mode) {
+    const changed = mode !== session.mode;
+    const transfer = mode === "control" && options?.sessionId && options.sessionId !== session.ownerSessionId;
+    const restoringViewport = mode === "watch" && session.viewportOverridden;
+    if (changed || transfer) {
+      session.controlGeneration++;
       session.motionEpoch++;
       this.clearPendingPaint(session);
     }
@@ -1502,7 +1556,23 @@ export class TakeoverSessionManager {
         })();
       }
     }
+    if (transfer || (changed && mode === "control" && options?.sessionId)) {
+      session.watchers = session.watchers.filter(w => w.sessionId !== options?.sessionId);
+      if (transfer && session.ownerSessionId) this.rememberWatcher(session, session.ownerSessionId, session.lockId);
+      session.lockId = `tkl_${randomUUID()}`;
+      session.resumeToken = randomBytes(32).toString("hex");
+      session.acquiredAt = new Date(now).toISOString();
+      void this.releasePressedMouseButton(session);
+    }
     session.mode = mode;
+    if (changed && !restoringViewport) {
+      const cdp = session.cdp;
+      void cdp.send("Page.stopScreencast").catch(() => {}).then(async () => {
+        if (this.sessions.get(profileId) !== session || session.cdp !== cdp ||
+            session.mode !== mode) return;
+        await this.startCdpScreencast(cdp, session);
+      }).catch(() => {});
+    }
     if (options?.operatorId?.trim()) {
       session.operatorId = options.operatorId.trim();
     }
@@ -1515,12 +1585,20 @@ export class TakeoverSessionManager {
     if (session.latestFrame) {
       session.latestFrame = {
         ...session.latestFrame,
+        lockId: session.lockId,
+        controlGeneration: session.controlGeneration,
         mode,
         suspendedAgents: mode === "control",
         lockExpiresAt,
       };
     }
+    if (transfer && session.latestFrame) {
+      for (const listener of session.listeners) {
+        try { listener(session.latestFrame); } catch { /* independent viewers */ }
+      }
+    }
     return {
+      controlGeneration: session.controlGeneration,
       profileId,
       mode,
       suspendedAgents: mode === "control",
@@ -1663,7 +1741,8 @@ export class TakeoverSessionManager {
       }
       return () => {};
     }
-    session.listeners.add(listener);
+    const deliver = (frame: TakeoverFrameSnapshot) => listener({ ...frame, controlGeneration: session.controlGeneration });
+    session.listeners.add(deliver);
     if (options?.onClose) {
       session.closeListeners.add(options.onClose);
     }
@@ -1676,7 +1755,7 @@ export class TakeoverSessionManager {
       this.ensureStreamQuietWatchdog(session);
       if (session.latestFrame) {
         try {
-          listener(session.latestFrame);
+          deliver(session.latestFrame);
         } catch {
           // Isolate observer callback errors.
         }
@@ -1686,7 +1765,7 @@ export class TakeoverSessionManager {
     return () => {
       if (unsubscribed) return;
       unsubscribed = true;
-      session.listeners.delete(listener);
+      session.listeners.delete(deliver);
       if (options?.onClose) {
         session.closeListeners.delete(options.onClose);
       }
@@ -1857,7 +1936,7 @@ export class TakeoverSessionManager {
         quality: session.quality,
         maxWidth: Math.min(capW, Math.round(session.overrideWidth * dprScale)),
         maxHeight: Math.min(capH, Math.round(session.overrideHeight * dprScale)),
-        everyNthFrame: session.everyNthFrame,
+        everyNthFrame: session.mode === "watch" ? 3 : session.everyNthFrame,
       };
     }
     return {
@@ -1865,7 +1944,7 @@ export class TakeoverSessionManager {
       quality: session.quality,
       maxWidth: session.maxWidth,
       maxHeight: session.maxHeight,
-      everyNthFrame: session.everyNthFrame,
+      everyNthFrame: session.mode === "watch" ? 3 : session.everyNthFrame,
     };
   }
 
@@ -1887,7 +1966,7 @@ export class TakeoverSessionManager {
       }
       // Keep only the trailing repaint within a preset interval. Dropping
       // it entirely left quiet pages stale until the next watchdog probe.
-      const remaining = session.minFrameIntervalMs - (now - session.lastFanoutAt);
+      const remaining = (session.mode === "watch" ? 80 : session.minFrameIntervalMs) - (now - session.lastFanoutAt);
       if (remaining > 0 && session.latestFrame) {
         if (!session.listeners.size) return;
         session.pendingPaint = payload;
@@ -1993,6 +2072,9 @@ export class TakeoverSessionManager {
     const requestedSessionId = options?.sessionId?.trim() || null;
     const mode: TakeoverMode = options?.mode ?? "control";
     const existingSession = this.isActive(profileId) ? this.sessions.get(profileId) : undefined;
+    if (existingSession && mode === "watch" && requestedSessionId) {
+      return this.joinWatch(profileId, requestedSessionId);
+    }
     if (existingSession && existingSession.mode === "control") {
       this.assertSessionOwnership(
         existingSession,
@@ -2026,6 +2108,8 @@ export class TakeoverSessionManager {
     const session: ActiveTakeoverSession = {
       profileId,
       sessionGeneration: this.nextSessionGeneration++,
+      controlGeneration: 1,
+      watchers: [],
       page,
       cdp,
       lockId,
@@ -2162,6 +2246,7 @@ export class TakeoverSessionManager {
       const snapshot = await this.captureSnapshot(session, session.maxWidth, session.maxHeight, true);
       return {
         ...snapshot,
+        controlGeneration: session.controlGeneration,
         resumeToken: session.resumeToken,
       };
     } catch (error) {
@@ -2391,7 +2476,7 @@ export class TakeoverSessionManager {
         { reasonCode: "WATCH_MODE_READ_ONLY", profileId, mode: "watch" },
       );
     }
-    this.assertSessionOwnership(session, options, "send sealed input", true);
+    this.assertSessionOwnership(session, { ...options, force: false }, "send sealed input", true);
 
     session.lastClientAccessAt = Date.now();
     this.scheduleScreencastIdlePause(session);
@@ -2542,7 +2627,7 @@ export class TakeoverSessionManager {
         { reasonCode: "WATCH_MODE_READ_ONLY", profileId, mode: "watch" },
       );
     }
-    this.assertSessionOwnership(session, options, "send encrypted input", true);
+    this.assertSessionOwnership(session, { ...options, force: false }, "send encrypted input", true);
 
     const isCompactJwe = sealedPayload.trim().split(".").length === 5;
     let plaintext: string | null = null;
@@ -2603,7 +2688,7 @@ export class TakeoverSessionManager {
         );
       }
     } else {
-      this.assertSessionOwnership(session, options, "send remote input", true);
+      this.assertSessionOwnership(session, { ...options, force: false }, "send remote input", true);
     }
 
     if (event.type === "set_bandwidth") {
@@ -2616,7 +2701,7 @@ export class TakeoverSessionManager {
     const motion = event.type === "move" || event.type === "scroll";
     if (!motion) session.motionEpoch++;
     const epoch = session.motionEpoch;
-    const { cdp } = session;
+    const { cdp, controlGeneration } = session;
     const motionIsStale = () =>
       session.motionEpoch !== epoch || this.sessions.get(profileId) !== session ||
       session.cdp !== cdp || session.pageSwitchInFlight || session.page.isClosed();
@@ -2625,6 +2710,9 @@ export class TakeoverSessionManager {
       await this.ensureScreencastActive(session);
     } else {
       session.lastClientAccessAt = Date.now();
+    }
+    if (this.sessions.get(profileId) !== session || session.controlGeneration !== controlGeneration) {
+      throw new HansonError("PROFILE_PAUSED", "Control changed before input was delivered.", { reasonCode: "TAKEOVER_ACTIVE" });
     }
     if (motion && motionIsStale()) return null;
     const preInputFrame = session.latestFrame;
@@ -3037,6 +3125,10 @@ export class TakeoverSessionManager {
       }
       return;
     }
+    if (options?.sessionId && !options.force && this.watcher(session, options)) {
+      session.watchers = session.watchers.filter(w => w.sessionId !== options.sessionId);
+      return;
+    }
     if (
       options?.enforceOwnership ||
       options?.lockId !== undefined ||
@@ -3049,6 +3141,15 @@ export class TakeoverSessionManager {
         "stop this takeover stream",
         session.mode === "control",
       );
+    }
+    if (options?.sessionId && !options.force && session.watchers.length) {
+      if (session.mode === "control") this.setMode(profileId, "watch", options);
+      const next = session.watchers.shift()!;
+      session.ownerSessionId = next.sessionId;
+      session.lockId = next.lockId;
+      session.acquiredAt = next.startedAt;
+      if (session.latestFrame) session.latestFrame.lockId = next.lockId;
+      return;
     }
     if (!options?.preserveExpired) {
       this.expiredProfiles.delete(profileId);
@@ -3348,7 +3449,8 @@ export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Ar
       ...(snapshot.agentAction !== undefined ? { agentAction: snapshot.agentAction } : {}),
       ...(snapshot.frameHash ? { frameHash: snapshot.frameHash } : {}),
       ...(snapshot.frameRevision !== undefined ? { frameRevision: snapshot.frameRevision } : {}),
-      ...(snapshot.lockId ? { lockId: snapshot.lockId } : {}),
+      // The shared stream never carries a controller credential.
+      ...(snapshot.controlGeneration !== undefined ? { controlGeneration: snapshot.controlGeneration } : {}),
       ...(snapshot.lockExpiresAt ? { lockExpiresAt: snapshot.lockExpiresAt } : {}),
       ...(snapshot.bandwidthProfile ? { bandwidthProfile: snapshot.bandwidthProfile } : {}),
       ...(snapshot.barrier !== undefined ? { barrier: snapshot.barrier } : {}),

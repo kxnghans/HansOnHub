@@ -553,6 +553,7 @@ export interface TakeoverVaultAccount {
 }
 
 export interface TakeoverFrameSnapshot {
+  controlGeneration?: number;
   profileId: string;
   mimeType: "image/jpeg" | "image/webp";
   base64: string;
@@ -639,6 +640,7 @@ export type TakeoverCallResult =
       sealed?: string;
       profileId?: string;
       paused?: boolean;
+      controlGeneration?: number;
       pending?: string | null;
       origin?: string;
       mode?: TakeoverMode;

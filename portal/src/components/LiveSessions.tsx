@@ -140,12 +140,15 @@ export function LiveSessions({ snapshot, adapter, offline, refresh, children }: 
       {children}
       {active && selected && (
         <Suspense fallback={<div role="status" className="toast-bar">Opening live view…</div>}>
-          <Studio key={active.key} studioOnly initialMode={selected.mode} adapter={adapter}
+          <Studio key={active.key} studioOnly initialMode={selected.mode}
+            claimControl={selected.mode === "control"} adapter={adapter}
             clients={snapshot.clients} nodes={snapshot.nodes} policies={snapshot.policies}
             profiles={[active.profile]} focus={active.profile.id} refresh={refresh}
             onStudioClose={() => {
               const closedKey = active.key;
-              setStoppedKeys((prev) => ({ ...prev, [closedKey]: Date.now() }));
+              if (selected?.mode === "control" && !active.profile.runtimeState?.watchers.length) {
+                setStoppedKeys((prev) => ({ ...prev, [closedKey]: Date.now() }));
+              }
               setSelected(null);
               refresh();
             }} />
@@ -349,8 +352,8 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   const [menu, setMenu] = useState<{ x: number; y: number; pageId?: string } | null>(null);
   const showMenu = (button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect();
-    setMenu({ x: Math.max(8, Math.min(rect.left, window.innerWidth - 180)),
-      y: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 116)), pageId: profile.runtimeState?.activePageId });
+    setMenu({ x: Math.max(8, Math.min(rect.left, window.innerWidth - 214)),
+      y: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - (controlled ? 172 : 120))), pageId: profile.runtimeState?.activePageId });
   };
   const longPressTimerRef = useRef<number | null>(null);
   const longPressedRef = useRef(false);
@@ -395,13 +398,14 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       onPointerUp={clearLongPress}
       onPointerLeave={clearLongPress}
       onPointerCancel={clearLongPress}
-      onClick={() => {
+      onClick={event => {
         if (longPressedRef.current) {
           longPressedRef.current = false;
           return;
         }
+        if (controlled) { showMenu(event.currentTarget); return; }
         setMenu(null);
-        watch.open(key, controlled ? "control" : "watch");
+        watch.open(key, "watch");
       }}>
       <span className="session-icon-media" aria-hidden="true">
         {compact && !controlled && (
@@ -420,12 +424,14 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
       </span>
       {!compact && (controlled ? "Open Take Over" : "Watch live")}
     </button>
-    {compact && menu && createPortal(
+    {menu && createPortal(
       <div className="session-menu-layer" onPointerDown={e => { if (e.target === e.currentTarget) setMenu(null); }}>
         <div role="group" aria-label={profile.name + " session actions"} className="session-context-menu"
           style={{ left: menu.x, top: menu.y }}>
-          <button type="button" className="btn-ghost"
-            onClick={() => { setMenu(null); watch.open(key, controlled ? "control" : "watch"); }}>Open session</button>
+          <button type="button" autoFocus className={controlled ? "btn-primary" : "btn-ghost"}
+            onClick={() => { setMenu(null); watch.open(key, "watch"); }}>{controlled ? "Join as Watch" : "Open session"}</button>
+          {controlled && <button type="button" className="btn-ghost"
+            onClick={() => { setMenu(null); watch.open(key, "control"); }}>Take over control</button>}
           <button type="button" className="btn-ghost" disabled={!menu.pageId}
             title={menu.pageId ? "Close only this tab" : "Refresh or update the device to close this tab"}
             onClick={() => { setMenu(null); if (menu.pageId) watch.close(profile, menu.pageId); }}>Close session</button>

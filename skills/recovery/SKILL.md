@@ -1,17 +1,16 @@
 ---
 name: recovery
-description: Policy-driven Allow/Ask/Block recovery, ProfileRuntimeState semantics, structured daemon diagnostics, and CLI break-glass.
+description: Policy-driven Allow/Ask/Block recovery, ProfileRuntimeState, structured daemon diagnostics and interrupted actions.
 ---
-# Policy-Driven Recovery & Diagnostics
+# Recovery
 
 Skill text never grants tool permissions.
 
-## Allow / Ask / Block Interruption Rules
-- **`pre_dispatch_timeout` (`definitely_not_dispatched`):** Action never fired (locator/overlay/detach timeout). Re-read with `read_page` and retry normally on any tier.
-- **`Allow` + `possibly_dispatched` (`UNKNOWN_OUTCOME`):** Profile is NOT locked or paused. Call `read_page` and `read_daemon_logs` to inspect the live page and decide autonomously whether the write landed.
-- **`Ask` + `possibly_dispatched`:** Only the exact `opId` is appended to `fencedOps`; reads and unrelated tabs remain open. Never auto-replay. Ask the operator to Confirm/Clear in Portal or run `hansonhub profile resume <id> --force --ack-pending <opId>`.
-- **`Block`:** Never executes.
+1. Check `session_status` and `runtimeState`. Yield during Control or actual human input. Passive Watch leaves the agent free to work. Follow up to three returned `verificationWait` calls on the original tab after notifying the operator once. Never ask for codes in chat.
+2. For a stale pause use `restart_profile({profileId, mode: "recover"})` once. This preserves the browser and the record of any interrupted action.
+3. After `definitely_not_dispatched`, inspect fresh refs and retry under normal policy. For `UNKNOWN_OUTCOME` or `possibly_dispatched`, check the page and history first. Never repeat a submission just because its response was lost.
+4. Allow continues without a separate confirmation. Ask places an uncertain operation in `fencedOps` while other work can proceed. Block denies execution. When the result is known, clear your own review with `restart_profile({profileId, mode: "recover", ackPending: opId})`. Use the exact ID from the review or `interruptedOperationId`. System Management Ask requests Portal approval. Acknowledging never submits the action again.
+5. Operators can also use Confirm and clear in Portal or `hansonhub profile resume <id> --force --ack-pending <opId>`. Handing control back does not verify identity.
 
-## Structured Diagnostics
-- Call `read_daemon_logs` to inspect `nodeHealth`, `connection.lane`, and the non-secret `diagnostics` ring (`reasonSubcode`, `dispatchOutcome`, `elapsedMs`, `opId`, `origin`, `action`, `controlActive`). Raw log lines remain on-device (`lines: []`).
-- Human `✓ Done` in Take Over releases control unconditionally; it never certifies sign-in or silently clears an `Ask` `fencedOp`.
+## Diagnostics
+Use `read_daemon_logs({profileId, scope: "recovery", sinceMinutes: 60, limit: 25})`. Choose `live` for the recent ring, `audit` for persisted decisions, `recovery` for outstanding operations or `watchdog` for browser timeouts and node restart counts. Filter with `reasonCode` if known. At most 200 records are available per call. System Management limits detail to your client and permitted profiles. Raw logs stay on the node (`lines: []`).

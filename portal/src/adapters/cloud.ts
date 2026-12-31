@@ -863,8 +863,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       if (typeof input.ifNoneMatch === "string" && input.ifNoneMatch.length > 0) {
         payload = { ifNoneMatch: input.ifNoneMatch };
       }
-      if (input.renewStream && input.lockId && input.sessionId) {
-        payload = { ...payload, renewStream: true, lockId: input.lockId, sessionId: input.sessionId };
+      if (input.lockId && input.sessionId) {
+        payload = { ...payload, ...(input.renewStream ? { renewStream: true } : {}), lockId: input.lockId, sessionId: input.sessionId };
       }
     } else if (action === "set_mode" || action === "take_control" || action === "release_control") {
       const nextMode =

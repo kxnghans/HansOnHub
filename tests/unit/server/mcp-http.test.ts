@@ -1078,3 +1078,62 @@ describe("Native policy review over stateful MCP", () => {
     }
   });
 });
+
+it("scopes persisted MCP diagnostics and exact review acknowledgement to authorized client profiles", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-scoped-logs-"));
+  const store = new SqliteStateStore(":memory:");
+  const policy = new PolicyEvaluator(store);
+  const { PlaywrightBrowserRuntime } = await import("../../../src/browser/runtime");
+  const browser = new PlaywrightBrowserRuntime({ homeDir, store, policy });
+  const daemon = new DaemonServer({ homeDir, host: "127.0.0.1", port: 0, store, policy, browser });
+  const client = new Client({ name: "scoped", version: "1" });
+  try {
+    const { client: caller, token } = store.createClient("Scoped", "all_non_protected");
+    const other = store.createClient("Other").client;
+    const controls = store.controls.read();
+    store.controls.save(controls.revision, { ...controls.controls, advanced: [caller.id],
+      hub: { ...controls.controls.hub, systemManagement: "allow" } });
+    for (const id of ["work", "private"]) {
+      store.createProfile({ id, name: id, userDataDir: path.join(homeDir, id), isProtected: id === "private" });
+      for (const clientId of [caller.id, other.id]) {
+        store.appendAudit({ clientId, profileId: id, action: "mcp.navigate", decision: "allow",
+          reasonCode: "CDP_OPERATION_TIMEOUT", origin: "https://hidden.example" });
+      }
+    }
+    const fence = (clientId: string) => store.recovery.fenceOperation("work", {
+      clientId, action: "click", origin: null, targetSummary: null, subcode: "disconnected",
+      dispatchOutcome: "possibly_dispatched",
+    }).opId;
+    const own = fence(caller.id);
+    const foreign = fence(other.id);
+    await daemon.start();
+    await client.connect(new StreamableHTTPClientTransport(new URL("http://127.0.0.1:" + daemon.port + "/mcp"), {
+      requestInit: { headers: { Authorization: "Bearer " + token } },
+    }));
+    const call = async (args: Record<string, unknown>, name = "read_daemon_logs") =>
+      extractFirstTextJson(await client.callTool({ name, arguments: args }));
+    for (const scope of ["audit", "watchdog"]) {
+      const result = await call({ scope, reasonCode: "CDP_OPERATION_TIMEOUT", sinceMinutes: 5, limit: 200 });
+      expect(result.lines).toEqual([]);
+      expect(result.diagnostics).toMatchObject([{ profileId: "work", action: "mcp.navigate" }]);
+      expect(result.diagnostics).toHaveLength(1);
+      expect(JSON.stringify(result)).not.toContain("hidden.example");
+    }
+    const result = await call({ scope: "recovery", profileId: "work", limit: 1 });
+    expect(result.diagnostics).toMatchObject([{ opId: own }]);
+    expect(JSON.stringify(result)).not.toContain(foreign);
+    const recover = (ackPending: string) => call({ profileId: "work", mode: "recover", ackPending }, "restart_profile");
+    expect((await recover(foreign)).acknowledged).toBeUndefined();
+    expect(await recover(own)).toMatchObject({ acknowledged: own, restarted: false });
+    expect(store.recovery.listFencedOps("work").map(op => op.opId)).toEqual([foreign]);
+    const current = store.controls.read();
+    store.controls.save(current.revision, { ...current.controls, hub: { ...current.controls.hub, systemManagement: "block" } });
+    expect((await call({ scope: "audit", profileId: "work" })).code).toBe("FORBIDDEN");
+    expect((await call({ scope: "audit" })).diagnostics).toEqual([]);
+  } finally {
+    await client.close();
+    await daemon.stop();
+    store.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});

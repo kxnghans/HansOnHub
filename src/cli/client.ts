@@ -113,6 +113,7 @@ export interface CompanionPresetSummary {
 }
 
 export interface ProfileRuntimeStatusResponse {
+  runtimeState?: import("@hansonhub/contracts/profile-runtime-state").ProfileRuntimeState;
   running: boolean;
   attached: boolean;
   runtime: BrowserRuntimeState | null;

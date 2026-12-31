@@ -140,8 +140,9 @@ export class LocalDaemonAdapter implements PortalAdapter {
         signal: input.signal,
         headers: {
           ...(input.ifNoneMatch ? { "If-None-Match": input.ifNoneMatch } : {}),
-          ...(input.renewStream && input.lockId && input.sessionId
-            ? { "X-Takeover-Lock": input.lockId, "X-Takeover-Session": input.sessionId } : {}),
+          ...(input.lockId && input.sessionId
+            ? { "X-Takeover-Lock": input.lockId, "X-Takeover-Session": input.sessionId,
+                "X-Takeover-Renew": input.renewStream ? "1" : "0" } : {}),
         },
       });
     }

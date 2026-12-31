@@ -184,6 +184,7 @@
 
 @media (max-width: 640px) {
   .byo-tunnel-controls {
+    container-type: inline-size;
     flex-direction: column;
     align-items: stretch;
   }
@@ -191,6 +192,24 @@
   .byo-mode-seg {
     width: 100%;
     min-width: 0;
+  }
+}
+
+@container (width < 284px) {
+  .byo-tunnel-controls .seg-pill-track.byo-tunnel-seg {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: 20px;
+    overflow: hidden;
+  }
+
+  .byo-tunnel-controls .seg-pill-track.byo-tunnel-seg > .seg-pill-btn:nth-of-type(odd)::before {
+    display: none;
+  }
+
+  .byo-tunnel-controls .seg-pill-track.byo-tunnel-seg .seg-pill-btn {
+    padding-inline: 3px;
+    min-height: 36px;
   }
 }
 

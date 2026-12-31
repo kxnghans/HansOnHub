@@ -1871,16 +1871,19 @@ export class NodeRelayDO {
         !response.ok && typeof responseRecord?.outcome === "string"
           ? responseRecord.outcome
           : undefined;
-      if ((rec.action === "stop" || rec.action === "resume") && response.ok) {
+      if ((rec.action === "stop" || rec.action === "resume") && response.ok && responseRecord?.streamActive !== true) {
         this.advanceViewerStreamGeneration(frame.profileId);
         this.closeViewerSockets(frame.profileId, 1000, "Takeover stopped");
         this.notifyNodeTakeoverSubscribe(frame.profileId, false);
       }
       let streamGen: number | undefined;
       if (rec.action === "start" && response.ok) {
-        streamGen = this.advanceViewerStreamGeneration(frame.profileId);
-        // Close any viewer sockets bound to a previous session generation before issuing the new ticket.
-        this.closeViewerSockets(frame.profileId, 1000, "Session replaced");
+        if (payload?.mode === "watch" || payload?.force === true && responseRecord?.streamReused === true) {
+          streamGen = this.viewerStreamGenerations.get(frame.profileId) ?? 0;
+        } else {
+          streamGen = this.advanceViewerStreamGeneration(frame.profileId);
+          this.closeViewerSockets(frame.profileId, 1000, "Session replaced");
+        }
       } else if (
         rec.action === "frame" && payload?.renewStream === true &&
         responseRecord?.streamRenewed === true && responseRecord.lockId === payload.lockId &&

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { downloadStatus } from "../../browser/download-jobs";
 import { resolveEffectiveFilePolicy } from "../../browser/file-policy";
@@ -35,6 +36,7 @@ import {
   jsonTextResult,
   parseToolInput,
   safeOriginFromUrl,
+  scopedRuntimeState,
   type McpToolRegistrationContext,
 } from "./shared";
 
@@ -658,11 +660,12 @@ export function registerPolicyAdminTools(ctx: McpToolRegistrationContext): void 
     {
       title: "Restart or Recover Profile Browser",
       description:
-        "Restart, stop, switch visibility (headed/headless), or self-heal (`mode: 'recover'`) ONE managed profile when Hub Controls allow it. `mode: 'recover'` safely clears stale/orphaned pauses (when no human is controlling the browser and no write is in flight), cleans stale Chromium locks, and resets transient sign-in breakers without restarting a healthy browser. Leaves other profiles untouched, gracefully flushes cookies on restarts/mode switches, and restores safe owned tabs. Never restart mid-OTP/CAPTCHA or steal another client's tab.",
+        "Restart, stop, switch visibility (headed/headless), or self-heal (`mode: 'recover'`) ONE managed profile when Hub Controls allow it. `mode: 'recover'` safely clears stale/orphaned pauses (when no human is controlling the browser and no write is in flight), cleans stale Chromium locks, and resets transient sign-in breakers without restarting a healthy browser. Leaves other profiles untouched, gracefully flushes cookies on restarts/mode switches, and restores safe owned tabs. Use mode recover with ackPending set to the exact operation ID after checking the result to clear only that review without restarting or replaying. Never restart mid-OTP/CAPTCHA or steal another client's tab.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
         mode: z.enum(["headed", "headless", "restart", "stop", "recover"]).optional(),
+        ackPending: z.string().uuid().optional(),
       },
     },
     async (args) => {
@@ -676,6 +679,13 @@ export function registerPolicyAdminTools(ctx: McpToolRegistrationContext): void 
         const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }) : null;
         if (effControls?.systemManagement === "block") {
           throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
+        }
+        if (args.ackPending) {
+          if (mode !== "recover" || !browser.acknowledgeInterruption)
+            throw new HansonError("VALIDATION_ERROR", "Use recover with the interrupted operation ID.");
+          browser.acknowledgeInterruption(clientId, profile.id, args.ackPending);
+          store.appendAudit({clientId, profileId: profile.id, action:"mcp.profile.acknowledge", decision:"allow", reasonCode:"OK"});
+          return jsonTextResult({ profileId: profile.id, acknowledged: args.ackPending, restarted: false });
         }
         if (!browser.restartProfileForClient) {
           throw new HansonError("INTERNAL_ERROR", "Profile restart is unavailable on this runtime");
@@ -771,19 +781,49 @@ export function registerReadDaemonLogsTool(ctx: McpToolRegistrationContext): voi
     {
       title: "Read Daemon Logs",
       description:
-        "Check connection.lane, daemonVersion, relay capabilities, service health and the last 15 minutes of daemon RSS (sample count, span, peak and change). Returns fixed diagnostic categories, not raw logs, browser activity or provider output. Never treat an unhealthy status as approval to restart or retry a write.",
+        "Check connection.lane, daemonVersion, service health and RSS. Select live, audit, recovery or watchdog for bounded caller-scoped diagnostics. System Management governs detail. No raw logs. Never replay a write on timeout.",
       inputSchema: {
         lines: z.number().int().min(1).max(200).optional(),
+        scope: z.enum(["live", "audit", "recovery", "watchdog"]).optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        reasonCode: z.string().regex(/^[a-zA-Z0-9_.-]{1,80}$/).optional(),
+        sinceMinutes: z.number().int().min(1).max(43200).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
       },
       annotations: { readOnlyHint: true },
     },
-    async (_args) => {
+    async (args) => {
       try {
         assertActiveClient();
+        const scope = args.scope ?? "live";
+        const limit = args.limit ?? args.lines ?? 25;
+        const since = new Date(Date.now() - (args.sinceMinutes ?? 60) * 60000).toISOString();
+        const controls = store.controls?.read().controls;
+        const ids: string[] = [];
+        const candidates = args.profileId ? [ctx.assertProfileVisible(args.profileId, true).profile] : store.listProfiles();
+        for (const p of candidates) {
+          try { ctx.assertProfileVisible(p.id, true); } catch { continue; }
+          const tier = controls ? resolveControls(controls, { profileId: p.id, clientId }).systemManagement : "block";
+          if (p.isProtected || tier === "block") {
+            if (args.profileId) throw new HansonError("FORBIDDEN", "Diagnostics unavailable for this profile.");
+            continue;
+          }
+          if (tier === "ask") {
+            if (!args.profileId || !ctx.browser.authorizeDiagnostics) continue;
+            const binding = createHash("sha256").update(JSON.stringify([scope, args.reasonCode, args.sinceMinutes, limit])).digest("hex");
+            ctx.browser.authorizeDiagnostics(clientId, p.id, binding);
+          }
+          ids.push(p.id);
+        }
+        const diagnostics = scope === "live"
+          ? getRecentStructuredDiagnostics(50, clientId).filter(row => row.profileId && ids.includes(row.profileId)
+            && row.timestamp >= since && (!args.reasonCode || row.reasonSubcode === args.reasonCode)).slice(-limit)
+          : store.recovery?.diagnostics(clientId, ids, scope, since, limit, args.reasonCode) ?? [];
         const diag = getDiagnosticsContext?.() ?? null;
         // Raw daemon output can contain provider-controlled text, even after pattern redaction.
         // Keep response keys stable for clients, but return no unstructured log lines.
-        const nodeHealth = summarizeNodeHealth(diag ?? undefined, store.listAudit(25));
+        const nodeHealth = summarizeNodeHealth(diag ?? undefined, ids.length ? store.listAudit(25) : []);
+        const health = ids.length ? diag?.runtimeHealth?.() : undefined;
         store.appendAudit({
           clientId,
           profileId: null,
@@ -798,17 +838,27 @@ export function registerReadDaemonLogsTool(ctx: McpToolRegistrationContext): voi
           startedAt: diag?.startedAt ?? null,
           nodeHealth,
           ...memoryDiagnostics(),
-          ...diag?.runtimeHealth?.(),
-          diagnostics: getRecentStructuredDiagnostics(25, clientId),
+          ...(health ? { rssLast15m: health.rssLast15m, hostMemoryPressure: health.hostMemoryPressure,
+            orphanDaemonPidsCount: health.orphanDaemonPidsCount } : {}),
+          scope, diagnostics,
+          ...(scope === "watchdog" && ids.length ? { watchdog: {
+            restartsLastHour: store.runtimeCounts?.().watchdogRestartsLastHour ?? 0,
+            matchingTimeouts: diagnostics.length,
+          } } : {}),
+          ...(scope !== "live" && !ids.length ? { guidance: "Select a permitted profileId to request scoped diagnostics." } : {}),
+          ...(args.profileId && ids.length ? { runtimeState: scopedRuntimeState(ctx.browser, ids[0]!, clientId) } : {}),
           lineCount: 0,
           lines: [],
         });
       } catch (err) {
+        if (isHansonError(err) && err.code === "APPROVAL_REQUIRED") ctx.onPendingRequestCreated?.();
         return handleToolError({
           err,
           store,
           clientId,
-          profileId: null,
+          ...(isHansonError(err) && typeof err.details?.challengeId === "string"
+            ? { portalUrl: ctx.portalUrl("challenge", err.details.challengeId) } : {}),
+          profileId: args.profileId ?? null,
           action: "mcp.read_daemon_logs",
           origin: null,
         });

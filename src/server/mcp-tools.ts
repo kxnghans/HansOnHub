@@ -34,6 +34,7 @@ import {
   TOOL_LIST_REVISION_META_KEY,
   handleToolErrorImpl,
   safeOriginFromUrl,
+  scopedRuntimeState,
   sharedVaultLookupCache,
   type AuthReadGuidanceResult,
   type McpDiagnosticsContext,
@@ -95,9 +96,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       const recovery = store.recovery?.state(profileId);
       const handoff = recovery?.pending ? undefined : activeTakeoverHandoffId(profileId, recovery?.origin ?? params.origin);
       const url = handoff ? observedTakeoverUrl(profileId, handoff) : portalUrl("takeover", profileId);
-      // A paused journal is not necessarily a sign-in. Never give the agent the operator's token.
+      // Only session_status can expose the caller’s own interrupted operation ID.
       const pause = recovery?.paused && recovery.pending
-        ? new HansonError("PROFILE_PAUSED", "An interrupted write needs operator review in Take Over.", {
+        ? new HansonError("PROFILE_PAUSED", "An interrupted write needs review. Check session_status before continuing.", {
             reasonCode: "PENDING_RECOVERY_REQUIRES_CONFIRM",
           })
         : err;
@@ -130,6 +131,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         ? (pausedHandoffId ? observedTakeoverUrl(profileId, pausedHandoffId) : portalUrl("takeover", profileId))
         : undefined;
     return {
+      runtimeState: scopedRuntimeState(browser, profileId, clientId),
       profileKind: profile?.unmanaged ? "attached" as const : "managed" as const,
       browserKind: state.runtime?.browserKind ?? profile?.browserKind ?? "unknown",
       headless: state.runtime?.headless ?? null, runtimeStateReason,

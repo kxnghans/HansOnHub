@@ -404,11 +404,14 @@ export interface IBrowserRuntime {
     },
   ): Promise<TakeoverFrameSnapshot | undefined | void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
+  authorizeDiagnostics?(clientId: string, profileId: string, binding: string): void;
+  acknowledgeInterruption?(clientId: string, profileId: string, opId: string): void;
   getProfileRuntimeState?(profileId: string): ProfileRuntimeState | undefined;
   closeActiveSession?(profileId: string, pageId: string): Promise<void>;
   getWatchStatus?(profileId: string): { host?: string; headless: boolean; tabCount: number } | undefined;
   getAttachedBrowserKind?(profileId: string): BrowserKind | undefined;
   getTakeoverStreamMode?(profileId: string): TakeoverMode | null;
+  getTakeoverSessionGeneration?(profileId: string): number | null;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
   getTakeoverFrame?(
     profileId: string,

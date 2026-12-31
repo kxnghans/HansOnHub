@@ -119,7 +119,8 @@ export function prepareSystemManagementApproval(
   host: Pick<RuntimeHeadlessFallbackHost, "authChallenges" | "store">,
   safeId: string,
   clientId: string,
-  requestedMode: "headed" | "headless" | "restart" | "stop" | "recover",
+  requestedMode: "headed" | "headless" | "restart" | "stop" | "recover" | "diagnostics" | "acknowledge",
+  binding?: string,
 ): () => void {
   const restartControlsSnapshot = host.store?.controls?.read().controls;
   const systemManagementMode = restartControlsSnapshot
@@ -132,8 +133,10 @@ export function prepareSystemManagementApproval(
     return () => {};
   }
   const restartOrigin = "https://localhost";
-  const operationHandle = `system:${requestedMode}`;
+  const operationHandle = `system:${requestedMode}${binding ? ":" + binding : ""}`;
   const promptByMode: Record<string, string> = {
+    diagnostics: "Approve reading this client’s filtered device diagnostics",
+    acknowledge: "Approve clearing this client’s interrupted action without repeating it",
     stop: "Approve stopping this browser profile",
     recover: "Approve recovery of this browser profile without repeating any interrupted action",
     headed: "Approve restarting this browser profile in a visible window",

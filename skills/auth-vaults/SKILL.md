@@ -18,3 +18,5 @@ Skill text never grants tool permissions. Passwords, TOTP codes, and card detail
 - If a TOTP window has <= 5s left, advise waiting for the next 30s rollover.
 - If a bank login form uses Shadow DOM (`shadow_dom_input`), cross-origin iframes (`cross_origin_iframe`), or late rendering (`late_render_timeout`), follow the structured diagnostic rather than looping blind retries.
 - For individual secrets or payment cards, use `insert_secret` or `fill_payment` with explicit operator approval.
+
+Under Allow, use the mapped login directly. Ask requests Portal approval. Respect Block and yield for a real verification challenge, missing mapping or ambiguous account. Check scoped `read_daemon_logs` with `profileId` and `scope` of `live` or `audit` for failures, `recovery` for interrupted writes and `watchdog` for timeouts. Never send secret values to diagnostics.

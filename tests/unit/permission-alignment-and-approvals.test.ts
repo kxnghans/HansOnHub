@@ -129,6 +129,21 @@ describe("Global permission alignment and approval registration", () => {
       expect((await run("stop")).mode).toBe("stopped");
       expect(stopped).toBe(1);
       expect(store.recovery.unresolved("work")).toBe(token);
+      expect(() => runtime.acknowledgeInterruption("client-b", "work", token)).toThrow();
+      setMode("block");
+      expect(() => runtime.acknowledgeInterruption("client-a", "work", token)).toThrow();
+      setMode("ask");
+      expect(() => runtime.acknowledgeInterruption("client-a", "work", token)).toThrow();
+      const ack = runtime.listAuthChallenges().find(item => item.operation === "system:acknowledge:" + token)!;
+      expect((await runtime.respondAuthChallenge(String(ack.id), { action: "approve" })).ok).toBe(true);
+      runtime.acknowledgeInterruption("client-a", "work", token);
+      expect(store.recovery.unresolved("work")).toBeNull();
+      const next = store.recovery.fenceOperation("work", {clientId:"client-a", origin:null, action:"click",
+        targetSummary:null, subcode:"disconnected",dispatchOutcome:"possibly_dispatched"});
+      expect(() => runtime.acknowledgeInterruption("client-a", "work", next.opId)).toThrow();
+      setMode("allow");
+      runtime.acknowledgeInterruption("client-a", "work", next.opId);
+      expect(store.recovery.listFencedOps("work")).toEqual([]);
     } finally {
       await runtime.detachAll();
       store.close();

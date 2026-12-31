@@ -24,6 +24,8 @@ const REGISTERED_MCP_TOOLS = new Set([
   "request_policy_change",
   "read_staged_file",
   "read_daemon_logs",
+  "restart_profile",
+  "session_status",
   "node_diagnostics",
   "propose_vault_plugin",
   "skills",

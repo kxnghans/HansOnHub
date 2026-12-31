@@ -409,3 +409,14 @@ export interface McpToolRegistrationContext {
     origin?: string,
   ) => EffectiveFileTransfer;
 }
+
+/** Never include another client's interrupted operations in an MCP response. */
+export function scopedRuntimeState(browser: McpToolRegistrationContext["browser"], profileId: string, clientId: string) {
+  const state = browser.getProfileRuntimeState?.(profileId);
+  if (!state) return;
+  return {
+    ...state,
+    fencedOps: state.fencedOps.filter(op => op.clientId === clientId),
+    lastInterruptedAction: state.lastInterruptedAction?.clientId === clientId ? state.lastInterruptedAction : null,
+  };
+}
