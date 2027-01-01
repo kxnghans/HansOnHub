@@ -143,9 +143,15 @@ export function attachPermissionBridge(ctx: TakeoverRuntimeContext, session: Act
       });
       const current = () => epoch === generation && active.get(page)?.() === live && new URL(page.url()).origin === origin && mode() === decisionMode;
       if (decision === "deny" || !current()) return "deny";
-      const cdp = await context.newCDPSession(page);
+      // Permission overrides belong to the browser context. Keep the revocation
+      // channel alive even if the requesting target closes before its callback.
+      const browser = context.browser();
+      if (!browser) return "deny";
+      const target = await context.newCDPSession(page);
+      const { targetInfo } = await target.send("Target.getTargetInfo")
+        .finally(() => target.detach().catch(() => {}));
+      const cdp = await browser.newBrowserCDPSession();
       try {
-        const {targetInfo} = await cdp.send("Target.getTargetInfo");
         const apply = (setting: "prompt" | "granted") => applyBrowserPermission({
           send: (method, params) => cdp.send(method, {...params, browserContextId: targetInfo.browserContextId}),
         }, origin, name, setting);

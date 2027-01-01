@@ -552,7 +552,7 @@ export function WorkspaceNotifications({
   type Device = (typeof outdatedNodes)[number];
   const updateInfo = (item: Device) => nodes.find(n => n.id === item.nodeId)?.serviceUpdate;
   const canUpdate = (item: Device) => item.status === "online" && !!adapter.triggerNodeUpdate &&
-    updateInfo(item)?.canRemoteUpdate === true && item.targetVersion.includes("-beta.") === item.currentVersion.includes("-beta.");
+    updateInfo(item)?.canRemoteUpdate === true;
   const updateState = (item: Device) => {
     const info = updateInfo(item);
     if (updatingNodes[item.nodeId]) return "pending";
@@ -962,7 +962,7 @@ export function WorkspaceNotifications({
                           />
                         </div>
                         <small className="notif-version-delta mono">
-                          → v{updateTargetVersion}
+                          → {[...new Set(outdatedNodes.map(item => "v" + item.targetVersion))].join(" / ")}
                         </small>
                       </div>
                     </button>

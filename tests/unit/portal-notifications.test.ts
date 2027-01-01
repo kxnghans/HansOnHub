@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createInitialSnapshot } from "../../portal/src/hooks/usePortalSnapshot";
 import type { PortalLiveChallenge, PortalProfile } from "../../portal/src/types";
-import { derivePortalNotifications } from "../../portal/src/utils/notifications";
+import { deriveOutdatedNodes, derivePortalNotifications } from "../../portal/src/utils/notifications";
 import { resolvePortalFocus, sortByRecencyDesc } from "../../portal/src/utils/workspace";
 
 const NOW_ISO = "2026-12-24T12:00:00.000Z";
@@ -506,4 +506,14 @@ describe("unified system advisories and owned device re-pair notifications", () 
     expect(dismissed.outdatedNodes).toEqual([]);
     expect(dismissed.counts.total).toBe(0);
   });
+});
+
+test("fleet previews keep stable and beta updates on their installed release track", () => {
+  const { outdatedNodes } = deriveOutdatedNodes([
+    { id: "mac", status: "online", daemonVersion: "0.1.2-beta.3" },
+    { id: "pc", status: "online", daemonVersion: "0.1.1" },
+  ], { latestVersion: "0.1.2", updateAvailable: true, releaseUrl: null }, "0.1.2-beta.4");
+  expect(outdatedNodes.map(n => [n.nodeId, n.targetVersion])).toEqual([
+    ["mac", "0.1.2-beta.4"], ["pc", "0.1.2"],
+  ]);
 });

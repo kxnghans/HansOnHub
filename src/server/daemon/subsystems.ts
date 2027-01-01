@@ -142,7 +142,7 @@ export interface DaemonRelayDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (source: "local" | "relay", target?: string) => Promise<unknown>;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean) => Promise<unknown>;
   nudgeCloudSync: (delayMs?: number) => void;
   trackInFlight: <T>(fn: () => Promise<T>, options?: { countsAsActivity?: boolean }) => Promise<T>;
 }

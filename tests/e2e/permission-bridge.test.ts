@@ -46,3 +46,27 @@ test("Control grants geolocation once in Chromium and rejects stale and blocked 
     clearPermissionsForPage(page);
   } finally { await browser.close(); }
 }, 15000);
+
+test("closing a tab during Allow once removes its grant from the browser context", async () => {
+  const browser = await chromium.launch({ executablePath: discoverBrowser()?.executablePath });
+  try {
+    const context = await browser.newContext();
+    await context.route("https://permission.test/**", route =>
+      route.fulfill({ contentType: "text/html", body: "<p>Location</p>" }));
+    const [page, sibling] = await Promise.all([context.newPage(), context.newPage()]);
+    await Promise.all([page.goto("https://permission.test/"), sibling.goto("https://permission.test/")]);
+    // Hold the provider callback open so that closing the tab must release the grant.
+    await page.evaluate(() => { navigator.geolocation.getCurrentPosition = () => {}; });
+    const session = { page, mode: "control", profileId: "work", listeners: new Set(), frameRevision: 0 } as unknown as ActiveTakeoverSession;
+    const ctx = { sessions: new Map([["work",session]]), permissionMode: () => "ask" } as unknown as TakeoverRuntimeContext;
+    await attachPermissionBridge(ctx, session);
+    await page.evaluate(() => navigator.geolocation.getCurrentPosition(() => {}));
+    for (let i = 0; i < 100 && !session.permissionPrompt; i++) await Bun.sleep(20);
+    expect(resolvePermission(page, session.permissionPrompt!.promptId, "allow_once")).toBe(true);
+    const waitFor = (state: string) => sibling.waitForFunction(async expected =>
+      (await navigator.permissions.query({name:"geolocation"})).state === expected, state, { timeout: 2000 });
+    await waitFor("granted");
+    await page.close();
+    await waitFor("prompt");
+  } finally { await browser.close(); }
+}, 10000);

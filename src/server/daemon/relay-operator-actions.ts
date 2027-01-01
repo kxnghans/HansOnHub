@@ -88,7 +88,7 @@ export interface RelayOperatorDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (source: "local" | "relay", target?: string) => Promise<unknown>;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean) => Promise<unknown>;
   loginService: unknown;
 }
 
@@ -501,7 +501,8 @@ export async function dispatchRelayOperatorAction(
         error: { code: "FORBIDDEN", message: "Daemon update unavailable while paused." },
       };
     }
-    const result = await triggerDaemonUpdate("relay", typeof payload?.targetVersion === "string" ? payload.targetVersion : undefined);
+    const result = await triggerDaemonUpdate("relay",
+      typeof payload?.targetVersion === "string" ? payload.targetVersion : undefined, () => !checkFresh());
     return { status: 200, ok: true, data: result };
   }
 

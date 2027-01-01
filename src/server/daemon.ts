@@ -348,7 +348,7 @@ export class DaemonServer implements IDaemonServer {
         refreshVaultHealth: () => this.refreshVaultHealth(),
         connectBitwarden: (input, current) => this.connectBitwarden(input, current),
         getServiceUpdate,
-        triggerDaemonUpdate: (source, target) => this.triggerDaemonUpdate(source, target),
+        triggerDaemonUpdate: (source, target, current) => this.triggerDaemonUpdate(source, target, current),
         nudgeCloudSync: (delayMs) => this.cloudSyncCoordinator?.nudgeSync(delayMs),
         trackInFlight: (fn, opts) => this.trackInFlight(fn, opts),
       });
@@ -676,7 +676,7 @@ export class DaemonServer implements IDaemonServer {
     return jsonResponse({ error: { code: "VALIDATION_ERROR", message: "Not found" } }, 404);
   }
 
-  public async triggerDaemonUpdate(source: "local" | "relay" = "local", target?: string): Promise<{
+  public async triggerDaemonUpdate(source: "local" | "relay" = "local", target?: string, current?: () => boolean): Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;
@@ -688,7 +688,7 @@ export class DaemonServer implements IDaemonServer {
   }> {
     const check = await (this.checkForUpdatesImpl?.() ??
       checkForUpdates({ currentVersion: this.version }));
-    const result = (target && target === check.latestVersion ? this.serviceUpdate?.request(check) : undefined)
+    const result = (target && target === check.latestVersion && current?.() !== false ? this.serviceUpdate?.request(check) : undefined)
       ?? daemonUpdateGuidance(check);
     this.store.appendAudit({
       action: source === "relay" ? "relay.daemon.update" : "admin.daemon.update",
