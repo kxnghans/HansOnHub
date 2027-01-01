@@ -1,0 +1,60 @@
+[Unit]
+Description=HansOnHub Cloud Linux VM Runtime (loopback daemon + headless Chromium)
+Documentation=https://hansonhub.dev
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hansonhub
+Group=hansonhub
+WorkingDirectory=/opt/hansonhub
+
+# Optional operator-provisioned runtime secrets/config (0600, root:hansonhub).
+# Never bake secrets into container images or destinations.json.
+EnvironmentFile=-/etc/hansonhub/cloud-vm.env
+
+Environment=NODE_ENV=production
+Environment=HANSONHUB_HEADLESS=1
+Environment=HANSONHUB_HOME=/var/lib/hansonhub
+Environment=HANSONHUB_HOST=127.0.0.1
+Environment=HANSONHUB_PORT=43123
+Environment=CHROME_EXECUTABLE_PATH=/usr/bin/chromium
+
+ExecStart=/usr/local/bin/bun run /opt/hansonhub/dist/cli.js start --foreground --host 127.0.0.1 --port 43123
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Resource caps for single-tenant Cloud VM isolation
+MemoryMax=2G
+MemoryHigh=1600M
+TasksMax=512
+LimitNOFILE=65536
+
+# Strict systemd hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/hansonhub
+ReadOnlyPaths=/etc/hansonhub
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hansonhub-vm
+
+[Install]
+WantedBy=multi-user.target

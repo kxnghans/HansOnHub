@@ -1,0 +1,21 @@
+{
+  "name": "@hansonhub/tray",
+  "version": "0.1.0",
+  "description": "Lightweight zero-Electron desktop tray companion for the local loopback HansOnHub daemon",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "hansonhub-tray": "./src/cli-entry.ts"
+  },
+  "scripts": {
+    "start": "bun run src/cli-entry.ts --watch",
+    "once": "bun run src/cli-entry.ts --once --json",
+    "watch": "bun run src/cli-entry.ts --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

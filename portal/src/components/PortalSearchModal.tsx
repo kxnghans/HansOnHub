@@ -49,6 +49,7 @@ type SearchGroup = "Pending" | "Devices" | "Profiles" | "Sites";
 interface SearchResultItem {
   id: string;
   group: SearchGroup;
+  nodeId?: string;
   icon: IconName;
   origin?: string;
   platform?: string;
@@ -61,6 +62,35 @@ interface SearchResultItem {
 }
 
 const GROUP_ORDER: ReadonlyArray<SearchGroup> = ["Pending", "Devices", "Profiles", "Sites"];
+const NODE_GROUP_ORDER: ReadonlyArray<SearchGroup> = ["Devices", "Profiles", "Sites", "Pending"];
+
+interface ParsedSearchQuery {
+  nodeFilter: string | null;
+  terms: string[];
+}
+
+/* Parse optional `node:<name>` prefix (supports quoted multi-word names and bare `node:` jump). */
+function parseSearchQuery(rawQuery: string, nodes: PortalNode[]): ParsedSearchQuery {
+  const trimmed = rawQuery.trim();
+  const quoted = trimmed.match(/^node:"([^"]*)"(?:\s+(.*))?$/i);
+  if (quoted) {
+    return {
+      nodeFilter: (quoted[1] ?? "").trim().toLowerCase(),
+      terms: (quoted[2] ?? "").toLowerCase().split(/\s+/).filter(Boolean),
+    };
+  }
+  const prefixed = trimmed.match(/^node:(.*)$/i);
+  if (!prefixed) {
+    return { nodeFilter: null, terms: trimmed.toLowerCase().split(/\s+/).filter(Boolean) };
+  }
+  const rest = (prefixed[1] ?? "").trim().toLowerCase();
+  if (!rest) return { nodeFilter: "", terms: [] };
+  if (nodes.some((n) => `${n.name} ${n.id}`.toLowerCase().includes(rest))) {
+    return { nodeFilter: rest, terms: [] };
+  }
+  const parts = rest.split(/\s+/).filter(Boolean);
+  return { nodeFilter: parts[0] ?? "", terms: parts.slice(1) };
+}
 
 /* Render safe inline <mark> highlights matching the main hansonhub.dev search widget. */
 function highlightMatches(text: string, terms: readonly string[]) {
@@ -161,6 +191,7 @@ export function PortalSearchModal({
       items.push({
         id: `pending-proposal-${pr.id}`,
         group: "Pending",
+        nodeId: pr.nodeId ?? "local-node",
         icon: "alert",
         origin: pr.origin,
         title: host,
@@ -186,6 +217,7 @@ export function PortalSearchModal({
       items.push({
         id: `pending-setting-${sp.id}`,
         group: "Pending",
+        nodeId: sp.nodeId ?? undefined,
         icon: "alert",
         title: `${label} (${sp.requestedValue ? "On" : "Off"})`,
         breadcrumb: crumb || sp.clientId,
@@ -208,6 +240,7 @@ export function PortalSearchModal({
       items.push({
         id: `pending-approval-${ap.id}`,
         group: "Pending",
+        nodeId: ap.nodeId ?? "local-node",
         icon: "alert",
         origin: ap.origin,
         title: host,
@@ -233,6 +266,7 @@ export function PortalSearchModal({
       items.push({
         id: `pending-blocked-${key}`,
         group: "Pending",
+        nodeId: blocked.nodeId ?? "local-node",
         icon: "lock",
         origin: blocked.origin,
         title: host,
@@ -256,6 +290,7 @@ export function PortalSearchModal({
       items.push({
         id: `node-${node.id}`,
         group: "Devices",
+        nodeId: node.id,
         icon: "laptop",
         platform: node.platform,
         title: node.name,
@@ -280,6 +315,7 @@ export function PortalSearchModal({
       items.push({
         id: `profile-${pKey}`,
         group: "Profiles",
+        nodeId: profile.nodeId ?? "local-node",
         icon: "user",
         title: profile.name,
         breadcrumb: nodeName ? `${nodeName} · ${siteCount} sites` : `${siteCount} sites`,
@@ -304,6 +340,7 @@ export function PortalSearchModal({
         items.push({
           id: `site-${row.key}`,
           group: "Sites",
+          nodeId: profile.nodeId ?? "local-node",
           icon: "globe",
           origin: row.origin,
           title: host,
@@ -337,27 +374,45 @@ export function PortalSearchModal({
     nowTick,
   ]);
 
-  const queryTerms = useMemo(
-    () => query.trim().toLowerCase().split(/\s+/).filter(Boolean),
-    [query]
+  const parsedQuery = useMemo(() => parseSearchQuery(query, nodes), [query, nodes]);
+  const queryTerms = parsedQuery.terms;
+  const highlightTerms = useMemo(
+    () => (parsedQuery.nodeFilter ? [parsedQuery.nodeFilter, ...queryTerms] : queryTerms),
+    [parsedQuery.nodeFilter, queryTerms]
   );
+  const isNodeScopeMode = parsedQuery.nodeFilter !== null;
 
   const filtered = useMemo(() => {
-    const matching =
-      queryTerms.length === 0
-        ? allItems
-        : allItems.filter((item) => queryTerms.every((term) => item.searchText.includes(term)));
+    const matchedNodeIds = isNodeScopeMode
+      ? new Set(
+          nodes
+            .filter((n) => {
+              if (!parsedQuery.nodeFilter) return true;
+              const os = resolveOsIdentity(n.platform);
+              const osLabel = os.id === "unknown" ? n.platform : os.label;
+              return `${n.name} ${n.id} ${n.platform} ${osLabel}`.toLowerCase().includes(parsedQuery.nodeFilter);
+            })
+            .map((n) => n.id)
+        )
+      : null;
 
-    const cap = queryTerms.length === 0 ? 4 : 25;
+    const matching = allItems.filter((item) => {
+      if (matchedNodeIds && (!item.nodeId || !matchedNodeIds.has(item.nodeId))) return false;
+      if (queryTerms.length === 0) return isNodeScopeMode ? (parsedQuery.nodeFilter ? true : item.group === "Devices") : true;
+      return queryTerms.every((term) => item.searchText.includes(term));
+    });
+
+    const cap = !isNodeScopeMode && queryTerms.length === 0 ? 4 : 25;
+    const order = isNodeScopeMode ? NODE_GROUP_ORDER : GROUP_ORDER;
     const grouped: Array<{ group: SearchGroup; items: SearchResultItem[] }> = [];
-    for (const group of GROUP_ORDER) {
+    for (const group of order) {
       const list = matching.filter((item) => item.group === group).slice(0, cap);
       if (list.length > 0) {
         grouped.push({ group, items: list });
       }
     }
     return grouped;
-  }, [allItems, queryTerms]);
+  }, [allItems, nodes, isNodeScopeMode, parsedQuery.nodeFilter, queryTerms]);
 
   const flatResults = useMemo(
     () => filtered.flatMap((section) => section.items),
@@ -513,7 +568,15 @@ export function PortalSearchModal({
         aria-label="Workspace search results"
       >
         <div className="hh-search-header">
-          <span>{queryTerms.length === 0 ? "Workspace" : `Results for "${query.trim()}"`}</span>
+          <span>
+            {isNodeScopeMode
+              ? parsedQuery.nodeFilter
+                ? `Device scope: "${parsedQuery.nodeFilter}"`
+                : "Jump to device"
+              : queryTerms.length === 0
+                ? "Workspace"
+                : `Results for "${query.trim()}"`}
+          </span>
           <span>
             {flatResults.length} {flatResults.length === 1 ? "item" : "items"}
           </span>
@@ -576,11 +639,11 @@ export function PortalSearchModal({
                               item.group === "Sites" || item.group === "Pending" ? " mono" : ""
                             }`}
                           >
-                            {highlightMatches(item.title, queryTerms)}
+                            {highlightMatches(item.title, highlightTerms)}
                           </span>
                           {item.breadcrumb && (
                             <span className="hh-search-item-snippet">
-                              {highlightMatches(item.breadcrumb, queryTerms)}
+                              {highlightMatches(item.breadcrumb, highlightTerms)}
                             </span>
                           )}
                         </span>
@@ -604,6 +667,9 @@ export function PortalSearchModal({
             </span>
             <span className="hh-search-hint">
               <kbd>Esc</kbd> close
+            </span>
+            <span className="hh-search-hint">
+              <kbd>node:</kbd> device
             </span>
           </div>
           <span>Devices · Profiles · Sites</span>

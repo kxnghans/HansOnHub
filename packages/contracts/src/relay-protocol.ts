@@ -5,6 +5,7 @@
  * ceilings, constant-time secret comparison, and Web Crypto helpers never drift.
  */
 
+import { z } from "zod";
 import type { PopupDecision } from "./controls";
 
 /** Only exact hosted origins identify a Portal. Never infer deployment from a CLI version. */
@@ -122,6 +123,22 @@ export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
 export const RELAY_BINARY_DEFLATE_CAPABILITY = "binary_deflate_v1";
 export const RELAY_TAKEOVER_WS_CAPABILITY = "takeover_ws_v1";
 export const RELAY_TAKEOVER_WS_INPUT_CAPABILITY = "takeover_ws_input_v1";
+export const RELAY_TAKEOVER_WEBRTC_CAPABILITY = "takeover_webrtc_v1";
+export const RELAY_TAKEOVER_WEBCODECS_CAPABILITY = "takeover_webcodecs_v1";
+export const RELAY_NEGOTIATED_CAPABILITIES = [
+  "catalog_listen",
+  RELAY_BINARY_DEFLATE_CAPABILITY,
+  RELAY_TAKEOVER_WS_CAPABILITY,
+  RELAY_TAKEOVER_WS_INPUT_CAPABILITY,
+  RELAY_TAKEOVER_WEBRTC_CAPABILITY,
+  RELAY_TAKEOVER_WEBCODECS_CAPABILITY,
+] as const;
+export type RelayNegotiatedCapability = (typeof RELAY_NEGOTIATED_CAPABILITIES)[number];
+export const WEBRTC_MAX_SDP_BYTES = 64 * 1024;
+export const WEBRTC_MAX_ICE_CANDIDATE_CHARS = 2 * 1024;
+export const WEBRTC_MAX_CODEC_CONFIG_BASE64_CHARS = 8 * 1024;
+export const RELAY_WEBCODECS_VERSION = 0x02;
+export const RELAY_WEBCODECS_FLAG_KEYFRAME = 0x01;
 export const RELAY_BINARY_COMPRESS_THRESHOLD_BYTES = 1024;
 const RELAY_BINARY_MAGIC_0 = 0x48; // 'H'
 const RELAY_BINARY_MAGIC_1 = 0x48; // 'H'
@@ -238,6 +255,7 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "vaults_bindings",
   "skills_list",
   "daemon_update",
+  "webrtc_signal",
 ] as const;
 
 export type RelayTakeoverAction = (typeof RELAY_TAKEOVER_ACTIONS)[number];
@@ -336,6 +354,81 @@ export interface BrowserPermissionPrompt {
 export type RelayTakeoverMotionEvent =
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "move"; x: number; y: number; buttons?: number };
+
+const WebRtcSessionIdentityFields = {
+  sessionId: z.string().trim().min(1).max(128),
+  peerId: z.string().trim().min(1).max(128),
+  generation: z.number().int().positive(),
+};
+
+const BoundedSdpSchema = z
+  .string()
+  .min(1)
+  .max(WEBRTC_MAX_SDP_BYTES)
+  .refine(
+    (sdp) => new TextEncoder().encode(sdp).byteLength <= WEBRTC_MAX_SDP_BYTES,
+    "SDP exceeds 64 KiB byte limit",
+  );
+
+export const WebRtcSignalMessageSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("offer"),
+      ...WebRtcSessionIdentityFields,
+      sdp: BoundedSdpSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("answer"),
+      ...WebRtcSessionIdentityFields,
+      sdp: BoundedSdpSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("ice_candidate"),
+      ...WebRtcSessionIdentityFields,
+      candidate: z.string().min(1).max(WEBRTC_MAX_ICE_CANDIDATE_CHARS),
+      sdpMid: z.string().max(128).nullable().optional(),
+      sdpMLineIndex: z.number().int().min(0).max(64).nullable().optional(),
+      usernameFragment: z.string().max(256).nullable().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("close"),
+      ...WebRtcSessionIdentityFields,
+      reason: z.string().max(256).optional(),
+    })
+    .strict(),
+]);
+
+export type WebRtcSignalMessage = z.infer<typeof WebRtcSignalMessageSchema>;
+
+export const WEBCODECS_CODECS = ["vp8", "vp9", "avc1", "av01"] as const;
+export const WebCodecsCodecSchema = z.enum(WEBCODECS_CODECS);
+export type WebCodecsCodec = z.infer<typeof WebCodecsCodecSchema>;
+
+export const WebCodecsFrameHeaderSchema = z
+  .object({
+    codec: WebCodecsCodecSchema,
+    keyframe: z.boolean(),
+    timestampUs: z.number().finite().nonnegative(),
+    durationUs: z.number().finite().nonnegative().optional(),
+    width: z.number().int().min(1).max(16_384),
+    height: z.number().int().min(1).max(16_384),
+    revision: z.number().int().nonnegative(),
+    codecConfigBase64: z
+      .string()
+      .min(1)
+      .max(WEBRTC_MAX_CODEC_CONFIG_BASE64_CHARS)
+      .regex(BASE64_PATTERN, "Invalid base64 codec configuration")
+      .optional(),
+  })
+  .strict();
+
+export type WebCodecsFrameHeader = z.infer<typeof WebCodecsFrameHeaderSchema>;
 
 export interface RelayTakeoverInputFrame {
   type: "takeover_input";
