@@ -33,7 +33,7 @@ import {
   PEER_PROBE_HEADER,
   probeLocalPeerNodes,
 } from "../peer-probe";
-import { listVisibleSkills, readVisibleSkill } from "../skills-registry";
+import { listSkillPreviews } from "../skills-registry";
 import {
   isLocalLoopbackRequest,
   parseInput,
@@ -42,7 +42,6 @@ import {
   type AdminStatusHelpers,
 } from "./shared.ts";
 
-const SKILL_PREVIEW_MAX_CHARS = 16_384;
 
 const UpsertLocalPeerInputSchema = z.object({
   id: SafeIdentifierSchema.optional(),
@@ -284,18 +283,7 @@ export async function handleStatusAndPeersRoutes(
       visibleProfileIds: store.listProfiles().map((p) => p.id),
       grantedOrigins: store.listPolicies({ activeOnly: true }).map((p) => p.origin),
     };
-    const skills = listVisibleSkills(scope).map((summary) => {
-      try {
-        const doc = readVisibleSkill(scope, { name: summary.name });
-        const content =
-          doc.content.length > SKILL_PREVIEW_MAX_CHARS
-            ? `${doc.content.slice(0, SKILL_PREVIEW_MAX_CHARS)}\n…`
-            : doc.content;
-        return { ...summary, content };
-      } catch {
-        return summary;
-      }
-    });
+    const skills = listSkillPreviews(scope);
     return jsonResponse({ skills });
   }
 

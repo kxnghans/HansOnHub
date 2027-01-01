@@ -1,34 +1,40 @@
+import { useEffect, useRef, useState } from "react";
 import type { Scope } from "./ScopePicker";
-import { SegmentedControl } from "./SegmentedControl";
 import { PortalIcon } from "./Icons";
 import type {
   PermissionsPreset,
-  TriStatePermission,
   PortalSnapshot,
   PortalAdapter,
   ControlState,
 } from "../types";
-import { useEffect, useRef, useState } from "react";
-import type {
-  KeepAwakeMode,
-  PopupDecision,
-  RunInBackgroundMode,
-} from "../../../src/contracts/controls";
-import { canonicalLayer, controlOverrides, PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
+import { canonicalLayer, resolveControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
-import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
+import { agentActionsPreset } from "../utils/agent-actions";
 import { mergeHubEdit, saveControlEdits } from "../utils/control-save";
-import { supportsExtendedControls, supportsStagingAllowanceControls } from "../utils/controls-compat";
 import { jsonEqual } from "../utils/snapshot-diff";
+import {
+  applyAgentActionToControls,
+  applyAgentPresetToControls,
+  applyAutoLaunchToControls,
+  applyAutoUpdateToControls,
+  applyKeepAwakeToControls,
+  applyPermissionBoolFlagToControls,
+  applyPermissionPresetToControls,
+  applyPopupsToControls,
+  applyRunInBgToControls,
+  cleanupEmptyProfileLayer,
+  computeHubDrift,
+  derivePreset,
+  matchesBundle,
+  PRESET_BUNDLES,
+  resolveAtScope,
+  type PermissionBundle,
+} from "./controls/controls-model";
+import { PermissionsSection } from "./controls/PermissionsSection";
+import { AgentActionsSection } from "./controls/AgentActionsSection";
+import { RuntimeSection } from "./controls/RuntimeSection";
 
 const SLIDE_BEFORE_MODAL_MS = 220;
-
-type PermissionBooleanKey =
-  | "strictMode"
-  | "read"
-  | "write"
-  | "files"
-  | "submitAndDelete";
 
 type Props = Pick<
   PortalSnapshot,
@@ -40,49 +46,6 @@ type Props = Pick<
   onStrictModeChange?: (strictMode: boolean) => void;
   refresh: () => void;
 };
-
-interface PermissionBundle {
-  strictMode: boolean;
-  read: boolean;
-  write: boolean;
-  files: boolean;
-  submitAndDelete: boolean;
-}
-
-function toPermissionBundle(preset: Exclude<PermissionsPreset, "custom">): PermissionBundle {
-  const cfg = PERMISSION_PRESET_CONFIGS[preset];
-  return {
-    strictMode: cfg.strictMode,
-    read: cfg.read,
-    write: cfg.write,
-    files: cfg.files,
-    submitAndDelete: cfg.submitAndDelete,
-  };
-}
-
-const PRESET_BUNDLES: Record<Exclude<PermissionsPreset, "custom">, PermissionBundle> = {
-  block: toPermissionBundle("block"),
-  ask: toPermissionBundle("ask"),
-  allow: toPermissionBundle("allow"),
-};
-
-function matchesBundle(current: PermissionBundle, target: PermissionBundle): boolean {
-  return (
-    current.strictMode === target.strictMode &&
-    current.read === target.read &&
-    current.write === target.write &&
-    current.files === target.files &&
-    current.submitAndDelete === target.submitAndDelete
-  );
-}
-
-function derivePreset(current: PermissionBundle, forcedCustom: boolean): PermissionsPreset {
-  if (forcedCustom) return "custom";
-  if (matchesBundle(current, PRESET_BUNDLES.block)) return "block";
-  if (matchesBundle(current, PRESET_BUNDLES.ask)) return "ask";
-  if (matchesBundle(current, PRESET_BUNDLES.allow)) return "allow";
-  return "custom";
-}
 
 export function ScopedControls({
   selection,
@@ -169,12 +132,8 @@ export function ScopedControls({
 
   const committedControls = states[id]?.controls;
   const controls = draft?.[id]?.controls ?? committedControls;
-  const atScope = (c: ControlState["controls"]) =>
-    scope === "profile" && profile
-      ? resolveControls(c, { profileId: profile.id, profileProtected: profile.isProtected })
-      : resolveControls(scope === "node" ? { ...c, profiles: {} } : { ...c, node: {}, profiles: {} });
-  const effective = controls ? atScope(controls) : undefined;
-  const committedEffective = committedControls ? atScope(committedControls) : undefined;
+  const effective = controls ? resolveAtScope(controls, scope, profile) : undefined;
+  const committedEffective = committedControls ? resolveAtScope(committedControls, scope, profile) : undefined;
 
   useEffect(() => {
     if (committedEffective !== undefined) {
@@ -191,9 +150,6 @@ export function ScopedControls({
       ? resolveControls({ ...controls, profiles: {} })
       : resolveControls({ ...controls, node: {}, profiles: {} });
 
-  const agentSecretsSignIn: TriStatePermission = effective.agentSecretsSignIn;
-  const autoLaunchMode: TriStatePermission = effective.autoLaunchBrowser;
-
   const currentPermissions: PermissionBundle = {
     strictMode: effective.strictMode,
     read: effective.read,
@@ -202,108 +158,22 @@ export function ScopedControls({
     submitAndDelete: effective.submitAndDelete,
   };
 
-  const hubEntries =
-    scope === "hub"
-      ? Object.entries(draft ?? states).map(([nodeKey, s]) => ({
-          nodeKey,
-          online: nodes.find((n) => n.id === nodeKey)?.status === "online",
-          extended: local || supportsExtendedControls(nodes.find((n) => n.id === nodeKey)?.daemonVersion),
-          paymentsSupported: local || supportsStagingAllowanceControls(nodes.find((n) => n.id === nodeKey)?.daemonVersion),
-          resolved: resolveControls({ ...s.controls, node: {}, profiles: {} }),
-        }))
-      : [];
-  const hubDriftFor = <T,>(
-    pick: (r: ReturnType<typeof resolveControls>) => T,
-    options?: { extendedOnly?: boolean; paymentsOnly?: boolean },
-  ): boolean => {
-    if (scope !== "hub") return false;
-    const pool = options?.paymentsOnly
-      ? hubEntries.filter((e) => e.paymentsSupported)
-      : options?.extendedOnly
-        ? hubEntries.filter((e) => e.extended)
-        : hubEntries;
-    return pool.length > 1 && new Set(pool.map((e) => pick(e.resolved))).size > 1;
-  };
-
-  // Prefer capability-compatible nodes when checking Global permission drift so an offline or
-  // older <= beta.16 node with stripped fields never locks the Global selector on "Custom".
-  const capablePermEntries = hubEntries.filter((e) => e.paymentsSupported);
-  const permDriftPool = capablePermEntries.length > 0 ? capablePermEntries : hubEntries;
-  const hubPermDrift =
-    scope === "hub" &&
-    permDriftPool.length > 1 &&
-    new Set(
-      permDriftPool.map(({ resolved: eff }) =>
-        derivePreset(
-          {
-            strictMode: eff.strictMode,
-            read: eff.read,
-            write: eff.write,
-            files: eff.files,
-            submitAndDelete: eff.submitAndDelete,
-          },
-          false,
-        ),
-      ),
-    ).size > 1;
-  const hubAgentDrift =
-    scope === "hub" &&
-    hubEntries.length > 1 &&
-    new Set(
-      hubEntries.map(({ extended, resolved: eff }) =>
-        extended
-          ? agentActionsPreset(eff)
-          : !eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "block"
-            ? "block"
-            : eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "ask"
-              ? "ask"
-              : eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "allow"
-                ? "allow"
-                : "custom",
-      ),
-    ).size > 1;
-  const hubAddSitesDrift = hubDriftFor((eff) => eff.allowAgentsToAddSites);
-  const hubSecretsDrift = hubDriftFor((eff) => eff.agentSecretsSignIn);
-  const hubSysMgmtDrift = hubDriftFor((eff) => eff.systemManagement, { extendedOnly: true });
-  const hubSecConfigDrift = hubDriftFor((eff) => eff.securityConfig, { extendedOnly: true });
-  const hubPaymentsDrift = hubDriftFor((eff) => eff.agentPayments, { paymentsOnly: true });
-  const hubAutoLaunchDrift = hubDriftFor((eff) => eff.autoLaunchBrowser);
-  const hubRunInBgDrift = hubDriftFor((eff) => eff.runInBackground);
-  const hubPopupsDrift = hubDriftFor((eff) => eff.popups, { extendedOnly: true });
-  const hubKeepAwakeDrift = hubDriftFor((eff) => eff.keepAwake);
-  const hubAutoUpdateDrift = hubDriftFor((eff) => eff.autoUpdate, { extendedOnly: true });
-
-  // Prefer an online, capability-current node as Global baseline so older/offline nodes never
-  // force stripped post-beta.15/16 controls to stick on Custom.
-  const primaryHubPerm =
-    scope === "hub"
-      ? (hubEntries.find((e) => e.paymentsSupported && e.online) ??
-          hubEntries.find((e) => e.paymentsSupported) ??
-          hubEntries.find((e) => e.online))?.resolved ?? effective
-      : effective;
-  const primaryHubExtended =
-    scope === "hub"
-      ? (hubEntries.find((e) => e.extended && e.online) ??
-          hubEntries.find((e) => e.extended) ??
-          hubEntries.find((e) => e.online))?.resolved ?? effective
-      : effective;
-  const displayedPermEffective = scope === "hub" ? primaryHubPerm : effective;
-  const displayedAgentEffective = scope === "hub" ? primaryHubExtended : effective;
+  const drift = computeHubDrift(scope, draft ?? states, nodes, local, effective);
   const displayedPermissions: PermissionBundle = {
-    strictMode: displayedPermEffective.strictMode,
-    read: displayedPermEffective.read,
-    write: displayedPermEffective.write,
-    files: displayedPermEffective.files,
-    submitAndDelete: displayedPermEffective.submitAndDelete,
+    strictMode: drift.displayedPermEffective.strictMode,
+    read: drift.displayedPermEffective.read,
+    write: drift.displayedPermEffective.write,
+    files: drift.displayedPermEffective.files,
+    submitAndDelete: drift.displayedPermEffective.submitAndDelete,
   };
 
-  const activePreset = hubPermDrift
+  const activePreset = drift.hubPermDrift
     ? "custom"
     : derivePreset(displayedPermissions, customActiveScope === scopeExtKey);
   const activeAgentPreset =
-    hubAgentDrift || agentCustomScope === scopeExtKey
+    drift.hubAgentDrift || agentCustomScope === scopeExtKey
       ? "custom"
-      : agentActionsPreset(displayedAgentEffective);
+      : agentActionsPreset(drift.displayedAgentEffective);
 
   const clearDraftModal = () => {
     if (impactTimerRef.current !== null) {
@@ -350,20 +220,7 @@ export function ScopedControls({
     }
   };
 
-  const isProfileLocked = busy || (scope === "profile" && (!profile || profile.isProtected));
-
-  const getLayer = (c: ControlState["controls"]) =>
-    scope === "profile" && profile
-      ? (c.profiles[profile.id] ??= {})
-      : scope === "node"
-        ? c.node
-        : c.hub;
-
-  const cleanupEmptyProfileLayer = (c: ControlState["controls"]) => {
-    if (scope === "profile" && profile && c.profiles[profile.id] && Object.keys(c.profiles[profile.id]!).length === 0) {
-      delete c.profiles[profile.id];
-    }
-  };
+  const isProfileLocked = busy || (scope === "profile" && (!profile || Boolean(profile.isProtected)));
 
   const applyPermissionPreset = (preset: PermissionsPreset) => {
     if (preset === "custom") {
@@ -371,647 +228,102 @@ export function ScopedControls({
       setCustomActiveScope(scopeExtKey);
       return;
     }
-
     const bundle = PRESET_BUNDLES[preset];
     // If user only clicked Custom to peek at Details without changing anything (and no cross-node drift), exit Custom cleanly.
-    if (!hubPermDrift && matchesBundle(currentPermissions, bundle)) {
+    if (!drift.hubPermDrift && matchesBundle(currentPermissions, bundle)) {
       setCustomActiveScope(null);
       return;
     }
-
-    change((c) => {
-      const before = atScope(c);
-      const target = getLayer(c);
-      const parent =
-        scope === "profile"
-          ? resolveControls({ ...c, profiles: {} })
-          : resolveControls({ ...c, node: {}, profiles: {} });
-      delete target.stagingEnabled;
-      delete target.filesAndStaging;
-      delete target.destructive;
-      delete target.submitAndDestructive;
-      // Do not keep the legacy combined preset: it would alter agent-action defaults at this layer.
-      if (target.permissionsPreset && target.permissionsPreset !== "custom") {
-        writeAgentActions(target, before);
-      }
-      delete target.permissionsPreset;
-
-      const permKeys: readonly PermissionBooleanKey[] = [
-        "strictMode",
-        "read",
-        "write",
-        "files",
-        "submitAndDelete",
-      ];
-      for (const k of permKeys) {
-        if (scope !== "hub" && bundle[k] === parent[k]) {
-          delete target[k];
-        } else {
-          target[k] = bundle[k];
-        }
-      }
-      cleanupEmptyProfileLayer(c);
-    }, scope === "hub");
+    change((c) => applyPermissionPresetToControls(c, scope, profile, preset), scope === "hub");
   };
-
-  const setPermissionBoolFlag = (field: PermissionBooleanKey, nextValue: boolean) => {
-    change((c) => {
-      const before = atScope(c);
-      const target = getLayer(c);
-      const parent =
-        scope === "profile"
-          ? resolveControls({ ...c, profiles: {} })
-          : resolveControls({ ...c, node: {}, profiles: {} });
-      if (field === "files") {
-        delete target.stagingEnabled;
-        delete target.filesAndStaging;
-      }
-      if (field === "submitAndDelete") {
-        delete target.destructive;
-        delete target.submitAndDestructive;
-      }
-      // Materialize legacy combined preset before mutating an individual flag so sibling flags stay intact.
-      if (target.permissionsPreset && target.permissionsPreset !== "custom") {
-        writeAgentActions(target, before);
-        const permKeys: readonly PermissionBooleanKey[] = [
-          "strictMode",
-          "read",
-          "write",
-          "files",
-          "submitAndDelete",
-        ];
-        for (const k of permKeys) {
-          if (k !== field) {
-            if (scope !== "hub" && before[k] === parent[k]) delete target[k];
-            else target[k] = before[k];
-          }
-        }
-        delete target.permissionsPreset;
-      }
-      if (scope !== "hub" && nextValue === parent[field]) {
-        delete target[field];
-      } else {
-        target[field] = nextValue;
-      }
-      cleanupEmptyProfileLayer(c);
-    }, scope === "hub");
-  };
-
-  const setAgentPreset = (preset: AgentActionsPreset) => {
-    if (preset === "custom") {
-      setAgentDetailsOpen(true);
-      setAgentCustomScope(scopeExtKey);
-      return;
-    }
-    if (!hubAgentDrift && agentActionsPreset(displayedAgentEffective) === preset) {
-      setAgentCustomScope(null);
-      return;
-    }
-    change((c) => {
-      const target = getLayer(c);
-      const parent =
-        scope === "profile"
-          ? resolveControls({ ...c, profiles: {} })
-          : resolveControls({ ...c, node: {}, profiles: {} });
-      writeAgentActions(target, preset);
-      if (scope !== "hub") {
-        delete target.agentActionsPreset;
-        if (target.allowAgentsToAddSites === parent.allowAgentsToAddSites) delete target.allowAgentsToAddSites;
-        if (target.agentSecretsSignIn === parent.agentSecretsSignIn) delete target.agentSecretsSignIn;
-        if (target.systemManagement === parent.systemManagement) delete target.systemManagement;
-        if (target.securityConfig === parent.securityConfig) delete target.securityConfig;
-      }
-      cleanupEmptyProfileLayer(c);
-    }, scope === "hub");
-  };
-
-  const setAgentAction = <
-    K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig" | "agentPayments",
-  >(
-    field: K,
-    value: ResolvedControls[K],
-  ) => {
-    change((c) => {
-      const before = atScope(c);
-      const target = getLayer(c);
-      const parent =
-        scope === "profile"
-          ? resolveControls({ ...c, profiles: {} })
-          : resolveControls({ ...c, node: {}, profiles: {} });
-      if (field !== "agentPayments") {
-        if (target.agentActionsPreset && target.agentActionsPreset !== "custom") {
-          writeAgentActions(target, before);
-        }
-        delete target.agentActionsPreset;
-      }
-      if (scope !== "hub" && value === parent[field] &&
-          (field === "agentPayments" || !target.permissionsPreset || target.permissionsPreset === "custom")) {
-        delete target[field];
-      } else if (field === "allowAgentsToAddSites" && typeof value === "boolean") {
-        target.allowAgentsToAddSites = value;
-      } else if (field === "agentSecretsSignIn" && typeof value === "string") {
-        target.agentSecretsSignIn = value as TriStatePermission;
-      } else if (field === "systemManagement" && typeof value === "string") {
-        target.systemManagement = value as TriStatePermission;
-      } else if (field === "securityConfig" && (value === "block" || value === "ask")) {
-        target.securityConfig = value;
-      } else if (field === "agentPayments" && (value === "block" || value === "ask" || value === "allow")) {
-        target.agentPayments = value;
-      }
-      cleanupEmptyProfileLayer(c);
-    }, scope === "hub");
-  };
-
-  const setAutoUpdate = (enabled: boolean) => {
-    change((c) => {
-      const target = scope === "node" ? c.node : c.hub;
-      if (scope === "node" && parentEffective.autoUpdate === enabled) {
-        delete target.autoUpdate;
-      } else {
-        target.autoUpdate = enabled;
-      }
-    }, scope === "hub");
-  };
-
-  const setAutoLaunchMode = (nextMode: TriStatePermission) => {
-    change((c) => {
-      const target = getLayer(c);
-      if (scope !== "hub" && nextMode === parentEffective.autoLaunchBrowser) {
-        delete target.autoLaunchBrowser;
-        delete target.autoLaunch;
-      } else {
-        target.autoLaunchBrowser = nextMode;
-        delete target.autoLaunch;
-      }
-    }, scope === "hub");
-  };
-
-  const setRunInBackground = (mode: RunInBackgroundMode) => {
-    change((c) => {
-      const target = getLayer(c);
-      delete target.headlessMode;
-      if (scope !== "hub" && mode === parentEffective.runInBackground) {
-        delete target.runInBackground;
-      } else {
-        target.runInBackground = mode;
-      }
-    }, scope === "hub");
-  };
-
-  const setPopups = (mode: PopupDecision) => {
-    change((c) => {
-      const target = getLayer(c);
-      if (scope !== "hub" && mode === parentEffective.popups) {
-        delete target.popups;
-      } else {
-        target.popups = mode;
-      }
-      cleanupEmptyProfileLayer(c);
-    }, scope === "hub");
-  };
-
-  const setKeepAwake = (mode: KeepAwakeMode) => {
-    change((c) => {
-      const target = scope === "node" ? c.node : c.hub;
-      delete target.awake;
-      if (scope === "node" && parentEffective.keepAwake === mode) {
-        delete target.keepAwake;
-      } else {
-        target.keepAwake = mode;
-      }
-    }, scope === "hub");
-  };
-
-  const permissionTiles: ReadonlyArray<{
-    id: string;
-    label: string;
-    sub?: string;
-    checked: boolean;
-    onToggle: () => void;
-    disabled?: boolean;
-  }> = [
-    {
-      id: "strict-mode",
-      label: "Strict mode",
-      checked: effective.strictMode,
-      onToggle: () => setPermissionBoolFlag("strictMode", !effective.strictMode),
-      disabled: isProfileLocked,
-    },
-    {
-      id: "read-default",
-      label: "Read",
-      checked: effective.read,
-      onToggle: () => setPermissionBoolFlag("read", !effective.read),
-      disabled: isProfileLocked,
-    },
-    {
-      id: "write-default",
-      label: "Write",
-      checked: effective.write,
-      onToggle: () => setPermissionBoolFlag("write", !effective.write),
-      disabled: isProfileLocked,
-    },
-    {
-      id: "files-default",
-      label: "Files",
-      checked: effective.files,
-      onToggle: () => setPermissionBoolFlag("files", !effective.files),
-      disabled: isProfileLocked,
-    },
-    {
-      id: "submit-delete-default",
-      label: "Submit & delete",
-      checked: effective.submitAndDelete,
-      onToggle: () => setPermissionBoolFlag("submitAndDelete", !effective.submitAndDelete),
-      disabled: isProfileLocked,
-    },
-  ];
 
   return (
     <div className="scoped-controls">
-      {/* Permissions preset + bare Details disclosure */}
-      <div className="hub-permissions-block" role="group" aria-label="Permissions">
-        <div className="hub-permissions-head">
-          <div className="hub-permissions-copy">
-            <strong>Permissions</strong>
-          </div>
-          <div className="hub-permissions-controls">
-            <SegmentedControl
-              className="permissions-preset-seg"
-              ariaLabel="Permissions preset"
-              role="radiogroup"
-              display="text-only"
-              size="sm"
-              equalWidth
-              disabled={isProfileLocked}
-              value={activePreset}
-              onChange={applyPermissionPreset}
-              options={[
-                { value: "block", label: "Block", tone: "deny" },
-                { value: "ask", label: "Ask", tone: "approve" },
-                { value: "custom", label: "Custom", tone: "accent" },
-                { value: "allow", label: "Allow", tone: "allow" },
-              ]}
-            />
-            <button
-              type="button"
-              className="details-disclosure-btn"
-              aria-expanded={detailsOpen}
-              aria-controls="hub-permission-details"
-              onClick={() => setDetailsOpen((prev) => !prev)}
-            >
-              <span>Details</span>
-              <PortalIcon
-                name="chevronRight"
-                size={14}
-                className={detailsOpen ? "details-disclosure-chevron is-open" : "details-disclosure-chevron"}
-              />
-            </button>
-          </div>
-        </div>
+      <PermissionsSection
+        scope={scope}
+        profile={profile}
+        controls={controls}
+        effective={effective}
+        parentEffective={parentEffective}
+        activePreset={activePreset}
+        isProfileLocked={isProfileLocked}
+        busy={busy}
+        readOnly={readOnly}
+        detailsOpen={detailsOpen}
+        onToggleDetails={() => setDetailsOpen((prev) => !prev)}
+        onApplyPreset={applyPermissionPreset}
+        onToggleFlag={(field, nextValue) =>
+          change((c) => applyPermissionBoolFlagToControls(c, scope, profile, field, nextValue), scope === "hub")
+        }
+        onInheritFiles={() => {
+          if (!profile) return;
+          change((c) => {
+            const layer = canonicalLayer(c.profiles[profile.id] ?? {});
+            delete layer.files;
+            c.profiles[profile.id] = layer;
+            cleanupEmptyProfileLayer(c, scope, profile);
+          });
+        }}
+      />
 
-        {detailsOpen && (
-          <div id="hub-permission-details" className="hub-permissions-details">
-            <div className="hub-toggle-grid" role="group" aria-label="Granular permission controls">
-              {permissionTiles.map((tile) => (
-                <div
-                  key={tile.id}
-                  className="hub-toggle-tile"
-                >
-                  <div className="hub-toggle-copy">
-                    <span className="hub-toggle-label">{tile.label}</span>
-                    {tile.sub && <span className="hub-toggle-sub">{tile.sub}</span>}
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={tile.checked}
-                    aria-label={tile.label}
-                    disabled={tile.disabled}
-                    className={tile.checked ? "toggle-switch is-on" : "toggle-switch"}
-                    onClick={tile.onToggle}
-                  >
-                    <span className="toggle-thumb" />
-                  </button>
-                </div>
-              ))}
+      <AgentActionsSection
+        effective={effective}
+        displayedAgentEffective={drift.displayedAgentEffective}
+        agentSecretsSignIn={effective.agentSecretsSignIn}
+        activeAgentPreset={activeAgentPreset}
+        isProfileLocked={isProfileLocked}
+        detailsOpen={agentDetailsOpen}
+        hubAddSitesDrift={drift.hubAddSitesDrift}
+        hubSecretsDrift={drift.hubSecretsDrift}
+        hubSysMgmtDrift={drift.hubSysMgmtDrift}
+        hubSecConfigDrift={drift.hubSecConfigDrift}
+        hubPaymentsDrift={drift.hubPaymentsDrift}
+        onToggleDetails={() => setAgentDetailsOpen((prev) => !prev)}
+        onSetAgentPreset={(preset) => {
+          if (preset === "custom") {
+            setAgentDetailsOpen(true);
+            setAgentCustomScope(scopeExtKey);
+            return;
+          }
+          if (!drift.hubAgentDrift && agentActionsPreset(drift.displayedAgentEffective) === preset) {
+            setAgentCustomScope(null);
+            return;
+          }
+          change((c) => applyAgentPresetToControls(c, scope, profile, preset), scope === "hub");
+        }}
+        onSetAgentAction={(field, value) =>
+          change((c) => applyAgentActionToControls(c, scope, profile, field, value), scope === "hub")
+        }
+      />
 
-            </div>
-            {scope === "profile" && profile && !profile.isProtected &&
-              controlOverrides(controls.profiles[profile.id]).files === false && (
-              <div className="hub-advanced-rule">
-                <span>Files is off for this profile. Device setting is {parentEffective.files ? "on" : "off"}.</span>
-                <button type="button" className="btn-ghost btn-sm" disabled={busy || readOnly}
-                  onClick={() => change(c => {
-                    const layer = canonicalLayer(c.profiles[profile.id] ?? {});
-                    delete layer.files;
-                    c.profiles[profile.id] = layer;
-                    cleanupEmptyProfileLayer(c);
-                  })}>
-                  Inherit Files
-                </button>
-              </div>
-            )}
-            <section className="hub-advanced-rules" aria-labelledby="hub-advanced-rules-heading">
-              <div className="hub-advanced-rules-head">
-                <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Guardrails</h3>
-                <span className="card-sub">Effective access and safety rules</span>
-              </div>
-              <div className="hub-guardrails-list">
-                <div className="hub-advanced-rule">
-                  <span>Page JavaScript</span>
-                  <span className="badge is-muted">Advanced clients only</span>
-                </div>
-                <div className="hub-advanced-rule">
-                  <span>Internal browser pages</span>
-                  <span className="badge is-muted">{effective.internalPages}</span>
-                </div>
-                {["Password changes", "Account deletion"].map((label) => (
-                  <div className="hub-advanced-rule" key={label}>
-                    <span>{label}</span>
-                    <span className="badge is-danger">
-                      <PortalIcon name="lock" size={11} />
-                      Block · Locked
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </div>
-        )}
-      </div>
-
-      <section className="hub-permissions-block hub-agent-actions" aria-labelledby="hub-agent-actions-heading">
-        <div className="hub-permissions-head">
-          <div className="hub-permissions-copy">
-            <h3 id="hub-agent-actions-heading" className="text-[14px] font-semibold m-0">Agent Actions</h3>
-          </div>
-          <div className="hub-permissions-controls">
-            <SegmentedControl
-              className="permissions-preset-seg"
-              ariaLabel="Agent Actions preset"
-              role="radiogroup"
-              display="text-only"
-              size="sm"
-              equalWidth
-              disabled={isProfileLocked}
-              value={activeAgentPreset}
-              onChange={setAgentPreset}
-              options={[
-                { value: "block", label: "Block", tone: "deny" },
-                { value: "ask", label: "Ask", tone: "approve" },
-                { value: "custom", label: "Custom", tone: "accent" },
-                { value: "allow", label: "Allow", tone: "allow" },
-              ]}
-            />
-            <button
-              type="button"
-              className="details-disclosure-btn"
-              aria-label="Agent Actions details"
-              aria-expanded={agentDetailsOpen}
-              aria-controls="hub-agent-actions-details"
-              onClick={() => setAgentDetailsOpen((prev) => !prev)}
-            >
-              <span>Details</span>
-              <PortalIcon
-                name="chevronRight"
-                size={14}
-                className={agentDetailsOpen ? "details-disclosure-chevron is-open" : "details-disclosure-chevron"}
-              />
-            </button>
-          </div>
-        </div>
-        {agentDetailsOpen && (
-          <div className="hub-permissions-details" id="hub-agent-actions-details">
-            <div className="hub-runtime-row">
-              <strong className="hub-toggle-label">Add sites</strong>
-              <SegmentedControl
-                className="compact-seg"
-                ariaLabel="Add sites"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={isProfileLocked}
-                value={hubAddSitesDrift ? null : effective.allowAgentsToAddSites ? "on" : "off"}
-                onChange={(value) => setAgentAction("allowAgentsToAddSites", value === "on")}
-                options={[
-                  { value: "off", label: "Off", tone: "deny" },
-                  { value: "on", label: "On", tone: "allow" },
-                ]}
-              />
-            </div>
-            <div className="hub-runtime-row">
-              <strong className="hub-toggle-label">Secrets &amp; sign-in</strong>
-              <SegmentedControl
-                className="compact-seg"
-                ariaLabel="Secrets and sign-in"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={isProfileLocked}
-                value={hubSecretsDrift ? null : agentSecretsSignIn}
-                onChange={(value) => setAgentAction("agentSecretsSignIn", value)}
-                options={[
-                  { value: "block", label: "Block", tone: "deny" },
-                  { value: "ask", label: "Ask", tone: "approve" },
-                  { value: "allow", label: "Allow", tone: "allow" },
-                ]}
-              />
-            </div>
-            <div className="hub-runtime-row">
-              <strong className="hub-toggle-label">System management</strong>
-              <SegmentedControl
-                className="compact-seg"
-                ariaLabel="System management"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={isProfileLocked}
-                value={hubSysMgmtDrift ? null : displayedAgentEffective.systemManagement}
-                onChange={(value) => setAgentAction("systemManagement", value)}
-                options={[
-                  { value: "block", label: "Block", tone: "deny" },
-                  { value: "ask", label: "Ask", tone: "approve" },
-                  { value: "allow", label: "Allow", tone: "allow" },
-                ]}
-              />
-            </div>
-            <div className="hub-runtime-row">
-              <strong className="hub-toggle-label">Security config</strong>
-              <SegmentedControl
-                className="compact-seg"
-                ariaLabel="Security config"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={isProfileLocked}
-                value={hubSecConfigDrift ? null : displayedAgentEffective.securityConfig}
-                onChange={(value) => {
-                  if (value === "block" || value === "ask") {
-                    setAgentAction("securityConfig", value);
-                  }
-                }}
-                options={[
-                  { value: "block", label: "Block", tone: "deny" },
-                  { value: "ask", label: "Ask", tone: "approve" },
-                  { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Security changes always require operator review" },
-                ]}
-              />
-            </div>
-            <div className="hub-runtime-row">
-              <div className="hub-runtime-copy">
-                <strong className="hub-toggle-label">Payments <span className="muted">(safe blind-fill)</span></strong>
-              </div>
-              <SegmentedControl
-                className="compact-seg"
-                ariaLabel="Payments"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={isProfileLocked}
-                value={hubPaymentsDrift ? null : displayedAgentEffective.agentPayments}
-                onChange={(value) => {
-                  if (value === "block" || value === "ask" || value === "allow") {
-                    setAgentAction("agentPayments", value);
-                  }
-                }}
-                options={[
-                  { value: "block", label: "Block", tone: "deny" },
-                  { value: "ask", label: "Ask", tone: "approve" },
-                  { value: "allow", label: "Allow", tone: "allow" },
-                ]}
-              />
-            </div>
-            <div className="hub-advanced-rule">
-              <span>Read-only daemon logs &amp; safe self-healing</span>
-              <span className="badge is-good">Always on</span>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Separate Runtime section unaffected by Permissions presets */}
-      <div className="hub-runtime-stack" role="group" aria-label="Runtime">
-        <div className="hub-section-kicker">Runtime</div>
-
-        <div className="hub-runtime-row">
-          <div className="hub-runtime-copy">
-            <strong>Auto-launch browser</strong>
-          </div>
-          <SegmentedControl
-            className="compact-seg"
-            ariaLabel="Auto-launch browser"
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            disabled={isProfileLocked}
-            value={hubAutoLaunchDrift ? null : autoLaunchMode}
-            onChange={setAutoLaunchMode}
-            options={[
-              { value: "block", label: "Block", tone: "deny" },
-              { value: "ask", label: "Ask", tone: "approve" },
-              { value: "allow", label: "Allow", tone: "allow" },
-            ]}
-          />
-        </div>
-
-        <div className="hub-runtime-row">
-          <div className="hub-runtime-copy">
-            <strong>Run in background</strong>
-          </div>
-          <SegmentedControl
-            className="compact-seg"
-            ariaLabel="Run in background"
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            disabled={isProfileLocked}
-            value={hubRunInBgDrift ? null : effective.runInBackground}
-            onChange={setRunInBackground}
-            options={[
-              { value: "off", label: "Off", tone: "deny" },
-              { value: "auto", label: "Auto", tone: "accent" },
-              { value: "on", label: "On", tone: "allow" },
-            ]}
-          />
-        </div>
-
-        <div className="hub-runtime-row">
-          <div className="hub-runtime-copy">
-            <strong>Pop-ups</strong>
-          </div>
-          <SegmentedControl
-            className="compact-seg popups-seg"
-            ariaLabel="Pop-ups"
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            disabled={isProfileLocked}
-            value={hubPopupsDrift ? null : effective.popups}
-            onChange={setPopups}
-            options={[
-              { value: "auto", label: "Auto", tone: "accent" },
-              { value: "allow", label: "Allow", tone: "allow" },
-              { value: "ask", label: "Ask", tone: "approve" },
-              { value: "block", label: "Block", tone: "deny" },
-            ]}
-          />
-        </div>
-
-        {scope !== "profile" && (
-          <>
-            <div className="hub-runtime-row">
-              <div className="hub-runtime-copy">
-                <strong>Keep awake</strong>
-              </div>
-              <SegmentedControl
-                className="compact-seg keep-awake-seg"
-                ariaLabel="Keep awake"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={busy}
-                value={hubKeepAwakeDrift ? null : effective.keepAwake}
-                onChange={setKeepAwake}
-                options={[
-                  { value: "off", label: "Off", tone: "deny" },
-                  { value: "running", label: "While running", tone: "accent" },
-                  { value: "always", label: "Always", tone: "allow" },
-                ]}
-              />
-            </div>
-            <div className="hub-runtime-row">
-              <div className="hub-runtime-copy">
-                <strong>Update notifications</strong>
-              </div>
-              <SegmentedControl
-                className="compact-seg"
-                ariaLabel="Update notifications"
-                role="radiogroup"
-                display="text-only"
-                size="sm"
-                equalWidth
-                disabled={busy}
-                value={hubAutoUpdateDrift ? null : displayedAgentEffective.autoUpdate ? "on" : "off"}
-                onChange={(value) => setAutoUpdate(value === "on")}
-                options={[
-                  { value: "off", label: "Off", tone: "deny" },
-                  { value: "on", label: "On", tone: "allow" },
-                ]}
-              />
-            </div>
-          </>
-        )}
-      </div>
+      <RuntimeSection
+        scope={scope}
+        effective={effective}
+        displayedAgentEffective={drift.displayedAgentEffective}
+        autoLaunchMode={effective.autoLaunchBrowser}
+        isProfileLocked={isProfileLocked}
+        busy={busy}
+        hubAutoLaunchDrift={drift.hubAutoLaunchDrift}
+        hubRunInBgDrift={drift.hubRunInBgDrift}
+        hubPopupsDrift={drift.hubPopupsDrift}
+        hubKeepAwakeDrift={drift.hubKeepAwakeDrift}
+        hubAutoUpdateDrift={drift.hubAutoUpdateDrift}
+        onSetAutoLaunchMode={(nextMode) =>
+          change((c) => applyAutoLaunchToControls(c, scope, profile, parentEffective.autoLaunchBrowser, nextMode), scope === "hub")
+        }
+        onSetRunInBackground={(mode) =>
+          change((c) => applyRunInBgToControls(c, scope, profile, parentEffective.runInBackground, mode), scope === "hub")
+        }
+        onSetPopups={(mode) =>
+          change((c) => applyPopupsToControls(c, scope, profile, parentEffective.popups, mode), scope === "hub")
+        }
+        onSetKeepAwake={(mode) =>
+          change((c) => applyKeepAwakeToControls(c, scope, parentEffective.keepAwake, mode), scope === "hub")
+        }
+        onSetAutoUpdate={(enabled) =>
+          change((c) => applyAutoUpdateToControls(c, scope, parentEffective.autoUpdate, enabled), scope === "hub")
+        }
+      />
 
       {profile && !profile.isProtected && scope === "profile" && (
         <button
@@ -1067,24 +379,18 @@ export function ScopedControls({
               try {
                 const entries = Object.entries(next);
                 let fleetSaved = false;
-                // In cloud Global scope, persist canonically to operator_accounts + fan out atomically
-                // across ALL online & offline devices in one RPC so offline devices catch up automatically.
-                // Pick the capability-current node's edited hub (matching `primaryHubPerm`, never blindly
-                // `entries[0]` which may be an older daemon with stripped keys) merged over the canonical
-                // account hub from migration 0030, and pass optimistic revision concurrency.
                 if (scope === "hub" && !local && adapter.saveHubControls && entries.length > 0) {
                   const preferredEntry =
-                    hubEntries.find((e) => e.paymentsSupported && e.online && next[e.nodeKey]) ??
-                    hubEntries.find((e) => e.paymentsSupported && next[e.nodeKey]) ??
-                    hubEntries.find((e) => e.extended && e.online && next[e.nodeKey]) ??
-                    hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
-                    hubEntries.find((e) => e.online && next[e.nodeKey]);
+                    drift.hubEntries.find((e) => e.paymentsSupported && e.online && next[e.nodeKey]) ??
+                    drift.hubEntries.find((e) => e.paymentsSupported && next[e.nodeKey]) ??
+                    drift.hubEntries.find((e) => e.extended && e.online && next[e.nodeKey]) ??
+                    drift.hubEntries.find((e) => e.extended && next[e.nodeKey]) ??
+                    drift.hubEntries.find((e) => e.online && next[e.nodeKey]);
                   const chosenState = preferredEntry ? next[preferredEntry.nodeKey]! : entries[0]![1];
                   const chosenBase = baseline.states[preferredEntry?.nodeKey ?? entries[0]![0]]!;
                   let hub = mergeHubEdit(chosenBase.controls.hub, chosenState.controls.hub, baseline.hub);
-                  // A drifted device can change even when the preferred device already matches the draft.
-                  for (const [key, state] of entries) {
-                    hub = mergeHubEdit(baseline.states[key]!.controls.hub, state.controls.hub, hub);
+                  for (const [k, state] of entries) {
+                    hub = mergeHubEdit(baseline.states[k]!.controls.hub, state.controls.hub, hub);
                   }
                   fleetSaved = (await adapter.saveHubControls(hub, baseline.revision)) !== null;
                 }

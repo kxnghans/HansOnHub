@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   listVisibleSkills,
+  listSkillPreviews,
   readVisibleSkill,
   SKILL_MAX_FILE_BYTES,
   SKILL_POLICY_INVARIANT,
@@ -44,6 +45,7 @@ describe("Progressive-Disclosure Skills & 5-Scope Registry (including vault:<pro
     const listed = listVisibleSkills({ builtinRootDir: builtinRoot, version: "0.1.2-beta.2" });
     const bundled = listVisibleSkills({ version: "0.1.2-beta.2" });
     expect(bundled.map(s => s.revision).sort()).toEqual(listed.map(s => s.revision).sort());
+    const previews = listSkillPreviews({ builtinRootDir: builtinRoot, version: "0.1.2-beta.2" });
     const names = listed.map((s) => s.name);
     for (const required of [
       "hansonhub",
@@ -64,6 +66,8 @@ describe("Progressive-Disclosure Skills & 5-Scope Registry (including vault:<pro
       expect(item.trustLabel).toBe("[TRUSTED HANSONHUB SKILL]");
       expect(item.revision).toMatch(/^[a-f0-9]{64}$/);
       const doc = readVisibleSkill({ builtinRootDir: builtinRoot, version: "0.1.2-beta.2" }, { name: item.name });
+      const preview = previews.find(p => p.name === item.name);
+      expect(preview?.content).toEqual(doc.content.length > 16_384 ? doc.content.slice(0, 16_384) + "\n…" : doc.content);
       expect(doc.policyInvariant).toBe(SKILL_POLICY_INVARIANT);
       expect(doc.content).toContain("[TRUSTED HANSONHUB SKILL]");
     }

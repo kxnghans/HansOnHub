@@ -1,5 +1,9 @@
 import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
-import { decodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
+import {
+  decodeTakeoverStreamPacket,
+  type BrowserPermissionPrompt,
+  type TakeoverDialogPrompt,
+} from "@hansonhub/contracts/relay-protocol";
 import type {
   PortalAdapter,
   TakeoverAgentAction,
@@ -462,6 +466,10 @@ export function useTakeoverStream({
         ...(hdr.barrier !== undefined ? { barrier: hdr.barrier as TakeoverBarrierClassification | null } : {}),
         ...(hdr.activeInput !== undefined ? { activeInput: hdr.activeInput as TakeoverFrameSnapshot["activeInput"] } : {}),
         ...(Array.isArray(hdr.openPages) ? { openPages: hdr.openPages as TakeoverOpenPageSummary[] } : {}),
+        ...(hdr.dialogPrompt !== undefined ? { dialogPrompt: hdr.dialogPrompt as TakeoverDialogPrompt | null } : {}),
+        ...(hdr.permissionPrompt !== undefined
+          ? { permissionPrompt: hdr.permissionPrompt as BrowserPermissionPrompt | null }
+          : {}),
       };
       if (switchingRef.current) {
         // A quiet page may send its only resized frame before the mode request returns.

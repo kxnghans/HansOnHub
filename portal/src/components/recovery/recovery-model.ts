@@ -204,10 +204,6 @@ export function deriveHudPresentation(params: {
 
   return {
     displayHost,
-    showCopyBtn: true,
-    showPasteBtn: true,
-    showKeyboardBtn: true,
-    showVaultBtn: true,
     currentBwLabel,
     statusDotClass,
     titleLabel,

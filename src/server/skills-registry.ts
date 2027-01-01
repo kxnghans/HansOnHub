@@ -391,6 +391,18 @@ export function listVisibleSkills(scope: SkillCatalogScope): SkillSummary[] {
   return [...loaded.values()].map((e) => e.summary);
 }
 
+function skillContent(summary: SkillSummary, raw: string): string {
+  return `${summary.trustLabel} (${summary.scope}) — ${SKILL_POLICY_INVARIANT}\n\n${raw}`;
+}
+
+export function listSkillPreviews(scope: SkillCatalogScope) {
+  const limit = 16_384;
+  return [...loadScopedSkills(scope).values()].map(({ summary, fileMap }) => {
+    const content = skillContent(summary, fileMap.get("SKILL.md") ?? "");
+    return { ...summary, content: content.length > limit ? `${content.slice(0, limit)}\n…` : content };
+  });
+}
+
 export function readVisibleSkill(
   scope: SkillCatalogScope,
   params: { name: string; version?: string; revision?: string; file?: string },
@@ -441,7 +453,6 @@ export function readVisibleSkill(
     });
   }
 
-  const banner = `${entry.summary.trustLabel} (${entry.summary.scope}) — ${SKILL_POLICY_INVARIANT}\n\n`;
   return {
     name: entry.summary.name,
     description: entry.summary.description,
@@ -452,6 +463,6 @@ export function readVisibleSkill(
     file: targetFile,
     files: entry.summary.files,
     policyInvariant: SKILL_POLICY_INVARIANT,
-    content: banner + rawContent,
+    content: skillContent(entry.summary, rawContent),
   };
 }

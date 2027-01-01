@@ -140,12 +140,15 @@ describe("Worker guard security & compatibility", () => {
             s.onerror = () => postMessage("blocked:" + hrefRead);
           `);
 
-          // 5. Nested blob worker WebSocket to denied origin is blocked
+          // Every generation must install its child guard, even if CDP attached first.
           const nestedRes = await runWorker(`
-            const innerUrl = URL.createObjectURL(new Blob([
-              'const s = new WebSocket(${JSON.stringify(`${deniedWs}/ws`)}); s.onopen = () => postMessage("nested-leaked"); s.onerror = () => postMessage("nested-blocked");'
-            ], { type: "application/javascript" }));
-            const inner = new Worker(innerUrl);
+            const child = \`
+              const guarded = Object.getOwnPropertyDescriptor(self, "Worker")?.writable === false;
+              const s = new WebSocket(${JSON.stringify(`${deniedWs}/ws`)});
+              s.onopen = () => postMessage("nested-leaked");
+              s.onerror = () => postMessage(guarded ? "nested-blocked" : "unguarded-child");
+            \`;
+            const inner = new Worker(URL.createObjectURL(new Blob([child], { type: "application/javascript" })));
             inner.onmessage = (e) => postMessage(e.data);
             inner.onerror = () => postMessage("nested-err");
           `);

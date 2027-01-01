@@ -159,7 +159,21 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+const MAX_ROUTE_CACHE_ENTRIES = 128;
 const routeCache = new Map<string, CacheEntry>();
+
+function setRouteCache(key: string, entry: CacheEntry, nowMs: number): void {
+  for (const [k, v] of routeCache) {
+    if (v.expiresAt <= nowMs) routeCache.delete(k);
+  }
+  routeCache.delete(key);
+  while (routeCache.size >= MAX_ROUTE_CACHE_ENTRIES) {
+    const oldest = routeCache.keys().next().value;
+    if (!oldest) break;
+    routeCache.delete(oldest);
+  }
+  routeCache.set(key, entry);
+}
 
 export function clearDirectPeerRouteCache(key?: string): void {
   if (key) {
@@ -222,7 +236,7 @@ export async function resolveDirectPeerRoute(
         latencyMs: probe.latencyMs,
       };
       if (ttlMs > 0) {
-        routeCache.set(key, { route: resolved, expiresAt: now + ttlMs });
+        setRouteCache(key, { route: resolved, expiresAt: now + ttlMs }, now);
       }
       return { ...resolved, cached: false };
     }
@@ -237,7 +251,7 @@ export async function resolveDirectPeerRoute(
     fallbackReason: candidates.length === 0 ? "NO_DIRECT_PEER" : (lastError ?? "DIRECT_PEER_UNREACHABLE"),
   };
   if (ttlMs > 0) {
-    routeCache.set(key, { route: fallback, expiresAt: now + ttlMs });
+    setRouteCache(key, { route: fallback, expiresAt: now + ttlMs }, now);
   }
   return { ...fallback, cached: false };
 }

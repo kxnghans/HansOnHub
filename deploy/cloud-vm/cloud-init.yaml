@@ -1,0 +1,108 @@
+#cloud-config
+# Cloud-init bootstrap for a single-tenant HansOnHub Cloud Linux VM node.
+# Enforces deny-all inbound networking (outbound Relay WSS / HTTPS only),
+# unprivileged service execution, and zero hardcoded credentials.
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - ca-certificates
+  - chromium
+  - curl
+  - dbus
+  - fonts-liberation
+  - tini
+  - ufw
+  - unattended-upgrades
+  - xdg-utils
+
+groups:
+  - hansonhub
+
+users:
+  - name: hansonhub
+    system: true
+    shell: /usr/sbin/nologin
+    homedir: /var/lib/hansonhub
+    primary_group: hansonhub
+    no_create_home: false
+
+write_files:
+  - path: /etc/hansonhub/cloud-vm.env
+    owner: root:hansonhub
+    permissions: "0640"
+    content: |
+      # Populate out-of-band by your provisioning pipeline (never commit secrets).
+      HANSONHUB_HEADLESS=1
+      HANSONHUB_HOME=/var/lib/hansonhub
+      HANSONHUB_HOST=127.0.0.1
+      HANSONHUB_PORT=43123
+      # Optional: comma-separated absolute executable allowlist for custom_cli storage delivery.
+      # HANSONHUB_ALLOWED_DELIVERY_EXECUTABLES=
+      # Optional: BYO storage credentials referenced by name from destinations.json.
+      # WEBDAV_USERNAME=
+      # WEBDAV_PASSWORD=
+      # WEBDAV_BEARER_TOKEN=
+
+  - path: /etc/systemd/system/hansonhub-vm.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=HansOnHub Cloud Linux VM Runtime (loopback daemon + headless Chromium)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=hansonhub
+      Group=hansonhub
+      WorkingDirectory=/opt/hansonhub
+      EnvironmentFile=-/etc/hansonhub/cloud-vm.env
+      Environment=NODE_ENV=production
+      Environment=HANSONHUB_HEADLESS=1
+      Environment=HANSONHUB_HOME=/var/lib/hansonhub
+      Environment=HANSONHUB_HOST=127.0.0.1
+      Environment=HANSONHUB_PORT=43123
+      Environment=HANSONHUB_BROWSER_PATH=/usr/bin/chromium
+      ExecStart=/usr/local/bin/bun run /opt/hansonhub/dist/cli.js start --foreground --port 43123
+      Restart=on-failure
+      RestartSec=5s
+      TimeoutStopSec=30s
+      MemoryMax=2G
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      PrivateDevices=true
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      RestrictSUIDSGID=true
+      LockPersonality=true
+      ReadWritePaths=/var/lib/hansonhub
+      ReadOnlyPaths=/etc/hansonhub
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - mkdir -p /opt/hansonhub /var/lib/hansonhub /etc/hansonhub
+  - chown -R hansonhub:hansonhub /var/lib/hansonhub /opt/hansonhub
+  - chmod 0700 /var/lib/hansonhub
+  - chmod 0750 /etc/hansonhub
+  # Deny-all inbound firewall; allow only outbound Relay WSS / HTTPS, DNS, and NTP.
+  # For strict relay-only egress, replace `443/tcp` with explicit Relay CIDR rules.
+  - ufw --force reset
+  - ufw default deny incoming
+  - ufw default deny outgoing
+  - ufw allow out 53/udp comment "DNS"
+  - ufw allow out 53/tcp comment "DNS TCP"
+  - ufw allow out 123/udp comment "NTP"
+  - ufw allow out 443/tcp comment "Outbound Relay WSS and HTTPS"
+  - ufw --force enable
+  - systemctl enable --now unattended-upgrades
+  - systemctl daemon-reload
+  # Enable once the operator/image places /opt/hansonhub/dist/cli.js and /usr/local/bin/bun:
+  - test -x /usr/local/bin/bun && test -f /opt/hansonhub/dist/cli.js && systemctl enable --now hansonhub-vm.service || true
