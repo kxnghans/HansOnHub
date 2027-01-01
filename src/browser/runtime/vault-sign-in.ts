@@ -254,12 +254,18 @@ export async function runtimeSignInWithVault(
     }
 
     const requestedHandle = approvedHandle ?? agentHandle;
+    const sourceIsAllowed = (source?: string) => {
+      if (!source || source === origin) return true;
+      const check = evaluateSignInDestinationPolicy(host, clientId, safeId, origin, decision, source);
+      return check.allowed && check.mode === "allow";
+    };
     const bindingScope = { clientId, profileId: safeId, origin };
     const boundBindings = bindings.filter((item) => item.descriptor.scope !== "vault_folder");
     const remembered = requestedHandle || suppliedChallengeId || decision.mode !== "allow"
       ? undefined
       : selectRememberedVaultAccount(
-        boundBindings.filter((item) => item.origin === origin && !item.requiresConfirmation && !item.sourceOrigin),
+        // Verified same-site bindings qualify when their source origin also passes policy under Allow.
+        boundBindings.filter((item) => item.origin === origin && !item.requiresConfirmation && sourceIsAllowed(item.sourceOrigin)),
         findRememberedVaultAccount(host.homeDir, bindingScope),
       );
     const approvedUsername =
@@ -474,7 +480,7 @@ export async function runtimeSignInWithVault(
     const fingerprint = matchedBinding.fingerprint;
     const saveVerifiedPreference = challengeRecord?.rememberAccount === true && fingerprint &&
       matchedBinding.origin === origin &&
-      !matchedBinding.sourceOrigin &&
+      sourceIsAllowed(matchedBinding.sourceOrigin) &&
       matchedBinding.requiresConfirmation !== true &&
       matchedBinding.descriptor.scope !== "vault_folder"
       ? () => {
@@ -488,8 +494,11 @@ export async function runtimeSignInWithVault(
         ) return;
         const liveControls = store.controls?.read().controls.vaults;
         const liveBinding = resolveVaultBindingByHandle(host.homeDir, safeId, origin,
-          matchedBinding.descriptor.account_handle, "login", liveControls);
-        if (!liveBinding || liveBinding.fingerprint !== fingerprint || liveBinding.origin !== origin) return;
+          matchedBinding.descriptor.account_handle, "login", liveControls, handleLookupOptions);
+        if (
+          !liveBinding || liveBinding.fingerprint !== fingerprint || liveBinding.origin !== origin ||
+          liveBinding.sourceOrigin !== matchedBinding.sourceOrigin || !sourceIsAllowed(liveBinding.sourceOrigin)
+        ) return;
         rememberVaultAccount(host.homeDir, {
           ...bindingScope, handle: matchedBinding.descriptor.account_handle, fingerprint,
         });
