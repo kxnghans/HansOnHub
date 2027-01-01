@@ -549,45 +549,67 @@ export function WorkspaceNotifications({
       (!profile.isProtected && (ownershipBuckets.proposalsByProfile.get(pKey)?.length ?? 0) > 0)
     );
   });
-  const triggerSingleNodeUpdate = async (nodeId: string) => {
-    if (!adapter.triggerNodeUpdate) {
-      onCopyCommand("hansonhub update", "update command");
-      return;
-    }
-    setUpdatingNodes((prev) => ({ ...prev, [nodeId]: true }));
+  type Device = (typeof outdatedNodes)[number];
+  const updateInfo = (item: Device) => nodes.find(n => n.id === item.nodeId)?.serviceUpdate;
+  const canUpdate = (item: Device) => item.status === "online" && !!adapter.triggerNodeUpdate &&
+    updateInfo(item)?.canRemoteUpdate === true && item.targetVersion.includes("-beta.") === item.currentVersion.includes("-beta.");
+  const updateState = (item: Device) => {
+    const info = updateInfo(item);
+    if (updatingNodes[item.nodeId]) return "pending";
+    if (info?.updateVersion === item.targetVersion) return info.updateState;
+    if (!info || item.status !== "online") return;
+    if (info.updateState === "current" && updateResults[item.nodeId]?.status === "pending") return;
+    return updateResults[item.nodeId]?.status;
+  };
+  const labels: Record<string,string> = {pending:"Queued…", downloading:"Downloading…", waiting:"Waiting for idle", restarting:"Restarting…"};
+  const available = outdatedNodes.filter(item => canUpdate(item) && !labels[updateState(item) ?? ""]);
+  const refreshPending = outdatedNodes.some(item => Boolean(labels[updateState(item) ?? ""]));
+  useEffect(() => {
+    if (!refreshPending) return;
+    const timer = window.setInterval(onRefresh, 3000);
+    return () => window.clearInterval(timer);
+  }, [refreshPending, onRefresh]);
+
+  const triggerSingleNodeUpdate = async (item: Device) => {
+    if (!canUpdate(item) || readOnly) return;
+    const {nodeId, targetVersion} = item;
+    setUpdatingNodes(prev => ({...prev, [nodeId]:true}));
     try {
-      const result = await adapter.triggerNodeUpdate(nodeId);
-      setUpdateResults((prev) => ({ ...prev, [nodeId]: result }));
-      if (result.restarting) {
-        onNotify?.("Update installed — restarting device daemon…", "good");
-        window.setTimeout(() => void onRefresh(), 3500);
-      } else if (result.status === "up_to_date") {
-        onNotify?.(result.message || "Device is already up to date.", "good");
-        void onRefresh();
-      } else if (result.status === "managed_externally") {
-        onNotify?.(result.message, "info");
-      } else if (!result.ok) {
-        onNotify?.(result.message || "Update could not complete.", "danger");
-      }
+      const result = await adapter.triggerNodeUpdate!(nodeId, targetVersion);
+      setUpdateResults(prev => ({...prev, [nodeId]:result}));
+      if (!result.ok || result.status === "managed_externally") onNotify?.(result.message, "danger");
     } catch {
-      const fallback: PortalNodeUpdateResult = {
-        ok: false,
-        status: "error",
-        updateCommand: "hansonhub update",
-        message: "Could not trigger remote update. Run hansonhub update on the device.",
-      };
-      setUpdateResults((prev) => ({ ...prev, [nodeId]: fallback }));
-      onNotify?.(fallback.message, "danger");
+      setUpdateResults(prev => ({...prev, [nodeId]:{ok:false,status:"error",message:"Device unreachable."}}));
+      onNotify?.("Device unreachable.", "danger");
     } finally {
-      setUpdatingNodes((prev) => ({ ...prev, [nodeId]: false }));
+      setUpdatingNodes(prev => ({...prev,[nodeId]:false}));
+      onRefresh();
     }
   };
 
+  const renderUpdate = (item: Device, primary = false) => {
+    const state = updateState(item) ?? "";
+    const busy = labels[state];
+    if (!busy && !canUpdate(item)) {
+      return <button type="button" className="btn-secondary btn-sm"
+        title={item.status === "online" ? "Manual update" : "Offline"}
+        onClick={() => onCopyCommand("hansonhub update", "update command")}>Copy command</button>;
+    }
+    const failed = state === "failed" || state === "managed_externally" || updateResults[item.nodeId]?.ok === false;
+    return <button type="button" className={primary ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+      disabled={!!busy || readOnly} onClick={() => void triggerSingleNodeUpdate(item)}
+      title={failed ? "Update failed. Retry when ready." : "Restart when idle"}>
+      {busy || (failed ? "Retry" : "Update")}
+    </button>;
+  };
+
   const triggerAllNodeUpdates = async () => {
-    const targets = outdatedNodes.filter((item) => item.status === "online");
-    if (targets.length === 0) return;
+    if (!available.length || readOnly) return;
+    const tabs = available.reduce((n,item) => n + (updateInfo(item)?.activeTabs ?? 0), 0);
+    const names = available.map(item => item.nodeName).join(", ");
+    if (!window.confirm(`Update ${names}? ${outdatedNodes.length - available.length} skipped. ${tabs} active tabs. Restarts wait for idle.`)) return;
     setUpdatesExpanded(true);
-    await Promise.all(targets.map((item) => triggerSingleNodeUpdate(item.nodeId)));
+    await Promise.all(available.map(triggerSingleNodeUpdate));
   };
 
   const hasRequestsTier =
@@ -882,9 +904,6 @@ export function WorkspaceNotifications({
           {outdatedNodes.length > 0 && updateTargetVersion && updateGroupId && (
             outdatedNodes.length === 1 ? (() => {
               const item = outdatedNodes[0]!;
-              const isUpdating = Boolean(updatingNodes[item.nodeId]);
-              const res = updateResults[item.nodeId];
-              const isOffline = item.status !== "online";
               return (
                 <div className="notif-update-card" data-focus-id={updateGroupId}>
                   <div className="line-row notif-provider-row notif-update-row">
@@ -903,18 +922,7 @@ export function WorkspaceNotifications({
                       </div>
                     </div>
                     <div className="notif-card-actions">
-                      {isOffline ? (
-                        <span className="notif-state-pill is-offline">Offline</span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn-primary btn-sm"
-                          disabled={isUpdating || readOnly}
-                          onClick={() => void triggerSingleNodeUpdate(item.nodeId)}
-                        >
-                          {isUpdating ? "Checking…" : res?.restarting ? "Restarting…" : "How to update"}
-                        </button>
-                      )}
+                      {renderUpdate(item, true)}
                       <button
                         type="button"
                         className="icon-btn notif-dismiss"
@@ -928,26 +936,10 @@ export function WorkspaceNotifications({
                       </button>
                     </div>
                   </div>
-                  {res && (
-                    <div className="notif-update-feedback">
-                      <small>{res.message}</small>
-                      {res.updateCommand && (res.status === "managed_externally" || !res.ok) && (
-                        <button
-                          type="button"
-                          className="btn-secondary btn-sm"
-                          onClick={() => onCopyCommand(res.updateCommand!, "update command")}
-                        >
-                          <PortalIcon name="copy" size={12} />
-                          <span>Copy</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+
                 </div>
               );
             })() : (() => {
-              const onlineTargets = outdatedNodes.filter((item) => item.status === "online");
-              const anyUpdating = outdatedNodes.some((item) => updatingNodes[item.nodeId]);
               return (
                 <div className="notif-update-card is-multi" data-focus-id={updateGroupId}>
                   <div className="line-row notif-provider-row notif-update-row">
@@ -978,10 +970,11 @@ export function WorkspaceNotifications({
                       <button
                         type="button"
                         className="btn-primary btn-sm"
-                        disabled={anyUpdating || onlineTargets.length === 0 || readOnly}
+                        disabled={!available.length || readOnly}
+                        title={available.map(item => item.nodeName).join(", ")}
                         onClick={() => void triggerAllNodeUpdates()}
                       >
-                        {anyUpdating ? "Checking…" : "Check all"}
+                        {`Update Fleet (${available.length})`}
                       </button>
                       <button
                         type="button"
@@ -999,9 +992,6 @@ export function WorkspaceNotifications({
                   {updatesExpanded && (
                     <div className="notif-update-list" role="list" aria-label="Outdated devices">
                       {outdatedNodes.map((item) => {
-                        const isUpdating = Boolean(updatingNodes[item.nodeId]);
-                        const res = updateResults[item.nodeId];
-                        const isOffline = item.status !== "online";
                         return (
                           <div key={item.nodeId} className="notif-update-device" role="listitem">
                             <div className="notif-update-device-row">
@@ -1014,34 +1004,9 @@ export function WorkspaceNotifications({
                                   v{item.currentVersion} → v{item.targetVersion}
                                 </small>
                               </div>
-                              {isOffline ? (
-                                <span className="notif-state-pill is-offline">Offline</span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn-secondary btn-sm"
-                                  disabled={isUpdating || readOnly}
-                                  onClick={() => void triggerSingleNodeUpdate(item.nodeId)}
-                                >
-                                  {isUpdating ? "Checking…" : res?.restarting ? "Restarting…" : "How to update"}
-                                </button>
-                              )}
+                              {renderUpdate(item)}
                             </div>
-                            {res && (
-                              <div className="notif-update-feedback is-nested">
-                                <small>{res.message}</small>
-                                {res.updateCommand && (res.status === "managed_externally" || !res.ok) && (
-                                  <button
-                                    type="button"
-                                    className="btn-ghost btn-sm"
-                                    onClick={() => onCopyCommand(res.updateCommand!, "update command")}
-                                  >
-                                    <PortalIcon name="copy" size={12} />
-                                    <span>Copy</span>
-                                  </button>
-                                )}
-                              </div>
-                            )}
+
                           </div>
                         );
                       })}

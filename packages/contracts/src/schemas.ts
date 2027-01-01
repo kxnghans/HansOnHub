@@ -359,7 +359,7 @@ export const RequestFormInputActionSchema = z
     fields: z.array(RequestFormInputFieldSchema).min(1).max(20),
     title: z.string().trim().min(1).max(120).optional(),
     description: z.string().trim().min(1).max(400).optional(),
-    saveToVaultEligible: z.boolean().optional(),
+    saveToVaultEligible: z.boolean().optional().describe("Offer local vault save for two fields with saveToVaultKey username (text) and password (password)."),
   })
   .strict();
 export type RequestFormInputAction = z.infer<typeof RequestFormInputActionSchema>;
@@ -727,7 +727,7 @@ export const InteractToolInputShape = {
   formFields: z.array(RequestFormInputFieldSchema).min(1).max(20).optional(),
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().min(1).max(400).optional(),
-  saveToVaultEligible: z.boolean().optional(),
+  saveToVaultEligible: z.boolean().optional().describe("Offer local vault save for two fields with saveToVaultKey username (text) and password (password)."),
   modifiers: z.array(KeyModifierSchema).max(4).optional(),
   promptText: z.string().max(1_024).optional(),
   expression: z.string().trim().min(1).max(4_096).optional(),

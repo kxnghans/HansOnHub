@@ -473,6 +473,7 @@ export async function fetchNodeLiveChallenges(params: {
         const data = safeJsonParse(await res.text()) as {
           vaultStates?: LiveVault[];
           issues?: ProviderIssue[];
+          serviceUpdate?: PortalNode["serviceUpdate"];
           loginService?: PortalNode["loginService"];
           watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
           challenges?: PortalLiveChallenge[];
@@ -502,6 +503,7 @@ export async function fetchNodeLiveChallenges(params: {
             )
             .slice(0, 6);
         }
+        node.serviceUpdate = data?.serviceUpdate;
         if (
           data?.loginService === "installed" ||
           data?.loginService === "missing" ||

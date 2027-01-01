@@ -13,7 +13,7 @@ import {
 } from "../../contracts/index.ts";
 import type { KeychainBackend } from "../../core/index.ts";
 
-export type DaemonStopReason = "operator" | "watchdog" | "signal";
+export type DaemonStopReason = "operator" | "watchdog" | "signal" | "update";
 
 export interface DaemonServerOptions {
   homeDir: string;

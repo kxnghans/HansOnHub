@@ -169,6 +169,7 @@ export interface PortalNode {
   vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
   vaults?: PortalDetectedVault[];
   issues?: import("@hansonhub/contracts/provider-issues").ProviderIssue[];
+  serviceUpdate?: import("@hansonhub/contracts/relay-protocol").ServiceUpdateSnapshot;
   loginService?: "installed" | "missing" | "opted_out";
   id: string;
   name: string;
@@ -784,7 +785,7 @@ export interface PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void | "stale">;
+  ): Promise<void | "stale" | "saved" | "unsaved">;
   verifyVaultHealth?(): Promise<void>;
   connectBitwarden?(input: { prepare: true } | { email?: string; password: string }): Promise<void>;
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;
@@ -828,7 +829,7 @@ export interface PortalAdapter {
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   loadAuditPage?(options?: PortalAuditPageOptions): Promise<PortalAuditPageResult>;
   countAuditFilter?(filter: PortalAuditFilter): Promise<number | null>;
-  triggerNodeUpdate?(nodeId?: string): Promise<PortalNodeUpdateResult>;
+  triggerNodeUpdate?(nodeId?: string, targetVersion?: string): Promise<PortalNodeUpdateResult>;
   listPresets(): Promise<readonly CompanionPreset[]>;
   applyPreset(input: PresetSelection): Promise<void>;
   setPaused(paused: boolean): Promise<void>;

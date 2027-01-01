@@ -62,6 +62,7 @@ export interface ExtendedChallengeResponseResult {
   resolvedBySurface?: ChallengeResolvedSurface;
   filledFieldIds?: string[];
   saveToVaultAvailable?: boolean;
+  saved?: boolean;
   errorCode?: string;
   fallbackTier?: 3;
 }

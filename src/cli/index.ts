@@ -11,6 +11,14 @@ async function main(): Promise<void> {
     const args = process.argv.slice(2);
     const first = args[0];
 
+    if (first === "start" && args[1] === "--foreground" && process.platform !== "win32" &&
+        process.env.HANSONHUB_MANAGED_RUNTIME === "1" && process.env.HANSONHUB_HOME &&
+        /[/\\]bun$/i.test(process.execPath)) {
+      const { nextServiceProgram } = await import("./service-release");
+      const program = nextServiceProgram(process.env.HANSONHUB_HOME, version);
+      if (program) process.execve!(program, [program, ...args], process.env as Record<string,string>);
+    }
+
     if (first === "__service-supervise") {
       const port = Number(args[1]);
       const home = process.env.HANSONHUB_HOME;

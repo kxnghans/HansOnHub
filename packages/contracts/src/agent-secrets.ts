@@ -388,6 +388,7 @@ export const CompleteFormPayloadSchema = z
     description: z.string().trim().min(1).max(400).optional(),
     fields: z.array(CompleteFormFieldSpecSchema).min(1).max(20),
     saveToVaultEligible: z.boolean().optional(),
+    saveProvider: z.enum(["1password", "bitwarden"]).optional(),
     e2eePublicKey: ChallengePublicJwkSchema.optional(),
     nonce: z.string().min(16).max(256).optional(),
     expiresAt: z.string().datetime({ offset: true }).optional(),
@@ -399,6 +400,7 @@ export interface CompleteFormPayload {
   description?: string;
   fields: CompleteFormFieldSpec[];
   saveToVaultEligible?: boolean;
+  saveProvider?: "bitwarden" | "1password";
   e2eePublicKey?: JsonWebKey;
   nonce?: string;
   expiresAt?: string;

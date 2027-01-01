@@ -96,6 +96,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "playwright-core@1.65.2": "patches/playwright-core@1.65.2.patch",
+  },
   "catalog": {
     "jose": "6.2.3",
     "typescript": "^5.9.3",

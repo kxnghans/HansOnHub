@@ -1,3 +1,4 @@
+import type { PopupDecision } from "@hansonhub/contracts/controls";
 import { createHash, timingSafeEqual, type KeyObject } from "node:crypto";
 import type { CDPSession, Page } from "playwright-core";
 import { z } from "zod";
@@ -448,6 +449,7 @@ export interface ActiveTakeoverSession {
   onClose: () => void;
   onPopup: (popup: Page) => void;
   parentPages: Page[];
+  permissionPrompt?: BrowserPermissionPrompt | null;
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
   closeListeners: Set<() => void>;
 }
@@ -459,6 +461,7 @@ export interface TakeoverRuntimeContext {
   readonly onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
   readonly onSessionClosed?: (profileId: string, mode: TakeoverMode) => void;
   readonly onPageSwitched?: (profileId: string, page: Page) => void;
+  permissionMode?: (page: Page, profileId: string, origin: string) => PopupDecision;
   getDialogPrompt?: (page: Page) => TakeoverDialogPrompt | null;
   resolveDialog?: (
     page: Page,

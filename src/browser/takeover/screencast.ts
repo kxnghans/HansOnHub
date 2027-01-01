@@ -441,6 +441,7 @@ export function attachScreencastListener(
       bandwidthProfile: session.bandwidthProfile,
       barrier: session.lastBarrier,
       ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
+      permissionPrompt: session.permissionPrompt ?? null,
       ...(prevSnap?.url === url ? { activeInput: prevSnap.activeInput } : {}),
       ...(session.lastOpenPages ? { openPages: session.lastOpenPages } : {}),
     };

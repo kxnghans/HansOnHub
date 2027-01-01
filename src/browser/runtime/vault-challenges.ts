@@ -1,3 +1,4 @@
+import { loginWriter } from "../vault/save-login";
 import {
   resolveChallengeDeliverySurface,
   type ChallengeResolvedSurface,
@@ -198,7 +199,8 @@ export async function runtimeRequestFormInput(
       fields: input.fields,
       title: input.title,
       description: input.description,
-      saveToVaultEligible: false,
+      saveToVaultEligible: input.saveToVaultEligible,
+      saveProvider: input.saveToVaultEligible ? loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults)?.provider : undefined,
       portalUrl,
     });
     host.watchPageChallenges(tab.page);
@@ -272,6 +274,7 @@ export async function runtimeRespondAuthChallenge(
         authChallenges: host.authChallenges,
         challengeId,
         sealedFormValues: payload.sealedFormValues,
+        writer: () => loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults),
         resolvedBySurface: surface,
         expectedClientId: payload.expectedClientId,
         authorize: bound => tab.page === bound.page && !bound.page.isClosed() &&
@@ -281,6 +284,7 @@ export async function runtimeRespondAuthChallenge(
     }, { tabId: record.tabId });
     return {
       ok: formRes.ok,
+      saved: formRes.saved,
       status: formRes.status,
       challengeId,
       ...(formRes.filledFieldIds ? { filledFieldIds: formRes.filledFieldIds } : {}),

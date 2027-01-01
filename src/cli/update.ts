@@ -124,6 +124,7 @@ export interface DaemonIdleCheckResult {
 }
 
 export interface StandaloneUpdateOptions {
+  checkedRelease?: UpdateCheckResult;
   currentVersion?: string;
   targetPath?: string;
   assetName?: string;
@@ -790,7 +791,7 @@ export async function performUpdate(
   const fetchImpl = options.fetchImpl ?? fetch;
   const platform = options.platform ?? process.platform;
 
-  const check = await checkForUpdates({
+  const check = options.checkedRelease ?? await checkForUpdates({
     currentVersion,
     fetchImpl,
     timeoutMs: options.checkTimeoutMs,

@@ -243,6 +243,7 @@ async function captureSnapshotUncached(
       openPages,
       barrier: session.lastBarrier,
       ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
+      permissionPrompt: session.permissionPrompt ?? null,
     };
   }
   if (priorPending === session.pendingPaint) clearPendingPaint(session);
@@ -282,6 +283,7 @@ async function captureSnapshotUncached(
     activeInput,
     ...(openPages ? { openPages } : {}),
     ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
+      permissionPrompt: session.permissionPrompt ?? null,
   };
   session.latestFrame = snapshot;
   if (

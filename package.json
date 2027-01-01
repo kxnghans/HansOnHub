@@ -1,6 +1,6 @@
 {
   "name": "@hansonhub/cli",
-  "version": "0.1.2-beta.3",
+  "version": "0.1.2-beta.4",
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
@@ -31,12 +31,15 @@
   "files": [
     "bin/hansonhub.cjs",
     "dist/cli.js",
+    "apps/tray/src",
+    "apps/tray/macos",
     "skills/**/*.md",
     "README.md",
     "LICENSE"
   ],
   "bin": {
-    "hansonhub": "bin/hansonhub.cjs"
+    "hansonhub": "bin/hansonhub.cjs",
+    "hansonhub-tray": "apps/tray/src/native.ts"
   },
   "scripts": {
     "dev": "bun run src/cli/index.ts start --foreground",
@@ -74,5 +77,8 @@
     "happy-dom": "21.0.4",
     "typescript": "catalog:",
     "typescript-eslint": "^8.53.1"
+  },
+  "patchedDependencies": {
+    "playwright-core@1.65.2": "patches/playwright-core@1.65.2.patch"
   }
 }

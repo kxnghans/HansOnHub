@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import path from "node:path";
 import packageJson from "../../package.json";
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
+import { managedService } from "../cli/service-release";
+import { ServiceUpdate } from "./service-update";
 import { checkForUpdates, type UpdateCheckResult } from "../cli/update.ts";
 import {
   resolveCloudSyncCredentials,
@@ -119,6 +121,7 @@ export class DaemonServer implements IDaemonServer {
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
   private loginLifetime = new AbortController();
+  private serviceUpdate?: ServiceUpdate;
   private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
@@ -235,12 +238,10 @@ export class DaemonServer implements IDaemonServer {
     this.cloudSyncCoordinator?.nudgeSync(0);
   }
 
-  /** Return a secret-free relay status summary for diagnostics and /api/status. */
   public getRelayStatus(): RelayStatusSummary {
     return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
   }
 
-  /** Return a secret-free cloud sync coordinator status summary. */
   public getCloudSyncStatus(): CloudCoordinatorStatus | null {
     return this.cloudSyncCoordinator ? this.cloudSyncCoordinator.getStatus() : null;
   }
@@ -318,6 +319,13 @@ export class DaemonServer implements IDaemonServer {
       nudgeCloudSync: () => this.cloudSyncCoordinator?.nudgeSync(),
     });
 
+    this.serviceUpdate = new ServiceUpdate(this.homeDir,
+      () => Boolean(this.onRequestStopHook && !this.store.getPaused() && managedService(this.homeDir,this.version) &&
+        (!this.store.controls || resolveControls(this.store.controls.read().controls).autoUpdate)),
+      () => this.isDaemonIdle() && this.store.listAgentTabs?.().length === 0 &&
+        !this.store.listApprovals({status:"pending"}).length && !this.browser.listAuthChallenges?.().length,
+      () => this.onRequestStopHook!({stopBrowsers:false, reason:"update"}));
+    const getServiceUpdate = () => this.serviceUpdate?.snapshot(this.store.listAgentTabs?.().length ?? 0);
     const vaultSetupEnrollment = this.relayConfig
       ? new VaultSetupEnrollment(this.relayConfig.nodeId)
       : undefined;
@@ -339,7 +347,8 @@ export class DaemonServer implements IDaemonServer {
         getVaultHealth: () => this.vaultHealth,
         refreshVaultHealth: () => this.refreshVaultHealth(),
         connectBitwarden: (input, current) => this.connectBitwarden(input, current),
-        triggerDaemonUpdate: (source) => this.triggerDaemonUpdate(source),
+        getServiceUpdate,
+        triggerDaemonUpdate: (source, target) => this.triggerDaemonUpdate(source, target),
         nudgeCloudSync: (delayMs) => this.cloudSyncCoordinator?.nudgeSync(delayMs),
         trackInFlight: (fn, opts) => this.trackInFlight(fn, opts),
       });
@@ -398,9 +407,10 @@ export class DaemonServer implements IDaemonServer {
       getCloudSyncStatus: () => this.getCloudSyncStatus(),
       getVaultHealth: () => this.vaultHealth,
       getIdleUpdater: () => this.idleUpdater,
+      getServiceUpdate,
       refreshVaultHealth: () => this.refreshVaultHealth(),
       connectBitwarden: (input, current) => this.connectBitwarden(input, current),
-      triggerDaemonUpdate: () => this.triggerDaemonUpdate("local"),
+      triggerDaemonUpdate: target => this.triggerDaemonUpdate("local",target),
       issueTakeoverStreamTicket: (profileId) => this.streamTickets.issue(profileId),
       nudgeCloudSync: () => this.cloudSyncCoordinator?.nudgeSync(),
       syncKeepAwake: () => this.syncKeepAwake(),
@@ -461,6 +471,7 @@ export class DaemonServer implements IDaemonServer {
       homeDir: this.homeDir,
       instanceId: this.instanceId,
     });
+    this.serviceUpdate?.ready(this.version);
   }
 
   public async stop(options?: { stopBrowsers?: boolean; reason?: DaemonStopReason }): Promise<void> {
@@ -468,7 +479,8 @@ export class DaemonServer implements IDaemonServer {
       return this.stoppingPromise;
     }
 
-    const preserveTabs = options?.reason === "watchdog" || options?.reason === "signal";
+    this.serviceUpdate?.stop();
+    const preserveTabs = options?.reason === "update" || options?.reason === "watchdog" || options?.reason === "signal";
 
     this.stoppingPromise = (async () => {
       try {
@@ -664,7 +676,7 @@ export class DaemonServer implements IDaemonServer {
     return jsonResponse({ error: { code: "VALIDATION_ERROR", message: "Not found" } }, 404);
   }
 
-  public async triggerDaemonUpdate(source: "local" | "relay" = "local"): Promise<{
+  public async triggerDaemonUpdate(source: "local" | "relay" = "local", target?: string): Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;
@@ -676,7 +688,8 @@ export class DaemonServer implements IDaemonServer {
   }> {
     const check = await (this.checkForUpdatesImpl?.() ??
       checkForUpdates({ currentVersion: this.version }));
-    const result = daemonUpdateGuidance(check);
+    const result = (target && target === check.latestVersion ? this.serviceUpdate?.request(check) : undefined)
+      ?? daemonUpdateGuidance(check);
     this.store.appendAudit({
       action: source === "relay" ? "relay.daemon.update" : "admin.daemon.update",
       decision: result.ok ? "allow" : "deny",

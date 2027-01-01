@@ -1,3 +1,4 @@
+import type { ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
 import { sweepAllExpiredStagingProfiles } from "../../browser/staging";
 import { TakeoverFrameWindow } from "@hansonhub/contracts/relay-protocol";
 import {
@@ -140,7 +141,8 @@ export interface DaemonRelayDeps {
   getVaultHealth: () => VaultHealthMonitor | undefined;
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
-  triggerDaemonUpdate: (source: "local" | "relay") => Promise<unknown>;
+  getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string) => Promise<unknown>;
   nudgeCloudSync: (delayMs?: number) => void;
   trackInFlight: <T>(fn: () => Promise<T>, options?: { countsAsActivity?: boolean }) => Promise<T>;
 }
@@ -210,6 +212,7 @@ export async function createDaemonRelayClient(deps: DaemonRelayDeps): Promise<No
       getVaultHealth: deps.getVaultHealth,
       refreshVaultHealth: deps.refreshVaultHealth,
       connectBitwarden: deps.connectBitwarden,
+      getServiceUpdate: deps.getServiceUpdate,
       triggerDaemonUpdate: deps.triggerDaemonUpdate,
       nudgeCloudSync: () => deps.nudgeCloudSync(),
       trackInFlight: deps.trackInFlight,
@@ -292,7 +295,8 @@ export interface DaemonAdminDeps {
   getIdleUpdater: () => IdleAutoUpdater | null;
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
-  triggerDaemonUpdate: () => Promise<{
+  getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
+  triggerDaemonUpdate: (target?: string) => Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;
@@ -334,6 +338,7 @@ export function createDaemonAdminHandler(deps: DaemonAdminDeps): AdminApiHandler
     getPaymentHealth: () => deps.getVaultHealth()?.paymentSnapshot() ?? [],
     getKeepAwakeStatus: () => deps.keepAwake.getStatus(),
     getRuntimeWarning: () => runtimeWarning(deps.health.sample(deps.store)),
+    getServiceUpdate: deps.getServiceUpdate,
     getUpdateStatus: () => deps.getIdleUpdater()?.getStatus() ?? null,
     triggerDaemonUpdate: deps.triggerDaemonUpdate,
     lifecycleGate: deps.lifecycleGate,

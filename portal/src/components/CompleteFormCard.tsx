@@ -60,6 +60,7 @@ export interface CompleteFormEncryptionBinding {
   origin: string;
   nonce: string;
   expiresAtMs: number;
+  saveProvider?: "bitwarden" | "1password";
 }
 
 /**
@@ -85,6 +86,7 @@ export async function encryptCompleteFormValues(
         origin: binding.origin,
         nonce: binding.nonce,
         exp: binding.expiresAtMs,
+        saveProvider: binding.saveProvider,
         values,
       }
     : values;
@@ -139,6 +141,8 @@ export function CompleteFormCard({
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [saveFor, setSaveFor] = useState("");
+  const save = saveFor === challenge.id && !!completeForm.saveProvider;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -181,10 +185,10 @@ export function CompleteFormCard({
       onRefresh();
       return;
     }
-    const tone = payload.decision === "submit" ? "good" : "info";
+    const tone = payload.decision === "submit" && (!save || result === "saved") ? "good" : "info";
     const msg =
       payload.decision === "submit"
-        ? "Encrypted form submitted"
+        ? result === "saved" ? "Filled and saved to vault" : save ? "Filled. Check your vault before retrying." : "Form filled"
         : payload.decision === "deny"
           ? "Request denied"
           : "Request canceled";
@@ -257,6 +261,7 @@ export function CompleteFormCard({
               origin: challenge.origin,
               nonce: completeForm.nonce,
               expiresAtMs,
+              saveProvider: save ? completeForm.saveProvider : undefined,
             }
           : undefined;
       const sealedFormValues = await encryptCompleteFormValues(
@@ -417,6 +422,10 @@ export function CompleteFormCard({
         })}
 
 
+        {completeForm.saveProvider && (
+          <label><input type="checkbox" checked={save} disabled={busy}
+            onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} /> Save login for {challenge.origin} to {completeForm.saveProvider === "bitwarden" ? "Bitwarden" : "1Password (Private)"}</label>
+        )}
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">
             Encryption key missing. Wait for the device to publish a key.

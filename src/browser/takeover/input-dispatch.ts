@@ -599,14 +599,13 @@ export async function dispatchTakeoverInput(
       break;
 
     case "resolve_permission": {
-      const prompt = session.latestFrame?.permissionPrompt;
+      const prompt = session.permissionPrompt;
       if (!prompt || prompt.promptId !== event.promptId || prompt.origin !== event.origin ||
           prompt.permission !== event.permission || prompt.decisionMode === "block" ||
           !event.origin.startsWith("https://") || safeOrigin(session.page.url()) !== event.origin) {
         throw new HansonError("FORBIDDEN", "No matching live permission request.");
       }
-      session.latestFrame = { ...session.latestFrame!, permissionPrompt: null };
-      await ctx.resolvePermission?.(session.page, event);
+      if (!await ctx.resolvePermission?.(session.page, event)) throw new HansonError("FORBIDDEN", "Permission expired.");
       break;
     }
   }

@@ -1,3 +1,4 @@
+import type { ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
 import { z } from "zod";
 import type { ChallengeResolvedSurface } from "@hansonhub/contracts/agent-secrets";
 import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
@@ -86,7 +87,8 @@ export interface RelayOperatorDeps {
   getVaultHealth: () => VaultHealthMonitor | undefined;
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
-  triggerDaemonUpdate: (source: "local" | "relay") => Promise<unknown>;
+  getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string) => Promise<unknown>;
   loginService: unknown;
 }
 
@@ -324,7 +326,7 @@ export async function dispatchRelayOperatorAction(
     return {
       status: 200,
       ok: true,
-      data: { challenges, vaultPluginProposals, watchHosts, vaultStates, issues, loginService },
+      data: { challenges, vaultPluginProposals, watchHosts, vaultStates, issues, loginService, serviceUpdate:deps.getServiceUpdate?.() },
     };
   }
 
@@ -499,7 +501,7 @@ export async function dispatchRelayOperatorAction(
         error: { code: "FORBIDDEN", message: "Daemon update unavailable while paused." },
       };
     }
-    const result = await triggerDaemonUpdate("relay");
+    const result = await triggerDaemonUpdate("relay", typeof payload?.targetVersion === "string" ? payload.targetVersion : undefined);
     return { status: 200, ok: true, data: result };
   }
 
