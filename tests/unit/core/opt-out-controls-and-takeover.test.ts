@@ -685,7 +685,7 @@ describe("Run in background = Auto headless-to-visible fallback", () => {
       // 2. Run in background = "auto" with another active client -> never disrupts the other tab.
       store.controls.save(store.controls.read().revision, {
         ...store.controls.read().controls,
-        hub: { ...store.controls.read().controls.hub, runInBackground: "auto" },
+        hub: { ...store.controls.read().controls.hub, runInBackground: "auto", systemManagement: "allow" },
       } as Controls);
       otherClientActive = true;
       expect(

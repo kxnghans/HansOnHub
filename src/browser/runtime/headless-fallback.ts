@@ -6,6 +6,12 @@ import {
   restartBlockerHint,
 } from "../internal-page-hints";
 import type { OwnedClientTab } from "../tab-manager";
+import {
+  assessAutoHeadedPromotion,
+  coalescePromotion,
+  recordPromotion,
+  type PromotionOutcome,
+} from "./headless-fallback/recovery";
 import { runtimeIsHeadlessBlock, runtimeIsHeadlessNavBlock } from "./headless-fallback/detection";
 import { extractTaskPrefix, isSafeRestorableTabUrl } from "./headless-fallback/tab-url-guards";
 import type {
@@ -490,101 +496,89 @@ export async function runtimeRestartProfileForClient(
 }
 
 /**
- * When `Run in background` is set to `auto`, automatically restart a headless browser as a
- * visible window once if a site blocks headless mode, provided no other client or operator tab
- * shares the profile, and serialize the restart against concurrent profile work.
+ * When `Run in background` is `auto`, promote ONE managed profile from headless to a visible
+ * window for browser-compatibility / human-verification evidence. Safety is assessed and acted
+ * on under the per-profile restart barrier; concurrent callers coalesce, each origin gets one
+ * promotion per cooldown window (no headless<->headed loops), and nothing is retried or bypassed.
  */
+export async function runtimeAutoPromoteVisible(
+  host: RuntimeHeadlessFallbackHost,
+  clientId: string,
+  profileId: string,
+  context: { origin: string; blocked: boolean; tabId?: string },
+): Promise<PromotionOutcome> {
+  if (!context.blocked) return { tab: null };
+  return coalescePromotion(host, `${profileId}|${clientId}`, async () => {
+    const assessment = await assessAutoHeadedPromotion(host, clientId, profileId, context);
+    if (!assessment.ok) {
+      if (assessment.blocker === "approval_required") {
+        // Surface one Portal approval card; a repeat call reuses it.
+        const hasCard = host.authChallenges.listPending().some((c) =>
+          c.clientId === clientId && c.profileId === profileId && c.kind === "auto_launch" && c.accountHandle === "system:headed");
+        try {
+          if (!hasCard) prepareSystemManagementApproval(host, profileId, clientId, "headed");
+        } catch {
+          /* APPROVAL_REQUIRED carries the created card; not an error for the caller. */
+        }
+      }
+      return { tab: null, blocker: assessment.blocker, ...(assessment.approvalNeeded ? { approvalNeeded: true } : {}) };
+    }
+    const oldTabId = host.tabs.getExistingTab(profileId, clientId)?.tabId;
+    const consumeApproval = prepareSystemManagementApproval(host, profileId, clientId, "headed");
+    let releaseRestart!: () => void;
+    const restartBarrier = new Promise<void>((resolve) => {
+      releaseRestart = resolve;
+    });
+    host.profileRestarts.set(profileId, restartBarrier);
+    recordPromotion(host, profileId, context.origin);
+    try {
+      consumeApproval();
+      host.store?.appendAudit({
+        clientId,
+        profileId,
+        origin: context.origin,
+        action: "browser.auto_headed_fallback",
+        decision: "allow",
+        reasonCode: "HEADLESS_BLOCK_FALLBACK",
+      });
+      if (!(await host.stopProfileBrowser(profileId))) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Unable to stop the headless browser.");
+      }
+      const relaunched = await host.launchProfile(profileId, { headless: false });
+      if (relaunched.headless) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Unable to open a visible browser.");
+      }
+      host.markAutoEscalated?.(profileId, clientId, context.origin);
+      const tab = await host.requireClientTab(clientId, profileId, { allowAutoLaunch: false });
+      return {
+        tab,
+        ...(oldTabId && tab.tabId && oldTabId !== tab.tabId ? { tabIdMap: { [oldTabId]: tab.tabId } } : {}),
+      };
+    } catch (err) {
+      // Restore a safe background state with an explicit reason; the ledger blocks any retry loop.
+      host.clearAutoEscalated?.(profileId);
+      if (!host.launcher.getAttachedHandle(profileId)) {
+        await host.launchProfile(profileId, { headless: true }).catch(() => undefined);
+      }
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        `Could not open a visible browser${err instanceof HansonError ? `: ${err.message}` : "."} The profile was restored to background mode; ask the operator to finish sign-in in a visible session.`,
+        { reasonCode: "VISIBILITY_RESTART_FAILED" },
+      );
+    } finally {
+      if (host.profileRestarts.get(profileId) === restartBarrier) {
+        host.profileRestarts.delete(profileId);
+      }
+      releaseRestart();
+    }
+  });
+}
+
 export async function runtimeTryAutoHeadedFallback(
   host: RuntimeHeadlessFallbackHost,
   clientId: string,
   profileId: string,
   context: { origin: string; blocked: boolean; tabId?: string },
 ): Promise<OwnedClientTab | null> {
-  if (!context.blocked || process.env.HANSONHUB_HEADLESS === "1") {
-    return null;
-  }
-  if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-    return null;
-  }
-  const handle = host.launcher.getAttachedHandle(profileId);
-  if (!handle?.state.headless) {
-    return null;
-  }
-  const storedProfile = host.store?.getProfile(profileId);
-  const recovery = host.store?.recovery?.state(profileId);
-  const controlsSnapshot = host.store?.controls?.read().controls;
-  const systemManagementMode = controlsSnapshot
-    ? resolveControls(controlsSnapshot, { profileId, clientId, origin: context.origin }).systemManagement
-    : "ask";
-  if (
-    !storedProfile ||
-    storedProfile.isProtected ||
-    storedProfile.unmanaged ||
-    systemManagementMode === "block" ||
-    host.store?.getPaused() ||
-    recovery?.paused ||
-    host.store?.recovery?.isInFlight(profileId) ||
-    host.takeoverSessions.isActive(profileId) ||
-    host.profileRestarts.has(profileId)
-  ) {
-    return null;
-  }
-  if (host.resolveRunInBackgroundMode(profileId, storedProfile, { clientId, origin: context.origin }) !== "auto") {
-    return null;
-  }
-  if (!host.isContextReconciled(handle.context)) {
-    if (!(await host.ensureContextReconciled(profileId, handle))) {
-      return null;
-    }
-  }
-  if (host.tabs.hasOtherActiveClients(profileId, clientId)) {
-    return null;
-  }
-  // Preserve manually opened operator tabs and any live popups/extra tabs owned outside this client's single main tab,
-  // while ignoring unowned orphaned pre-restart tabs left inside a reattached headless browser.
-  const ownTab = host.tabs.getExistingTab(profileId, clientId);
-  if (!ownTab || handle.context.pages().some(page =>
-    !page.isClosed() &&
-    page !== ownTab.page &&
-    (host.tabs.getPageOwner(page) !== null || !handle.reattachedOrphanPages?.has(page)) &&
-    !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
-  )) return null;
-  const ownQueueKey = `${profileId}:${clientId}`;
-  const ownTabQueueKey = context.tabId ? `${profileId}:${clientId}:${context.tabId}` : null;
-  for (const key of host.opQueues.keys()) {
-    if (key.startsWith(`${profileId}:`) && key !== ownQueueKey && key !== ownTabQueueKey) {
-      return null;
-    }
-  }
-
-  let releaseRestart!: () => void;
-  const restartBarrier = new Promise<void>((resolve) => {
-    releaseRestart = resolve;
-  });
-  host.profileRestarts.set(profileId, restartBarrier);
-  try {
-    host.store?.appendAudit({
-      clientId,
-      profileId,
-      origin: context.origin,
-      action: "browser.auto_headed_fallback",
-      decision: "allow",
-      reasonCode: "HEADLESS_BLOCK_FALLBACK",
-    });
-
-    if (!await host.stopProfileBrowser(profileId)) {
-      throw new HansonError("BROWSER_UNAVAILABLE", "Unable to stop the headless browser.");
-    }
-    const relaunched = await host.launchProfile(profileId, { headless: false });
-    if (relaunched.headless) {
-      throw new HansonError("BROWSER_UNAVAILABLE", "Unable to open a visible browser.");
-    }
-    host.markAutoEscalated?.(profileId, clientId, context.origin);
-    return await host.requireClientTab(clientId, profileId, { allowAutoLaunch: false });
-  } finally {
-    if (host.profileRestarts.get(profileId) === restartBarrier) {
-      host.profileRestarts.delete(profileId);
-    }
-    releaseRestart();
-  }
+  return (await runtimeAutoPromoteVisible(host, clientId, profileId, context)).tab;
 }
