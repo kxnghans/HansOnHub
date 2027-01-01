@@ -1,0 +1,176 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  listVaultAccountsAsync,
+  readCredentialWithStatus,
+  verifyVaultHealth,
+} from "../../../src/browser/credential-provider";
+import {
+  PASSIVE_COOLDOWN_MS,
+  infisicalCliSessionState,
+  parseInfisicalProfileListStatus,
+  processTreeKillCommand,
+  resetPassiveVaultGuard,
+  runInfisicalCliPassive,
+} from "../../../src/browser/vault/passive-guard";
+import type { DetectedVaultSummary } from "../../../src/contracts";
+
+const posix = process.platform !== "win32";
+const PROJECT = "11111111-1111-4111-8111-111111111111";
+const BW_ITEM = (n: number, host: string) => ({
+  id: `aaaaaaaa-aaaa-4aaa-8aaa-${String(n).padStart(12, "0")}`,
+  type: 1,
+  name: `Site ${n}`,
+  deletedDate: null,
+  login: { username: `user${n}@example.com`, password: "NEVER_LEAK_PW", uris: [{ uri: `https://${host}/login`, match: 0 }] },
+});
+
+let home = "";
+let now = 1_000_000;
+beforeEach(() => {
+  home = mkdtempSync(path.join(tmpdir(), "hh-login-storm-"));
+  now = 1_000_000;
+  resetPassiveVaultGuard(() => now);
+});
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true });
+  resetPassiveVaultGuard();
+});
+
+/** Fake Infisical CLI. Any `secrets`/`login` call is recorded: those are the calls that would open a browser. */
+function writeFakeInfisical(session: "expired" | "active"): { bin: string; calls: () => string[] } {
+  const bin = path.join(home, "infisical");
+  const log = path.join(home, "infisical-calls.log");
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+echo "$1 $2" >> "${log}"
+if [ "$1" = "profile" ]; then
+  printf 'CURRENT NAME SESSION DOMAIN\\n* default ${session} https://app.infisical.com\\n'
+  exit 0
+fi
+if [ "${session}" = "expired" ]; then
+  echo "Your session has expired. Opening the browser to log in" >&2
+  exit 1
+fi
+printf '[{"secretKey":"STRIPE_KEY","secretValue":"NEVER_LEAK_VALUE"}]'
+`,
+    { mode: 0o755 },
+  );
+  return { bin, calls: () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []) };
+}
+
+function writeFakeBitwarden(items: unknown[]): string {
+  const bin = path.join(home, "bw");
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+if [ "$1" = "status" ]; then printf '{"status":"unlocked"}'; exit 0; fi
+cat <<'JSON'
+${JSON.stringify(items)}
+JSON
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+function writeConfig(infisical: string, bw: string): void {
+  writeFileSync(
+    path.join(home, "credential-providers.json"),
+    JSON.stringify({
+      providers: {
+        infisical: { kind: "cli", executable: infisical, args: ["secrets", "get", "$key", "--plain", "--silent"], checks: [], valuePath: [] },
+        bitwarden: { kind: "cli", executable: bw, args: ["get", "password", "$key"], checks: [], valuePath: [] },
+      },
+      providerOrder: ["infisical", "bitwarden"],
+      infisicalScope: { projectId: PROJECT, environment: "dev", folder: "/browser" },
+      logins: [],
+    }),
+    { mode: 0o600 },
+  );
+}
+
+describe("passive vault lookups never start an Infisical login", () => {
+  test.skipIf(!posix)("expired Infisical + working Bitwarden across origins, concurrent and after cache expiry", async () => {
+    const inf = writeFakeInfisical("expired");
+    const origins = ["app.alpha.test", "app.beta.test", "app.gamma.test"];
+    writeConfig(inf.bin, writeFakeBitwarden(origins.map((host, i) => BW_ITEM(i + 1, host))));
+
+    const round = async () =>
+      Promise.all(origins.flatMap((host) => [0, 1, 2].map(() => listVaultAccountsAsync(home, "p", `https://${host}`))));
+
+    const first = await round();
+    for (const [i, accounts] of first.entries()) {
+      const mine = accounts.filter((a) => a.vault === "bitwarden");
+      expect(mine.length).toBeGreaterThan(0);
+      expect(mine[0]?.username).toBe(`user${Math.floor(i / 3) + 1}@example.com`);
+      expect(accounts.some((a) => a.vault === "infisical")).toBe(false);
+    }
+    // One passive probe for the whole storm, zero secrets/login invocations.
+    expect(inf.calls().filter((c) => c.startsWith("profile"))).toHaveLength(1);
+    expect(inf.calls().filter((c) => !c.startsWith("profile"))).toEqual([]);
+
+    // Inside the cooldown nothing is spawned; after expiry exactly one more probe, still no login.
+    await round();
+    expect(inf.calls()).toHaveLength(1);
+    now += PASSIVE_COOLDOWN_MS + 1;
+    await round();
+    expect(inf.calls().filter((c) => c.startsWith("profile"))).toHaveLength(2);
+    expect(inf.calls().filter((c) => !c.startsWith("profile"))).toEqual([]);
+    expect(JSON.stringify(first)).not.toContain("NEVER_LEAK");
+  });
+
+  test.skipIf(!posix)("active session still lists scoped keys (no regression) and caches verified state", async () => {
+    const inf = writeFakeInfisical("active");
+    writeConfig(inf.bin, writeFakeBitwarden([]));
+    const a = await listVaultAccountsAsync(home, "p", "https://arbitrary.test");
+    expect(a.some((x) => x.vault === "infisical" && x.scope === "vault_folder")).toBe(true);
+    await listVaultAccountsAsync(home, "p", "https://arbitrary.test");
+    expect(inf.calls().filter((c) => c.startsWith("profile"))).toHaveLength(1);
+    expect(JSON.stringify(a)).not.toContain("NEVER_LEAK");
+  });
+
+  test.skipIf(!posix)("bound reads report locked instead of invoking the CLI when the session expired", async () => {
+    const inf = writeFakeInfisical("expired");
+    const outcome = await readCredentialWithStatus(
+      { kind: "cli", executable: inf.bin, args: ["secrets", "get", "$key", "--plain"], checks: [], valuePath: [] },
+      "STRIPE_KEY",
+    );
+    expect(outcome).toEqual({ locked: true });
+    expect(inf.calls().filter((c) => !c.startsWith("profile"))).toEqual([]);
+  });
+
+  test.skipIf(!posix)("a session that expires mid-call is killed on the login prompt and cools down", async () => {
+    const inf = writeFakeInfisical("expired");
+    const source = { kind: "cli" as const, executable: inf.bin, args: [], checks: [], valuePath: [] };
+    // Probe claims active (stale cache), the real call prints a login prompt.
+    await expect(
+      runInfisicalCliPassive(source, ["secrets"], { timeout: 2_000, maxBuffer: 1_024 }, async () => "* default active https://x.test"),
+    ).rejects.toMatchObject({ category: "locked" });
+    expect(await infisicalCliSessionState(source, async () => { throw new Error("probe must not rerun"); })).toBe("locked");
+  });
+
+  test("categorical parser and process-tree kill are correct for mac/windows/linux", () => {
+    expect(parseInfisicalProfileListStatus("CURRENT NAME SESSION DOMAIN\n* me active https://app.infisical.com")).toBe("verified");
+    expect(parseInfisicalProfileListStatus("* me expired https://app.infisical.com")).toBe("locked");
+    expect(parseInfisicalProfileListStatus("")).toBe("disconnected");
+    expect(processTreeKillCommand("win32", 42)).toEqual({ file: "taskkill", args: ["/pid", "42", "/T", "/F"] });
+    expect(processTreeKillCommand("darwin", 42)).toBeNull();
+    expect(processTreeKillCommand("linux", 42)).toBeNull();
+  });
+
+  test.skipIf(!posix)("verifyVaultHealth refreshes the guard so recovery is seen without waiting out the cooldown", async () => {
+    const inf = writeFakeInfisical("expired");
+    writeConfig(inf.bin, writeFakeBitwarden([]));
+    const source = { kind: "cli" as const, executable: inf.bin, args: [], checks: [], valuePath: [] };
+    expect(await infisicalCliSessionState(source)).toBe("locked");
+    const summary: DetectedVaultSummary = {
+      id: "infisical", label: "Infisical", installed: true, state: "ready", configured: true, mappedCount: 0,
+    };
+    await verifyVaultHealth(home, [summary], async () => "* default active https://app.infisical.com");
+    expect(await infisicalCliSessionState(source, async () => { throw new Error("cached"); })).toBe("verified");
+  });
+});

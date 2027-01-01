@@ -19,6 +19,7 @@ import {
   type infisicalScopeSchema,
   type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
+import { isInfisicalCliSource, PassiveVaultUnavailableError, runInfisicalCliPassive } from "./passive-guard";
 
 async function callProviderWithStatus(
   source: Extract<CredentialProvider, { kind: "mcp" }>,
@@ -446,6 +447,16 @@ export async function keepassSearchUsername(source: CredentialProvider, key: str
   return username?.trim().slice(0, 160) || null;
 }
 
+/** Infisical CLI reads are gated so an expired session reports locked instead of opening a login. */
+async function runCliRead(source: Extract<RuntimeCredentialProvider, { kind: "cli" }>, args: readonly string[]): Promise<string> {
+  const limits = { timeout: 10_000, maxBuffer: 262_144 };
+  if (isInfisicalCliSource(source)) return runInfisicalCliPassive(source, args, limits);
+  const { stdout } = await promisify(execFile)(source.executable, [...args], {
+    env: buildVaultSubprocessEnv(source), ...limits, windowsHide: true, shell: false,
+  });
+  return stdout;
+}
+
 export async function readCredential(source: RuntimeCredentialProvider, key: string, operatorSecret = false): Promise<string | undefined> {
   if (process.env.DEBUG || process.env.PWDEBUG) return;
   try {
@@ -454,9 +465,7 @@ export async function readCredential(source: RuntimeCredentialProvider, key: str
     }
     if (source.kind === "mcp") return await callProvider(source, key);
     const args = buildCliReadArgs(source, key);
-    const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 262_144, shell: false,
-    });
+    const stdout = await runCliRead(source, args);
     if (isOnePasswordItemJsonSource(source)) {
       return extractOnePasswordItemJsonCredential(stdout);
     }
@@ -590,13 +599,7 @@ export async function readCredentialWithStatus(
       return await callProviderWithStatus(source, key);
     }
     const args = buildCliReadArgs(source, key);
-    const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(source),
-      timeout: 10000,
-      windowsHide: true,
-      maxBuffer: 262_144,
-      shell: false,
-    });
+    const stdout = await runCliRead(source, args);
     const decoded = isOnePasswordItemJsonSource(source)
       ? extractOnePasswordItemJsonCredential(stdout)
       : decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
@@ -604,6 +607,7 @@ export async function readCredentialWithStatus(
       ? { value: decoded, locked: false }
       : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
   } catch (err) {
+    if (err instanceof PassiveVaultUnavailableError) return { locked: true };
     const errObj = err as {
       stderr?: unknown;
       stdout?: unknown;

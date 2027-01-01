@@ -21,6 +21,7 @@ import {
   type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
 import { listScopedInfisicalApiKeys } from "./readers";
+import { runInfisicalCliPassive } from "./passive-guard";
 import {
   computeBindingFingerprint,
   computeStableHandle,
@@ -55,13 +56,8 @@ export async function listScopedInfisicalFolderKeys(
       "--path",
       scope.folder,
     ];
-    const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(source),
-      timeout: 6_000,
-      windowsHide: true,
-      maxBuffer: 262_144,
-      shell: false,
-    });
+    // Passive listing: never starts an interactive Infisical login (see passive-guard.ts).
+    const stdout = await runInfisicalCliPassive(source, args, { timeout: 6_000, maxBuffer: 262_144 });
     const parsed = JSON.parse(stdout) as unknown;
     const rows = Array.isArray(parsed)
       ? parsed
