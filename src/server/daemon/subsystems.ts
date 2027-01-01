@@ -1,4 +1,4 @@
-import type { ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
+import type { DaemonUpdateRequest, ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
 import { sweepAllExpiredStagingProfiles } from "../../browser/staging";
 import { TakeoverFrameWindow } from "@hansonhub/contracts/relay-protocol";
 import {
@@ -142,7 +142,7 @@ export interface DaemonRelayDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean) => Promise<unknown>;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean, request?: DaemonUpdateRequest) => Promise<unknown>;
   nudgeCloudSync: (delayMs?: number) => void;
   trackInFlight: <T>(fn: () => Promise<T>, options?: { countsAsActivity?: boolean }) => Promise<T>;
 }

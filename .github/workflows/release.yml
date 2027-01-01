@@ -337,6 +337,13 @@ jobs:
             hansonhub-windows-x64.exe \
             hansonhub-windows-x64-baseline.exe \
             > SHA256SUMS.txt
+          # Signed channel metadata: explicit channel, forward-only sequence and an expiry.
+          VERSION="${GITHUB_REF_NAME#v}"
+          CHANNEL=stable
+          case "$VERSION" in *-beta.*) CHANNEL=beta ;; esac
+          EXPIRES="$(date -u -d '+180 days' +%Y-%m-%dT%H:%M:%SZ)"
+          { echo "# hansonhub-release: version=${VERSION} channel=${CHANNEL} seq=$(date +%s) expires=${EXPIRES}"; cat SHA256SUMS.txt; } > SHA256SUMS.meta
+          mv SHA256SUMS.meta SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Sign SHA256SUMS.txt with Ed25519 (fail closed on stable tags)
