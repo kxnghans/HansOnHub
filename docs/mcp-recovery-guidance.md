@@ -10,6 +10,8 @@ For a low-risk exploratory target on an already loaded page, start with `interac
 
 For OTP, phone approval and QR challenges, notify the operator once. Call `session_status` immediately with `verificationWait.arguments` and follow each returned wait. The node waits 5, 10 and 15 seconds at most, waking earlier on a challenge change. Each wait runs outside the browser queue. Ordinary status calls stay immediate. Repeated observations share the original challenge budget. A host that ends its turn must resume it itself.
 
+Outside `sign_in` (for example mid-checkout 2FA), call `request_verification` with `kind` `phone_push`, `qr_link`, `qr_opaque` or `otp` instead of jumping to Take Over. `otp` is Portal-only and end-to-end encrypted. A trusted chat host that supports elicitation also shows a Confirm/Cancel prompt for non-sensitive kinds. The first answer from chat or Portal settles the one `challengeId` and withdraws the other. The result then carries `resolution` and `resolvedBySurface`. If it stays `pending`, follow it with `session_status`. Retrying returns the same live challenge, never a second action.
+
 Verify the same tab with `read_page` before continuing. A redirect, submitted code or dismissed card alone cannot confirm sign-in or transaction success. When the host loses a tool response, try a fresh read and check `read_daemon_logs` on the same device. Report only errors actually returned. A healthy stream and an unavailable tool connection can coexist.
 
 ## Review a live session
