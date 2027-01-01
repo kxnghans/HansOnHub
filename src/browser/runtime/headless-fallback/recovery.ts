@@ -39,13 +39,14 @@ export function promotionKey(profileId: string, origin: string): string {
 }
 
 /** Side-effect-free safety check for promoting ONE managed profile from headless to visible. */
-export async function assessAutoHeadedPromotion(
+export function assessAutoHeadedPromotion(
   host: RuntimeHeadlessFallbackHost,
   clientId: string,
   profileId: string,
   context: { origin: string; tabId?: string },
   now = Date.now(),
-): Promise<PromotionAssessment> {
+): PromotionAssessment | Promise<PromotionAssessment> {
+  // Synchronous unless context reconciliation must run, so the restart barrier can be taken in the same tick.
   if (noDisplay()) return { ok: false, blocker: "no_display" };
   const handle = host.launcher.getAttachedHandle(profileId);
   if (!handle?.state.headless) return { ok: false, blocker: "already_visible" };
@@ -73,32 +74,34 @@ export async function assessAutoHeadedPromotion(
   if (last !== undefined) {
     return { ok: false, blocker: now - last < VISIBILITY_PROMOTION_COOLDOWN_MS ? "cooldown" : "transition_used" };
   }
-  if (!host.isContextReconciled(handle.context) && !(await host.ensureContextReconciled(profileId, handle))) {
-    return { ok: false, blocker: "reconcile_incomplete" };
-  }
-  if (host.tabs.hasOtherActiveClients(profileId, clientId)) return { ok: false, blocker: "other_clients" };
-  // Preserve manually opened operator tabs and live popups; ignore orphaned pre-restart tabs.
-  const ownTab = host.tabs.getExistingTab(profileId, clientId);
-  if (
-    !ownTab ||
-    handle.context.pages().some((page: Page) =>
-      !page.isClosed() &&
-      page !== ownTab.page &&
-      (host.tabs.getPageOwner(page) !== null || !handle.reattachedOrphanPages?.has(page)) &&
-      !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab"))),
-    )
-  ) return { ok: false, blocker: "other_tabs_or_popup" };
-  const ownQueueKey = `${profileId}:${clientId}`;
-  const ownTabQueueKey = context.tabId ? `${ownQueueKey}:${context.tabId}` : null;
-  for (const key of host.opQueues.keys()) {
-    if (key.startsWith(`${profileId}:`) && key !== ownQueueKey && key !== ownTabQueueKey) {
-      return { ok: false, blocker: "queued_operations" };
+  const finish = (): PromotionAssessment => {
+    if (host.tabs.hasOtherActiveClients(profileId, clientId)) return { ok: false, blocker: "other_clients" };
+    // Preserve manually opened operator tabs and live popups; ignore orphaned pre-restart tabs.
+    const ownTab = host.tabs.getExistingTab(profileId, clientId);
+    if (
+      !ownTab ||
+      handle.context.pages().some((page: Page) =>
+        !page.isClosed() &&
+        page !== ownTab.page &&
+        (host.tabs.getPageOwner(page) !== null || !handle.reattachedOrphanPages?.has(page)) &&
+        !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab"))),
+      )
+    ) return { ok: false, blocker: "other_tabs_or_popup" };
+    const ownQueueKey = `${profileId}:${clientId}`;
+    const ownTabQueueKey = context.tabId ? `${ownQueueKey}:${context.tabId}` : null;
+    for (const key of host.opQueues.keys()) {
+      if (key.startsWith(`${profileId}:`) && key !== ownQueueKey && key !== ownTabQueueKey) {
+        return { ok: false, blocker: "queued_operations" };
+      }
     }
-  }
-  if (systemManagement === "ask" && !hasSystemApproval(host, clientId, profileId)) {
-    return { ok: false, blocker: "approval_required", approvalNeeded: true };
-  }
-  return { ok: true };
+    if (systemManagement === "ask" && !hasSystemApproval(host, clientId, profileId)) {
+      return { ok: false, blocker: "approval_required", approvalNeeded: true };
+    }
+    return { ok: true };
+  };
+  if (host.isContextReconciled(handle.context)) return finish();
+  return host.ensureContextReconciled(profileId, handle).then((ok) =>
+    ok ? finish() : ({ ok: false, blocker: "reconcile_incomplete" } as const));
 }
 
 const SYSTEM_ORIGIN = "https://localhost";

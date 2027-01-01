@@ -509,7 +509,8 @@ export async function runtimeAutoPromoteVisible(
 ): Promise<PromotionOutcome> {
   if (!context.blocked) return { tab: null };
   return coalescePromotion(host, `${profileId}|${clientId}`, async () => {
-    const assessment = await assessAutoHeadedPromotion(host, clientId, profileId, context);
+    const pending = assessAutoHeadedPromotion(host, clientId, profileId, context);
+    const assessment = pending instanceof Promise ? await pending : pending;
     if (!assessment.ok) {
       if (assessment.blocker === "approval_required") {
         // Surface one Portal approval card; a repeat call reuses it.
