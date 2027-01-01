@@ -140,6 +140,7 @@ export async function runtimeRequestVerification(
   return {
     challengeId: record.challengeId,
     kind: input.kind,
+    origin,
     status,
     deliverySurface: record.deliverySurface,
     portalUrl: host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl),

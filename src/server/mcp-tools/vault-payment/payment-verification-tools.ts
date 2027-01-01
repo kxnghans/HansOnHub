@@ -11,6 +11,8 @@ import {
   parseCanonicalOrigin,
   type AuditDecision,
 } from "../../../contracts/index.ts";
+import { canElicitVerification } from "../../verification-elicitation";
+import { awaitDualSurfaceAnswer } from "./verification-dual-surface";
 import {
   jsonTextResult,
   safeOriginFromUrl,
@@ -34,6 +36,7 @@ export function registerPaymentVerificationTools(ctx: McpToolRegistrationContext
     store,
     policy,
     browser,
+    options,
     homeDir,
     dashboardBaseUrl,
     onPendingRequestCreated,
@@ -217,7 +220,7 @@ export function registerPaymentVerificationTools(ctx: McpToolRegistrationContext
         "Tier 1 escalation: proactively request a structured verification challenge (otp, phone_push, qr_link, qr_opaque) instead of jumping to Take Over. OTP prompts are strictly portal_only with E2EE key advertising; non-sensitive prompts (phone_push, qr_link, qr_opaque) default to dual-surface sync (first answer wins). Never returns secrets.",
       inputSchema: RequestVerificationInputSchema.shape,
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const { profile } = assertProfileVisible(args.profileId, false);
         const verificationRuntime = browser as VerificationCapableRuntime;
@@ -238,8 +241,28 @@ export function registerPaymentVerificationTools(ctx: McpToolRegistrationContext
           reasonCode: result.status.toUpperCase(),
         });
         onPendingRequestCreated?.();
+        // Non-sensitive prompts also go to a trusted chat client; first answer wins, the other surface clears.
+        const chatKind = result.kind === "phone_push" || result.kind === "qr_link" || result.kind === "qr_opaque" ? result.kind : null;
+        const answered = chatKind && result.deliverySurface === "dual" && options.allowPolicyElicitation &&
+          canElicitVerification(server.server)
+          ? await awaitDualSurfaceAnswer({
+            session: server.server, browser, clientId, profileId: profile.id, challengeId: result.challengeId,
+            kind: chatKind, origin: result.origin ?? "this site", signal: extra.signal,
+          })
+          : null;
+        if (answered && answered.resolution !== "pending") {
+          store.appendAudit({
+            clientId,
+            profileId: profile.id,
+            action: `mcp.request_verification.${args.kind}`,
+            origin: result.origin ?? null,
+            decision: answered.resolution === "approved" ? "allow" : "deny",
+            reasonCode: `ANSWERED_${(answered.resolvedBySurface ?? "none").toUpperCase()}`,
+          });
+        }
         return jsonTextResult({
           ...result,
+          ...(answered ? answered : {}),
           escalation: {
             tier: 1 as const,
             tool: "request_verification" as const,

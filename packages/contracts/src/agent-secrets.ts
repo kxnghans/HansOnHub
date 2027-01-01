@@ -354,10 +354,14 @@ export type RequestVerificationInput = z.infer<typeof RequestVerificationInputSc
 export interface RequestVerificationResult {
   challengeId: string;
   kind: VerificationChallengeKind;
+  origin?: string;
   status: "otp_required" | "push_approval_required" | "qr_required";
   deliverySurface: ChallengeDeliverySurface;
   portalUrl?: string;
   expiresAt: string;
+  /** Set by the MCP tool when a dual-surface prompt was answered while the call was open. */
+  resolution?: "approved" | "dismissed" | "expired" | "pending";
+  resolvedBySurface?: ChallengeResolvedSurface;
 }
 
 /** Compact 5-part JWE serialization for E2EE `complete_form` responses. */
