@@ -575,41 +575,33 @@ function buildWorkerProxyInstallerSnippet(): string {
 }
 
 function buildBlobWorkerPreludeSource(token: string): string {
-  const innerSelfPreludeExpr = buildBlobWorkerPreludeCore(token, false);
-  return buildBlobWorkerPreludeCore(token, true, innerSelfPreludeExpr);
-}
-
-function buildBlobWorkerPreludeCore(token: string, includeNestedProxy: boolean, nestedPrelude?: string): string {
-  return `(() => {
+  // Each blob runs the same initializer before site code, regardless of nesting depth.
+  return `(function installBlobGuard() {
   try {
     if (globalThis.URL && typeof globalThis.URL.revokeObjectURL === "function" && globalThis.location && /^blob:/i.test(globalThis.location.href)) {
       globalThis.URL.revokeObjectURL(globalThis.location.href);
     }
   } catch {}
-  if (globalThis[${JSON.stringify(WORKER_GUARDED_KEY)}]) return;
-  const _expectedToken = ${JSON.stringify(token)};
-  let _attached = false;
-  ${buildWorkerWsGuardBody()}
-  _defineProperty(globalThis, ${JSON.stringify(WORKER_WS_ATTACH_KEY)}, {
-    value: (givenToken, notify) => {
-      if (_attached || givenToken !== _expectedToken || typeof notify !== "function") return null;
-      _attached = true;
-      try { delete globalThis[${JSON.stringify(WORKER_WS_ATTACH_KEY)}]; } catch {}
-      return _connectHost(notify);
-    },
-    configurable: true,
-    enumerable: false,
-    writable: false,
-  });
-  ${
-    includeNestedProxy
-      ? `
-  const _blobWorkerPrelude = ${JSON.stringify(nestedPrelude ?? "")};
+  // CDP can attach first. Only the socket bridge is already installed in that case.
+  if (!globalThis[${JSON.stringify(WORKER_GUARDED_KEY)}]) {
+    const _expectedToken = ${JSON.stringify(token)};
+    let _attached = false;
+    ${buildWorkerWsGuardBody()}
+    _defineProperty(globalThis, ${JSON.stringify(WORKER_WS_ATTACH_KEY)}, {
+      value: (givenToken, notify) => {
+        if (_attached || givenToken !== _expectedToken || typeof notify !== "function") return null;
+        _attached = true;
+        try { delete globalThis[${JSON.stringify(WORKER_WS_ATTACH_KEY)}]; } catch {}
+        return _connectHost(notify);
+      },
+      configurable: true,
+      enumerable: false,
+      writable: false,
+    });
+  }
+  const _blobWorkerPrelude = "(" + Function.prototype.toString.call(installBlobGuard) + ")();";
   const _dataWorkerPrelude = ${JSON.stringify(DATA_WORKER_WS_DENY_PRELUDE)};
   ${buildWorkerProxyInstallerSnippet()}
-  `
-      : ""
-  }
 })();`;
 }
 
