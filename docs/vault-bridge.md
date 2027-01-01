@@ -206,6 +206,23 @@ small operator-owned wrapper in front of a larger implementation (inspect
 and manage its dependencies locally). The executable and its dependencies
 remain trusted local software; this does not make running unknown plugins
 safe. Agents cannot provide commands, environments, paths, credentials,
-or endpoint URLs.
+or endpoint URLs; the only agent-supplied part is the save contract above, which the operator reviews.
+
+### Save to vault
+
+A Complete form card can offer "Save login … to <vault>" as a separate, per-save checkbox. The daemon sends the login only to the local vault that will store it, never to the agent, logs, diagnostics or Cloud, and it discards the vault's output.
+
+| Vault | Write path (secret never in argv) |
+| --- | --- |
+| Bitwarden, 1Password | Official CLI, item JSON on stdin |
+| KeePassXC | `keepassxc-cli add -p`, entry password on stdin (same database and key file as the read preset) |
+| Infisical CLI | `infisical secrets set KEY=@/dev/stdin` into the configured `--projectId` / `--env` / `--path` (POSIX only) |
+| Infisical API | HTTPS `POST`, then `PATCH` if it exists, into the configured `projectId` / `environment` / `folder` |
+| Custom CLI | `writeArgs` (literal, no `$secret`) and `writeStdinMode` `json` (`{origin, username, secretValue, accountLabel}`) or `password_line` |
+| Custom MCP | `writeTool` with `writeInput`; the host substitutes whole-value `$origin`, `$username`, `$secret`, `$label` (must include `$secret`) |
+
+Custom vaults spawn with `shell: false`, the strict `envAllowlist` and a 15 s timeout, and zero their stdin buffers. Adding `writeArgs` or `writeTool` to a `credential-providers.json` provider enables saving to it. Approved adapters only save when the catalog entry or the proposal declares a write contract.
+
+An Advanced agent can add a `write` object to `propose_vault_plugin` (`{writeArgs, writeStdinMode}` for a CLI adapter or `{writeTool, writeInput}` for MCP). The Portal shows the reviewed save command, and approval pins it with the executable digest, so any change to the contract or executable needs a new review. While the approval is live (ten minutes), Save to vault for that exact client, profile and origin uses that adapter ahead of the configured vaults unless the custom vault is turned off.
 
 For a reviewed HTTP adapter, set the catalog provider to `{"kind":"http","port":8765,"version":"v1","publicKey":"<Ed25519 SPKI PEM>"}`. The device sends only `adapterId`, `version` and a fresh `nonce` to `POST http://127.0.0.1:8765/v1/secret`. Map the adapter ID to the local key. Return JSON with `value` and a base64url Ed25519 `signature` over the UTF-8 bytes of `JSON.stringify(["hansonhub-vault-v1", adapterId, version, nonce, value])`. No redirects or proxy transport are used. Responses must fit 16 KiB and arrive within five seconds. Changing the reviewed configuration requires new approval.
