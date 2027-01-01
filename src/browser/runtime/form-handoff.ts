@@ -456,7 +456,7 @@ export class CompleteFormHandoffManager {
     formValues?: Record<string, string>;
     authorize?: (bound: BoundFormRecord) => boolean;
     saveToVault?: boolean;
-    writer?: () => SaveToVaultAdapter | undefined;
+    writer?: (scope: { clientId: string; profileId: string; origin: string }) => SaveToVaultAdapter | undefined;
     resolvedBySurface?: ChallengeResolvedSurface;
     expectedClientId?: string;
     nowMs?: number;
@@ -605,7 +605,7 @@ export class CompleteFormHandoffManager {
       let saved: boolean | undefined;
       if (decrypted.save) {
         saved = false;
-        const writer = params.writer?.();
+        const writer = params.writer?.({ clientId: bound.clientId, profileId: bound.profileId, origin: bound.origin });
         if (writer && writer.provider === bound.saveProvider && (!params.authorize || params.authorize(bound))) {
           const value = (key: string) => values[boundEntries.find(([, b]) => b.spec.saveToVaultKey === key)![0]] ?? "";
           saved = await executeSaveToVaultHandoff({

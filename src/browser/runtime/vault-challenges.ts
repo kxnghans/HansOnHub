@@ -200,7 +200,9 @@ export async function runtimeRequestFormInput(
       title: input.title,
       description: input.description,
       saveToVaultEligible: input.saveToVaultEligible,
-      saveProvider: input.saveToVaultEligible ? loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults)?.provider : undefined,
+      saveProvider: input.saveToVaultEligible
+        ? loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults, { scope: { clientId, profileId: safeId, origin } })?.provider
+        : undefined,
       portalUrl,
     });
     host.watchPageChallenges(tab.page);
@@ -274,7 +276,7 @@ export async function runtimeRespondAuthChallenge(
         authChallenges: host.authChallenges,
         challengeId,
         sealedFormValues: payload.sealedFormValues,
-        writer: () => loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults),
+        writer: scope => loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults, { scope }),
         resolvedBySurface: surface,
         expectedClientId: payload.expectedClientId,
         authorize: bound => tab.page === bound.page && !bound.page.isClosed() &&

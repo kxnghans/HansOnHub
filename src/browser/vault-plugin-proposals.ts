@@ -1,11 +1,13 @@
 import { ReviewedHttpProvider, readReviewedHttp } from "./vault/reviewed-http";
 import type { HeuristicVaultReader } from "./login/heuristic-sign-in";
 import { createHash, randomUUID } from "node:crypto";
+import { basename } from "node:path";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { HansonError, parseCanonicalOrigin, SafeIdentifierSchema, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import { LocalCredentialProviderSchema, type ResolvedVaultBinding } from "./credential-provider";
+import { cliWriteContract, mcpWriteContract, type CredentialProvider } from "./vault/schemas-and-presets";
 
 export const VaultPluginIdSchema = z.string().uuid();
 const pluginSchema = z.object({
@@ -20,10 +22,14 @@ const pluginSchema = z.object({
   selector: z.string().min(1).max(160),
 }).strict();
 
+/** Optional "Save to vault" contract an agent may propose on top of a reviewed read adapter. */
+export const VaultPluginWriteSchema = z.union([cliWriteContract, mcpWriteContract]);
+export type VaultPluginWrite = z.infer<typeof VaultPluginWriteSchema>;
 type Plugin = z.infer<typeof pluginSchema>;
 type Scope = Pick<Plugin, "clientId" | "profileId" | "origin">;
-type Proposal = Scope & { id: string; adapterId: string; expiresAt: string };
-type SavedProposal = Proposal & { home: string; fingerprint: string };
+export type VaultPluginScope = Scope;
+type Proposal = Scope & { id: string; adapterId: string; expiresAt: string; save?: string };
+type SavedProposal = Proposal & { home: string; fingerprint: string; write?: VaultPluginWrite };
 const pending: SavedProposal[] = [];
 const active: SavedProposal[] = [];
 const MAX_LIFETIME = 10 * 60_000;
@@ -60,6 +66,27 @@ function loadCatalog(home: string): Plugin[] {
   }
 }
 
+/** Overlay an agent-proposed write contract on the reviewed entry; it then counts in the digest and the review. */
+function withWrite(entry: Plugin, write?: VaultPluginWrite): Plugin | null {
+  if (!write) return entry;
+  const kind = entry.provider.kind;
+  if (kind !== ("writeArgs" in write ? "cli" : "mcp")) return null;
+  const merged = pluginSchema.safeParse({ ...entry, provider: { ...entry.provider, ...write } });
+  return merged.success ? merged.data : null;
+}
+
+function saveSummary({ provider }: Plugin): string | undefined {
+  if (provider.kind === "cli" && provider.writeArgs) return `${basename(provider.executable)} ${provider.writeArgs.join(" ")}`.trim().slice(0, 200);
+  if (provider.kind === "mcp" && provider.writeTool && provider.writeInput) return `tool ${provider.writeTool}`.slice(0, 200);
+  return undefined;
+}
+
+function resolvedEntry(home: string, item: SavedProposal): Plugin | undefined {
+  const entry = loadCatalog(home).find((candidate) => candidate.id === item.adapterId && sameScope(candidate, item));
+  const merged = entry && withWrite(entry, item.write);
+  return merged && fingerprint(merged) === item.fingerprint ? merged : undefined;
+}
+
 function fingerprint(plugin: Plugin): string | null {
   try {
     if (plugin.provider.kind === "http") return createHash("sha256").update(JSON.stringify(plugin)).digest("hex");
@@ -78,8 +105,8 @@ function prune(records: SavedProposal[]): void {
   }
 }
 
-function publicProposal({ id, clientId, profileId, origin, adapterId, expiresAt }: Proposal): Proposal {
-  return { id, clientId, profileId, origin, adapterId, expiresAt };
+function publicProposal({ id, clientId, profileId, origin, adapterId, expiresAt, save }: Proposal): Proposal {
+  return { id, clientId, profileId, origin, adapterId, expiresAt, ...(save ? { save } : {}) };
 }
 
 export function listReviewedVaultAdapters(home: string, scope: Scope): { adapterId: string; transport: "stdio" | "cli" | "http" }[] {
@@ -88,10 +115,11 @@ export function listReviewedVaultAdapters(home: string, scope: Scope): { adapter
   }));
 }
 
-export function proposeVaultPlugin(home: string, scope: Scope, adapterId: string): Proposal {
+export function proposeVaultPlugin(home: string, scope: Scope, adapterId: string, write?: VaultPluginWrite): Proposal {
   prune(pending);
   prune(active);
-  const entry = loadCatalog(home).find((item) => item.id === adapterId && sameScope(item, scope));
+  const reviewed = loadCatalog(home).find((item) => item.id === adapterId && sameScope(item, scope));
+  const entry = reviewed && withWrite(reviewed, write);
   const digest = entry ? fingerprint(entry) : null;
   if (!digest) throw new HansonError("FORBIDDEN", "No reviewed local adapter is available for this exact scope.");
   const already = pending.find((item) => item.home === home && sameScope(item, scope));
@@ -107,6 +135,7 @@ export function proposeVaultPlugin(home: string, scope: Scope, adapterId: string
   }
   const saved = {
     ...scope, home, adapterId, fingerprint: digest, id: randomUUID(),
+    ...(write ? { write } : {}), ...(saveSummary(entry!) ? { save: saveSummary(entry!) } : {}),
     expiresAt: new Date(Date.now() + MAX_LIFETIME).toISOString(),
   };
   pending.push(saved);
@@ -126,8 +155,7 @@ export function decideVaultPluginProposal(home: string, id: string, approve: boo
   const [item] = pending.splice(index, 1);
   if (!item) throw new HansonError("FORBIDDEN", "Adapter request is no longer pending.");
   if (approve) {
-    const entry = loadCatalog(home).find((candidate) => candidate.id === item.adapterId && sameScope(candidate, item));
-    if (!allowed(item) || !entry || fingerprint(entry) !== item.fingerprint || active.length >= 64) {
+    if (!allowed(item) || !resolvedEntry(home, item) || active.length >= 64) {
       throw new HansonError("FORBIDDEN", "Adapter or permission changed; request fresh review.");
     }
     active.push(item);
@@ -140,10 +168,9 @@ export function listVaultPluginBindings(home: string, scope: Scope, handle?: str
   const rows = active.filter((item) => item.home === home && sameScope(item, scope) &&
     (!handle || handle === "plugin:" + item.id));
   if (rows.length === 0) return [];
-  const catalog = loadCatalog(home);
   return rows.flatMap((item) => {
-    const entry = catalog.find((candidate) => candidate.id === item.adapterId && sameScope(candidate, item));
-    if (!entry || fingerprint(entry) !== item.fingerprint) return [];
+    const entry = resolvedEntry(home, item);
+    if (!entry) return [];
     const provider = entry.provider;
     return [{
       descriptor: {
@@ -167,6 +194,18 @@ export function listVaultPluginBindings(home: string, scope: Scope, handle?: str
       requiresConfirmation: true,
     }];
   });
+}
+
+/** The live approved adapter for this exact scope that declares a save contract, re-verified against its digest. */
+export function approvedVaultPluginWriteSource(home: string, scope: Scope): CredentialProvider | undefined {
+  prune(active);
+  for (const item of active) {
+    if (item.home !== home || !sameScope(item, scope)) continue;
+    const provider = resolvedEntry(home, item)?.provider;
+    if (provider?.kind === "cli" && provider.writeArgs) return provider;
+    if (provider?.kind === "mcp" && provider.writeTool && provider.writeInput) return provider;
+  }
+  return undefined;
 }
 
 export function clearVaultPluginRequests(home: string): void {

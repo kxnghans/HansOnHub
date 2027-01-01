@@ -1,45 +1,35 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
-import type { SaveToVaultAdapter } from "../browser-permissions";
-import { buildVaultSubprocessEnv, config, detectPresetForSource, isNoVaultConfigured, resolveEnabledSourcesForEntry } from "./schemas-and-presets";
+import type { SaveToVaultAdapter, SaveToVaultProvider } from "../browser-permissions";
+import { approvedVaultPluginWriteSource, type VaultPluginScope } from "../vault-plugin-proposals";
+import { sourceWriter, type WriterOptions } from "./save-writers";
+import { config, isNoVaultConfigured, resolveEnabledSourcesForEntry } from "./schemas-and-presets";
 
-export type LoginProvider = "bitwarden" | "1password";
+export type LoginProvider = SaveToVaultProvider;
 
-export function loginWriter(home: string, controls?: ReadonlyArray<{id: string; enabled: boolean}>) {
+/**
+ * Pick the writer for a future "Save to vault" handoff: a live operator-approved custom vault for this
+ * exact client/profile/origin first, then the configured vaults in order. Returns nothing if none can save.
+ */
+export function loginWriter(
+  home: string,
+  controls?: ReadonlyArray<{id: string; enabled: boolean}>,
+  opts: WriterOptions & { scope?: VaultPluginScope } = {},
+): SaveToVaultAdapter | undefined {
   try {
-    const data = config.parse(JSON.parse(readFileSync(join(home, "credential-providers.json"), "utf8")));
+    let data: ReturnType<typeof config.parse> | undefined;
+    try { data = config.parse(JSON.parse(readFileSync(join(home, "credential-providers.json"), "utf8"))); } catch { /* custom approval may stand alone */ }
     if (isNoVaultConfigured(data)) return;
+    if (opts.scope && controls?.find(item => item.id === "custom")?.enabled !== false) {
+      const approved = approvedVaultPluginWriteSource(home, opts.scope);
+      const writer = approved && sourceWriter(approved, opts);
+      if (writer) return writer;
+    }
+    if (!data) return;
     const names = data.selectedVault ? [data.selectedVault] : data.providerOrder ?? Object.keys(data.providers);
     for (const src of resolveEnabledSourcesForEntry(data, names, controls, {}, home).sources) {
-      const provider = detectPresetForSource(src);
-      if (src.kind !== "cli" || (provider !== "bitwarden" && provider !== "1password")) continue;
-      return {
-        provider: provider as LoginProvider,
-        async writeEntry({origin, username, secretValue, accountLabel}) {
-          // Only the official CLI receives the login, via stdin. Discard its echoed item.
-          const bw = provider === "bitwarden";
-          const item = bw
-            ? {type: 1, name: accountLabel, login: {username, password: secretValue, uris: [{uri: origin, match: 3}]}}
-            : {category: "LOGIN", title: accountLabel, urls: [{href: origin, primary: true}], fields: [
-              {id: "username", type: "STRING", purpose: "USERNAME", value: username},
-              {id: "password", type: "CONCEALED", purpose: "PASSWORD", value: secretValue},
-            ]};
-          const raw = Buffer.from(JSON.stringify(item));
-          const input = bw ? Buffer.from(raw.toString("base64")) : raw;
-          try {
-            return await new Promise<{ saved: boolean }>((resolve) => {
-              const child = spawn(src.executable, bw ? ["create","item","--nointeraction"] : ["item","create","--vault","Private","-"], {
-                env: buildVaultSubprocessEnv(src), stdio: ["pipe","ignore","ignore"], windowsHide: true, timeout: 15_000, killSignal: "SIGKILL",
-              });
-              child.on("error", () => resolve({saved: false}));
-              child.on("close", code => resolve({saved: code === 0}));
-              child.stdin.on("error", () => resolve({saved: false}));
-              child.stdin.end(input);
-            });
-          } finally { raw.fill(0); input.fill(0); }
-        },
-      } satisfies SaveToVaultAdapter;
+      const writer = sourceWriter(src, opts);
+      if (writer) return writer;
     }
   } catch { return; }
 }

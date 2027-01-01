@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PopupDecision } from "@hansonhub/contracts/controls";
+import { SAVE_TO_VAULT_PROVIDERS, type SaveToVaultProviderId } from "@hansonhub/contracts/agent-secrets";
 import {
   TAKEOVER_DIALOG_TYPES,
   type BrowserPermissionPrompt,
@@ -46,16 +47,9 @@ export const SENSITIVE_BROWSER_PERMISSIONS: ReadonlySet<AllowedBrowserPermission
 ]);
 
 /** Local external vault adapters allowed for operator-approved "Save to vault" handoffs. */
-export const ALLOWED_SAVE_TO_VAULT_PROVIDERS = [
-  "bitwarden",
-  "1password",
-  "infisical",
-  "keepassxc",
-  "cli",
-  "mcp",
-] as const;
+export const ALLOWED_SAVE_TO_VAULT_PROVIDERS = SAVE_TO_VAULT_PROVIDERS;
 
-export type SaveToVaultProvider = (typeof ALLOWED_SAVE_TO_VAULT_PROVIDERS)[number];
+export type SaveToVaultProvider = SaveToVaultProviderId;
 const ALLOWED_VAULT_PROVIDER_SET: ReadonlySet<string> = new Set<string>(ALLOWED_SAVE_TO_VAULT_PROVIDERS);
 
 /** Minimal structural CDP session contract compatible with Playwright's `CDPSession`. */

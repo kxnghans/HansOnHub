@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { CompactEncrypt, importJWK } from "jose";
-import type { CompleteFormFieldSpec } from "@hansonhub/contracts/agent-secrets";
+import type { CompleteFormFieldSpec, SaveToVaultProviderId } from "@hansonhub/contracts/agent-secrets";
 import type {
   ChallengeResponsePayload,
   PortalAdapter,
@@ -54,13 +54,17 @@ function isStaleOrNotFoundError(err: unknown): boolean {
   return /\b404\b|not found|expired|already resolved|stale|no longer pending/i.test(msg);
 }
 
+const SAVE_TARGET_LABEL: Record<SaveToVaultProviderId, string> = {
+  bitwarden: "Bitwarden", "1password": "1Password (Private)", infisical: "Infisical", keepassxc: "KeePassXC", cli: "your local vault", mcp: "your local vault",
+};
+
 export interface CompleteFormEncryptionBinding {
   challengeId: string;
   profileId: string;
   origin: string;
   nonce: string;
   expiresAtMs: number;
-  saveProvider?: "bitwarden" | "1password";
+  saveProvider?: SaveToVaultProviderId;
 }
 
 /**
@@ -424,7 +428,7 @@ export function CompleteFormCard({
 
         {completeForm.saveProvider && (
           <label><input type="checkbox" checked={save} disabled={busy}
-            onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} /> Save login for {challenge.origin} to {completeForm.saveProvider === "bitwarden" ? "Bitwarden" : "1Password (Private)"}</label>
+            onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} /> Save login for {challenge.origin} to {SAVE_TARGET_LABEL[completeForm.saveProvider]}</label>
         )}
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">

@@ -382,13 +382,17 @@ export const ChallengePublicJwkSchema = z
   })
   .passthrough();
 
+/** Local vaults that can receive an operator-approved "Save to vault" handoff. */
+export const SAVE_TO_VAULT_PROVIDERS = ["bitwarden", "1password", "infisical", "keepassxc", "cli", "mcp"] as const;
+export type SaveToVaultProviderId = (typeof SAVE_TO_VAULT_PROVIDERS)[number];
+
 export const CompleteFormPayloadSchema = z
   .object({
     title: z.string().trim().min(1).max(120).optional(),
     description: z.string().trim().min(1).max(400).optional(),
     fields: z.array(CompleteFormFieldSpecSchema).min(1).max(20),
     saveToVaultEligible: z.boolean().optional(),
-    saveProvider: z.enum(["1password", "bitwarden"]).optional(),
+    saveProvider: z.enum(SAVE_TO_VAULT_PROVIDERS).optional(),
     e2eePublicKey: ChallengePublicJwkSchema.optional(),
     nonce: z.string().min(16).max(256).optional(),
     expiresAt: z.string().datetime({ offset: true }).optional(),
@@ -400,7 +404,7 @@ export interface CompleteFormPayload {
   description?: string;
   fields: CompleteFormFieldSpec[];
   saveToVaultEligible?: boolean;
-  saveProvider?: "bitwarden" | "1password";
+  saveProvider?: SaveToVaultProviderId;
   e2eePublicKey?: JsonWebKey;
   nonce?: string;
   expiresAt?: string;
