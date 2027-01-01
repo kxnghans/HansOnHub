@@ -976,6 +976,13 @@ describe("CloudSupabaseAdapter", () => {
     expect(relayCalls.at(-1)!.rawBody).not.toContain(secret);
     expect(JSON.parse(relayCalls.at(-1)!.rawBody).payload.type).toBe("sealed_input");
 
+    const reply = { type: "resolve_dialog", dialogId: "dlg_1", action: "accept", promptText: secret } as const;
+    await adapter.takeover("work", "input", { nodeId: "node-1", event: reply });
+    const dialogBody = relayCalls.at(-1)!.rawBody;
+    expect(dialogBody).not.toContain(secret);
+    const dialog = await compactDecrypt(JSON.parse(dialogBody).payload.sealedCiphertext, pair.privateKey);
+    expect(JSON.parse(new TextDecoder().decode(dialog.plaintext)).payload).toBe(JSON.stringify(reply));
+
     // 4. Pointer, navigation key, and frame ifNoneMatch continue to work cleanly.
     await adapter.takeover("work", "input", {
       nodeId: "node-1",

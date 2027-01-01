@@ -1,3 +1,4 @@
+import type { PopupPolicyDecision } from "@hansonhub/policy";
 import type { ProfileRuntimeState } from "../../packages/contracts/src/profile-runtime-state";
 import type { TakeoverVaultRequest, TakeoverVaultResult } from "../browser/takeover-vault";
 import type { ResolvedVaultBinding } from "../browser/vault/bindings";
@@ -319,6 +320,7 @@ export interface IStateStore {
  * Enforces default-deny across navigations, redirects, subframes, popups, and writes.
  */
 export interface IPolicyEvaluator {
+  evaluatePopups?(clientId: string, profileId: string, origin: string): PopupPolicyDecision;
   normalizeOrigin(urlOrOrigin: string): string | null;
   hashActionTarget(
     actionType: InteractActionType,

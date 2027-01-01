@@ -37,10 +37,6 @@ import {
   type PendingTaskState,
 } from "./profile-supervisor";
 
-export const CHROMIUM_STEALTH_LAUNCH_ARGS = [
-  "--disable-blink-features=AutomationControlled",
-] as const;
-
 /**
  * Resolve the initial headless mode for a newly launched managed Chromium profile.
  * Defaults to headless-first across macOS, Linux, and Windows while respecting explicit
@@ -960,7 +956,6 @@ export class ProfileBrowserLauncher {
         "--disable-features=AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin",
         "--disable-sync",
         "--disable-default-apps",
-        ...CHROMIUM_STEALTH_LAUNCH_ARGS,
       ];
 
       // Prevent Chrome for Testing 159+ main-thread profiler crashes and elevated-runner relaunches on Windows.

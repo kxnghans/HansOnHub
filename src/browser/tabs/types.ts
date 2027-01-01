@@ -15,6 +15,7 @@ export const MAX_TABS_PER_CLIENT_PROFILE = 8;
 export const MAX_RECYCLED_TAB_IDS_PER_KEY = 32;
 
 export interface ArmedDialogRule {
+  origin?: string;
   action: "accept" | "dismiss";
   promptText?: string;
 }

@@ -389,7 +389,9 @@ export async function runtimeSignInWithVault(
 
     // Hub Controls are authoritative: `ask` requires 1-tap Portal confirmation, `allow` executes
     // directly (still enforcing exact HTTPS origin, trusted auth frames, redaction, and zero secret exposure).
-    const mustAsk = destCheck.mode === "ask";
+    const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true ||
+      matchedBinding.descriptor.scope === "vault_folder" ||
+      Boolean(matchedBinding.sourceOrigin && matchedBinding.sourceOrigin !== matchedBinding.origin);
     let tab: OwnedClientTab | null = null;
     let pinnedPage: Page;
     if (suppliedChallengeId) {

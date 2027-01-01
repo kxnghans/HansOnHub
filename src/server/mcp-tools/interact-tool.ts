@@ -137,7 +137,7 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
           return jsonTextResult({
             ...created,
             escalation: classifyEscalationTier({ hasFormFields: true }),
-            portalUrl: created.portalUrl,
+            portalUrl: portalUrl("challenge", created.challengeId),
           });
         }
         const selectorOptional = [

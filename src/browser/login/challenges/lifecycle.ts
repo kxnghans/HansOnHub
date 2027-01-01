@@ -30,6 +30,7 @@ export function refreshDedupedChallenge(
   }
   if (params.requestedOrigin !== undefined) existing.requestedOrigin = params.requestedOrigin;
   if (params.pageUrl !== undefined) existing.pageUrl = params.pageUrl;
+  if (params.digitCount !== undefined) existing.digitCount = params.digitCount;
   if (params.qrUrl !== undefined) existing.qrUrl = params.qrUrl;
   if (params.qrHost !== undefined) existing.qrHost = params.qrHost;
   if (params.qrVetted !== undefined) existing.qrVetted = params.qrVetted;
@@ -72,6 +73,7 @@ export function buildChallengeRecord(params: CreateAuthChallengeParams, now: num
     ...(params.paymentExpYear !== undefined ? { paymentExpYear: params.paymentExpYear } : {}),
     ...(params.amountHint !== undefined ? { amountHint: params.amountHint } : {}),
     ...(params.merchantHint !== undefined ? { merchantHint: params.merchantHint } : {}),
+    ...(params.digitCount !== undefined ? { digitCount: params.digitCount } : {}),
     ...(params.qrUrl !== undefined ? { qrUrl: params.qrUrl } : {}),
     ...(params.qrHost !== undefined ? { qrHost: params.qrHost } : {}),
     ...(params.qrVetted !== undefined ? { qrVetted: params.qrVetted } : {}),

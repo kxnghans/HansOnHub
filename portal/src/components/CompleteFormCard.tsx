@@ -139,7 +139,6 @@ export function CompleteFormCard({
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [saveToVault, setSaveToVault] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -245,7 +244,6 @@ export function CompleteFormCard({
 
     // Snapshot and immediately scrub plaintext values from React state before async work.
     const toEncrypt = { ...payloadValues };
-    const shouldSaveToVault = Boolean(completeForm.saveToVaultEligible && saveToVault);
     clearSensitiveState();
 
     try {
@@ -272,7 +270,6 @@ export function CompleteFormCard({
       await handleRespond({
         decision: "submit",
         sealedFormValues,
-        ...(shouldSaveToVault ? { saveToVault: true } : {}),
         resolvedBySurface: "portal",
       });
     } catch (err) {
@@ -419,17 +416,6 @@ export function CompleteFormCard({
           );
         })}
 
-        {completeForm.saveToVaultEligible && (
-          <label className="needs-you-choice-row complete-form-save-row">
-            <input
-              type="checkbox"
-              checked={saveToVault}
-              disabled={busy}
-              onChange={(e) => setSaveToVault(e.target.checked)}
-            />
-            <span>Save to vault</span>
-          </label>
-        )}
 
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">

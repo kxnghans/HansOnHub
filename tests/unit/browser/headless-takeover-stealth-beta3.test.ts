@@ -3,7 +3,6 @@ import path from "node:path";
 import { describe, expect, it } from "bun:test";
 import { defaults as defaultResolvedControls } from "../../../packages/contracts/src/resolve-controls";
 import {
-  CHROMIUM_STEALTH_LAUNCH_ARGS,
   resolveInitialHeadless,
 } from "../../../src/browser/launcher";
 import { runtimeRestartProfileForClient } from "../../../src/browser/runtime/headless-fallback";
@@ -473,11 +472,7 @@ describe("Beta.3 Item 6: apple2faSel renamed to splitOtpSel", () => {
   });
 });
 
-describe("Beta.3 Item 7: stealth flags, human-paced SPA sign-in, and auth cooldown", () => {
-  it("exports --disable-blink-features=AutomationControlled stealth launch arg", () => {
-    expect(CHROMIUM_STEALTH_LAUNCH_ARGS).toContain("--disable-blink-features=AutomationControlled");
-  });
-
+describe("Beta.3 Item 7: human-paced SPA sign-in, and auth cooldown", () => {
   it("supports bounded jitter, focus/input/change/blur typing, and smooth pointer move before click", async () => {
     expect(boundedCharDelayMs(0, { fastMode: true })).toBe(0);
     expect(boundedCharDelayMs(1, { minCharDelayMs: 5, maxCharDelayMs: 15, deterministicJitter: true })).toBeGreaterThanOrEqual(5);

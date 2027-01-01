@@ -68,11 +68,16 @@ function buildDialogPrompt(
 export function attachTakeoverPageDialogListener(
   tabsById: Map<string, OwnedClientTab>,
   page: Page,
+  blocked?: () => boolean,
 ): void {
   if (page.isClosed() || externalDialogListenersAttached.has(page)) return;
   if (findOwnerTabForPage(tabsById, page)) return;
   externalDialogListenersAttached.add(page);
   page.on?.("dialog", (dialog: Dialog) => {
+    if (blocked?.()) {
+      void dialog.dismiss().catch(() => {});
+      return;
+    }
     const existing = externalPageDialogs.get(page);
     if (existing) {
       void existing.dialog.dismiss().catch(() => {});
@@ -157,8 +162,19 @@ export async function resolveTakeoverDialogForPage(
 export function createTabDialogHandler(
   ownedTab: OwnedClientTab,
   tabsById?: Map<string, OwnedClientTab>,
+  policy?: IPolicyEvaluator,
 ): (dialog: Dialog) => void {
   return (dialog: Dialog) => {
+    const origin = policy?.normalizeOrigin(ownedTab.page.url());
+    const mode = policy?.evaluatePopups?.(ownedTab.clientId, ownedTab.profileId, ownedTab.page.url()).mode;
+    if (mode === "block") {
+      ownedTab.armedDialog = null;
+      void dialog.dismiss().catch(() => {});
+      return;
+    }
+    if (mode === "ask" || (ownedTab.armedDialog?.origin && ownedTab.armedDialog.origin !== origin)) {
+      ownedTab.armedDialog = null;
+    }
     if (ownedTab.armedDialog) {
       const rule = ownedTab.armedDialog;
       ownedTab.armedDialog = null;

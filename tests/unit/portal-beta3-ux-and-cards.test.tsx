@@ -450,7 +450,7 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       expect(cvvInput.inputMode).toBe("numeric");
       expect(cvvInput.type).toBe("password");
       expect(phoneInput.inputMode).toBe("tel");
-      expect(saveCheckbox).toBeTruthy();
+      expect(saveCheckbox).toBeNull();
 
       await act(async () => {
         revealBtn.click();
@@ -460,7 +460,6 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       await act(async () => {
         cvvInput.value = "987";
         cvvInput.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "insertText" }));
-        saveCheckbox.click();
       });
 
       const submitBtn = Array.from(container.querySelectorAll("button")).find(
@@ -486,7 +485,7 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       expect(cardEnv.origin).toBe("https://bank.example.com");
       expect(cardEnv.nonce).toBe("nonce-card-1234567890");
       expect(cardEnv.values).toEqual({ cvv: "987" });
-      expect(submitted[0]!.saveToVault).toBe(true);
+      expect(submitted[0]!.saveToVault).toBeUndefined();
       expect(submitted[0]!.resolvedBySurface).toBe("portal");
       expect(cvvInput.value).toBe("");
       expect(resolvedIds).toEqual(["cf-1"]);

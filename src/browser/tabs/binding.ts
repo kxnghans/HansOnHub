@@ -59,6 +59,7 @@ export function createInterceptorForTab(params: InterceptorFactoryParams): PageP
 }
 
 export interface BindOwnedPageDeps {
+  policy: IPolicyEvaluator;
   tabsByKey: Map<string, OwnedClientTab>;
   tabsById: Map<string, OwnedClientTab>;
   ownerByPage: Map<Page, { profileId: string; clientId: string }>;
@@ -138,7 +139,7 @@ export async function bindOwnedPage(
     errors.consoleErrors = counts.consoleErrors;
     errors.networkErrors = counts.networkErrors;
   };
-  const onDialog = createTabDialogHandler(ownedTab, deps.tabsById);
+  const onDialog = createTabDialogHandler(ownedTab, deps.tabsById, deps.policy);
   const onFrameNavigated = (frame: unknown) => {
     if (frame === page.mainFrame()) ownedTab.softAuthRedirectUrl = undefined;
   };

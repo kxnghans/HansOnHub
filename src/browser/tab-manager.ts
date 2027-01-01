@@ -1,3 +1,4 @@
+import { resolveControls } from "../contracts/controls";
 import type { BrowserContext, Page } from "playwright-core";
 import type { TakeoverDialogPrompt } from "@hansonhub/contracts/relay-protocol";
 import { HansonError, type IPolicyEvaluator, type IStateStore } from "../contracts";
@@ -170,8 +171,13 @@ export class ClientTabManager {
   /**
    * Return the active unmodified JavaScript dialog prompt on `page` for live Take Over overlays.
    */
-  public attachTakeoverPageDialogListener(page: Page): void {
-    attachTakeoverPageDialogListener(this.tabsById, page);
+  public attachTakeoverPageDialogListener(page: Page, profileId?: string): void {
+    attachTakeoverPageDialogListener(this.tabsById, page, () => {
+      const controls = this.store?.controls?.read().controls;
+      return !!(profileId && controls && resolveControls(controls, {
+        profileId, origin: this.policy.normalizeOrigin(page.url()) ?? undefined,
+      }).popups === "block");
+    });
   }
 
   public setDialogChangeListener(listener: ((page: Page) => void) | undefined): void {
@@ -540,6 +546,7 @@ export class ClientTabManager {
   private bindPage(params: Parameters<typeof bindOwnedPage>[1]): Promise<OwnedClientTab> {
     return bindOwnedPage(
       {
+        policy: this.policy,
         tabsByKey: this.tabsByKey,
         tabsById: this.tabsById,
         ownerByPage: this.ownerByPage,

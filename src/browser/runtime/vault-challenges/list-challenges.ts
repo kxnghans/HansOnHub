@@ -41,7 +41,7 @@ export function runtimeListAuthChallenges(
           kind: "otp",
           ...rec.guidance,
           ...(rec.hint ? { hint: rec.hint } : {}),
-          digits: 6,
+          digits: rec.digitCount ?? 6,
           ...(host.challengeE2eePublicJwk ? { e2eePublicKey: host.challengeE2eePublicJwk } : {}),
         };
       case "account_select": {

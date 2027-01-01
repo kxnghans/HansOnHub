@@ -180,9 +180,10 @@ export async function executeTakeoverAction(
     };
   } else if (action === "input") {
     const rawEvent = input.event as Record<string, unknown> | undefined;
-    if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste")) {
+    const dialogReply = rawEvent?.type === "resolve_dialog" && rawEvent.promptText !== undefined;
+    if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste" || dialogReply)) {
       // HH-54: Never transmit plaintext typed or pasted secrets through the Relay.
-      const plaintext = typeof rawEvent.text === "string" ? rawEvent.text : "";
+      const plaintext = dialogReply ? JSON.stringify(rawEvent) : typeof rawEvent.text === "string" ? rawEvent.text : "";
       const cached = ctx.takeoverE2eeKeys.get(sessionKey);
       const inlineMeta = extractTakeoverE2eeMeta(input);
       const effectiveMeta: TakeoverE2eeMeta = {
@@ -194,7 +195,7 @@ export async function executeTakeoverAction(
         plaintext,
         id,
         effectiveMeta,
-        rawEvent.type === "paste" ? "paste" : "type"
+        dialogReply ? "resolve_dialog" : rawEvent.type === "paste" ? "paste" : "type"
       );
       if (!sealedCiphertext) {
         const err = new Error(

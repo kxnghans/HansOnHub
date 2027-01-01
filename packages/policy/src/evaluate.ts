@@ -509,6 +509,13 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     });
   }
 
+  const popupMode = action === "dialog" ? resolved.popups : null;
+  if (popupMode === "block") {
+    return makeDecision({
+      allowed: false, requiresApproval: false, tier: "block", reasonCode: "POPUPS_BLOCKED",
+      winningScope: provenance.popups.sourceScope, action, origin: normalizedOrigin, provenance,
+    });
+  }
   if (!activeSitePolicy && globalDefaults[action] === "block") {
     return makeDecision({
       allowed: false,
@@ -571,7 +578,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
       });
     }
 
-    if (tier === "auto") {
+    if (tier === "auto" && popupMode !== "ask") {
       return makeDecision({
         allowed: true,
         requiresApproval: false,
@@ -585,7 +592,7 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
       });
     }
 
-    if (activeTempGrant) {
+    if (activeTempGrant && popupMode !== "ask") {
       return makeDecision({
         allowed: true,
         requiresApproval: false,
@@ -753,8 +760,8 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     });
   }
 
-  if (globalDefaults[action] === "ask" || actionCascade?.tier === "ask") {
-    if (activeTempGrant) {
+  if (popupMode === "ask" || globalDefaults[action] === "ask" || actionCascade?.tier === "ask") {
+    if (activeTempGrant && popupMode !== "ask") {
       return makeDecision({
         allowed: true,
         requiresApproval: false,

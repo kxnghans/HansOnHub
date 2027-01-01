@@ -168,7 +168,8 @@ export async function dispatchSealedInput(
         checked.success &&
         (checked.data.type === "type" ||
           checked.data.type === "key" ||
-          checked.data.type === "paste")
+          checked.data.type === "paste" ||
+          checked.data.type === "resolve_dialog")
       ) {
         return dispatchTakeoverInput(ctx, profileId, checked.data, options, setBandwidthProfile);
       }
@@ -597,9 +598,17 @@ export async function dispatchTakeoverInput(
       await ctx.resolveDialog?.(session.page, event.dialogId, event.action, event.promptText);
       break;
 
-    case "resolve_permission":
+    case "resolve_permission": {
+      const prompt = session.latestFrame?.permissionPrompt;
+      if (!prompt || prompt.promptId !== event.promptId || prompt.origin !== event.origin ||
+          prompt.permission !== event.permission || prompt.decisionMode === "block" ||
+          !event.origin.startsWith("https://") || safeOrigin(session.page.url()) !== event.origin) {
+        throw new HansonError("FORBIDDEN", "No matching live permission request.");
+      }
+      session.latestFrame = { ...session.latestFrame!, permissionPrompt: null };
       await ctx.resolvePermission?.(session.page, event);
       break;
+    }
   }
 
   if (motion && motionIsStale()) return null;

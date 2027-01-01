@@ -193,7 +193,7 @@ async function decryptAndVerifyCompleteFormJwe(
     if (typeof decoded.exp !== "number" || !Number.isFinite(decoded.exp) || decoded.exp <= nowMs) return { ok: false, status: "expired" };
     const rawValues = decoded.values;
     if (!rawValues || typeof rawValues !== "object" || Array.isArray(rawValues)) return { ok: false, status: "invalid_e2ee_payload" };
-    const values: Record<string, string> = {};
+    const values: Record<string, string> = Object.create(null);
     for (const [k, v] of Object.entries(rawValues)) {
       if (typeof v !== "string") { zeroizeStringMap(values); return { ok: false, status: "invalid_e2ee_payload" }; }
       values[k] = v;
@@ -247,13 +247,13 @@ async function verifyBindingLive(binding: BoundFormFieldBinding): Promise<boolea
 async function fillSingleBoundField(binding: BoundFormFieldBinding, value: string, page: Page): Promise<boolean> {
   if (!(await verifyBindingLive(binding))) return false;
   try {
+    await binding.handle.evaluate((el, attr) => { el.setAttribute(attr, "1"); }, SECRET_FIELD_ATTR);
+    await markIframeHostSecret(binding.frame, page);
     if (binding.spec.inputType === "select" && typeof binding.handle.selectOption === "function") {
       await binding.handle.selectOption(value);
     } else {
       await binding.handle.fill(value);
     }
-    await binding.handle.evaluate((el, attr) => { el.setAttribute(attr, "1"); }, SECRET_FIELD_ATTR);
-    await markIframeHostSecret(binding.frame, page);
     return true;
   } catch {
     return false;
@@ -307,18 +307,10 @@ export class CompleteFormHandoffManager {
     resolveFieldRef?: (page: Page, ref: string) => Promise<{ handle: ElementHandle<HTMLElement | SVGElement>; targetUrl: string }>;
   }): Promise<CompleteFormCreateResult> {
     this.pruneExpired();
-    while (this.records.size >= MAX_BOUND_FORMS) {
-      const oldestKey = this.records.keys().next().value;
-      if (!oldestKey) break;
-      const oldest = this.records.get(oldestKey);
-      if (oldest) {
-        disposeBindings(oldest.bindings.values());
-        oldest.bindings.clear();
-      }
-      this.records.delete(oldestKey);
-    }
-
     const origin = parseCanonicalOrigin(params.origin);
+    if (!origin.startsWith("https://") || parseCanonicalOrigin(params.page.url()) !== origin) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "The form must belong to the active HTTPS origin.");
+    }
     if (params.fields.length === 0 || params.fields.length > MAX_COMPLETE_FORM_FIELDS) {
       throw new HansonError(
         "VALIDATION_ERROR",
@@ -331,77 +323,90 @@ export class CompleteFormHandoffManager {
     const specs: CompleteFormFieldSpec[] = [];
     const seenIds = new Set<string>();
 
-    for (let i = 0; i < params.fields.length; i += 1) {
-      const field = params.fields[i]!;
-      const fieldId = deriveFieldId(field, i);
-      if (seenIds.has(fieldId)) {
-        throw new HansonError("VALIDATION_ERROR", `Duplicate form fieldId "${fieldId}"`);
+    try {
+      for (let i = 0; i < params.fields.length; i += 1) {
+        const field = params.fields[i]!;
+        const fieldId = deriveFieldId(field, i);
+        if (seenIds.has(fieldId)) {
+          throw new HansonError("VALIDATION_ERROR", `Duplicate form fieldId "${fieldId}"`);
+        }
+        seenIds.add(fieldId);
+
+        const resolved = await resolveFn(params.page, field.ref);
+        const ownerFrame = await resolved.handle.ownerFrame();
+        if (!ownerFrame || parseCanonicalOrigin(ownerFrame.url()) !== origin) {
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Use Take Over for fields on another origin.");
+        }
+        const frameUrl = ownerFrame.url();
+        const selectorHint = await resolveBoundSelectorHint(resolved.handle, field.ref);
+
+        const spec: CompleteFormFieldSpec = {
+          fieldId,
+          ref: field.ref,
+          label: field.label,
+          inputType: field.inputType,
+          ...(field.mask ? { mask: field.mask } : {}),
+          ...(field.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
+          ...(field.required !== undefined ? { required: field.required } : {}),
+          ...(field.options ? { options: field.options } : {}),
+          sensitive: isSensitiveInputType(field.inputType),
+          ...(field.saveToVaultKey ? { saveToVaultKey: field.saveToVaultKey } : {}),
+        };
+        specs.push(spec);
+        // The ref cache owns the original handle and may recycle it on the next read.
+        const handle = await resolved.handle.evaluateHandle(el => el);
+        bindings.set(fieldId, { fieldId, spec, frame: ownerFrame, frameUrl, handle, selectorHint });
       }
-      seenIds.add(fieldId);
 
-      const resolved = await resolveFn(params.page, field.ref);
-      const ownerFrame =
-        (typeof resolved.handle.ownerFrame === "function"
-          ? await resolved.handle.ownerFrame().catch(() => null)
-          : null) ?? params.page.mainFrame();
-      const frameUrl = ownerFrame.url() || resolved.targetUrl;
-      const selectorHint = await resolveBoundSelectorHint(resolved.handle, field.ref);
+      const ttlMs = params.ttlMs ?? DEFAULT_COMPLETE_FORM_TTL_MS;
+      const nonce = crypto.randomBytes(24).toString("base64url");
+      const { privateKey, publicJwk, keyId } = await generateChallengeKeyPair();
+      const expiresAtMs = Date.now() + ttlMs;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const pageId = getPageId(params.page);
+      const pageUrl = params.page.url();
+      const saveToVaultEligible = params.saveToVaultEligible === true;
 
-      const spec: CompleteFormFieldSpec = {
-        fieldId,
-        ref: field.ref,
-        label: field.label,
-        inputType: field.inputType,
-        ...(field.mask ? { mask: field.mask } : {}),
-        ...(field.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
-        ...(field.required !== undefined ? { required: field.required } : {}),
-        ...(field.options ? { options: field.options } : {}),
-        sensitive: isSensitiveInputType(field.inputType),
-        ...(field.saveToVaultKey ? { saveToVaultKey: field.saveToVaultKey } : {}),
+      const completeForm: CompleteFormPayload = {
+        ...(params.title ? { title: params.title } : {}),
+        ...(params.description ? { description: params.description } : {}),
+        fields: specs, saveToVaultEligible, e2eePublicKey: publicJwk, nonce, expiresAt,
       };
-      specs.push(spec);
-      bindings.set(fieldId, { fieldId, spec, frame: ownerFrame, frameUrl, handle: resolved.handle, selectorHint });
+      const challenge = params.authChallenges.create({
+        clientId: params.clientId, profileId: params.profileId, origin, pageId, pageUrl,
+        kind: "complete_form", portalKind: "complete_form", deliverySurface: "portal_only",
+        completeForm, nonce, ttlMs,
+      });
+
+      while (this.records.size >= MAX_BOUND_FORMS) {
+        const oldest = this.records.keys().next().value;
+        if (!oldest) break;
+        params.authChallenges.cancel(oldest);
+        this.cleanup(oldest);
+      }
+      this.records.set(challenge.challengeId, {
+        challengeId: challenge.challengeId, clientId: params.clientId, profileId: params.profileId,
+        ...(params.tabId ? { tabId: params.tabId } : {}),
+        page: params.page, pageId, origin, pageUrl, nonce, expiresAt: expiresAtMs,
+        saveToVaultEligible, publicJwk, privateKey, keyId, bindings,
+      });
+
+      return {
+        challengeId: challenge.challengeId,
+        status: "form_input_required",
+        deliverySurface: "portal_only",
+        origin,
+        fieldCount: specs.length,
+        expiresAt,
+        portalUrl: params.portalUrl,
+        ...(params.tabId ? { tabId: params.tabId } : {}),
+        summary: `Created encrypted Complete Form request (${specs.length} field${specs.length === 1 ? "" : "s"}) on ${origin}.`,
+        next_action: "Ask the operator to fill the Complete Form card in Control Portal. Values are E2EE blind-filled and never submitted.",
+      };
+    } catch (error) {
+      disposeBindings(bindings.values());
+      throw error;
     }
-
-    const ttlMs = params.ttlMs ?? DEFAULT_COMPLETE_FORM_TTL_MS;
-    const nonce = crypto.randomBytes(24).toString("base64url");
-    const { privateKey, publicJwk, keyId } = await generateChallengeKeyPair();
-    const expiresAtMs = Date.now() + ttlMs;
-    const expiresAt = new Date(expiresAtMs).toISOString();
-    const pageId = getPageId(params.page);
-    const pageUrl = params.page.url();
-    const saveToVaultEligible = params.saveToVaultEligible === true;
-
-    const completeForm: CompleteFormPayload = {
-      ...(params.title ? { title: params.title } : {}),
-      ...(params.description ? { description: params.description } : {}),
-      fields: specs, saveToVaultEligible, e2eePublicKey: publicJwk, nonce, expiresAt,
-    };
-    const challenge = params.authChallenges.create({
-      clientId: params.clientId, profileId: params.profileId, origin, pageId, pageUrl,
-      kind: "complete_form", portalKind: "complete_form", deliverySurface: "portal_only",
-      completeForm, nonce, ttlMs,
-    });
-
-    this.records.set(challenge.challengeId, {
-      challengeId: challenge.challengeId, clientId: params.clientId, profileId: params.profileId,
-      ...(params.tabId ? { tabId: params.tabId } : {}),
-      page: params.page, pageId, origin, pageUrl, nonce, expiresAt: expiresAtMs,
-      saveToVaultEligible, publicJwk, privateKey, keyId, bindings,
-    });
-
-    return {
-      challengeId: challenge.challengeId,
-      status: "form_input_required",
-      deliverySurface: "portal_only",
-      origin,
-      fieldCount: specs.length,
-      expiresAt,
-      portalUrl: params.portalUrl,
-      ...(params.tabId ? { tabId: params.tabId } : {}),
-      summary: `Created encrypted Complete Form request (${specs.length} field${specs.length === 1 ? "" : "s"}) on ${origin}.`,
-      next_action: "Ask the operator to fill the Complete Form card in Control Portal. Values are E2EE blind-filled and never submitted.",
-    };
   }
 
   public getBinding(challengeId: string): BoundFormRecord | undefined {
@@ -429,6 +434,7 @@ export class CompleteFormHandoffManager {
     challengeId: string;
     sealedFormValues?: string;
     formValues?: Record<string, string>;
+    authorize?: (bound: BoundFormRecord) => boolean;
     saveToVault?: boolean;
     resolvedBySurface?: ChallengeResolvedSurface;
     expectedClientId?: string;
@@ -523,6 +529,11 @@ export class CompleteFormHandoffManager {
         }
       }
 
+      if (params.authorize && !params.authorize(bound)) {
+        this.cleanup(challengeId);
+        params.authChallenges.cancel(challengeId);
+        return { ok: false, status: "binding_mismatch", challengeId };
+      }
       const consumed = params.authChallenges.consume(challengeId, {
         clientId: bound.clientId,
         profileId: bound.profileId,
@@ -550,7 +561,8 @@ export class CompleteFormHandoffManager {
         for (const [fieldId, binding] of boundEntries) {
           if (!(fieldId in values)) continue;
           const val = values[fieldId]!;
-          const ok = await fillSingleBoundField(binding, val, bound.page);
+          const ok = (!params.authorize || params.authorize(bound)) &&
+            await fillSingleBoundField(binding, val, bound.page);
           if (!ok) {
             return {
               ok: false,

@@ -41,7 +41,7 @@ function createSyntheticPage(origin: string, initialUrl?: string) {
   const urlState = { current: initialUrl ?? `${origin}/synthetic-form`, closed: false };
   const submitState = { clicked: false };
   const mainFrameUrl = { current: urlState.current };
-  const iframeUrl = { current: "https://frames.synthetic.test/secure-field" };
+  const iframeUrl = { current: `${origin}/secure-field` };
   const iframeDetached = { current: false };
   const iframeHostAttrs: Record<string, string> = {};
 
@@ -74,6 +74,7 @@ function createSyntheticPage(origin: string, initialUrl?: string) {
     };
     const handle = {
       ownerFrame: async () => frame,
+      evaluateHandle: async () => ({ ...handle }),
       fill: async (val: string) => {
         if (!state.connected) throw new Error("Element detached");
         state.value = val;
@@ -152,6 +153,7 @@ function createTestHost(params: {
       const allowed = url.startsWith(params.origin);
       return { allowed, requiresApproval: false, reasonCode: allowed ? "ALLOWED" : "ORIGIN_NOT_ALLOWED", policyId: null, origin: params.origin };
     },
+    evaluateInteraction: () => ({ allowed: true, requiresApproval: false }),
     evaluateAgentSecretsSignIn: () => ({
       mode: params.policyMode ?? "ask",
       allowed: (params.policyMode ?? "ask") === "allow",
@@ -202,6 +204,12 @@ describe("Beta.3 Tier 1: standalone request_verification", () => {
     expect(otp.status).toBe("otp_required");
     expect(otp.deliverySurface).toBe("portal_only");
 
+    await expect(runtimeRequestVerification(host, clientId, profileId, {
+      kind: "qr_link", origin, qrUrl: "https://user:pass@example.org/",
+    })).rejects.toThrow(/HTTPS/);
+    await expect(runtimeRequestVerification(host, clientId, profileId, {
+      kind: "otp", origin: "https://other.example.org",
+    })).rejects.toThrow();
     const push = await runtimeRequestVerification(host, clientId, profileId, {
       kind: "phone_push",
       origin,
@@ -454,6 +462,13 @@ describe("Beta.3 Tier 2: Complete Form E2EE (synthetic form)", () => {
       errorCode: "STALE_FORM_TARGET",
       fallbackTier: 3,
     });
+
+    mock.iframeUrl.current = "https://other.example.org/";
+    await expect(formHandoffs.createChallenge({
+      authChallenges, clientId, profileId, page: mock.page, origin,
+      portalUrl: "https://portal.synthetic.test/", resolveFieldRef: mock.resolveRef,
+      fields: [{ ref: "@e2", label: "PIN", inputType: "cvv" }],
+    })).rejects.toThrow(/another origin/);
 
     // 8. runtimeRequestFormInput fails closed on HTTP origin
     const httpMock = createSyntheticPage("http://insecure.synthetic.test");

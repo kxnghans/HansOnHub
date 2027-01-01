@@ -71,6 +71,7 @@ export interface AuthChallengeRecord {
   paymentExpYear?: string | null;
   amountHint?: string | null;
   merchantHint?: string | null;
+  digitCount?: number;
   qrUrl?: string | null;
   qrHost?: string | null;
   qrVetted?: boolean;
@@ -109,6 +110,7 @@ export interface CreateAuthChallengeParams {
   paymentExpYear?: string | null;
   amountHint?: string | null;
   merchantHint?: string | null;
+  digitCount?: number;
   qrUrl?: string | null;
   qrHost?: string | null;
   qrVetted?: boolean;

@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import type { Dialog, Page } from "playwright-core";
-import { HansonError } from "../../../src/contracts";
 import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
 import { ClientTabManager, type OwnedClientTab } from "../../../src/browser/tab-manager";
 import {
@@ -273,7 +272,7 @@ describe("Take Over live JS dialogs & browser permissions E2E", () => {
     }
   });
 
-  test("resolve_permission maps decisions to CDP Browser.setPermission and fails closed on disallowed permissions/origins", async () => {
+  test("resolve_permission rejects unissued prompts before touching Chromium", async () => {
     const store = new SqliteStateStore(":memory:");
     const takeoverSessions = new TakeoverSessionManager();
     try {
@@ -288,124 +287,13 @@ describe("Take Over live JS dialogs & browser permissions E2E", () => {
       });
       const owner = { lockId: started.lockId, sessionId: "sess-perm" };
 
-      // allow_once -> granted
-      await runtimeSendTakeoverInput(
-        ctx,
-        "work",
-        {
-          type: "resolve_permission",
-          promptId: "perm_1",
-          origin: "https://maps.example.com",
-          permission: "geolocation",
-          decision: "allow_once",
-        },
-        owner,
-      );
-
-      // remember -> granted
-      await runtimeSendTakeoverInput(
-        ctx,
-        "work",
-        {
-          type: "resolve_permission",
-          promptId: "perm_2",
-          origin: "https://maps.example.com",
-          permission: "notifications",
-          decision: "remember",
-        },
-        owner,
-      );
-
-      // deny -> denied
-      await runtimeSendTakeoverInput(
-        ctx,
-        "work",
-        {
-          type: "resolve_permission",
-          promptId: "perm_3",
-          origin: "https://maps.example.com",
-          permission: "audioCapture",
-          decision: "deny",
-        },
-        owner,
-      );
-
-      const permissionCalls = mock.cdpCalls.filter((c) => c.method === "Browser.setPermission");
-      expect(permissionCalls).toEqual([
-        {
-          method: "Browser.setPermission",
-          params: {
-            origin: "https://maps.example.com",
-            permission: { name: "geolocation" },
-            setting: "granted",
-          },
-        },
-        {
-          method: "Browser.setPermission",
-          params: {
-            origin: "https://maps.example.com",
-            permission: { name: "notifications" },
-            setting: "granted",
-          },
-        },
-        {
-          method: "Browser.setPermission",
-          params: {
-            origin: "https://maps.example.com",
-            permission: { name: "audioCapture" },
-            setting: "denied",
-          },
-        },
-      ]);
-      // Every transient CDP session created for permission updates is cleanly detached.
-      expect(mock.getDetachedCount()).toBe(3);
-
-      const cdpSessionsBeforeInvalid = mock.getNewCdpSessionCount();
-      // Disallowed permission fails closed without opening a CDP session or calling Browser.setPermission.
-      let unsupportedErr: unknown = null;
-      try {
-        await runtimeSendTakeoverInput(
-          ctx,
-          "work",
-          {
-            type: "resolve_permission",
-            promptId: "perm_bad",
-            origin: "https://maps.example.com",
-            permission: "all_urls",
-            decision: "allow_once",
-          },
-          owner,
-        );
-      } catch (err) {
-        unsupportedErr = err;
+      for (const origin of ["https://maps.example.com", "https://other.example.com", "javascript:alert(1)"]) {
+        await expect(runtimeSendTakeoverInput(ctx, "work", {
+          type: "resolve_permission", promptId: "unissued", origin,
+          permission: "geolocation", decision: "allow_once",
+        }, owner)).rejects.toThrow(/matching live permission/);
       }
-      expect(unsupportedErr).toBeInstanceOf(HansonError);
-      expect((unsupportedErr as HansonError).code).toBe("VALIDATION_ERROR");
-      expect((unsupportedErr as HansonError).details?.reasonCode).toBe("UNSUPPORTED_BROWSER_PERMISSION");
-      expect(mock.getNewCdpSessionCount()).toBe(cdpSessionsBeforeInvalid);
-
-      // Invalid origin fails closed inside applyBrowserPermission.
-      let originErr: unknown = null;
-      try {
-        await runtimeSendTakeoverInput(
-          ctx,
-          "work",
-          {
-            type: "resolve_permission",
-            promptId: "perm_bad_origin",
-            origin: "javascript:alert(1)",
-            permission: "geolocation",
-            decision: "allow_once",
-          },
-          owner,
-        );
-      } catch (err) {
-        originErr = err;
-      }
-      expect(originErr).toBeInstanceOf(HansonError);
-      expect((originErr as HansonError).code).toBe("VALIDATION_ERROR");
-      expect((originErr as HansonError).details?.reasonCode).toBe("INVALID_PERMISSION_ORIGIN");
-      expect(mock.cdpCalls.filter((c) => c.method === "Browser.setPermission")).toHaveLength(3);
+      expect(mock.cdpCalls.filter(c => c.method === "Browser.setPermission")).toHaveLength(0);
     } finally {
       await takeoverSessions.stopAll();
       store.close();

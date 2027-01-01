@@ -10,6 +10,7 @@ import {
   HansonError,
   parseCanonicalOrigin,
 } from "../../contracts";
+import { isSensitiveProvisioningQr } from "../login/auth-wall-detection";
 import { getPageId } from "../local-login";
 import type { OwnedClientTab } from "../tab-manager";
 import type { CompleteFormCreateResult } from "./form-handoff";
@@ -84,6 +85,12 @@ export async function runtimeRequestVerification(
     });
   }
 
+  if ((input.kind === "otp" || explicitTabId) && (!pageUrl || parseCanonicalOrigin(pageUrl) !== origin)) {
+    throw new HansonError("ORIGIN_NOT_ALLOWED", "Open the matching verification tab first.");
+  }
+  if (input.qrData && !/^data:image\/(png|jpeg|webp);base64,[a-zA-Z0-9+/]+={0,2}$/.test(input.qrData)) {
+    throw new HansonError("VALIDATION_ERROR", "Provide a QR image.");
+  }
   if (input.kind === "otp" && !host.challengeE2eePublicJwk) {
     host.challengeE2eePublicJwk = await host.challengeE2ee.getPublicKeyJwk().catch(() => null);
   }
@@ -92,7 +99,11 @@ export async function runtimeRequestVerification(
   const ttlMs = (input.expiresInSeconds ?? 300) * 1000;
   let qrHost: string | null = null;
   if (input.qrUrl) {
-    try { qrHost = new URL(input.qrUrl).host; } catch { qrHost = null; }
+    const url = new URL(input.qrUrl);
+    if (url.protocol !== "https:" || url.username || url.password || isSensitiveProvisioningQr(input.qrUrl)) {
+      throw new HansonError("VALIDATION_ERROR", "Use a non-secret HTTPS verification link.");
+    }
+    qrHost = url.host;
   }
   const method = input.kind === "otp" ? "authenticator" : input.kind === "phone_push" ? "push" : "unknown";
   const record = host.authChallenges.create({
@@ -107,6 +118,7 @@ export async function runtimeRequestVerification(
     promptText: input.prompt ?? null,
     hint: input.destinationHint ?? null,
     challengeNumber: input.challengeNumber ?? null,
+    ...(input.digitCount ? { digitCount: input.digitCount } : {}),
     ...(input.qrUrl ? { qrUrl: input.qrUrl, qrHost, qrVetted: false } : {}),
     ...(input.qrData ? { qrDataUrl: input.qrData } : {}),
     guidance: {
@@ -132,6 +144,17 @@ export async function runtimeRequestVerification(
     portalUrl: host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl),
     expiresAt: new Date(record.expiresAt).toISOString(),
   };
+}
+
+function canFillForm(host: RuntimeVaultChallengesHost, clientId: string, profileId: string, origin: string) {
+  if (host.store?.getPaused() || host.store?.recovery?.state(profileId).paused) return false;
+  if (!host.policy.evaluateNavigation(clientId, profileId, origin).allowed ||
+      host.policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin)?.mode === "block") return false;
+  const write = host.policy.evaluateInteraction({
+    clientId, profileId, currentUrl: origin, actionType: "fill", targetHash: "complete_form",
+  });
+  // Submitting the single-use Portal card supplies consent for Ask.
+  return write.allowed || write.requiresApproval;
 }
 
 /** Tier 2 `interact(type: "request_form_input")` E2EE handoff creator. */
@@ -160,19 +183,8 @@ export async function runtimeRequestFormInput(
     if (!origin.startsWith("https://")) {
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Complete Form requests require a canonical HTTPS origin.");
     }
-    const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
-    if (!navDecision.allowed) {
-      throw new HansonError("ORIGIN_NOT_ALLOWED", `Origin not authorized for form input (${navDecision.reasonCode}).`, {
-        origin,
-        reasonCode: navDecision.reasonCode,
-      });
-    }
-    const secretDecision = host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin);
-    if (secretDecision?.mode === "block") {
-      throw new HansonError("FORBIDDEN", `Complete Form requests are blocked by policy (${secretDecision.reasonCode}).`, {
-        origin,
-        reasonCode: secretDecision.reasonCode,
-      });
+    if (!canFillForm(host, clientId, safeId, origin)) {
+      throw new HansonError("FORBIDDEN", "Form input is blocked by current controls.", { origin });
     }
     const portalUrl = host.buildTakeoverUrl(safeId, input.dashboardBaseUrl);
     const created = await host.formHandoffs!.createChallenge({
@@ -185,7 +197,7 @@ export async function runtimeRequestFormInput(
       fields: input.fields,
       title: input.title,
       description: input.description,
-      saveToVaultEligible: input.saveToVaultEligible,
+      saveToVaultEligible: false,
       portalUrl,
     });
     host.watchPageChallenges(tab.page);
@@ -250,15 +262,22 @@ export async function runtimeRespondAuthChallenge(
     if (!host.formHandoffs) {
       return { ok: false, status: "not_found", challengeId };
     }
-    const formRes = await host.formHandoffs.fulfillChallenge({
-      authChallenges: host.authChallenges,
-      challengeId,
-      sealedFormValues: payload.sealedFormValues,
-      formValues: payload.formValues,
-      saveToVault: payload.saveToVault,
-      resolvedBySurface: surface,
-      expectedClientId: payload.expectedClientId,
-    });
+    const manager = host.formHandoffs;
+    const record = manager.getBinding(challengeId);
+    if (!record) return { ok: false, status: "not_found", challengeId };
+    const formRes = await host.enqueueClientOp(record.profileId, record.clientId, async () => {
+      const tab = await host.requireExistingClientTab(record.clientId, record.profileId, record.tabId);
+      return manager.fulfillChallenge({
+        authChallenges: host.authChallenges,
+        challengeId,
+        sealedFormValues: payload.sealedFormValues,
+        resolvedBySurface: surface,
+        expectedClientId: payload.expectedClientId,
+        authorize: bound => tab.page === bound.page && !bound.page.isClosed() &&
+          host.policy.normalizeOrigin(bound.page.url()) === bound.origin &&
+          canFillForm(host, bound.clientId, bound.profileId, bound.origin),
+      });
+    }, { tabId: record.tabId });
     return {
       ok: formRes.ok,
       status: formRes.status,
