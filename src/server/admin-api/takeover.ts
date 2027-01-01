@@ -1,5 +1,35 @@
+import type { ChallengeResolvedSurface } from "@hansonhub/contracts/agent-secrets";
 import { z } from "zod";
 import { TakeoverInputEventSchema } from "../../browser/takeover-session";
+
+interface ExtendedChallengeResponder {
+  respondAuthChallenge?(
+    challengeId: string,
+    payload: {
+      action?: string;
+      code?: string;
+      encryptedCode?: string;
+      sealedFormValues?: string;
+      formValues?: Record<string, string>;
+      saveToVault?: boolean;
+      resolvedBySurface?: ChallengeResolvedSurface;
+      rememberAccount?: boolean;
+      accountHandle?: string;
+      accountHandles?: string[];
+      secretHandle?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: string;
+    challengeId: string;
+    alreadyResolved?: boolean;
+    resolvedBySurface?: ChallengeResolvedSurface;
+    filledFieldIds?: string[];
+    saveToVaultAvailable?: boolean;
+    errorCode?: string;
+    fallbackTier?: 3;
+  }>;
+}
 import { parseVaultRequest } from "../../browser/takeover-vault";
 import { HansonError, SafeIdentifierSchema } from "../../contracts/index.ts";
 import { jsonResponse, readJsonBody } from "../http.ts";
@@ -379,7 +409,18 @@ export async function handleTakeoverAndChallengeRoutes(
       throw new HansonError("VALIDATION_ERROR", "Challenge ID is required");
     }
     const body = (await readJsonBody(request)) as Record<string, unknown>;
-    const result = await browser.respondAuthChallenge?.(challengeId, {
+    const resolvedBySurface: ChallengeResolvedSurface | undefined =
+      body.resolvedBySurface === "chat"
+        ? "chat"
+        : body.resolvedBySurface === "portal"
+          ? "portal"
+          : undefined;
+    const rawFormValues =
+      body.formValues && typeof body.formValues === "object" && !Array.isArray(body.formValues)
+        ? (body.formValues as Record<string, string>)
+        : undefined;
+    const responder = browser as ExtendedChallengeResponder;
+    const result = await responder.respondAuthChallenge?.(challengeId, {
       action:
         typeof body.action === "string"
           ? body.action
@@ -388,6 +429,11 @@ export async function handleTakeoverAndChallengeRoutes(
             : undefined,
       code: typeof body.code === "string" ? body.code : undefined,
       encryptedCode: typeof body.encryptedCode === "string" ? body.encryptedCode : undefined,
+      sealedFormValues:
+        typeof body.sealedFormValues === "string" ? body.sealedFormValues : undefined,
+      ...(rawFormValues ? { formValues: rawFormValues } : {}),
+      ...(typeof body.saveToVault === "boolean" ? { saveToVault: body.saveToVault } : {}),
+      ...(resolvedBySurface ? { resolvedBySurface } : {}),
       rememberAccount: body.rememberAccount === true,
       accountHandle:
         typeof body.accountHandle === "string"
@@ -413,7 +459,7 @@ export async function handleTakeoverAndChallengeRoutes(
       reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
     });
     if (result?.ok) notifyChange("challenge");
-    const failStatus = !result || result.status === "not_found" ? 404 : 400;
+    const failStatus = !result || result.status === "not_found" ? 404 : result.status === "portal_only_required" ? 403 : 400;
     return jsonResponse(
       result ?? { ok: false, status: "not_found", challengeId },
       result?.ok ? 200 : failStatus,

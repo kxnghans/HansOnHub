@@ -1,0 +1,200 @@
+name: Hosted Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target hosted environment
+        required: true
+        type: choice
+        default: beta
+        options:
+          - beta
+          - production
+      portal_url:
+        description: Optional Portal URL override
+        required: false
+        type: string
+        default: ""
+      relay_url:
+        description: Optional Relay URL override
+        required: false
+        type: string
+        default: ""
+      read_url:
+        description: Optional safe public URL for MCP navigate + read_page
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      environment:
+        description: Target hosted environment
+        required: false
+        type: string
+        default: beta
+      portal_url:
+        description: Optional Portal URL override
+        required: false
+        type: string
+        default: ""
+      relay_url:
+        description: Optional Relay URL override
+        required: false
+        type: string
+        default: ""
+      read_url:
+        description: Optional safe public URL for MCP navigate + read_page
+        required: false
+        type: string
+        default: ""
+    secrets:
+      HANSONHUB_SMOKE_MCP_URL:
+        required: false
+      HANSONHUB_SMOKE_MCP_TOKEN:
+        required: false
+      HANSONHUB_SMOKE_PORTAL_STORAGE_STATE:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-smoke-${{ inputs.environment || 'beta' }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local-smoke:
+    name: Local Portal + MCP Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Configure browser binary (Linux)
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
+
+      - name: Run local smoke test
+        run: bun run smoke:hosted -- --mode local --json --screenshot-dir smoke-artifacts/local
+
+      - name: Upload local smoke failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hosted-smoke-local-failures
+          path: smoke-artifacts/local
+          if-no-files-found: ignore
+          retention-days: 7
+
+  hosted-smoke:
+    name: Hosted Smoke (${{ inputs.environment || 'beta' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check hosted smoke secret availability
+        id: secrets_check
+        env:
+          MCP_URL: ${{ secrets.HANSONHUB_SMOKE_MCP_URL }}
+          MCP_TOKEN: ${{ secrets.HANSONHUB_SMOKE_MCP_TOKEN }}
+        run: |
+          if [ -n "$MCP_URL" ] && [ -n "$MCP_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Hosted smoke secrets (HANSONHUB_SMOKE_MCP_URL / HANSONHUB_SMOKE_MCP_TOKEN) are not configured; skipping live hosted step."
+          fi
+
+      - name: Configure browser binary (Linux)
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
+
+      - name: Materialize optional Portal storage state
+        id: storage_state
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          STORAGE_STATE_JSON: ${{ secrets.HANSONHUB_SMOKE_PORTAL_STORAGE_STATE }}
+        run: |
+          if [ -n "$STORAGE_STATE_JSON" ]; then
+            STATE_PATH="$RUNNER_TEMP/hansonhub-portal-state.json"
+            umask 077
+            printf '%s' "$STORAGE_STATE_JSON" > "$STATE_PATH"
+            echo "path=$STATE_PATH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run hosted smoke test
+        if: steps.secrets_check.outputs.configured == 'true'
+        env:
+          TARGET_ENV: ${{ inputs.environment || 'beta' }}
+          INPUT_PORTAL_URL: ${{ inputs.portal_url }}
+          INPUT_RELAY_URL: ${{ inputs.relay_url }}
+          INPUT_READ_URL: ${{ inputs.read_url }}
+          HANSONHUB_SMOKE_MCP_URL: ${{ secrets.HANSONHUB_SMOKE_MCP_URL }}
+          HANSONHUB_SMOKE_MCP_TOKEN: ${{ secrets.HANSONHUB_SMOKE_MCP_TOKEN }}
+          HANSONHUB_SMOKE_PORTAL_STORAGE_STATE: ${{ steps.storage_state.outputs.path }}
+        run: |
+          if [ "$TARGET_ENV" = "production" ]; then
+            PORTAL_URL="${INPUT_PORTAL_URL:-https://hansonhub.dev/portal/}"
+            RELAY_URL="${INPUT_RELAY_URL:-https://relay.hansonhub.dev}"
+          else
+            PORTAL_URL="${INPUT_PORTAL_URL:-https://beta.hansonhub.dev/portal/}"
+            RELAY_URL="${INPUT_RELAY_URL:-https://beta-relay.hansonhub.dev}"
+          fi
+          EXTRA_ARGS=()
+          if [ -n "$INPUT_READ_URL" ]; then
+            EXTRA_ARGS+=(--read-url "$INPUT_READ_URL")
+          fi
+          bun run smoke:hosted -- --mode hosted \
+            --portal-url "$PORTAL_URL" \
+            --relay-url "$RELAY_URL" \
+            --json \
+            --screenshot-dir smoke-artifacts/hosted \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Remove temporary storage state
+        if: always()
+        run: rm -f "$RUNNER_TEMP/hansonhub-portal-state.json"
+
+      - name: Upload hosted smoke failure screenshots
+        if: failure() && steps.secrets_check.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hosted-smoke-${{ inputs.environment || 'beta' }}-failures
+          path: smoke-artifacts/hosted
+          if-no-files-found: ignore
+          retention-days: 7

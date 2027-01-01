@@ -134,13 +134,21 @@ import type {
   PlaywrightBrowserRuntimeOptions,
   RuntimeContext,
 } from "./runtime/types";
+import type {
+  RequestFormInputField,
+  RequestVerificationInput,
+} from "@hansonhub/contracts/agent-secrets";
 import { isUnownedPageHumanActive } from "./runtime/unowned-tabs";
+import { CompleteFormHandoffManager } from "./runtime/form-handoff";
 import {
   runtimeFillPaymentMethod,
   runtimeInsertVaultSecret,
   runtimeListAuthChallenges,
+  runtimeRequestFormInput,
+  runtimeRequestVerification,
   runtimeRespondAuthChallenge,
   runtimeSubmitAuthOtp,
+  type ExtendedChallengeResponsePayload,
 } from "./runtime/vault-challenges";
 import { runtimeSignInWithVault } from "./runtime/vault-sign-in";
 import {
@@ -168,6 +176,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly launchingRoots = new Set<string>();
   private readonly fallbackNotified = new Set<string>();
   private readonly authChallenges = new SignInChallengeRegistry();
+  private readonly formHandoffs = new CompleteFormHandoffManager();
   private readonly signInBreaker = new SignInCircuitBreaker();
   private readonly challengeE2ee = new ChallengeE2eeBox();
   private challengeE2eePublicJwk: JsonWebKey | null = null;
@@ -340,11 +349,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private vaultChallengesHost() {
-    return createVaultChallengesHost(
-      this.ctx,
-      () => this.challengeE2eePublicJwk,
-      (value) => { this.challengeE2eePublicJwk = value; },
-    );
+    return {
+      ...createVaultChallengesHost(this.ctx, () => this.challengeE2eePublicJwk, (value) => { this.challengeE2eePublicJwk = value; }),
+      formHandoffs: this.formHandoffs,
+    };
   }
 
   private headlessFallbackHost() {
@@ -458,9 +466,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async detachAll(options?: { preserveTabs?: boolean }): Promise<void> {
     this.keepAlive.stop();
     if (this.autoStepDownTimer) { clearInterval(this.autoStepDownTimer); this.autoStepDownTimer = null; }
-    this.autoEscalatedProfiles.clear();
-    this.profileLastActivityAt.clear();
-    this.takeoverPages.clear();
+    this.autoEscalatedProfiles.clear(); this.profileLastActivityAt.clear(); this.takeoverPages.clear();
+    this.formHandoffs.disposeAll();
     await this.takeoverSessions.stopAll();
     if (options?.preserveTabs) await this.tabs.detachAllPreservingPages();
     else await this.tabs.releaseAll();
@@ -477,34 +484,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public clearOriginStorage(profileId: string, origin: string): Promise<void> { return runtimeClearOriginStorage(this.ctx, profileId, origin); }
 
   // --- Page operations ---
-  public navigate(clientId: string, profileId: string, url: string, options?: NavigateOptions): Promise<NavigateResult> {
-    return runtimeNavigate(this.ctx, clientId, profileId, url, options);
-  }
-  public readPage(clientId: string, profileId: string, options?: ReadPageOptions): Promise<ReadPageResult> {
-    return runtimeReadPage(this.ctx, clientId, profileId, options);
-  }
-  public screenshot(clientId: string, profileId: string, options?: ScreenshotOptions): Promise<ScreenshotResult> {
-    return runtimeScreenshot(this.ctx, clientId, profileId, options);
-  }
-  public inspectPage(clientId: string, profileId: string, options?: InspectPageOptions): Promise<InspectPageResult> {
-    return runtimeInspectPage(this.ctx, clientId, profileId, options);
-  }
-  public setViewport(clientId: string, profileId: string, options: SetViewportOptions): Promise<SetViewportResult> {
-    return runtimeSetViewport(this.ctx, clientId, profileId, options);
-  }
-  public captureApprovalReviewScreenshot(
-    clientId: string, profileId: string, expectedOrigin: string, approvalId: string,
-  ): Promise<ApprovalReviewScreenshotResult> {
-    return runtimeCaptureApprovalReviewScreenshot(this.ctx, clientId, profileId, expectedOrigin, approvalId);
-  }
-  public sessionStatus(
-    clientId: string, profileId: string, targetOrigin?: string, target?: Pick<ReadPageOptions, "tabId" | "popupIndex">,
-  ): Promise<SessionStatusResult> {
-    return runtimeSessionStatus(this.ctx, clientId, profileId, targetOrigin, target);
-  }
-  public interact(clientId: string, profileId: string, action: InteractAction, dashboardBaseUrl?: string): Promise<InteractResult> {
-    return runtimeInteract(this.ctx, clientId, profileId, action, dashboardBaseUrl);
-  }
+  public navigate(clientId: string, profileId: string, url: string, options?: NavigateOptions): Promise<NavigateResult> { return runtimeNavigate(this.ctx, clientId, profileId, url, options); }
+  public readPage(clientId: string, profileId: string, options?: ReadPageOptions): Promise<ReadPageResult> { return runtimeReadPage(this.ctx, clientId, profileId, options); }
+  public screenshot(clientId: string, profileId: string, options?: ScreenshotOptions): Promise<ScreenshotResult> { return runtimeScreenshot(this.ctx, clientId, profileId, options); }
+  public inspectPage(clientId: string, profileId: string, options?: InspectPageOptions): Promise<InspectPageResult> { return runtimeInspectPage(this.ctx, clientId, profileId, options); }
+  public setViewport(clientId: string, profileId: string, options: SetViewportOptions): Promise<SetViewportResult> { return runtimeSetViewport(this.ctx, clientId, profileId, options); }
+  public captureApprovalReviewScreenshot(clientId: string, profileId: string, expectedOrigin: string, approvalId: string): Promise<ApprovalReviewScreenshotResult> { return runtimeCaptureApprovalReviewScreenshot(this.ctx, clientId, profileId, expectedOrigin, approvalId); }
+  public sessionStatus(clientId: string, profileId: string, targetOrigin?: string, target?: Pick<ReadPageOptions, "tabId" | "popupIndex">): Promise<SessionStatusResult> { return runtimeSessionStatus(this.ctx, clientId, profileId, targetOrigin, target); }
+  public interact(clientId: string, profileId: string, action: InteractAction, dashboardBaseUrl?: string): Promise<InteractResult> { return runtimeInteract(this.ctx, clientId, profileId, action, dashboardBaseUrl); }
 
   // --- Vault sign-in & auth challenges ---
   private async emitBlindFillVisual(clientId: string, profileId: string, tabId?: string): Promise<void> {
@@ -552,18 +539,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public listAuthChallenges(): ReadonlyArray<Record<string, unknown>> {
     return [...runtimeListAuthChallenges(this.vaultChallengesHost()), ...listTakeoverHandoffs(this.ctx)];
   }
-  public respondAuthChallenge(
-    challengeId: string,
-    payload: {
-      action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string;
-      accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean;
-    },
-  ): Promise<{ ok: boolean; status: string; challengeId: string }> {
-    return runtimeRespondAuthChallenge(this.vaultChallengesHost(), challengeId, payload);
-  }
-  public cancelAuthChallenge(challengeId: string): boolean {
-    return this.authChallenges.cancel(challengeId) || this.clearTakeoverHandoff(challengeId);
-  }
+  public requestVerification(clientId: string, profileId: string, input: Omit<RequestVerificationInput, "profileId">, options?: { dashboardBaseUrl?: string }) { return runtimeRequestVerification(this.vaultChallengesHost(), clientId, profileId, input, options); }
+  public requestFormInput(clientId: string, profileId: string, input: { tabId?: string; fields: ReadonlyArray<RequestFormInputField>; title?: string; description?: string; saveToVaultEligible?: boolean; dashboardBaseUrl?: string }) { return runtimeRequestFormInput(this.vaultChallengesHost(), clientId, profileId, input); }
+  public respondAuthChallenge(challengeId: string, payload: ExtendedChallengeResponsePayload) { return runtimeRespondAuthChallenge(this.vaultChallengesHost(), challengeId, payload); }
+  public cancelAuthChallenge(challengeId: string): boolean { this.formHandoffs.cleanup(challengeId); return this.authChallenges.cancel(challengeId) || this.clearTakeoverHandoff(challengeId); }
   public clearTakeoverHandoff(handoffId: string, scope?: { clientId: string; profileId: string }): boolean {
     return runtimeClearTakeoverHandoff(this.ctx, handoffId, scope);
   }

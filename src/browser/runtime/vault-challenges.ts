@@ -1,12 +1,21 @@
 import type { Page } from "playwright-core";
 import {
+  resolveChallengeDeliverySurface,
+  type ChallengeResolvedSurface,
+  type RequestFormInputField,
+  type RequestVerificationInput,
+  type RequestVerificationResult,
+} from "@hansonhub/contracts/agent-secrets";
+import {
   assertSafeProfileId,
+  HansonError,
   parseCanonicalOrigin,
   type AgentAuthBlockerPayload,
   type IPolicyEvaluator,
   type IStateStore,
 } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
+import type { CompleteFormCreateResult, CompleteFormHandoffManager } from "./form-handoff";
 import {
   computeBindingFingerprint,
   executeBlindPaymentFill,
@@ -36,6 +45,7 @@ export interface RuntimeVaultChallengesHost {
   signInBreaker: SignInCircuitBreaker;
   challengeE2ee: ChallengeE2eeBox;
   challengeE2eePublicJwk: JsonWebKey | null;
+  formHandoffs?: CompleteFormHandoffManager;
   keepAlive: SessionKeepAlive;
   tabs?: ClientTabManager;
   buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
@@ -715,6 +725,7 @@ export function runtimeListAuthChallenges(
         clientName,
         origin: rec.origin,
         domain,
+        deliverySurface: rec.deliverySurface,
         status: "pending" as const,
         createdAt: new Date(rec.createdAt).toISOString(),
         expiresAt: new Date(rec.expiresAt).toISOString(),
@@ -808,33 +819,297 @@ export function runtimeListAuthChallenges(
             ...(rec.amountHint ? { amountHint: rec.amountHint } : {}),
             ...(rec.merchantHint ? { merchantHint: rec.merchantHint } : {}),
           };
+        case "complete_form":
+          return {
+            ...base,
+            kind: "complete_form",
+            deliverySurface: "portal_only" as const,
+            ...(rec.completeForm ? { completeForm: rec.completeForm } : {}),
+            ...(rec.completeForm?.fields ? { fields: rec.completeForm.fields } : {}),
+            ...(rec.completeForm?.title ? { title: rec.completeForm.title } : {}),
+            ...(rec.completeForm?.description ? { description: rec.completeForm.description } : {}),
+            ...(rec.completeForm?.saveToVaultEligible !== undefined
+              ? { saveToVaultEligible: rec.completeForm.saveToVaultEligible }
+              : {}),
+            ...(rec.completeForm?.e2eePublicKey ? { e2eePublicKey: rec.completeForm.e2eePublicKey } : {}),
+          };
       }
     });
   }
 
+export interface ExtendedChallengeResponsePayload {
+  action?: string;
+  code?: string;
+  encryptedCode?: string;
+  sealedFormValues?: string;
+  formValues?: Record<string, string>;
+  saveToVault?: boolean;
+  viaRelay?: boolean;
+  expectedClientId?: string;
+  accountHandle?: string;
+  accountHandles?: string[];
+  secretHandle?: string;
+  rememberAccount?: boolean;
+  resolvedBySurface?: ChallengeResolvedSurface;
+}
+
+export interface ExtendedChallengeResponseResult {
+  ok: boolean;
+  status: string;
+  challengeId: string;
+  alreadyResolved?: boolean;
+  resolvedBySurface?: ChallengeResolvedSurface;
+  filledFieldIds?: string[];
+  saveToVaultAvailable?: boolean;
+  errorCode?: string;
+  fallbackTier?: 3;
+}
+
+/** Tier 1 standalone `request_verification` handler (`otp` | `phone_push` | `qr_link` | `qr_opaque`). */
+export async function runtimeRequestVerification(
+  host: RuntimeVaultChallengesHost,
+  clientId: string,
+  profileId: string,
+  input: Omit<RequestVerificationInput, "profileId">,
+  options?: { dashboardBaseUrl?: string },
+): Promise<RequestVerificationResult> {
+  const safeId = assertSafeProfileId(profileId);
+  const explicitTabId = input.tabId?.trim() || undefined;
+  let tab: OwnedClientTab | null = null;
+  let pageId: string | undefined;
+  let pageUrl: string | undefined;
+  let originInput = input.origin?.trim() ?? "";
+
+  try {
+    tab = explicitTabId
+      ? await host.requireExistingClientTab(clientId, safeId, explicitTabId)
+      : await host.requireExistingClientTab(clientId, safeId);
+    if (!tab.page.isClosed()) {
+      pageId = getPageId(tab.page);
+      pageUrl = tab.page.url();
+      if (!originInput) originInput = pageUrl;
+    }
+  } catch {
+    if (!originInput) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Provide an explicit HTTPS origin or open an authorized tab first.");
+    }
+  }
+
+  const origin = parseCanonicalOrigin(originInput);
+  if (!origin.startsWith("https://")) {
+    throw new HansonError("ORIGIN_NOT_ALLOWED", "Verification requests require a canonical HTTPS origin.");
+  }
+  const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
+  if (!navDecision.allowed) {
+    throw new HansonError("ORIGIN_NOT_ALLOWED", `Origin not authorized for verification (${navDecision.reasonCode}).`, {
+      origin,
+      reasonCode: navDecision.reasonCode,
+    });
+  }
+  const secretDecision = host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin);
+  if (secretDecision?.mode === "block") {
+    throw new HansonError("FORBIDDEN", `Verification requests are blocked by policy (${secretDecision.reasonCode}).`, {
+      origin,
+      reasonCode: secretDecision.reasonCode,
+    });
+  }
+
+  if (input.kind === "otp" && !host.challengeE2eePublicJwk) {
+    host.challengeE2eePublicJwk = await host.challengeE2ee.getPublicKeyJwk().catch(() => null);
+  }
+
+  const deliverySurface = resolveChallengeDeliverySurface(input.kind, input.surface);
+  const ttlMs = (input.expiresInSeconds ?? 300) * 1000;
+  let qrHost: string | null = null;
+  if (input.qrUrl) {
+    try { qrHost = new URL(input.qrUrl).host; } catch { qrHost = null; }
+  }
+  const method = input.kind === "otp" ? "authenticator" : input.kind === "phone_push" ? "push" : "unknown";
+  const record = host.authChallenges.create({
+    clientId,
+    profileId: safeId,
+    origin,
+    ...(pageId ? { pageId } : {}),
+    ...(pageUrl ? { pageUrl } : {}),
+    kind: input.kind,
+    portalKind: input.kind,
+    deliverySurface,
+    promptText: input.prompt ?? null,
+    hint: input.destinationHint ?? null,
+    challengeNumber: input.challengeNumber ?? null,
+    ...(input.qrUrl ? { qrUrl: input.qrUrl, qrHost, qrVetted: false } : {}),
+    ...(input.qrData ? { qrDataUrl: input.qrData } : {}),
+    guidance: {
+      method,
+      source: input.destinationHint ?? origin,
+      action: input.prompt ?? (input.kind === "otp" ? "Enter your verification code in Control Portal." : "Approve the verification prompt."),
+      ...(input.destinationHint ? { hint: input.destinationHint } : {}),
+    },
+    ttlMs,
+  });
+  if (tab && !tab.page.isClosed()) {
+    host.watchPageChallenges(tab.page);
+  }
+  host.onPendingRequestCreated?.();
+
+  const status: RequestVerificationResult["status"] =
+    input.kind === "otp" ? "otp_required" : input.kind === "phone_push" ? "push_approval_required" : "qr_required";
+  return {
+    challengeId: record.challengeId,
+    kind: input.kind,
+    status,
+    deliverySurface: record.deliverySurface,
+    portalUrl: host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl),
+    expiresAt: new Date(record.expiresAt).toISOString(),
+  };
+}
+
+/** Tier 2 `interact(type: "request_form_input")` E2EE handoff creator. */
+export async function runtimeRequestFormInput(
+  host: RuntimeVaultChallengesHost,
+  clientId: string,
+  profileId: string,
+  input: {
+    tabId?: string;
+    fields: ReadonlyArray<RequestFormInputField>;
+    title?: string;
+    description?: string;
+    saveToVaultEligible?: boolean;
+    dashboardBaseUrl?: string;
+  },
+): Promise<CompleteFormCreateResult> {
+  if (!host.formHandoffs) {
+    throw new HansonError("INTERNAL_ERROR", "Complete Form handoff manager is unavailable on this runtime.");
+  }
+  const safeId = assertSafeProfileId(profileId);
+  const explicitTabId = input.tabId?.trim() || undefined;
+  return host.enqueueClientOp(safeId, clientId, async () => {
+    const tab = await host.requireExistingClientTab(clientId, safeId, explicitTabId);
+    const pageUrl = tab.page.url();
+    const origin = parseCanonicalOrigin(pageUrl);
+    if (!origin.startsWith("https://")) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Complete Form requests require a canonical HTTPS origin.");
+    }
+    const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
+    if (!navDecision.allowed) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", `Origin not authorized for form input (${navDecision.reasonCode}).`, {
+        origin,
+        reasonCode: navDecision.reasonCode,
+      });
+    }
+    const secretDecision = host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin);
+    if (secretDecision?.mode === "block") {
+      throw new HansonError("FORBIDDEN", `Complete Form requests are blocked by policy (${secretDecision.reasonCode}).`, {
+        origin,
+        reasonCode: secretDecision.reasonCode,
+      });
+    }
+    const portalUrl = host.buildTakeoverUrl(safeId, input.dashboardBaseUrl);
+    const created = await host.formHandoffs!.createChallenge({
+      authChallenges: host.authChallenges,
+      clientId,
+      profileId: safeId,
+      tabId: tab.tabId,
+      page: tab.page,
+      origin,
+      fields: input.fields,
+      title: input.title,
+      description: input.description,
+      saveToVaultEligible: input.saveToVaultEligible,
+      portalUrl,
+    });
+    host.watchPageChallenges(tab.page);
+    host.onPendingRequestCreated?.();
+    return created;
+  }, { tabId: explicitTabId });
+}
+
 export async function runtimeRespondAuthChallenge(
   host: RuntimeVaultChallengesHost,
-  
-    challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
-  ): Promise<{ ok: boolean; status: string; challengeId: string }> {
+  challengeId: string,
+  payload: ExtendedChallengeResponsePayload,
+): Promise<ExtendedChallengeResponseResult> {
     const action = typeof payload.action === "string" ? payload.action.trim() : "";
-    if (!["approve", "deny", "cancel", "submit"].includes(action)) {
+    if (!["approve", "deny", "cancel", "dismiss", "submit"].includes(action)) {
       return { ok: false, status: "invalid_action", challengeId };
     }
+    const surface: ChallengeResolvedSurface = payload.resolvedBySurface === "chat" ? "chat" : "portal";
     const existing = host.authChallenges.get(challengeId);
     if (!existing || existing.status !== "pending") {
+      const prior = host.authChallenges.getResolution(challengeId);
+      if (prior && prior.deliverySurface === "dual") {
+        return {
+          ok: true,
+          alreadyResolved: true,
+          status: "already_resolved",
+          challengeId,
+          ...(prior.resolvedBySurface ? { resolvedBySurface: prior.resolvedBySurface } : {}),
+        };
+      }
       return { ok: false, status: "not_found", challengeId };
     }
     if (payload.expectedClientId && existing.clientId !== payload.expectedClientId) {
       return { ok: false, status: "client_mismatch", challengeId };
     }
-    if (action === "deny" || action === "cancel") {
+    // Fail closed: sensitive portal_only challenges can NEVER be answered via chat.
+    if (surface === "chat" && existing.deliverySurface === "portal_only") {
+      return { ok: false, status: "portal_only_required", challengeId };
+    }
+    if (action === "deny" || action === "cancel" || action === "dismiss") {
+      host.formHandoffs?.cleanup(challengeId);
+      if (existing.deliverySurface === "dual") {
+        const res = host.authChallenges.resolveDualSurface(challengeId, surface, "dismiss");
+        return {
+          ok: res.ok,
+          status: res.status === "dismissed" ? "canceled" : res.status,
+          challengeId,
+          ...(res.alreadyResolved ? { alreadyResolved: true } : {}),
+          ...(res.resolvedBySurface ? { resolvedBySurface: res.resolvedBySurface } : {}),
+        };
+      }
       const canceled = host.authChallenges.cancel(challengeId);
       return { ok: canceled, status: canceled ? "canceled" : "not_found", challengeId };
     }
+    if (existing.kind === "complete_form") {
+      if (payload.formValues !== undefined) {
+        return { ok: false, status: "e2ee_required", challengeId };
+      }
+      if (action !== "submit") {
+        return { ok: false, status: "invalid_action", challengeId };
+      }
+      if (!host.formHandoffs) {
+        return { ok: false, status: "not_found", challengeId };
+      }
+      const formRes = await host.formHandoffs.fulfillChallenge({
+        authChallenges: host.authChallenges,
+        challengeId,
+        sealedFormValues: payload.sealedFormValues,
+        formValues: payload.formValues,
+        saveToVault: payload.saveToVault,
+        resolvedBySurface: surface,
+        expectedClientId: payload.expectedClientId,
+      });
+      return {
+        ok: formRes.ok,
+        status: formRes.status,
+        challengeId,
+        ...(formRes.filledFieldIds ? { filledFieldIds: formRes.filledFieldIds } : {}),
+        ...(formRes.saveToVaultAvailable !== undefined ? { saveToVaultAvailable: formRes.saveToVaultAvailable } : {}),
+        ...(formRes.errorCode ? { errorCode: formRes.errorCode } : {}),
+        ...(formRes.fallbackTier ? { fallbackTier: formRes.fallbackTier } : {}),
+      };
+    }
     if (existing.kind === "qr_link" || existing.kind === "qr_opaque" || existing.kind === "phone_push") {
-      // Passive verification challenges clear only on verified authentication or explicit cancellation.
+      if (action === "approve") {
+        const res = host.authChallenges.resolveDualSurface(challengeId, surface, "approve");
+        return {
+          ok: res.ok,
+          status: res.status,
+          challengeId,
+          ...(res.alreadyResolved ? { alreadyResolved: true } : {}),
+          ...(res.resolvedBySurface ? { resolvedBySurface: res.resolvedBySurface } : {}),
+        };
+      }
       return { ok: false, status: "invalid_action", challengeId };
     }
     if (existing.kind === "otp") {
@@ -880,7 +1155,13 @@ export async function runtimeRespondAuthChallenge(
       selectedHandle: rawSingular,
       selectedHandles,
       rememberAccount: !payload.viaRelay && payload.rememberAccount === true,
+      resolvedBySurface: surface,
     });
-    return { ok: Boolean(approved), status: approved ? "approved" : "invalid_selection", challengeId };
+    return {
+      ok: Boolean(approved),
+      status: approved ? "approved" : "invalid_selection",
+      challengeId,
+      ...(approved ? { resolvedBySurface: approved.resolvedBySurface ?? surface } : {}),
+    };
   }
 

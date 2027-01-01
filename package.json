@@ -52,6 +52,7 @@
     "build:portal-artifact": "bun scripts/build-portal-artifact.ts",
     "package:platform-bins": "bun scripts/package-platform-bins.ts",
     "smoke:binary": "bun scripts/smoke-test-binary.ts",
+    "smoke:hosted": "bun scripts/smoke-hosted-portal.ts",
     "build": "bun run build:portal && bun build src/cli/index.ts --outfile dist/cli.js --format=cjs --target bun --minify --external @modelcontextprotocol/sdk --external jose --external jsqr --external playwright-core --external zod",
     "prepack": "bun run build",
     "build:exe": "bun build src/cli/index.ts --compile --minify --outfile dist/hansonhub.exe"

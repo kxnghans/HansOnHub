@@ -69,3 +69,14 @@ export type VaultSetupMessage = z.infer<typeof VaultSetupMessageSchema>;
 export const VaultPluginDecisionSchema = z.object({
   id: z.uuid(), decision: z.enum(["approve", "deny"]),
 }).strict();
+
+/** First-class explicit choice to operate without any external password vault. */
+export const NoVaultSelectionSchema = z.literal("none");
+export const VaultSelectionSchema = z.enum([
+  "none",
+  "bitwarden",
+  "infisical",
+  "1password",
+  "keepassxc",
+]);
+export type VaultSelectionChoice = z.infer<typeof VaultSelectionSchema>;

@@ -126,11 +126,6 @@ export function deriveHudPresentation(params: {
     : params.origin
       ? formatHost(params.origin)
       : params.profile.name;
-  const knownInputState =
-    params.frame?.activeInput !== undefined && params.frame?.activeInput !== null;
-  const inEditableField = Boolean(
-    params.frame?.activeInput?.editable || params.touchKeyboardOpen || params.pasteFallbackOpen,
-  );
   const currentBwLabel =
     BANDWIDTH_CYCLE.find((item) => item.id === params.bandwidthProfile)?.label ?? "Auto";
   const statusDotClass =
@@ -209,16 +204,10 @@ export function deriveHudPresentation(params: {
 
   return {
     displayHost,
-    showCopyBtn: !knownInputState || Boolean(params.frame?.activeInput?.hasSelection),
-    showPasteBtn: !knownInputState || inEditableField,
-    showKeyboardBtn: !knownInputState || inEditableField,
-    showVaultBtn: Boolean(
-      params.vaultKey &&
-        (!knownInputState ||
-          inEditableField ||
-          params.frame?.activeInput?.hasLoginForm ||
-          params.vaultOpen),
-    ),
+    showCopyBtn: true,
+    showPasteBtn: true,
+    showKeyboardBtn: true,
+    showVaultBtn: true,
     currentBwLabel,
     statusDotClass,
     titleLabel,

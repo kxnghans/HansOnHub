@@ -779,7 +779,7 @@
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 3;
+  z-index: 6;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -960,6 +960,16 @@
   -webkit-backdrop-filter: blur(18px);
   backdrop-filter: blur(18px);
   box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 16%, transparent);
+  transition:
+    border-color var(--dur-fast) var(--ease-silk),
+    box-shadow var(--dur-fast) var(--ease-silk);
+}
+
+.takeover-paste-fallback:focus-within {
+  border-color: color-mix(in srgb, var(--ink) 24%, transparent);
+  box-shadow:
+    var(--shadow-md),
+    0 0 0 2px color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
 .takeover-paste-input {
@@ -971,6 +981,13 @@
   font-size: 16px;
   line-height: 1.3;
   outline: none;
+  box-shadow: none;
+}
+
+.takeover-paste-input:focus,
+.takeover-paste-input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .takeover-paste-input::placeholder {
@@ -1058,16 +1075,28 @@
 }
 
 .takeover-toast {
+  position: relative;
+  z-index: 40;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 4px 6px 4px 12px;
   border-radius: 22px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 72%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 62%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(1.65);
+  backdrop-filter: blur(22px) saturate(1.65);
   font-size: 11.5px;
   font-weight: 500;
   color: color-mix(in srgb, var(--ink) 92%, transparent);
   max-width: min(440px, calc(100vw - 24px));
   animation: portalFadeSlide var(--dur-fast) var(--ease-silk) both;
+}
+
+.takeover-toast.is-success {
+  color: var(--good);
+  border-color: color-mix(in srgb, var(--good) 36%, transparent);
+  background: color-mix(in srgb, var(--good-wash) 76%, var(--glass-bg-dense));
 }
 
 .takeover-toast-text {
@@ -1118,8 +1147,8 @@
 
 .takeover-toast.is-error {
   color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
-  background: color-mix(in srgb, var(--surface-elevated) 56%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 38%, transparent);
+  background: color-mix(in srgb, var(--danger-wash) 78%, var(--glass-bg-dense));
 }
 
 /* Keep an actual, in-viewport text control for gesture-bound iOS focus. */
@@ -1166,27 +1195,125 @@
 
 .takeover-hud-reveal {
   position: absolute;
-  z-index: 5;
-  bottom: env(safe-area-inset-bottom, 0px);
+  z-index: 45;
+  bottom: max(12px, env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
-  width: 56px;
+  min-width: 44px;
   height: 44px;
-  display: grid;
-  place-items: end center;
-  padding: 0 0 9px;
-  border: 0;
-  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 75%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 72%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  backdrop-filter: blur(20px) saturate(1.6);
+  box-shadow: var(--shadow-md), var(--specular-inset);
+  color: var(--ink);
   cursor: pointer;
 }
 
-.takeover-hud-reveal::after {
-  content: "";
-  width: 32px;
-  height: 4px;
-  border-radius: 99px;
-  background: color-mix(in srgb, var(--ink) 54%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg) 68%, transparent);
+.takeover-hud-reveal:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.takeover-nav-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+}
+
+.takeover-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  background: color-mix(in srgb, var(--surface) 64%, transparent);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-silk), border-color var(--dur-fast) var(--ease-silk);
+}
+
+.takeover-nav-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.takeover-nav-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.takeover-prompt-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 32;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg) 52%, transparent);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+.takeover-prompt-card {
+  width: min(380px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--surface-elevated) 94%, transparent);
+  box-shadow: var(--shadow-md), var(--specular-inset);
+}
+
+.takeover-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.takeover-prompt-origin {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.takeover-prompt-msg {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.takeover-prompt-input {
+  font-size: 16px;
+}
+
+.takeover-prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1276,11 +1403,11 @@
   }
 }
 
-/* Step 5: Ensure mobile Take Over status/error toasts clear the top-right × close button */
+/* Keep mobile Take Over status/error toasts safely positioned above the bottom pill without clipping behind × */
 @media (max-width: 640px) {
   .takeover-toast {
-    max-width: calc(100vw - 112px);
-    z-index: 35;
+    max-width: calc(100vw - 32px);
+    z-index: 40;
     pointer-events: auto;
     white-space: normal;
     word-break: break-word;

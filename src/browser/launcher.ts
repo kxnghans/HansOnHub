@@ -37,6 +37,25 @@ import {
   type PendingTaskState,
 } from "./profile-supervisor";
 
+export const CHROMIUM_STEALTH_LAUNCH_ARGS = [
+  "--disable-blink-features=AutomationControlled",
+] as const;
+
+/**
+ * Resolve the initial headless mode for a newly launched managed Chromium profile.
+ * Defaults to headless-first across macOS, Linux, and Windows while respecting explicit
+ * caller overrides (`options.headless === false`) and environment overrides (`HANSONHUB_HEADED=1`).
+ */
+export function resolveInitialHeadless(
+  requestedHeadless: boolean | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (requestedHeadless !== undefined) return requestedHeadless;
+  if (env.HANSONHUB_HEADED === "1") return false;
+  if (env.HANSONHUB_HEADLESS === "1") return true;
+  return true;
+}
+
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
 const CDP_TARGET_HEALTH_TIMEOUT_MS = 1_500;
@@ -895,12 +914,12 @@ export class ProfileBrowserLauncher {
     assertDedicatedProfileDir(profileDir, { managedHomeDir: this.homeDir });
     fs.mkdirSync(profileDir, { recursive: true });
 
-    // Headed Chromium exits immediately on Linux without a display server, so default to
-    // headless there when the caller did not choose explicitly.
+    // Headless-first across macOS, Linux, and Windows (still respects explicit options.headless === false,
+    // HANSONHUB_HEADED=1, and runInBackground === "off" from the runtime caller).
     const displayless =
       process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
     const requestedHeadless = options?.headless;
-    const initialHeadless = requestedHeadless ?? displayless;
+    const initialHeadless = resolveInitialHeadless(requestedHeadless, process.env);
     const allowWindowsHeadlessFallback =
       process.platform === "win32" && requestedHeadless === undefined && !initialHeadless;
 
@@ -941,6 +960,7 @@ export class ProfileBrowserLauncher {
         "--disable-features=AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin",
         "--disable-sync",
         "--disable-default-apps",
+        ...CHROMIUM_STEALTH_LAUNCH_ARGS,
       ];
 
       // Prevent Chrome for Testing 159+ main-thread profiler crashes and elevated-runner relaunches on Windows.

@@ -314,8 +314,9 @@ export async function runtimeCloseTab(
       }
       if (requestedExpectedOrigin && selected.origin !== requestedExpectedOrigin) {
         throw new HansonError(
-          "TAB_OWNERSHIP_VIOLATION",
+          "STALE_REF",
           "Tab navigated to a different origin before closure. Call manage_tabs(action: 'list') to verify before retrying.",
+          { reasonCode: "ORIGIN_CHANGED" },
         );
       }
       await withBoundedTimeout(
@@ -326,14 +327,17 @@ export async function runtimeCloseTab(
       assertRequestNotAborted("manage_tabs.close");
       assertTabLifecycleAllowed(ctx, clientId, safeId, true);
       const afterWait = describeOwnedTab(ctx, tab);
-      if (
-        ctx.tabs.requireOwnedTab(safeId, clientId, tabId) !== tab ||
-        !afterWait ||
-        (requestedExpectedOrigin && afterWait.origin !== requestedExpectedOrigin)
-      ) {
+      if (ctx.tabs.requireOwnedTab(safeId, clientId, tabId) !== tab) {
         throw new HansonError(
           "TAB_OWNERSHIP_VIOLATION",
-          "Tab ownership or origin changed while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
+          "Tab ownership changed while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
+        );
+      }
+      if (!afterWait || (requestedExpectedOrigin && afterWait.origin !== requestedExpectedOrigin)) {
+        throw new HansonError(
+          "STALE_REF",
+          "Tab origin changed while waiting for operator idle. Call manage_tabs(action: 'list') to verify before retrying.",
+          { reasonCode: "ORIGIN_CHANGED" },
         );
       }
       await ctx.tabs.closeOwnedTab(tab);

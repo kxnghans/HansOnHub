@@ -33,8 +33,13 @@ describe("local vault health", () => {
             : '{"status":"verified","unexpected":"never-forward"}';
         });
       expect(calls).toEqual([["status"], ["health"], ["whoami", "--format=json"]]);
-      expect(results.map((r) => r.verification)).toEqual(["locked", "unverified", "verified"]);
-      expect(results[0]?.state).toBe("locked");
+      // Verified ready vaults rank ahead of unverified/locked vaults in Beta.3.
+      expect(results.map((r) => [r.id, r.verification])).toEqual([
+        ["1password", "verified"],
+        ["custom", "unverified"],
+        ["bitwarden", "locked"],
+      ]);
+      expect(results.find((r) => r.id === "bitwarden")?.state).toBe("locked");
       expect(JSON.stringify(results)).not.toContain("never-forward");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

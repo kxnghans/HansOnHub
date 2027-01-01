@@ -1,3 +1,7 @@
+import {
+  BETA3_CONTROL_KEYS,
+  stripControlsForLegacyDaemon,
+} from "@hansonhub/contracts/controls";
 import type {
   ControlState,
   PermissionTier,
@@ -7,6 +11,25 @@ import type {
 } from "../../types";
 import { sanitizeControlsForDaemon } from "../../utils/controls-compat";
 import { rememberAccountDirectory, type PortalTelemetryEvent } from "./session";
+
+function supportsBeta3Controls(daemonVersion?: string | null): boolean {
+  if (!daemonVersion) return false;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([a-z]+)\.(\d+))?/i.exec(daemonVersion.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  const preTag = match[4]?.toLowerCase();
+  const preNum = match[5] !== undefined ? Number(match[5]) : null;
+  if (major > 0) return true;
+  if (minor > 1) return true;
+  if (minor === 1 && patch > 2) return true;
+  if (minor === 1 && patch === 2) {
+    if (!preTag || preTag === "rc") return true;
+    if (preTag === "beta" && preNum !== null) return preNum >= 3;
+  }
+  return false;
+}
 
 export interface MutationsHost {
   supa: <T>(path: string, init?: RequestInit) => Promise<T>;
@@ -80,7 +103,10 @@ export async function saveControlsRpc(
       daemonVersion = "";
     }
   }
-  const safeControls = sanitizeControlsForDaemon(state.controls, daemonVersion);
+  const sanitized = sanitizeControlsForDaemon(state.controls, daemonVersion);
+  const safeControls = supportsBeta3Controls(daemonVersion)
+    ? sanitized
+    : stripControlsForLegacyDaemon(sanitized, BETA3_CONTROL_KEYS);
   const result = await host.supa("/rest/v1/rpc/save_node_controls", {
     method: "POST",
     body: JSON.stringify({

@@ -16,7 +16,7 @@ import {
   readProfileStagedFileChunkAsync,
 } from "../../browser/staging.ts";
 import { resolveControls } from "../../contracts/controls";
-import { ManageTabsInputSchema } from "@hansonhub/contracts/schemas";
+import { ManageTabsInputSchema, ReadDaemonLogsInputSchema } from "@hansonhub/contracts/schemas";
 import {
   HansonError,
   RequestPolicyChangeInputSchema,
@@ -782,43 +782,43 @@ export function registerReadDaemonLogsTool(ctx: McpToolRegistrationContext): voi
       title: "Read Daemon Logs",
       description:
         "Check connection.lane, daemonVersion, service health and RSS. Select live, audit, recovery or watchdog for bounded caller-scoped diagnostics. System Management governs detail. No raw logs. Never replay a write on timeout.",
-      inputSchema: {
-        lines: z.number().int().min(1).max(200).optional(),
-        scope: z.enum(["live", "audit", "recovery", "watchdog"]).optional(),
-        profileId: SafeIdentifierSchema.optional(),
-        reasonCode: z.string().regex(/^[a-zA-Z0-9_.-]{1,80}$/).optional(),
-        sinceMinutes: z.number().int().min(1).max(43200).optional(),
-        limit: z.number().int().min(1).max(200).optional(),
-      },
+      inputSchema: ReadDaemonLogsInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
     async (args) => {
       try {
         assertActiveClient();
-        const scope = args.scope ?? "live";
-        const limit = args.limit ?? args.lines ?? 25;
-        const since = new Date(Date.now() - (args.sinceMinutes ?? 60) * 60000).toISOString();
+        const parsed = parseToolInput(ReadDaemonLogsInputSchema, {
+          ...(args.scope !== undefined ? { scope: args.scope } : {}),
+          ...(args.profileId !== undefined ? { profileId: args.profileId } : {}),
+          ...(args.reasonCode !== undefined ? { reasonCode: args.reasonCode } : {}),
+          ...(args.sinceMinutes !== undefined ? { sinceMinutes: args.sinceMinutes } : {}),
+          ...(args.limit !== undefined || args.lines !== undefined ? { limit: args.limit ?? args.lines } : {}),
+        });
+        const scope = parsed.scope ?? "live";
+        const limit = parsed.limit ?? 25;
+        const since = new Date(Date.now() - (parsed.sinceMinutes ?? 60) * 60000).toISOString();
         const controls = store.controls?.read().controls;
         const ids: string[] = [];
-        const candidates = args.profileId ? [ctx.assertProfileVisible(args.profileId, true).profile] : store.listProfiles();
+        const candidates = parsed.profileId ? [ctx.assertProfileVisible(parsed.profileId, true).profile] : store.listProfiles();
         for (const p of candidates) {
           try { ctx.assertProfileVisible(p.id, true); } catch { continue; }
           const tier = controls ? resolveControls(controls, { profileId: p.id, clientId }).systemManagement : "block";
           if (p.isProtected || tier === "block") {
-            if (args.profileId) throw new HansonError("FORBIDDEN", "Diagnostics unavailable for this profile.");
+            if (parsed.profileId) throw new HansonError("FORBIDDEN", "Diagnostics unavailable for this profile.");
             continue;
           }
           if (tier === "ask") {
-            if (!args.profileId || !ctx.browser.authorizeDiagnostics) continue;
-            const binding = createHash("sha256").update(JSON.stringify([scope, args.reasonCode, args.sinceMinutes, limit])).digest("hex");
+            if (!parsed.profileId || !ctx.browser.authorizeDiagnostics) continue;
+            const binding = createHash("sha256").update(JSON.stringify([scope, parsed.reasonCode, parsed.sinceMinutes, limit])).digest("hex");
             ctx.browser.authorizeDiagnostics(clientId, p.id, binding);
           }
           ids.push(p.id);
         }
         const diagnostics = scope === "live"
           ? getRecentStructuredDiagnostics(50, clientId).filter(row => row.profileId && ids.includes(row.profileId)
-            && row.timestamp >= since && (!args.reasonCode || row.reasonSubcode === args.reasonCode)).slice(-limit)
-          : store.recovery?.diagnostics(clientId, ids, scope, since, limit, args.reasonCode) ?? [];
+            && row.timestamp >= since && (!parsed.reasonCode || row.reasonSubcode === parsed.reasonCode)).slice(-limit)
+          : store.recovery?.diagnostics(clientId, ids, scope, since, limit, parsed.reasonCode) ?? [];
         const diag = getDiagnosticsContext?.() ?? null;
         // Raw daemon output can contain provider-controlled text, even after pattern redaction.
         // Keep response keys stable for clients, but return no unstructured log lines.
@@ -846,7 +846,7 @@ export function registerReadDaemonLogsTool(ctx: McpToolRegistrationContext): voi
             matchingTimeouts: diagnostics.length,
           } } : {}),
           ...(scope !== "live" && !ids.length ? { guidance: "Select a permitted profileId to request scoped diagnostics." } : {}),
-          ...(args.profileId && ids.length ? { runtimeState: scopedRuntimeState(ctx.browser, ids[0]!, clientId) } : {}),
+          ...(parsed.profileId && ids.length ? { runtimeState: scopedRuntimeState(ctx.browser, ids[0]!, clientId) } : {}),
           lineCount: 0,
           lines: [],
         });

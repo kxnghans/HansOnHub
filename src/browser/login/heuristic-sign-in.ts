@@ -18,10 +18,28 @@ import {
   type DetectedAuthWall,
 } from "./auth-wall-detection";
 import { executeHeuristicSubmitOtp, verificationGuidance } from "./heuristic-otp";
+import {
+  AuthCooldownTracker,
+  buildAuthCooldownSummary,
+  fillInputHumanPaced,
+  moveAndClickHumanPaced,
+  type HumanPaceOptions,
+} from "./spa-pacing";
 import type {
   SignInChallengeRegistry,
   SignInCircuitBreaker,
 } from "./challenge-registry";
+
+const cooldownTrackersByBreaker = new WeakMap<SignInCircuitBreaker, AuthCooldownTracker>();
+
+function getCooldownTracker(breaker: SignInCircuitBreaker): AuthCooldownTracker {
+  let tracker = cooldownTrackersByBreaker.get(breaker);
+  if (!tracker) {
+    tracker = new AuthCooldownTracker();
+    cooldownTrackersByBreaker.set(breaker, tracker);
+  }
+  return tracker;
+}
 import {
   AUTH_PASSWORD_INPUT_SELECTOR,
   AUTH_USERNAME_INPUT_SELECTOR,
@@ -71,6 +89,8 @@ export async function executeHeuristicSignIn(params: {
   profileId: string;
   challenges: SignInChallengeRegistry;
   circuitBreaker: SignInCircuitBreaker;
+  authCooldown?: AuthCooldownTracker;
+  humanPace?: HumanPaceOptions;
   vaultReader?: HeuristicVaultReader;
   onVerifiedCredentialSubmit?: () => void;
   canSurfaceOrigin?: (origin: string) => boolean;
@@ -87,6 +107,8 @@ export async function executeHeuristicSignIn(params: {
     profileId,
     challenges,
     circuitBreaker,
+    authCooldown = getCooldownTracker(circuitBreaker),
+    humanPace,
     vaultReader = defaultHeuristicVaultReader,
     canSurfaceOrigin,
   } = params;
@@ -128,8 +150,10 @@ export async function executeHeuristicSignIn(params: {
   });
   const resetSignInBreakers = () => {
     circuitBreaker.reset(profileId, expectedOrigin);
+    authCooldown.clearCooldown(profileId, expectedOrigin);
     if (hostOrigin !== expectedOrigin) {
       circuitBreaker.reset(profileId, hostOrigin);
+      authCooldown.clearCooldown(profileId, hostOrigin);
     }
   };
 
@@ -235,6 +259,18 @@ export async function executeHeuristicSignIn(params: {
     return verificationStep();
   }
   if (circuitBreaker.isTripped(profileId, expectedOrigin)) return duplicateAttempt();
+  const activeCooldown = authCooldown.getActiveCooldown(profileId, expectedOrigin);
+  if (activeCooldown) {
+    const { summary, next_action } = buildAuthCooldownSummary(activeCooldown);
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary,
+      next_action,
+      takeover_url: takeoverUrl,
+    };
+  }
 
   // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
   if (!isEmbeddedTrustedAuthFrame && !wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
@@ -388,6 +424,9 @@ export async function executeHeuristicSignIn(params: {
           (settled.authErrorCode === "invalid_credentials" || settled.authErrorCode === "rate_limited")
         ) {
           circuitBreaker.recordFailure(profileId, expectedOrigin, settled.authErrorCode);
+          if (settled.authErrorCode === "rate_limited") {
+            authCooldown.recordCooldown(profileId, expectedOrigin, "rate_limited");
+          }
           return {
             status: "blocked",
             challenge_id: null,
@@ -439,6 +478,9 @@ export async function executeHeuristicSignIn(params: {
 
   if (wall.authErrorCode === "invalid_credentials" || wall.authErrorCode === "rate_limited") {
     circuitBreaker.recordFailure(profileId, expectedOrigin, wall.authErrorCode);
+    if (wall.authErrorCode === "rate_limited") {
+      authCooldown.recordCooldown(profileId, expectedOrigin, "rate_limited");
+    }
     return {
       status: "blocked",
       challenge_id: null,
@@ -989,7 +1031,7 @@ export async function executeHeuristicSignIn(params: {
     if (!username) return true;
     if (requiredChildOrigin) return fillEmbeddedInput(taggedUsername, username);
     if (!credentialTargetIsLive()) return false;
-    await activeTarget.locator(taggedUsername).first().fill(username, { timeout: 2500 }).catch(() => undefined);
+    await fillInputHumanPaced(activeTarget.locator(taggedUsername).first(), username, humanPace).catch(() => false);
     return true;
   };
 
@@ -1001,17 +1043,11 @@ export async function executeHeuristicSignIn(params: {
     if (!safe) return false;
     if (requiredChildOrigin) return fillEmbeddedInput(taggedPassword, password);
     const taggedLoc = activeTarget.locator(taggedPassword).first();
-    const filledTagged = await taggedLoc
-      .fill(password, { timeout: 2500 })
-      .then(async () => (await taggedLoc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
-      .catch(() => false);
+    const filledTagged = await fillInputHumanPaced(taggedLoc, password, humanPace);
     if (filledTagged) return true;
     if (!await verifyTrustedSecretAndFormOrigin("password")) return false;
     const fallbackLoc = activeTarget.locator(`${passSelector}:visible`).first();
-    return fallbackLoc
-      .fill(password, { timeout: 2000 })
-      .then(async () => (await fallbackLoc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
-      .catch(() => false);
+    return fillInputHumanPaced(fallbackLoc, password, humanPace);
   };
 
   // Helper: click the exact verified visible button tagged in `evaluate` first (avoiding DOM-order
@@ -1022,20 +1058,12 @@ export async function executeHeuristicSignIn(params: {
     const taggedBtn = activeTarget.locator('[data-hansonhub-auth-btn="1"]:visible:not(:disabled)').first();
     const hasTagged = (await taggedBtn.count().catch(() => 0)) > 0;
     if (hasTagged) {
-      const clickedTagged = await taggedBtn
-        .click({ timeout: 2000 })
-        .then(() => true)
-        .catch(() => false);
+      const clickedTagged = await moveAndClickHumanPaced(page, taggedBtn, { ...humanPace, timeout: 2000 });
       if (clickedTagged) return true;
     }
     const combined = fallbackSelectors.join(", ");
     if (!combined) return false;
-    return activeTarget
-      .locator(combined)
-      .first()
-      .click({ timeout: 2500 })
-      .then(() => true)
-      .catch(() => false);
+    return moveAndClickHumanPaced(page, activeTarget.locator(combined).first(), { ...humanPace, timeout: 2500 });
   };
 
   // Never use substring `:has-text("Continue")` — on sites like Cloudflare `/login`, that matches
@@ -1365,12 +1393,12 @@ export async function executeHeuristicSignIn(params: {
                 expected,
                 pSel,
                 otpSel,
-                apple2faSel,
+                splitOtpSel,
               }: {
                 expected: string;
                 pSel: string;
                 otpSel: string;
-                apple2faSel: string;
+                splitOtpSel: string;
               }) => {
                 if (document.location.origin !== expected) return "origin_mismatch" as const;
                 const isVis = (el: Element | null): el is HTMLElement => {
@@ -1397,7 +1425,7 @@ export async function executeHeuristicSignIn(params: {
                 if (Array.from(document.querySelectorAll(pSel)).some(isEditableVisibleInput)) {
                   return "password_visible" as const;
                 }
-                if (Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(isEditableVisibleInput)) {
+                if (Array.from(document.querySelectorAll(`${otpSel},${splitOtpSel}`)).some(isEditableVisibleInput)) {
                   return "otp_visible" as const;
                 }
                 return "waiting" as const;
@@ -1406,7 +1434,7 @@ export async function executeHeuristicSignIn(params: {
                 expected: origin,
                 pSel: passSelector,
                 otpSel: OTP_INPUT_SELECTOR,
-                apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+                splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
               },
             )
             .catch(() => "waiting" as const),
@@ -1435,7 +1463,7 @@ export async function executeHeuristicSignIn(params: {
                 allowExactPasswordChoice,
                 consumedControlKeys,
                 otpSel,
-                apple2faSel,
+                splitOtpSel,
               }: {
                 expected: string;
                 pSel: string;
@@ -1445,7 +1473,7 @@ export async function executeHeuristicSignIn(params: {
                 allowExactPasswordChoice: boolean;
                 consumedControlKeys: string[];
                 otpSel: string;
-                apple2faSel: string;
+                splitOtpSel: string;
               }) => {
                 if (document.location.origin !== expected) return { state: "origin_mismatch" as const, controlKey: null };
                 const consumedSet = new Set(consumedControlKeys);
@@ -1473,7 +1501,7 @@ export async function executeHeuristicSignIn(params: {
                 if (Array.from(document.querySelectorAll(pSel)).some(isEditableVisibleInput)) {
                   return { state: "password_visible" as const, controlKey: null };
                 }
-                if (Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(isEditableVisibleInput)) {
+                if (Array.from(document.querySelectorAll(`${otpSel},${splitOtpSel}`)).some(isEditableVisibleInput)) {
                   return { state: "otp_visible" as const, controlKey: null };
                 }
 
@@ -1534,7 +1562,7 @@ export async function executeHeuristicSignIn(params: {
                 allowExactPasswordChoice: clickedTryAnotherWayDocs.has(docKey),
                 consumedControlKeys: [...consumedControls],
                 otpSel: OTP_INPUT_SELECTOR,
-                apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+                splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
               },
             )
             .catch(() => ({ state: "waiting" as const, controlKey: null })),
@@ -1889,6 +1917,9 @@ export async function executeHeuristicSignIn(params: {
   if (postWall.originMatches) {
     if (postWall.authErrorCode === "invalid_credentials" || postWall.authErrorCode === "rate_limited") {
       circuitBreaker.recordFailure(profileId, expectedOrigin, postWall.authErrorCode);
+      if (postWall.authErrorCode === "rate_limited") {
+        authCooldown.recordCooldown(profileId, expectedOrigin, "rate_limited");
+      }
       return {
         status: "blocked",
         challenge_id: null,
@@ -2018,6 +2049,9 @@ export async function executeHeuristicSignIn(params: {
         (settledWall.authErrorCode === "invalid_credentials" || settledWall.authErrorCode === "rate_limited")
       ) {
         circuitBreaker.recordFailure(profileId, expectedOrigin, settledWall.authErrorCode);
+        if (settledWall.authErrorCode === "rate_limited") {
+          authCooldown.recordCooldown(profileId, expectedOrigin, "rate_limited");
+        }
         return {
           status: "blocked",
           challenge_id: null,

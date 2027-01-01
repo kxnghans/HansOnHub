@@ -1,4 +1,10 @@
-import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
+import {
+  resolveChallengeDeliverySurface,
+  type ChallengeDeliverySurface,
+  type ChallengeResolvedSurface,
+  type CompleteFormPayload,
+  type VerificationGuidance,
+} from "@hansonhub/contracts/agent-secrets";
 import crypto from "node:crypto";
 import type { VaultAccountDescriptor } from "../../contracts";
 
@@ -154,6 +160,7 @@ export type AuthChallengeKind =
   | "sign_in"
   | "insert_secret"
   | "payment_fill"
+  | "complete_form"
   | "otp"
   | "qr_link"
   | "qr_opaque"
@@ -166,6 +173,7 @@ export type PortalChallengeKind =
   | "secret_insert"
   | "secret_select"
   | "payment_fill"
+  | "complete_form"
   | "qr_link"
   | "qr_opaque"
   | "phone_push"
@@ -192,6 +200,11 @@ export interface AuthChallengeRecord {
   pageUrl?: string;
   kind: AuthChallengeKind;
   portalKind: PortalChallengeKind;
+  deliverySurface: ChallengeDeliverySurface;
+  resolvedBySurface?: ChallengeResolvedSurface;
+  resolvedAt?: number;
+  completeForm?: CompleteFormPayload;
+  nonce?: string;
   accountHandle: string | null;
   bindingFingerprint?: string | null;
   bindingFingerprints?: Record<string, string>;
@@ -280,8 +293,36 @@ export class SignInChallengeRegistry {
 
   private readonly challenges = new Map<string, AuthChallengeRecord>();
   private readonly tombstones = new Map<string, "canceled" | "revoked" | "consumed" | "expired">();
+  private readonly resolvedMeta = new Map<
+    string,
+    {
+      state: "canceled" | "revoked" | "consumed" | "expired";
+      deliverySurface: ChallengeDeliverySurface;
+      kind: AuthChallengeKind;
+      resolvedBySurface?: ChallengeResolvedSurface;
+      resolvedAt: number;
+    }
+  >();
 
-  private retire(challengeId: string, state: "canceled" | "revoked" | "consumed" | "expired"): void {
+  private retire(
+    challengeId: string,
+    state: "canceled" | "revoked" | "consumed" | "expired",
+    resolvedBySurface?: ChallengeResolvedSurface,
+  ): void {
+    const existing = this.challenges.get(challengeId);
+    if (existing) {
+      this.resolvedMeta.set(challengeId, {
+        state,
+        deliverySurface: existing.deliverySurface,
+        kind: existing.kind,
+        resolvedBySurface: resolvedBySurface ?? existing.resolvedBySurface,
+        resolvedAt: Date.now(),
+      });
+      if (this.resolvedMeta.size > MAX_TOMBSTONE_IDS) {
+        const oldestMeta = this.resolvedMeta.keys().next().value;
+        if (oldestMeta) this.resolvedMeta.delete(oldestMeta);
+      }
+    }
     this.waits.get(challengeId)?.wake?.(state === "consumed" ? "check" : "stopped");
     this.waits.delete(challengeId);
     this.challenges.delete(challengeId);
@@ -290,6 +331,26 @@ export class SignInChallengeRegistry {
       const oldest = this.tombstones.keys().next().value;
       if (oldest) this.tombstones.delete(oldest);
     }
+  }
+
+  public getResolution(challengeId: string): {
+    state: "canceled" | "revoked" | "consumed" | "expired" | "approved";
+    deliverySurface: ChallengeDeliverySurface;
+    kind: AuthChallengeKind;
+    resolvedBySurface?: ChallengeResolvedSurface;
+    resolvedAt: number;
+  } | null {
+    const live = this.challenges.get(challengeId);
+    if (live && live.status === "approved") {
+      return {
+        state: "approved",
+        deliverySurface: live.deliverySurface,
+        kind: live.kind,
+        resolvedBySurface: live.resolvedBySurface,
+        resolvedAt: live.resolvedAt ?? live.createdAt,
+      };
+    }
+    return this.resolvedMeta.get(challengeId) ?? null;
   }
 
   private pruneExpired(now = Date.now()): void {
@@ -309,6 +370,9 @@ export class SignInChallengeRegistry {
     pageUrl?: string;
     kind: AuthChallengeKind;
     portalKind?: PortalChallengeKind;
+    deliverySurface?: ChallengeDeliverySurface;
+    completeForm?: CompleteFormPayload;
+    nonce?: string;
     accountHandle?: string | null;
     bindingFingerprint?: string | null;
     bindingFingerprints?: Record<string, string>;
@@ -372,6 +436,8 @@ export class SignInChallengeRegistry {
         }
       }
     }
+    const portalKind = params.portalKind ?? defaultPortalKindFor(params.kind);
+    const deliverySurface = resolveChallengeDeliverySurface(portalKind, params.deliverySurface);
     const record: AuthChallengeRecord = {
       challengeId: `chg_${crypto.randomBytes(12).toString("hex")}`,
       clientId: params.clientId,
@@ -381,7 +447,10 @@ export class SignInChallengeRegistry {
       ...(params.pageId ? { pageId: params.pageId } : {}),
       ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),
       kind: params.kind,
-      portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
+      portalKind,
+      deliverySurface,
+      ...(params.completeForm ? { completeForm: params.completeForm } : {}),
+      ...(params.nonce ? { nonce: params.nonce } : {}),
       accountHandle: params.accountHandle ?? null,
       ...(params.bindingFingerprint !== undefined ? { bindingFingerprint: params.bindingFingerprint } : {}),
       ...(params.bindingFingerprints ? { bindingFingerprints: params.bindingFingerprints } : {}),
@@ -424,7 +493,12 @@ export class SignInChallengeRegistry {
 
   public approve(
     challengeId: string,
-    selection?: { selectedHandle?: string | null; selectedHandles?: string[]; rememberAccount?: boolean },
+    selection?: {
+      selectedHandle?: string | null;
+      selectedHandles?: string[];
+      rememberAccount?: boolean;
+      resolvedBySurface?: ChallengeResolvedSurface;
+    },
   ): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
@@ -434,6 +508,10 @@ export class SignInChallengeRegistry {
     }
     // Hard-terminated (canceled/revoked/consumed/expired) challenges cannot be approved.
     if (rec.status !== "pending") return null;
+    // Sensitive portal_only challenges can NEVER be resolved from chat.
+    if (selection?.resolvedBySurface === "chat" && rec.deliverySurface === "portal_only") {
+      return null;
+    }
 
     const singular = selection?.selectedHandle?.trim() || "";
     const plural = Array.isArray(selection?.selectedHandles)
@@ -492,7 +570,67 @@ export class SignInChallengeRegistry {
     ) rec.rememberAccount = true;
 
     rec.status = "approved";
+    rec.resolvedBySurface = selection?.resolvedBySurface ?? "portal";
+    rec.resolvedAt = Date.now();
     return { ...rec };
+  }
+
+  /**
+   * Dual-surface first-answer-wins resolver for non-sensitive challenges (`account_select`,
+   * `phone_push`, `qr_link`, `qr_opaque`, `auto_launch`). Fails closed on `portal_only` kinds.
+   */
+  public resolveDualSurface(
+    challengeId: string,
+    surface: ChallengeResolvedSurface,
+    decision: "approve" | "dismiss" = "approve",
+  ): {
+    ok: boolean;
+    alreadyResolved: boolean;
+    status: "approved" | "dismissed" | "already_resolved" | "portal_only_required" | "not_found" | "expired";
+    resolvedBySurface?: ChallengeResolvedSurface;
+  } {
+    const rec = this.challenges.get(challengeId);
+    if (!rec) {
+      const prior = this.resolvedMeta.get(challengeId);
+      if (prior && prior.deliverySurface === "dual") {
+        return {
+          ok: true,
+          alreadyResolved: true,
+          status: "already_resolved",
+          ...(prior.resolvedBySurface ? { resolvedBySurface: prior.resolvedBySurface } : {}),
+        };
+      }
+      if (prior && prior.state === "expired") return { ok: false, alreadyResolved: false, status: "expired" };
+      return { ok: false, alreadyResolved: false, status: "not_found" };
+    }
+    if (Date.now() >= rec.expiresAt) {
+      this.retire(challengeId, "expired");
+      return { ok: false, alreadyResolved: false, status: "expired" };
+    }
+    if (surface === "chat" && rec.deliverySurface === "portal_only") {
+      return { ok: false, alreadyResolved: false, status: "portal_only_required" };
+    }
+    if (rec.status !== "pending") {
+      return {
+        ok: true,
+        alreadyResolved: true,
+        status: "already_resolved",
+        ...(rec.resolvedBySurface ? { resolvedBySurface: rec.resolvedBySurface } : {}),
+      };
+    }
+    const now = Date.now();
+    if (decision === "dismiss") {
+      this.retire(challengeId, "canceled", surface);
+      return { ok: true, alreadyResolved: false, status: "dismissed", resolvedBySurface: surface };
+    }
+    if (rec.kind === "phone_push" || rec.kind === "qr_link" || rec.kind === "qr_opaque") {
+      this.retire(challengeId, "consumed", surface);
+      return { ok: true, alreadyResolved: false, status: "approved", resolvedBySurface: surface };
+    }
+    rec.status = "approved";
+    rec.resolvedBySurface = surface;
+    rec.resolvedAt = now;
+    return { ok: true, alreadyResolved: false, status: "approved", resolvedBySurface: surface };
   }
 
   /**
@@ -602,7 +740,8 @@ export class SignInChallengeRegistry {
         rec.kind !== "otp" &&
         rec.kind !== "phone_push" &&
         rec.kind !== "qr_link" &&
-        rec.kind !== "qr_opaque"
+        rec.kind !== "qr_opaque" &&
+        rec.kind !== "complete_form"
       ) {
         continue;
       }
@@ -630,6 +769,8 @@ export class SignInChallengeRegistry {
       kind: AuthChallengeKind;
       expectedHandle?: string | null;
       expectedFingerprint?: string | null;
+      expectedNonce?: string | null;
+      resolvedBySurface?: ChallengeResolvedSurface;
     },
   ): { ok: true; record: AuthChallengeRecord } | { ok: false; reason: string } {
     const tomb = this.tombstones.get(challengeId);
@@ -667,7 +808,15 @@ export class SignInChallengeRegistry {
     if (rec.kind !== expected.kind) {
       return { ok: false, reason: "CHALLENGE_KIND_MISMATCH" };
     }
-    if (expected.kind !== "otp" && rec.status !== "approved") {
+    if (expected.resolvedBySurface === "chat" && rec.deliverySurface === "portal_only") {
+      return { ok: false, reason: "PORTAL_ONLY_SURFACE_REQUIRED" };
+    }
+    if (expected.kind === "complete_form") {
+      if (!rec.nonce || expected.expectedNonce !== rec.nonce) {
+        return { ok: false, reason: "CHALLENGE_NONCE_MISMATCH" };
+      }
+    }
+    if (expected.kind !== "otp" && expected.kind !== "complete_form" && rec.status !== "approved") {
       return { ok: false, reason: "CHALLENGE_NOT_APPROVED" };
     }
     const boundHandle = rec.selectedHandle ?? rec.accountHandle;
@@ -697,8 +846,9 @@ export class SignInChallengeRegistry {
     ) {
       return { ok: false, reason: "CHALLENGE_BINDING_CHANGED" };
     }
-    const snapshot = { ...rec, status: "consumed" as const };
-    this.retire(challengeId, "consumed");
+    const surface = expected.resolvedBySurface ?? rec.resolvedBySurface ?? "portal";
+    const snapshot = { ...rec, status: "consumed" as const, resolvedBySurface: surface, resolvedAt: Date.now() };
+    this.retire(challengeId, "consumed", surface);
     return { ok: true, record: snapshot };
   }
 }

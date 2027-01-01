@@ -5,24 +5,57 @@
  * ceilings, constant-time secret comparison, and Web Crypto helpers never drift.
  */
 
+import type { PopupDecision } from "./controls";
+
 /** Only exact hosted origins identify a Portal. Never infer deployment from a CLI version. */
-export function relayLane(origin?: string | null) {
-  if (!origin) return { lane: "local", relayHost: null, portalOrigin: null } as const;
+export const DEFAULT_PORTAL_ORIGIN = "https://hansonhub.dev";
+export const BETA_PORTAL_ORIGIN = "https://beta.hansonhub.dev";
+const PORTAL_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function parseOptionalPortalOrigin(override?: string | null): string | null {
+  const trimmed = override?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && PORTAL_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  if (!isHttps && !isLoopbackHttp) return null;
+  return parsed.origin;
+}
+
+/**
+ * Validate and normalize an optional Portal origin override, falling back to
+ * `DEFAULT_PORTAL_ORIGIN` (`https://hansonhub.dev`). Strictly runtime-free:
+ * callers pass environment or config overrides explicitly.
+ */
+export function resolvePortalOrigin(override?: string | null): string {
+  return parseOptionalPortalOrigin(override) ?? DEFAULT_PORTAL_ORIGIN;
+}
+
+export function relayLane(origin?: string | null, portalOverride?: string | null) {
+  const overridePortal = parseOptionalPortalOrigin(portalOverride);
+  if (!origin) return { lane: "local", relayHost: null, portalOrigin: overridePortal } as const;
   let url: URL;
   try {
     url = new URL(origin);
     if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) throw Error();
   } catch {
-    return { lane: "custom", relayHost: null, portalOrigin: null } as const;
+    return { lane: "custom", relayHost: null, portalOrigin: overridePortal } as const;
   }
   const relayHost = url.host;
   if (url.origin === "https://relay.hansonhub.dev") {
-    return { lane: "production", relayHost, portalOrigin: "https://hansonhub.dev" } as const;
+    return { lane: "production", relayHost, portalOrigin: overridePortal ?? DEFAULT_PORTAL_ORIGIN } as const;
   }
   if (url.origin === "https://beta-relay.hansonhub.dev" || url.origin === "https://qa-relay.hansonhub.dev") {
-    return { lane: "beta", relayHost, portalOrigin: "https://beta.hansonhub.dev" } as const;
+    return { lane: "beta", relayHost, portalOrigin: overridePortal ?? BETA_PORTAL_ORIGIN } as const;
   }
-  return { lane: "custom", relayHost, portalOrigin: null } as const;
+  return { lane: "custom", relayHost, portalOrigin: overridePortal } as const;
 }
 
 export const RELAY_FREE_MAX_BODY_BYTES = 512 * 1024;
@@ -274,6 +307,26 @@ export interface RelayTakeoverStreamEndedFrame {
   type: "takeover_stream_ended";
   profileId: string;
   reason?: string;
+}
+
+export const TAKEOVER_DIALOG_TYPES = ["alert", "confirm", "prompt", "beforeunload"] as const;
+export type TakeoverDialogType = (typeof TAKEOVER_DIALOG_TYPES)[number];
+
+/** Active JavaScript dialog surfaced during live takeover so operators can respond safely. */
+export interface TakeoverDialogPrompt {
+  dialogId: string;
+  dialogType: TakeoverDialogType;
+  origin: string;
+  message: string;
+  defaultValue?: string;
+}
+
+/** Browser permission prompt surfaced alongside its effective `Pop-ups` policy decision mode. */
+export interface BrowserPermissionPrompt {
+  promptId: string;
+  permission: string;
+  origin: string;
+  decisionMode: PopupDecision;
 }
 
 export type RelayTakeoverMotionEvent =

@@ -1,4 +1,5 @@
 import { getActiveRequestSignal } from "../../core/recovery";
+import { classifyEscalationTier } from "../../browser/runtime/auth-challenges";
 import { z } from "zod";
 import { resolveControls } from "../../contracts/controls";
 import { summarizeNodeHealth } from "../node-health";
@@ -483,6 +484,11 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           result.signal_reason,
           { tabId: result.tabId ?? args.tabId, popupIndex: args.popupIndex },
         );
+        const escalationGuidance = result.activeChallenge
+          ? { escalation: classifyEscalationTier({ activeChallengeKind: result.activeChallenge.kind }) }
+          : result.challengeDetected && result.authStatus === "needs_reauth"
+            ? { escalation: classifyEscalationTier({ isCaptcha: true }) }
+            : {};
         const hasFileActionCue = Boolean(
           result.refs?.some((r) =>
             /\b(?:file upload|upload file|upload|attach|download|export|import|choose file|select file|add file)\b/i.test(
@@ -522,6 +528,7 @@ export function registerNavigationTools(ctx: McpToolRegistrationContext): void {
           ...result,
           ...readDiag,
           ...authGuidance,
+          ...escalationGuidance,
           ...fileReadGuidance,
           ...(result.signal_reason === "auth_method_selector" ? {} : { takeoverUrl: observedTakeoverUrl(readProfile?.id ?? args.profileId, result.takeoverHandoffId) }),
           ...(result.classification === "blocked_companion" ? {

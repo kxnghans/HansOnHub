@@ -19,6 +19,8 @@ import type {
   PolicySiteGrant,
   PolicyTemporaryGrant,
   PolicyWinningScope,
+  PopupPolicyEvaluationInput,
+  PopupPolicyEvaluationResult,
 } from "./types";
 
 const HARD_BLOCKED_CATEGORIES: ReadonlySet<ActionCategory> = new Set([
@@ -788,5 +790,154 @@ export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationRe
     origin: normalizedOrigin,
     conflict: provenance.write.conflict,
     provenance,
+  });
+}
+
+/**
+ * Authoritative 4-state `Pop-ups` (`auto | allow | ask | block`) evaluator shared
+ * between the local daemon and Portal previews. Inherits across
+ * `Global -> Device -> Profile -> Site / Client` with deny-wins sibling resolution
+ * (`block > ask > auto > allow`).
+ */
+export function evaluatePopups(input: PopupPolicyEvaluationInput): PopupPolicyEvaluationResult {
+  const { target, controls, popupContext } = input;
+  let normalizedOrigin: string | null = null;
+  try {
+    normalizedOrigin = parseCanonicalOrigin(target.origin, {
+      allowLoopback: input.allowLoopback ?? false,
+    });
+  } catch {
+    normalizedOrigin = null;
+  }
+
+  const { controls: resolved, provenance } = resolvePolicyControls(controls, {
+    profileId: target.profileId,
+    profileProtected: input.profileProtected,
+    origin: normalizedOrigin ?? target.origin,
+    clientId: target.clientId,
+  });
+  const mode = resolved.popups;
+  const popupProv = provenance.popups;
+
+  const makePopupDecision = (params: {
+    effectiveMode: PopupPolicyEvaluationResult["mode"];
+    allowed: boolean;
+    requiresApproval: boolean;
+    tier: PermissionTier;
+    reasonCode: PolicyReasonCode;
+    winningScope: PolicyWinningScope;
+    conflict?: PolicySiblingConflict | null;
+  }): PopupPolicyEvaluationResult => {
+    const conflict = params.conflict ?? null;
+    return {
+      mode: params.effectiveMode,
+      allowed: params.allowed,
+      requiresApproval: params.requiresApproval,
+      tier: params.tier,
+      reasonCode: params.reasonCode,
+      winningScope: params.winningScope,
+      explanation: buildPolicyExplanation({
+        reasonCode: params.reasonCode,
+        winningScope: params.winningScope,
+        action: "dialog",
+        conflict,
+      }),
+      origin: normalizedOrigin,
+      conflict,
+      provenance,
+    };
+  };
+
+  if (!normalizedOrigin) {
+    return makePopupDecision({
+      effectiveMode: "block",
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: classifyOriginError(target.origin),
+      winningScope: "system",
+    });
+  }
+  if (input.globalPaused === true) {
+    return makePopupDecision({
+      effectiveMode: "block",
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "NODES_PAUSED",
+      winningScope: "global",
+    });
+  }
+  if (input.clientRevoked === true) {
+    return makePopupDecision({
+      effectiveMode: "block",
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "CLIENT_REVOKED",
+      winningScope: "client",
+    });
+  }
+  if (controls.clients?.[target.clientId]?.disabled === true) {
+    return makePopupDecision({
+      effectiveMode: "block",
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "CLIENT_DISABLED",
+      winningScope: "client",
+    });
+  }
+  if (input.profileProtected === true && !input.sitePolicy) {
+    return makePopupDecision({
+      effectiveMode: "block",
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "PROFILE_PROTECTED",
+      winningScope: "profile",
+    });
+  }
+  if (mode === "block") {
+    return makePopupDecision({
+      effectiveMode: "block",
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "POPUPS_BLOCKED",
+      winningScope: popupProv.sourceScope,
+      conflict: popupProv.conflict,
+    });
+  }
+  if (mode === "ask") {
+    return makePopupDecision({
+      effectiveMode: "ask",
+      allowed: false,
+      requiresApproval: true,
+      tier: "ask",
+      reasonCode: "POPUPS_ASK_REQUIRED",
+      winningScope: popupProv.sourceScope,
+      conflict: popupProv.conflict,
+    });
+  }
+  if (mode === "auto" && (popupContext === "third_party" || popupContext === "unsolicited")) {
+    return makePopupDecision({
+      effectiveMode: "auto",
+      allowed: false,
+      requiresApproval: true,
+      tier: "ask",
+      reasonCode: "POPUPS_ASK_REQUIRED",
+      winningScope: popupProv.sourceScope,
+      conflict: popupProv.conflict,
+    });
+  }
+  return makePopupDecision({
+    effectiveMode: mode,
+    allowed: true,
+    requiresApproval: false,
+    tier: "auto",
+    reasonCode: "ALLOWED",
+    winningScope: popupProv.sourceScope,
+    conflict: popupProv.conflict,
   });
 }

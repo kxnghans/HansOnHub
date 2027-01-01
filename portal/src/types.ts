@@ -1,4 +1,13 @@
-import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
+import type {
+  ChallengeDeliverySurface,
+  ChallengeResolvedSurface,
+  CompleteFormPayload,
+  VerificationGuidance,
+} from "@hansonhub/contracts/agent-secrets";
+import type {
+  BrowserPermissionPrompt,
+  TakeoverDialogPrompt,
+} from "@hansonhub/contracts/relay";
 import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
 import type { Controls, TriStateControlMode } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
@@ -271,6 +280,8 @@ export interface PortalLiveChallengeBase {
   status?: "pending" | "resolved" | "canceled" | "cancelled" | "expired";
   /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
   e2eePublicKey?: JsonWebKey;
+  deliverySurface?: ChallengeDeliverySurface;
+  resolvedBySurface?: ChallengeResolvedSurface;
 }
 
 export type PortalLiveChallenge =
@@ -346,6 +357,11 @@ export type PortalLiveChallenge =
       label: string;
       amountHint?: string;
       merchantHint?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "complete_form";
+      domain: string;
+      completeForm: CompleteFormPayload;
     });
 
 export interface ChallengeResponsePayload {
@@ -353,6 +369,10 @@ export interface ChallengeResponsePayload {
   code?: string;
   /** Optional WebCrypto RSA-OAEP encrypted payload (base64url) so relays never see typed codes/passwords. */
   encryptedCode?: string;
+  /** Compact 5-part JWE (`RSA-OAEP-256` + `A256GCM`) carrying E2EE `complete_form` values. */
+  sealedFormValues?: string;
+  saveToVault?: boolean;
+  resolvedBySurface?: ChallengeResolvedSurface;
   selectedIds?: string[];
   selectedId?: string;
   rememberAccount?: boolean;
@@ -581,6 +601,8 @@ export interface TakeoverFrameSnapshot {
     hasLoginForm?: boolean;
   } | null;
   openPages?: TakeoverOpenPageSummary[];
+  dialogPrompt?: TakeoverDialogPrompt | null;
+  permissionPrompt?: BrowserPermissionPrompt | null;
   copiedText?: string;
   redacted?: boolean;
 }

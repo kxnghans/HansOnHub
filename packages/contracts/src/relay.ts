@@ -4,8 +4,10 @@ import {
   RELAY_MIN_SECRET_LENGTH,
   RELAY_NODE_ID_PATTERN,
   RELAY_TAKEOVER_ACTIONS,
+  TAKEOVER_DIALOG_TYPES,
   parseTakeoverError,
 } from "./relay-protocol";
+import { popupDecisionSchema } from "./controls";
 import { HansonError } from "./schemas";
 
 export * from "./relay-protocol";
@@ -210,6 +212,27 @@ export const RelayTakeoverSubscribeFrameSchema = z.object({
   active: z.boolean(),
   rttMs: z.number().finite().min(0).max(60_000).optional(),
 });
+
+export const TakeoverDialogTypeSchema = z.enum(TAKEOVER_DIALOG_TYPES);
+
+export const TakeoverDialogPromptSchema = z
+  .object({
+    dialogId: z.string().trim().min(1).max(128),
+    dialogType: TakeoverDialogTypeSchema,
+    origin: z.string().trim().min(1).max(320),
+    message: z.string().max(4_096),
+    defaultValue: z.string().max(1_024).optional(),
+  })
+  .strict();
+
+export const BrowserPermissionPromptSchema = z
+  .object({
+    promptId: z.string().trim().min(1).max(128),
+    permission: z.string().trim().min(1).max(128),
+    origin: z.string().trim().min(1).max(320),
+    decisionMode: popupDecisionSchema,
+  })
+  .strict();
 
 export const RelayTakeoverMotionEventSchema = z.discriminatedUnion("type", [
   z.object({

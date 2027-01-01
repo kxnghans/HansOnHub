@@ -16,13 +16,15 @@ Open the [Control Portal](https://hansonhub.dev/portal/) to confirm your device 
 
 ## Choose your client
 
+Start with **Claude Code**, **Cursor**, or **Codex** (or copy the generic MCP JSON config below). **T3 Code** and **Executor** use the same Relay endpoint.
+
 | Client | Setup | Finish the connection |
 | --- | --- | --- |
 | Claude Code | Run `claude mcp add --transport http hansonhub https://relay.hansonhub.dev/mcp` in the project that should have access (add `--scope user` to share across projects). | Run `/mcp`, pick **hansonhub**, and approve sign-in in your browser. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp). |
-| T3 Code | In **Settings > Tools**, add an MCP server named **hansonhub** with `https://relay.hansonhub.dev/mcp` (use project scope when possible). [T3 Code MCP docs](https://t3.codes/docs/tools). | Sign in when prompted. Verify that your active agent supports remote HTTP MCP servers or routes through T3 Code's MCP gateway. |
-| Executor | In **Apps > Add app > From an MCP server**, import `https://relay.hansonhub.dev/mcp` as **HansOnHub**. [Executor import docs](https://executor.sh/docs/apps/add). | Connect the imported app's account and complete browser consent. |
 | Cursor | [Open MCP installer](https://cursor.com/install-mcp?config=eyJ1cmwiOiJodHRwczovL3JlbGF5LmhhbnNvbmh1Yi5kZXYvbWNwIn0%3D&name=hansonhub) or add the JSON snippet below to your MCP config. | Review the prompt, connect from Cursor's MCP settings, and complete HansOnHub sign-in in your browser. |
 | Codex | Add `[mcp_servers.hansonhub]` with `url = "https://relay.hansonhub.dev/mcp"` to your Codex config. | Authenticate when Codex connects to the server and select your device on the consent screen. |
+| T3 Code | In **Settings > Tools**, add an MCP server named **hansonhub** with `https://relay.hansonhub.dev/mcp` (use project scope when possible). [T3 Code MCP docs](https://t3.codes/docs/tools). | Sign in when prompted. Verify that your active agent supports remote HTTP MCP servers or routes through T3 Code's MCP gateway. |
+| Executor | In **Apps > Add app > From an MCP server**, import `https://relay.hansonhub.dev/mcp` as **HansOnHub**. [Executor import docs](https://executor.sh/docs/apps/add). | Connect the imported app's account and complete browser consent. |
 
 For other clients with compatible Streamable HTTP and OAuth 2.1 support, use `https://relay.hansonhub.dev/mcp` and complete consent on `https://hansonhub.dev/portal/oauth`.
 

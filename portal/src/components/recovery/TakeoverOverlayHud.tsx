@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { createPortal } from "react-dom";
 import type {
   ClipboardEvent,
@@ -102,6 +103,14 @@ export interface TakeoverOverlayHudProps {
   onClose: () => void;
   onShowHud: () => void;
   onTuckHud: () => void;
+  onToggleHud?: () => void;
+  onNavigateBack?: () => void;
+  onReloadPage?: () => void;
+  onRespondDialog?: (payload: { dialogId: string; accept: boolean; promptText?: string }) => void;
+  onRespondPermission?: (payload: {
+    promptId: string;
+    decision: "allow_once" | "remember_site" | "deny";
+  }) => void;
   onTogglePagesExpanded: () => void;
   onClosePagesExpanded: () => void;
   onBeginTabChipHold: () => void;
@@ -158,7 +167,6 @@ export function TakeoverOverlayHud({
   fullscreen,
   isWatchMode,
   hudHidden,
-  hudPinned,
   takeover,
   studioOnly,
   busy,
@@ -220,6 +228,11 @@ export function TakeoverOverlayHud({
   onClose,
   onShowHud,
   onTuckHud,
+  onToggleHud,
+  onNavigateBack,
+  onReloadPage,
+  onRespondDialog,
+  onRespondPermission,
   onTogglePagesExpanded,
   onClosePagesExpanded,
   onBeginTabChipHold,
@@ -262,7 +275,32 @@ export function TakeoverOverlayHud({
   onVaultFill,
   onVaultDone,
 }: TakeoverOverlayHudProps) {
+  const [dialogPromptText, setDialogPromptText] = useState("");
+  const [dismissedDialogId, setDismissedDialogId] = useState<string | null>(null);
+  const [dismissedPermId, setDismissedPermId] = useState<string | null>(null);
   if (!open || typeof document === "undefined") return null;
+
+  const activeDialog =
+    takeover && frame?.dialogPrompt && frame.dialogPrompt.dialogId !== dismissedDialogId
+      ? frame.dialogPrompt
+      : null;
+  const activePermission =
+    takeover &&
+    frame?.permissionPrompt &&
+    frame.permissionPrompt.promptId !== dismissedPermId
+      ? frame.permissionPrompt
+      : null;
+  const isSuccessToast =
+    !error &&
+    Boolean(statusNote) &&
+    /^(copied|pasted|filled|done|resumed|reloaded|saved|allowed|navigated)/i.test(
+      statusNote.trim(),
+    );
+  const toastClass = error
+    ? "takeover-toast is-error"
+    : isSuccessToast
+      ? "takeover-toast is-success"
+      : "takeover-toast";
 
   return createPortal(
     <div
@@ -280,7 +318,15 @@ export function TakeoverOverlayHud({
       <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
         {/* Single-row floating glassmorphic top HUD with inline favicon tab/popup switcher */}
         {hudHidden && (
-          <button type="button" className="takeover-hud-reveal" aria-label="Show browser controls" onClick={onShowHud} />
+          <button
+            type="button"
+            className="takeover-hud-reveal"
+            aria-label="Show browser controls"
+            title="Show controls"
+            onClick={onShowHud}
+          >
+            <PortalIcon name="eye" size={16} />
+          </button>
         )}
         <div className="takeover-floating-top" onFocusCapture={onShowHud} onPointerDownCapture={onShowHud}>
           <button
@@ -299,11 +345,11 @@ export function TakeoverOverlayHud({
                 type="button"
                 className="takeover-pill-main"
                 title={frame?.url || origin || profileName}
-                aria-expanded={hasMultiplePages ? pagesExpanded : undefined}
-                aria-haspopup={hasMultiplePages ? "menu" : undefined}
-                disabled={!hasMultiplePages}
+                aria-expanded={takeover ? pagesExpanded : undefined}
+                aria-haspopup={takeover ? "menu" : undefined}
+                disabled={!takeover}
                 onClick={() => {
-                  if (hasMultiplePages) onTogglePagesExpanded();
+                  if (takeover) onTogglePagesExpanded();
                 }}
               >
                 <span className={statusDotClass} aria-hidden="true" />
@@ -322,7 +368,7 @@ export function TakeoverOverlayHud({
                 {deviceName && (
                   <span className="takeover-pill-sub">{deviceName}</span>
                 )}
-                {hasMultiplePages && (
+                {takeover && (
                   <PortalIcon
                     name={pagesExpanded ? "chevronUp" : "chevronDown"}
                     size={12}
@@ -385,9 +431,39 @@ export function TakeoverOverlayHud({
             </div>
           </div>
 
-          {hasMultiplePages && pagesExpanded && (
-            <div className="takeover-pages-popover" role="menu" aria-label="Open tabs and popups">
-              {openPages.map((pg) => {
+          {takeover && pagesExpanded && (
+            <div className="takeover-pages-popover" role="menu" aria-label="Browser actions and open tabs">
+              {!isWatchMode && (
+                <div className="takeover-nav-actions" role="group" aria-label="Page navigation">
+                  <button
+                    type="button"
+                    className="takeover-nav-btn"
+                    aria-label="Go back"
+                    disabled={busy || !canTakeover}
+                    onClick={() => {
+                      onClosePagesExpanded();
+                      onNavigateBack?.();
+                    }}
+                  >
+                    <PortalIcon name="arrowLeft" size={14} />
+                    <span>Back</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="takeover-nav-btn"
+                    aria-label="Refresh page"
+                    disabled={busy || !canTakeover}
+                    onClick={() => {
+                      onClosePagesExpanded();
+                      onReloadPage?.();
+                    }}
+                  >
+                    <PortalIcon name="refresh" size={14} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              )}
+              {hasMultiplePages && openPages.map((pg) => {
                 const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
                 return (
                   <button
@@ -428,15 +504,15 @@ export function TakeoverOverlayHud({
           )}
 
           <div className="takeover-top-actions">
-            {takeover && !isWatchMode && !touchKeyboardOpen && !hudPinned && (
+            {takeover && !isWatchMode && !touchKeyboardOpen && (
               <button
                 type="button"
                 className="takeover-glass-circle"
-                aria-label="Temporarily hide browser controls"
-                title="Temporarily hide controls"
-                onClick={onTuckHud}
+                aria-label={hudHidden ? "Show browser controls" : "Hide browser controls"}
+                title={hudHidden ? "Show controls" : "Hide controls"}
+                onClick={() => (onToggleHud ? onToggleHud() : onTuckHud())}
               >
-                <PortalIcon name="eyeOff" size={16} />
+                <PortalIcon name={hudHidden ? "eye" : "eyeOff"} size={16} />
               </button>
             )}
             {takeover && (
@@ -673,6 +749,116 @@ export function TakeoverOverlayHud({
           </div>
         )}
 
+        {/* Live JS dialog & browser permission overlays */}
+        {activeDialog && (
+          <div className="takeover-prompt-layer" role="alertdialog" aria-modal="false" aria-label={`Browser ${activeDialog.dialogType} dialog`}>
+            <div className="takeover-prompt-card">
+              <div className="takeover-prompt-head">
+                <span className="badge is-warn mono">{activeDialog.dialogType}</span>
+                <span className="takeover-prompt-origin mono">{formatHost(activeDialog.origin)}</span>
+              </div>
+              <p className="takeover-prompt-msg">{activeDialog.message}</p>
+              {activeDialog.dialogType === "prompt" && (
+                <input
+                  type="text"
+                  className="text-input takeover-prompt-input"
+                  aria-label="Dialog response text"
+                  placeholder={activeDialog.defaultValue ?? "Enter value…"}
+                  value={dialogPromptText}
+                  onChange={(e) => setDialogPromptText(e.target.value)}
+                />
+              )}
+              <div className="takeover-prompt-actions">
+                {activeDialog.dialogType !== "alert" && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() => {
+                      setDismissedDialogId(activeDialog.dialogId);
+                      setDialogPromptText("");
+                      onRespondDialog?.({ dialogId: activeDialog.dialogId, accept: false });
+                    }}
+                  >
+                    Cancel
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => {
+                    const value = activeDialog.dialogType === "prompt"
+                      ? (dialogPromptText || activeDialog.defaultValue || "")
+                      : undefined;
+                    setDismissedDialogId(activeDialog.dialogId);
+                    setDialogPromptText("");
+                    onRespondDialog?.({
+                      dialogId: activeDialog.dialogId,
+                      accept: true,
+                      ...(value !== undefined ? { promptText: value } : {}),
+                    });
+                  }}
+                >
+                  OK
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activePermission && !activeDialog && (
+          <div className="takeover-prompt-layer" role="region" aria-label="Browser permission prompt">
+            <div className="takeover-prompt-card">
+              <div className="takeover-prompt-head">
+                <span className="badge is-muted">Permission</span>
+                <span className="takeover-prompt-origin mono">{formatHost(activePermission.origin)}</span>
+                <span className="badge is-warn mono">{activePermission.decisionMode}</span>
+              </div>
+              <p className="takeover-prompt-msg">
+                <strong>{formatHost(activePermission.origin)}</strong> requested{" "}
+                <span className="mono">{activePermission.permission}</span>.
+              </p>
+              <div className="takeover-prompt-actions">
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={() => {
+                    setDismissedPermId(activePermission.promptId);
+                    onRespondPermission?.({ promptId: activePermission.promptId, decision: "deny" });
+                  }}
+                >
+                  Deny
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={() => {
+                    setDismissedPermId(activePermission.promptId);
+                    onRespondPermission?.({
+                      promptId: activePermission.promptId,
+                      decision: "remember_site",
+                    });
+                  }}
+                >
+                  Remember for this site
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => {
+                    setDismissedPermId(activePermission.promptId);
+                    onRespondPermission?.({
+                      promptId: activePermission.promptId,
+                      decision: "allow_once",
+                    });
+                  }}
+                >
+                  Allow once
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Floating glass bottom dock + live agent action ticker */}
         <div className="takeover-floating-bottom" onFocusCapture={onShowHud} onPointerDownCapture={onShowHud}>
           {takeover && activeAgentAction && (
@@ -686,7 +872,7 @@ export function TakeoverOverlayHud({
           )}
           {(statusNote || error) && (
             <div
-              className={error ? "takeover-toast is-error" : "takeover-toast"}
+              className={toastClass}
               role={error ? "alert" : "status"}
             >
               <span className="takeover-toast-text">
@@ -843,8 +1029,8 @@ export function TakeoverOverlayHud({
                   type="button"
                   className="takeover-dock-icon-btn"
                   aria-label="Open vaults"
-                  title="Vaults"
-                  disabled={busy || !takeover || !canTakeover}
+                  title={vaultKey ? "Vaults" : "Vault unavailable on this page"}
+                  disabled={busy || !takeover || !canTakeover || !vaultKey}
                   onClick={onShowVault}
                 >
                   <PortalIcon name="key" size={15} />

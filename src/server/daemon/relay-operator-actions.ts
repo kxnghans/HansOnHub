@@ -1,4 +1,35 @@
+import type { ChallengeResolvedSurface } from "@hansonhub/contracts/agent-secrets";
 import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
+
+interface RelayExtendedChallengeResponder {
+  respondAuthChallenge?(
+    challengeId: string,
+    payload: {
+      action?: string;
+      code?: string;
+      encryptedCode?: string;
+      sealedFormValues?: string;
+      formValues?: Record<string, string>;
+      saveToVault?: boolean;
+      resolvedBySurface?: ChallengeResolvedSurface;
+      viaRelay?: boolean;
+      rememberAccount?: boolean;
+      accountHandle?: string;
+      accountHandles?: string[];
+      secretHandle?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: string;
+    challengeId: string;
+    alreadyResolved?: boolean;
+    resolvedBySurface?: ChallengeResolvedSurface;
+    filledFieldIds?: string[];
+    saveToVaultAvailable?: boolean;
+    errorCode?: string;
+    fallbackTier?: 3;
+  }>;
+}
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../../browser/credential-provider";
 import {
   allowedVaultPluginScope,
@@ -323,7 +354,30 @@ export async function dispatchRelayOperatorAction(
         error: { code: "VALIDATION_ERROR", message: "Challenge ID is required" },
       };
     }
-    const result = await browser.respondAuthChallenge?.(challengeId, {
+    // Fail closed: plaintext formValues are strictly forbidden over Relay.
+    if (payload?.formValues !== undefined) {
+      store.appendAudit({
+        action: "relay.challenge.respond",
+        decision: "deny",
+        reasonCode: "E2EE_REQUIRED",
+      });
+      return {
+        status: 400,
+        ok: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Plaintext formValues are rejected over Relay; submit E2EE sealedFormValues.",
+        },
+      };
+    }
+    const resolvedBySurface: ChallengeResolvedSurface | undefined =
+      payload?.resolvedBySurface === "chat"
+        ? "chat"
+        : payload?.resolvedBySurface === "portal"
+          ? "portal"
+          : undefined;
+    const responder = browser as RelayExtendedChallengeResponder;
+    const result = await responder.respondAuthChallenge?.(challengeId, {
       action:
         typeof payload?.action === "string"
           ? payload.action
@@ -332,6 +386,10 @@ export async function dispatchRelayOperatorAction(
             : undefined,
       code: typeof payload?.code === "string" ? payload.code : undefined,
       encryptedCode: typeof payload?.encryptedCode === "string" ? payload.encryptedCode : undefined,
+      sealedFormValues:
+        typeof payload?.sealedFormValues === "string" ? payload.sealedFormValues : undefined,
+      ...(typeof payload?.saveToVault === "boolean" ? { saveToVault: payload.saveToVault } : {}),
+      ...(resolvedBySurface ? { resolvedBySurface } : {}),
       viaRelay: true,
       rememberAccount: payload?.rememberAccount === true,
       accountHandle:
@@ -360,18 +418,30 @@ export async function dispatchRelayOperatorAction(
     if (result?.ok) {
       eventBus.publish("challenge");
     }
-    const failStatus = !result || result.status === "not_found" ? 404 : 400;
+    const failStatus =
+      !result || result.status === "not_found"
+        ? 404
+        : result.status === "portal_only_required"
+          ? 403
+          : 400;
     return result?.ok
       ? { status: 200, ok: true, data: result }
       : {
           status: failStatus,
           ok: false,
           error: {
-            code: failStatus === 400 ? "VALIDATION_ERROR" : "CHALLENGE_NOT_FOUND",
+            code:
+              failStatus === 403
+                ? "FORBIDDEN"
+                : failStatus === 400
+                  ? "VALIDATION_ERROR"
+                  : "CHALLENGE_NOT_FOUND",
             message:
-              failStatus === 400
-                ? "Invalid challenge response action or selection"
-                : "Challenge not found or expired",
+              failStatus === 403
+                ? "Sensitive challenge responses are restricted to Control Portal"
+                : failStatus === 400
+                  ? (result?.errorCode ?? "Invalid challenge response action or selection")
+                  : "Challenge not found or expired",
           },
         };
   }

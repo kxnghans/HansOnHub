@@ -33,6 +33,7 @@ const CONTROL_LABEL: Readonly<Record<PolicyControlKey, string>> = {
   securityConfig: "Security config",
   agentPayments: "Payments",
   internalPages: "Internal browser pages",
+  popups: "Pop-ups",
 };
 
 const ACTION_LABEL: Readonly<Record<ActionCategory, string>> = {
@@ -117,6 +118,10 @@ export function buildPolicyExplanation(params: {
       return `${actionLabel} is denied by ${scope}.`;
     case "APPROVAL_REQUIRED":
       return `${actionLabel} requires operator approval under ${scope}${conflictSuffix}.`;
+    case "POPUPS_BLOCKED":
+      return `Pop-ups are blocked by ${scope}${conflictSuffix}.`;
+    case "POPUPS_ASK_REQUIRED":
+      return `Opening this pop-up requires operator approval under ${scope}${conflictSuffix}.`;
     case "TEMPORARY_GRANT_ALLOWED":
       return `${actionLabel} is allowed by ${scope}.`;
     case "OPT_OUT_READ_ALLOW":

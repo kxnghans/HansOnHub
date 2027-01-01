@@ -3,6 +3,7 @@ import { HansonError } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
 import { captureSnapshot } from "./capture";
 import { detectTakeoverBarrier, inspectActiveInput, readRemoteClipboardSafe } from "./dom-probes";
+import { dispatchSequentialKey, dispatchSmartPaste } from "./keyboard-and-otp";
 import { assertSessionOwnership } from "./ownership";
 import {
   clearPendingPaint,
@@ -449,8 +450,9 @@ export async function dispatchTakeoverInput(
       break;
 
     case "paste":
-      // Uses CDP Input.insertText directly without synthesizing Enter (safe for single-line inputs); never logs or persists pasted text.
-      await cdp.send("Input.insertText", { text: event.text });
+      // Atomic synthetic ClipboardEvent("paste") for multi-box OTP inputs (falling back to
+      // sequential per-char keyDown -> insertText -> keyUp), or direct Input.insertText otherwise.
+      await dispatchSmartPaste(session.page, cdp, event.text);
       break;
 
     case "clipboard_read": {
@@ -484,20 +486,8 @@ export async function dispatchTakeoverInput(
     }
 
     case "key":
-      await Promise.all([
-        cdp.send("Input.dispatchKeyEvent", {
-          type: "keyDown",
-          key: event.key,
-          ...(event.code ? { code: event.code } : {}),
-          modifiers: event.modifiers,
-        }),
-        cdp.send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: event.key,
-          ...(event.code ? { code: event.code } : {}),
-          modifiers: event.modifiers,
-        }),
-      ]);
+      // Sequential keyDown -> await -> keyUp with full virtual key codes and modifier bitmasks.
+      await dispatchSequentialKey(cdp, event);
       break;
 
     case "resize": {

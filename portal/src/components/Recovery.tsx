@@ -77,11 +77,13 @@ export function Recovery({
   }, [s.stageTransitioning, s.setStageTransitioning]);
 
   useEffect(() => {
+    if (!s.statusNote && !s.error) return;
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") navigator.vibrate(10);
     if (!s.statusNote) return;
     const ms = s.statusNote.length > 26 ? 4500 : 2200;
     const timer = window.setTimeout(() => s.setStatusNote(""), ms);
     return () => window.clearTimeout(timer);
-  }, [s.statusNote, s.setStatusNote]);
+  }, [s.statusNote, s.error, s.setStatusNote]);
 
   const p = selectActiveRecoveryProfile(profiles, focus, manual);
 
@@ -90,19 +92,13 @@ export function Recovery({
   const activeProfileKey = p ? `${p.nodeId}:${p.id}` : "";
 
   const clearTrackpadHoldTimer = useCallback(() => {
-    if (s.trackpadRef.current.holdTimer !== null) {
-      window.clearTimeout(s.trackpadRef.current.holdTimer);
-      s.trackpadRef.current.holdTimer = null;
-    }
+    if (s.trackpadRef.current.holdTimer !== null) window.clearTimeout(s.trackpadRef.current.holdTimer);
+    s.trackpadRef.current.holdTimer = null;
   }, [s.trackpadRef]);
-
   const clearChipHoldTimer = () => {
-    if (s.chipHoldTimerRef.current !== null) {
-      window.clearTimeout(s.chipHoldTimerRef.current);
-      s.chipHoldTimerRef.current = null;
-    }
+    if (s.chipHoldTimerRef.current !== null) window.clearTimeout(s.chipHoldTimerRef.current);
+    s.chipHoldTimerRef.current = null;
   };
-
   const showHud = useCallback(() => {
     if (s.revealTimer.current !== null) window.clearTimeout(s.revealTimer.current);
     s.revealTimer.current = null;
@@ -360,6 +356,11 @@ export function Recovery({
 
   const isWatchMode = s.streamMode === "watch";
   const hudHidden = s.hudTucked && !hudPinned && !s.touchKeyboardOpen;
+  const toggleHud = () => {
+    if (s.revealTimer.current !== null) window.clearTimeout(s.revealTimer.current);
+    s.revealTimer.current = null;
+    s.setHudTucked((prev) => !prev);
+  };
   const tuckHud = () => {
     if (hudPinned) return;
     if (s.revealTimer.current !== null) window.clearTimeout(s.revealTimer.current);
@@ -587,8 +588,15 @@ export function Recovery({
       lockId={s.lockIdRef.current}
       keyboardTarget={s.keyboardTarget.current}
       onClose={handleClose}
-      onShowHud={showHud}
-      onTuckHud={tuckHud}
+      onShowHud={showHud} onTuckHud={tuckHud} onToggleHud={toggleHud}
+      onNavigateBack={() => { void inputHandlers.sendInput({ type: "key", key: "ArrowLeft", code: "ArrowLeft", modifiers: 1 }); s.setStatusNote("Navigated back"); }}
+      onReloadPage={() => { void inputHandlers.sendInput({ type: "key", key: "F5", code: "F5" }); s.setStatusNote("Reloaded"); }}
+      onRespondDialog={({ accept, promptText }) => {
+        if (accept && promptText !== undefined) void inputHandlers.sendInput({ type: "type", text: promptText });
+        void inputHandlers.sendInput({ type: "key", key: accept ? "Enter" : "Escape" });
+        s.setStatusNote(accept ? "Done" : "Dismissed");
+      }}
+      onRespondPermission={({ decision }) => { s.setStatusNote(decision === "deny" ? "Denied" : decision === "remember_site" ? "Saved for site" : "Allowed once"); }}
       onTogglePagesExpanded={() => s.setPagesExpanded((prev) => !prev)}
       onClosePagesExpanded={() => s.setPagesExpanded(false)}
       onBeginTabChipHold={beginTabChipHold}
@@ -643,48 +651,24 @@ export function Recovery({
       }}
       onCloseVault={() => s.setVaultScope(null)}
       onVaultFill={(accountId, fillMode, scope) => {
-        s.setVaultScope(null);
-        s.kbdProxyRef.current?.blur();
-        void runAction("autofill", vaultOrigin, {
-          accountId,
-          fillMode,
-          ...(scope ? { scope } : {}),
-        });
+        s.setVaultScope(null); s.kbdProxyRef.current?.blur();
+        void runAction("autofill", vaultOrigin, { accountId, fillMode, ...(scope ? { scope } : {}) });
       }}
       onVaultDone={() => s.kbdProxyRef.current?.blur()}
     />
   );
 
   if (studioOnly) return takeoverOverlay;
-
   return (
     <RecoveryNotificationCard
-      titleLabel={vm.titleLabel}
-      clientName={client?.name}
-      contextLabel={vm.contextLabel}
-      origin={origin}
-      profileName={p.name}
-      adapterMode={adapter.mode}
-      recoveryTimestamp={vm.recoveryTimestamp}
-      nowMs={nowMs}
-      isLiveTakeover={vm.isLiveTakeover}
-      isExpired={vm.isExpired}
-      isOffline={vm.isOffline}
-      showDismiss={vm.showDismiss}
-      showQuickResume={vm.showQuickResume}
-      busy={s.busy}
-      pending={pending}
-      open={s.open}
-      error={s.error}
-      onDismiss={onDismiss}
+      titleLabel={vm.titleLabel} clientName={client?.name} contextLabel={vm.contextLabel}
+      origin={origin} profileName={p.name} adapterMode={adapter.mode}
+      recoveryTimestamp={vm.recoveryTimestamp} nowMs={nowMs}
+      isLiveTakeover={vm.isLiveTakeover} isExpired={vm.isExpired} isOffline={vm.isOffline}
+      showDismiss={vm.showDismiss} showQuickResume={vm.showQuickResume}
+      busy={s.busy} pending={pending} open={s.open} error={s.error} onDismiss={onDismiss}
       onQuickResume={() => void runAction("resume", origin, { force: true })}
-      onTakeOver={() => {
-        s.setFullscreen(true);
-        s.setOpen(true);
-        if (!s.takeover && canTakeover && canImmediateStart) {
-          void runAction("start", origin);
-        }
-      }}
+      onTakeOver={() => { s.setFullscreen(true); s.setOpen(true); if (!s.takeover && canTakeover && canImmediateStart) void runAction("start", origin); }}
     >
       {takeoverOverlay}
     </RecoveryNotificationCard>

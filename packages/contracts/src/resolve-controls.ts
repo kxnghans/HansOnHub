@@ -3,6 +3,7 @@ import type {
   Controls,
   KeepAwakeMode,
   PermissionsPreset,
+  PopupDecision,
   RunInBackgroundMode,
   ScopeFlags,
   SecurityConfigMode,
@@ -100,6 +101,8 @@ export interface ResolvedControls extends PermissionControlSet {
   securityConfig: SecurityConfigMode;
   agentPayments: AgentPaymentsMode;
   internalPages: TriStateControlMode;
+  /** 4-state browser pop-up governance (`auto | allow | ask | block`; default `auto`). */
+  popups: PopupDecision;
 
   // Shorthand mirror for submitAndDelete
   submitDelete: boolean;
@@ -148,6 +151,7 @@ export const defaults: ResolvedControls = {
   securityConfig: "ask",
   agentPayments: "ask",
   internalPages: "block",
+  popups: "auto",
 
   // Legacy mirrors
   headlessMode: true,
@@ -196,6 +200,12 @@ export function normalizeAgentPayments(value: unknown): AgentPaymentsMode | unde
 export function normalizeSecurityConfig(value: unknown): SecurityConfigMode | undefined {
   if (value === "block" || value === "ask") return value;
   if (value === "allow") return "ask";
+  return undefined;
+}
+
+/** Normalize 4-state `popups` (`auto | allow | ask | block`). */
+export function normalizePopupDecision(value: unknown): PopupDecision | undefined {
+  if (value === "auto" || value === "allow" || value === "ask" || value === "block") return value;
   return undefined;
 }
 
@@ -333,6 +343,58 @@ const TRI_STATE_STRICTNESS = {
   allow: 1,
 } as const;
 
+const POPUP_STRICTNESS: Readonly<Record<PopupDecision, number>> = {
+  block: 4,
+  ask: 3,
+  auto: 2,
+  allow: 1,
+};
+
+/** Control keys added in Beta.3; strip cleanly before syncing to older daemon versions. */
+export const BETA3_CONTROL_KEYS = ["popups"] as const;
+
+function stripKeysFromScope(
+  layer: ScopeFlags | undefined,
+  keys: readonly string[],
+): ScopeFlags | undefined {
+  if (!layer) return layer;
+  const copy: Record<string, unknown> = { ...layer };
+  let changed = false;
+  for (const key of keys) {
+    if (key in copy) {
+      delete copy[key];
+      changed = true;
+    }
+  }
+  return changed ? (copy as ScopeFlags) : layer;
+}
+
+/** Return a copy of `controls` with version-gated keys stripped from every scope for legacy daemons. */
+export function stripControlsForLegacyDaemon(
+  controls: Controls,
+  keysToStrip: readonly string[] = BETA3_CONTROL_KEYS,
+): Controls {
+  if (keysToStrip.length === 0) return controls;
+  const stripRecord = <T extends ScopeFlags>(
+    record: Record<string, T> | undefined,
+  ): Record<string, T> | undefined => {
+    if (!record) return undefined;
+    const out: Record<string, T> = {};
+    for (const [id, layer] of Object.entries(record)) {
+      out[id] = (stripKeysFromScope(layer, keysToStrip) ?? {}) as T;
+    }
+    return out;
+  };
+  return {
+    ...controls,
+    hub: stripKeysFromScope(controls.hub, keysToStrip) ?? {},
+    node: stripKeysFromScope(controls.node, keysToStrip) ?? {},
+    profiles: stripRecord(controls.profiles) ?? {},
+    ...(controls.sites ? { sites: stripRecord(controls.sites) } : {}),
+    ...(controls.clients ? { clients: stripRecord(controls.clients) } : {}),
+  };
+}
+
 /**
  * Deterministic specificity-ordered site override lookup matching `@hansonhub/policy`:
  * 1. Exact origin match wins first.
@@ -375,6 +437,7 @@ interface ControlOverrides {
   securityConfig?: SecurityConfigMode;
   agentPayments?: AgentPaymentsMode;
   internalPages?: TriStateControlMode;
+  popups?: PopupDecision;
 }
 
 export function controlOverrides(layer?: ScopeFlags): ControlOverrides {
@@ -460,6 +523,9 @@ export function controlOverrides(layer?: ScopeFlags): ControlOverrides {
   const nextInternalPages = normalizeAgentSecretsSignIn(layer.internalPages);
   if (nextInternalPages !== undefined) out.internalPages = nextInternalPages;
 
+  const nextPopups = normalizePopupDecision(layer.popups);
+  if (nextPopups !== undefined) out.popups = nextPopups;
+
   return out;
 }
 
@@ -479,6 +545,16 @@ function mergeRestrictiveTriState<T extends TriStateControlMode>(
 ): T | undefined {
   if (siteVal !== undefined && clientVal !== undefined) {
     return TRI_STATE_STRICTNESS[siteVal] > TRI_STATE_STRICTNESS[clientVal] ? siteVal : clientVal;
+  }
+  return siteVal ?? clientVal;
+}
+
+function mergeRestrictivePopupDecision(
+  siteVal: PopupDecision | undefined,
+  clientVal: PopupDecision | undefined,
+): PopupDecision | undefined {
+  if (siteVal !== undefined && clientVal !== undefined) {
+    return POPUP_STRICTNESS[siteVal] > POPUP_STRICTNESS[clientVal] ? siteVal : clientVal;
   }
   return siteVal ?? clientVal;
 }
@@ -601,6 +677,9 @@ function applyMergedSiteAndClient(
 
   const internalPages = mergeRestrictiveTriState(site.internalPages, client.internalPages);
   if (internalPages !== undefined) acc.internalPages = internalPages;
+
+  const popups = mergeRestrictivePopupDecision(site.popups, client.popups);
+  if (popups !== undefined) acc.popups = popups;
 }
 
 /**

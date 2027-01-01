@@ -400,7 +400,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           headless === true
             ? "This profile is currently headless: if sole holder and Hub Controls permit, try restart_profile(mode: 'headed') once before handing off; never restart an active OTP/2FA tab."
             : "This profile is already visible/headed — do not call restart_profile in a loop; hand off directly to the operator.",
-          ...(capabilities.supportsTakeover ? ["Use takeoverUrl to hand the verification to the operator."] : []),
+          ...(capabilities.supportsTakeover ? ["Use takeoverUrl (Tier 3 last resort) to hand the CAPTCHA/verification directly to the operator."] : []),
         ],
       };
     }

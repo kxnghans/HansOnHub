@@ -261,7 +261,45 @@ export async function runtimeSignInWithVault(
       const agentHandle = options?.accountHandle?.trim() || undefined;
       const hasExplicitHandle = Boolean(approvedHandle || agentHandle || approvedHandles.length >= 2);
 
-      const bindings = await listResolvedVaultBindingsAsync(host.homeDir, safeId, origin, "login", vaultControls);
+      // Collect live redirect/popup HTTPS origins from the caller-owned tab context for generalized SSO/IdP matching.
+      const observedIdpOrigins: string[] = [];
+      const seenObserved = new Set<string>();
+      const recordObservedOrigin = (rawUrl: string) => {
+        try {
+          const norm = parseCanonicalOrigin(rawUrl);
+          if (norm.startsWith("https://") && norm !== origin && !seenObserved.has(norm)) {
+            seenObserved.add(norm);
+            observedIdpOrigins.push(norm);
+          }
+        } catch {
+          // Ignore non-canonical / about:blank URLs.
+        }
+      };
+      if (earlyTab) {
+        if (!earlyTab.page.isClosed()) recordObservedOrigin(earlyTab.page.url());
+        for (const popup of earlyTab.interceptor?.getAllowedPopups?.() ?? []) {
+          if (popup && !popup.isClosed()) recordObservedOrigin(popup.url());
+        }
+      }
+      const lookupOptions = {
+        includeSameSite: true,
+        includeUnbound: true,
+        ...(observedIdpOrigins.length > 0 ? { observedIdpOrigins } : {}),
+      };
+      const handleLookupOptions = {
+        includeSameSite: true,
+        ...(observedIdpOrigins.length > 0 ? { observedIdpOrigins } : {}),
+      };
+
+      const bindings = await listResolvedVaultBindingsAsync(
+        host.homeDir,
+        safeId,
+        origin,
+        "login",
+        vaultControls,
+        false,
+        lookupOptions,
+      );
       if (bindings.length === 0 && !hasExplicitHandle) {
         if (activeAtRequest && activeAtRequest.page.url() === currentUrl) {
           const surfaced = await host.surfacePageAuthChallenge(clientId, safeId, activeAtRequest.page, origin);
@@ -295,7 +333,10 @@ export async function runtimeSignInWithVault(
       }
 
       // Helper: combine secret policies across app + IdP destinations, always taking the stricter mode.
-      const stricterMode = (a: "block" | "ask" | "allow", b: "block" | "ask" | "allow") =>
+      const stricterMode = (
+        a: "block" | "ask" | "allow",
+        b: "block" | "ask" | "allow",
+      ): "block" | "ask" | "allow" =>
         a === "block" || b === "block" ? "block" : a === "ask" || b === "ask" ? "ask" : "allow";
       const evaluateDestinationPolicy = (destOrigin: string) => {
         if (destOrigin !== origin) {
@@ -355,7 +396,15 @@ export async function runtimeSignInWithVault(
         const resolvedFanOut = (
           await Promise.all(
             approvedHandles.map((handle) =>
-              resolveVaultBindingByHandleAsync(host.homeDir, safeId, origin, handle, "login", vaultControls),
+              resolveVaultBindingByHandleAsync(
+                host.homeDir,
+                safeId,
+                origin,
+                handle,
+                "login",
+                vaultControls,
+                handleLookupOptions,
+              ),
             ),
           )
         ).filter((b): b is NonNullable<typeof b> => b !== null);
@@ -392,6 +441,19 @@ export async function runtimeSignInWithVault(
               next_action: "Grant access to the sign-in origin or use Take Over.",
               takeover_url: takeoverUrl,
             };
+          }
+          if (item.sourceOrigin && item.sourceOrigin !== item.origin) {
+            const sourceCheck = evaluateDestinationPolicy(item.sourceOrigin);
+            if (!sourceCheck.allowed) {
+              return {
+                status: "blocked",
+                challenge_id: null,
+                origin: item.origin,
+                summary: `Credential source origin ${item.sourceOrigin} is blocked by policy (${sourceCheck.reasonCode}).`,
+                next_action: "Grant access to the sign-in origin or use Take Over.",
+                takeover_url: takeoverUrl,
+              };
+            }
           }
         }
         // Wait for any active operator input BEFORE consuming the one-shot multi-account challenge.
@@ -541,10 +603,11 @@ export async function runtimeSignInWithVault(
 
       const requestedHandle = approvedHandle ?? agentHandle;
       const bindingScope = { clientId, profileId: safeId, origin };
+      const boundBindings = bindings.filter((item) => item.descriptor.scope !== "vault_folder");
       const remembered = requestedHandle || suppliedChallengeId || decision.mode !== "allow"
         ? undefined
         : selectRememberedVaultAccount(
-          bindings.filter((item) => item.origin === origin && !item.requiresConfirmation),
+          boundBindings.filter((item) => item.origin === origin && !item.requiresConfirmation && !item.sourceOrigin),
           findRememberedVaultAccount(host.homeDir, bindingScope),
         );
       const approvedUsername =
@@ -563,9 +626,18 @@ export async function runtimeSignInWithVault(
       }
       const effectiveUsername = sanitizedUsername ?? approvedUsername;
 
+      // Never silently auto-select an unbound vault_folder item without explicit user selection.
       const rawMatchedBinding = requestedHandle
-        ? await resolveVaultBindingByHandleAsync(host.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
-        : remembered ?? (bindings.length === 1 ? bindings[0]! : null);
+        ? await resolveVaultBindingByHandleAsync(
+            host.homeDir,
+            safeId,
+            origin,
+            requestedHandle,
+            "login",
+            vaultControls,
+            handleLookupOptions,
+          )
+        : remembered ?? (boundBindings.length === 1 ? boundBindings[0]! : null);
       // For explicitly chosen unbound vault-folder keys (e.g. arbitrary Infisical variable names),
       // allow pairing an optional non-secret username hint and bind it into the challenge fingerprint
       // so the operator approves exact key + username + destination in 1 tap (and cannot be swapped).
@@ -592,8 +664,9 @@ export async function runtimeSignInWithVault(
           : rawMatchedBinding;
 
       if (!matchedBinding) {
-        if (bindings.length >= 2 && !requestedHandle) {
-          const uniqueDestinations = [...new Set(bindings.map((b) => b.origin))];
+        if (bindings.length >= 1 && !requestedHandle) {
+          const selectionPool = bindings;
+          const uniqueDestinations = [...new Set(selectionPool.map((b) => b.origin))];
           const displayOrigin = uniqueDestinations.length === 1 ? uniqueDestinations[0]! : origin;
           const multiChallenge = host.authChallenges.create({
             ...(requestedPopup && displayOrigin === origin ? { pageId: getPageId(requestedPopup) } : {}),
@@ -603,9 +676,9 @@ export async function runtimeSignInWithVault(
             requestedOrigin: origin,
             kind: "sign_in",
             portalKind: "account_select",
-            accounts: bindings.map((b) => b.descriptor),
+            accounts: selectionPool.map((b) => b.descriptor),
             bindingFingerprints: Object.fromEntries(
-              bindings.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
+              selectionPool.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
             ),
           });
           host.onPendingRequestCreated?.();
@@ -613,10 +686,13 @@ export async function runtimeSignInWithVault(
             status: "multi_account",
             challenge_id: multiChallenge.challengeId,
             origin: displayOrigin,
-            summary: `Multiple vault accounts (${bindings.length}) match ${displayOrigin}. Select one account_handle.`,
+            summary:
+              boundBindings.length === 0
+                ? `Found ${selectionPool.length} unbound vault login item(s) for ${displayOrigin}. Select one account_handle to continue.`
+                : `Multiple vault accounts (${selectionPool.length}) match ${displayOrigin}. Select one account_handle.`,
             next_action: "Ask the user which account to use and call sign_in with account_handle.",
             takeover_url: takeoverUrl,
-            accounts: bindings.map((b) => b.descriptor),
+            accounts: selectionPool.map((b) => b.descriptor),
             ...attachCurrent(displayOrigin),
           };
         }
@@ -632,8 +708,22 @@ export async function runtimeSignInWithVault(
         };
       }
 
-      // Enforce BOTH navigation and secret policies on the actual destination origin (stricter wins).
-      const destCheck = evaluateDestinationPolicy(matchedBinding.origin);
+      // Enforce BOTH navigation and secret policies on the actual destination origin AND any
+      // same-site credential source origin (stricter mode always wins across app, source, and IdP).
+      const rawDestCheck = evaluateDestinationPolicy(matchedBinding.origin);
+      const rawSourceCheck =
+        matchedBinding.sourceOrigin && matchedBinding.sourceOrigin !== matchedBinding.origin
+          ? evaluateDestinationPolicy(matchedBinding.sourceOrigin)
+          : null;
+      const destCheck = !rawDestCheck.allowed
+        ? rawDestCheck
+        : rawSourceCheck && !rawSourceCheck.allowed
+          ? rawSourceCheck
+          : {
+              allowed: true as const,
+              mode: rawSourceCheck ? stricterMode(rawDestCheck.mode, rawSourceCheck.mode) : rawDestCheck.mode,
+              reasonCode: rawSourceCheck && rawSourceCheck.mode === "ask" ? rawSourceCheck.reasonCode : rawDestCheck.reasonCode,
+            };
       if (!destCheck.allowed) {
         return {
           status: "blocked",
@@ -727,6 +817,7 @@ export async function runtimeSignInWithVault(
       const fingerprint = matchedBinding.fingerprint;
       const saveVerifiedPreference = challengeRecord?.rememberAccount === true && fingerprint &&
         matchedBinding.origin === origin &&
+        !matchedBinding.sourceOrigin &&
         matchedBinding.requiresConfirmation !== true &&
         matchedBinding.descriptor.scope !== "vault_folder"
         ? () => {

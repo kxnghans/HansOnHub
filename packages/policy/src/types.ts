@@ -5,6 +5,7 @@ import type {
   InteractMode,
   PermissionTier,
   PolicyCascadeRule,
+  PopupDecision,
   ResolvedControls,
   TriStateControlMode,
 } from "@hansonhub/contracts";
@@ -36,9 +37,10 @@ export type PolicyControlKey =
   | "systemManagement"
   | "securityConfig"
   | "agentPayments"
-  | "internalPages";
+  | "internalPages"
+  | "popups";
 
-export type PolicyControlValue = boolean | TriStateControlMode;
+export type PolicyControlValue = boolean | TriStateControlMode | PopupDecision;
 
 /** Recorded when sibling `Site` and `Client` scopes both override the same control and disagree. */
 export interface PolicySiblingConflict {
@@ -105,6 +107,8 @@ export type PolicyReasonCode =
   | "ADVANCED_CLIENT_REQUIRED"
   | "INTERACTION_DENIED"
   | "APPROVAL_REQUIRED"
+  | "POPUPS_BLOCKED"
+  | "POPUPS_ASK_REQUIRED"
   | "TEMPORARY_GRANT_ALLOWED"
   | "OPT_OUT_READ_ALLOW"
   | "ALLOWED";
@@ -147,4 +151,43 @@ export interface PolicyEvaluationResult extends PolicyDecisionExplanation {
   readonly origin: string | null;
   readonly action: ActionCategory;
   readonly provenance: ControlProvenanceMap;
+}
+
+export type PopupContextKind =
+  | "same_origin"
+  | "user_gesture"
+  | "auth_idp"
+  | "third_party"
+  | "unsolicited";
+
+export interface PopupPolicyEvaluationInput {
+  readonly controls: Controls;
+  readonly target: PolicyEvaluationTarget;
+  readonly popupContext?: PopupContextKind;
+  readonly globalPaused?: boolean;
+  readonly clientRevoked?: boolean;
+  readonly profileProtected?: boolean;
+  readonly allowLoopback?: boolean;
+  readonly sitePolicy?: PolicySiteGrant | null;
+}
+
+export interface PopupPolicyEvaluationResult extends PolicyDecisionExplanation {
+  readonly mode: PopupDecision;
+  readonly allowed: boolean;
+  readonly requiresApproval: boolean;
+  readonly tier: PermissionTier;
+  readonly origin: string | null;
+  readonly provenance: ControlProvenanceMap;
+}
+
+/** Shared daemon/Portal return shape for `PolicyEvaluator.evaluatePopups`. */
+export interface PopupPolicyDecision {
+  readonly mode: PopupDecision;
+  readonly allowed: boolean;
+  readonly requiresApproval: boolean;
+  readonly reasonCode: string;
+  readonly origin: string | null;
+  readonly winningScope: PolicyWinningScope;
+  readonly explanation: string;
+  readonly conflict: PolicySiblingConflict | null;
 }

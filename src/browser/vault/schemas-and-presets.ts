@@ -1,6 +1,10 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { BlockList, isIP } from "node:net";
+import {
+  isNoVaultSelection,
+  VAULT_SELECTIONS,
+} from "@hansonhub/contracts/provider-issues";
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { resolveKeychainBackend } from "../../core/config-store";
@@ -64,7 +68,15 @@ export { provider as LocalCredentialProviderSchema };
 export type CredentialProvider = z.infer<typeof provider>;
 export type RuntimeCredentialProvider = CredentialProvider & { _homeDir?: string };
 
-export type VaultPresetId = "infisical" | "1password" | "bitwarden" | "keepassxc";
+export type VaultPresetId = "1password" | "bitwarden" | "infisical" | "keepassxc";
+
+/** Default display and probe ordering for built-in vault presets (consumer managers first). */
+export const VAULT_PRESET_ORDER: readonly VaultPresetId[] = [
+  "1password",
+  "bitwarden",
+  "infisical",
+  "keepassxc",
+];
 
 export interface VaultPresetMetadata {
   id: VaultPresetId;
@@ -102,6 +114,22 @@ export interface DetectedVaultProvider {
  * and never expose raw secrets to MCP clients, relays, or LLM prompts.
  */
 export const VAULT_PRESETS: Readonly<Record<VaultPresetId, VaultPresetMetadata>> = {
+  "1password": {
+    id: "1password",
+    label: "1Password",
+    binaryNames: process.platform === "win32" ? ["op.exe", "op"] : ["op"],
+    defaultArgs: () => ["read", "$key", "--no-newline"],
+    totpArgs: () => ["item", "get", "$key", "--otp"],
+    valuePath: [],
+  },
+  bitwarden: {
+    id: "bitwarden",
+    label: "Bitwarden",
+    binaryNames: process.platform === "win32" ? ["bw.exe", "bw"] : ["bw"],
+    defaultArgs: () => ["get", "password", "$key"],
+    totpArgs: () => ["get", "totp", "$key"],
+    valuePath: [],
+  },
   infisical: {
     id: "infisical",
     label: "Infisical",
@@ -117,22 +145,6 @@ export const VAULT_PRESETS: Readonly<Record<VaultPresetId, VaultPresetMetadata>>
       ...(opts?.environment ? ["--env", opts.environment] : []),
       ...(opts?.folder ? ["--path", opts.folder] : []),
     ],
-    valuePath: [],
-  },
-  "1password": {
-    id: "1password",
-    label: "1Password",
-    binaryNames: process.platform === "win32" ? ["op.exe", "op"] : ["op"],
-    defaultArgs: () => ["read", "$key", "--no-newline"],
-    totpArgs: () => ["item", "get", "$key", "--otp"],
-    valuePath: [],
-  },
-  bitwarden: {
-    id: "bitwarden",
-    label: "Bitwarden",
-    binaryNames: process.platform === "win32" ? ["bw.exe", "bw"] : ["bw"],
-    defaultArgs: () => ["get", "password", "$key"],
-    totpArgs: () => ["get", "totp", "$key"],
     valuePath: [],
   },
   keepassxc: {
@@ -243,7 +255,7 @@ export function detectInstalledVaultProviders(
     ],
   };
 
-  for (const presetId of ["1password", "bitwarden", "infisical", "keepassxc"] as const) {
+  for (const presetId of VAULT_PRESET_ORDER) {
     const meta = VAULT_PRESETS[presetId];
     const extras = process.platform === "win32" ? winExtras[presetId] : posixExtras[presetId];
     const resolved = resolveBinaryOnHost(meta.binaryNames, extras);
@@ -334,6 +346,8 @@ export const infisicalScopeSchema = z
 
 export const config = z.object({
   providers: z.record(name, provider),
+  /** Optional explicit vault selection, including `"none"` for browser-session-only mode. */
+  selectedVault: z.enum(VAULT_SELECTIONS).optional(),
   /** Optional default fallback order across bundled local vault providers. */
   providerOrder: z.array(name).max(16).optional(),
   /** Optional HansOnHub Infisical project/folder scope for flat Infisical keys. */
@@ -341,6 +355,16 @@ export const config = z.object({
   logins: z.array(z.discriminatedUnion("flow", [googleLoginSchema, formLoginSchema, heuristicLoginSchema])),
   secrets: z.array(secretBindingSchema).optional(),
 }).strict();
+
+/** Return true when the operator explicitly opted into `"none"` (browser session only, no vault). */
+export function isNoVaultConfigured(data: z.infer<typeof config> | null | undefined): boolean {
+  if (!data) return false;
+  if (isNoVaultSelection(data.selectedVault)) return true;
+  if (data.providerOrder && data.providerOrder.length > 0 && data.providerOrder.every(isNoVaultSelection)) {
+    return true;
+  }
+  return false;
+}
 
 function select(data: unknown, steps: (string | number)[]): unknown {
   for (const step of steps) {
@@ -529,6 +553,7 @@ export function resolveEnabledSourcesForEntry(
   let primaryName: string | undefined;
 
   for (const providerName of requestedProviderNames) {
+    if (isNoVaultSelection(providerName)) continue;
     if (seen.has(providerName)) continue;
     seen.add(providerName);
     if (disabledVaultIds.has(providerName.toLowerCase())) continue;

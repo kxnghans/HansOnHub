@@ -1,7 +1,12 @@
 import { resolveEffectiveSiteTier } from "@hansonhub/policy/site-tier";
+import {
+  evaluatePopups as evaluateSharedPopups,
+  type PopupContextKind,
+  type PopupPolicyDecision,
+} from "@hansonhub/policy";
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
-import { resolveControls, type ResolvedControls } from "../contracts/controls";
+import { resolveControls, type Controls, type ResolvedControls } from "../contracts/controls";
 import type { AgentSecretsPolicyDecision } from "../contracts/agent-secrets";
 import { resolveEffectiveFilePolicy } from "../browser/file-policy";
 import { isSilentTrackerOrigin } from "../browser/interceptor";
@@ -48,6 +53,7 @@ export function mapInteractActionToCategory(actionType: InteractActionType): Act
       return "evaluate";
     case "paste":
     case "fill_form":
+    case "request_form_input":
       return "fill";
     case "check":
     case "uncheck":
@@ -989,6 +995,75 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       requiresApproval: true,
       reasonCode: "PAYMENT_APPROVAL_REQUIRED",
       origin,
+    };
+  }
+
+  /**
+   * Evaluate the inherited 4-state `popups` policy (`auto | allow | ask | block`)
+   * via the single authoritative `@hansonhub/policy` resolver.
+   */
+  public evaluatePopups(
+    clientId: string,
+    profileId: string,
+    originInput: string,
+    options?: { popupContext?: PopupContextKind; allowLoopback?: boolean }
+  ): PopupPolicyDecision {
+    const client = this.store.getClient(clientId);
+    if (!client) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_NOT_FOUND",
+        origin: this.normalizeOrigin(originInput),
+        winningScope: "client",
+        explanation: "Access is blocked because this client was not found.",
+        conflict: null,
+      };
+    }
+
+    const profile = this.store.getProfile(profileId);
+    if (!profile) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "PROFILE_NOT_FOUND",
+        origin: this.normalizeOrigin(originInput),
+        winningScope: "profile",
+        explanation: "Access is blocked because this profile was not found.",
+        conflict: null,
+      };
+    }
+
+    const controls: Controls = this.store.controls?.read().controls ?? {
+      hub: {},
+      node: {},
+      profiles: {},
+      advanced: [],
+      grants: [],
+    };
+    const origin = this.normalizeOrigin(originInput);
+    const sitePolicy = origin ? this.store.getActivePolicy(clientId, profile.id, origin) : null;
+    const result = evaluateSharedPopups({
+      controls,
+      target: { clientId, profileId: profile.id, origin: origin ?? originInput },
+      popupContext: options?.popupContext,
+      globalPaused: this.store.getPaused?.() === true,
+      clientRevoked: client.revokedAt !== null,
+      profileProtected: profile.isProtected === true,
+      allowLoopback: options?.allowLoopback,
+      sitePolicy,
+    });
+    return {
+      mode: result.mode,
+      allowed: result.allowed,
+      requiresApproval: result.requiresApproval,
+      reasonCode: result.reasonCode,
+      origin: result.origin,
+      winningScope: result.winningScope,
+      explanation: result.explanation,
+      conflict: result.conflict,
     };
   }
 }

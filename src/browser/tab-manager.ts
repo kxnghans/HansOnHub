@@ -1,6 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { newTabId } from "./task-tabs";
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
+import type { TakeoverDialogPrompt } from "@hansonhub/contracts/relay-protocol";
 import { HansonError, type IPolicyEvaluator, type IStateStore } from "../contracts";
+import { normalizeTakeoverDialogType } from "./browser-permissions";
 import {
   ContextPolicyCoordinator,
   PagePolicyInterceptor,
@@ -58,6 +61,7 @@ export interface OwnedClientTab {
   /** Tracked active popup emulation CDP sessions so tab teardown cleanly detaches all of them. */
   popupEmulationSessions?: Set<CDPSession>;
   pendingDialog: Dialog | null;
+  pendingDialogId?: string | null;
   armedDialog: ArmedDialogRule | null;
   lastHandledDialog: HandledDialogSummary | null;
   humanActivity?: TabHumanActivityTracker;
@@ -166,12 +170,100 @@ export class ClientTabManager {
     }
 
     if (owner.profileId !== profileId || owner.clientId !== clientId) {
+      // Only raise TAB_OWNERSHIP_VIOLATION on genuine active cross-client conflicts.
+      // Clean up stale/orphaned ownerByPage entries rather than falsely locking out a client.
+      const hasActiveConflict =
+        this.quarantinedPages.has(page) ||
+        [...this.tabsById.values()].some(
+          (tab) =>
+            tab.profileId === owner.profileId &&
+            tab.clientId === owner.clientId &&
+            !tab.page.isClosed() &&
+            (tab.page === page || tab.interceptor.ownsPopupPage(page)),
+        );
+      if (!hasActiveConflict) {
+        this.ownerByPage.delete(page);
+        throw new HansonError(
+          "STALE_REF",
+          "Requested browser tab is no longer owned by an active client",
+          { profileId, clientId },
+        );
+      }
       throw new HansonError(
         "TAB_OWNERSHIP_VIOLATION",
         "Client is not permitted to access another client's browser tab",
         { profileId, clientId }
       );
     }
+  }
+
+  /**
+   * Return the active unmodified JavaScript dialog prompt on `page` for live Take Over overlays.
+   */
+  public getActiveTakeoverDialogPrompt(page: Page): TakeoverDialogPrompt | null {
+    if (page.isClosed()) return null;
+    const ownerTab = [...this.tabsById.values()].find(
+      (tab) =>
+        !tab.page.isClosed() &&
+        (tab.page === page || tab.interceptor.ownsPopupPage(page)),
+    );
+    if (!ownerTab?.pendingDialog) return null;
+    const dialog = ownerTab.pendingDialog;
+    const dialogId = ownerTab.pendingDialogId ?? `dlg_${randomUUID()}`;
+    ownerTab.pendingDialogId = dialogId;
+    const dialogType = normalizeTakeoverDialogType(dialog.type());
+    const rawUrl = page.url();
+    const origin =
+      this.policy.normalizeOrigin(rawUrl) ??
+      (() => {
+        try {
+          return new URL(rawUrl).origin;
+        } catch {
+          return rawUrl;
+        }
+      })();
+    const defaultValue = dialogType === "prompt" ? dialog.defaultValue() : undefined;
+    return {
+      dialogId,
+      dialogType,
+      origin,
+      message: dialog.message(),
+      ...(defaultValue !== undefined && defaultValue !== "" ? { defaultValue } : {}),
+    };
+  }
+
+  /**
+   * Resolve the exact active Take Over JavaScript dialog matching `dialogId`.
+   * Returns `false` if no dialog is pending or `dialogId` is stale.
+   */
+  public async resolveTakeoverDialog(
+    page: Page,
+    dialogId: string,
+    action: "accept" | "dismiss",
+    promptText?: string,
+  ): Promise<boolean> {
+    const ownerTab = [...this.tabsById.values()].find(
+      (tab) =>
+        !tab.page.isClosed() &&
+        (tab.page === page || tab.interceptor.ownsPopupPage(page)),
+    );
+    if (!ownerTab?.pendingDialog || ownerTab.pendingDialogId !== dialogId) {
+      return false;
+    }
+    const dialog = ownerTab.pendingDialog;
+    ownerTab.pendingDialog = null;
+    ownerTab.pendingDialogId = null;
+    ownerTab.lastHandledDialog = {
+      dialogType: dialog.type(),
+      message: dialog.message().slice(0, 240),
+      action,
+    };
+    if (action === "accept") {
+      await dialog.accept(promptText).catch(() => {});
+    } else {
+      await dialog.dismiss().catch(() => {});
+    }
+    return true;
   }
 
   /**
@@ -691,6 +783,7 @@ export class ClientTabManager {
       lastActivityMs: Date.now(),
       lastHttpStatus: null,
       pendingDialog: null,
+      pendingDialogId: null,
       armedDialog: null,
       lastHandledDialog: null,
     };
@@ -741,6 +834,7 @@ export class ClientTabManager {
         void ownedTab.pendingDialog.dismiss().catch(() => {});
       }
       ownedTab.pendingDialog = dialog;
+      ownedTab.pendingDialogId = `dlg_${randomUUID()}`;
     };
     const onFrameNavigated = (frame: unknown) => {
       if (frame === page.mainFrame()) ownedTab.softAuthRedirectUrl = undefined;

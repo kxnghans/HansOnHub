@@ -327,7 +327,7 @@ describe("Permissions & Hub Controls Contract Audit (Principles #2, #3, #9)", ()
     const overrides = {
       strictMode: true, read: false, write: false, files: true, submitAndDelete: true,
       allowAgentsToAddSites: false, agentSecretsSignIn: "block", systemManagement: "block",
-      securityConfig: "block", agentPayments: "block", internalPages: "ask",
+      securityConfig: "block", agentPayments: "block", internalPages: "ask", popups: "block",
       autoLaunchBrowser: "block", runInBackground: "off", keepAwake: "always", autoUpdate: false,
       maxStagingFileBytes: null, stagingDiskReserveBytes: 512 * 1024 * 1024, stagingRetentionMs: 60_000,
     } satisfies Partial<ResolvedControls>;

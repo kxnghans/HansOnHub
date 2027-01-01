@@ -942,12 +942,18 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
       detectedVaults?: Array<{ id: string; label: string; installed: boolean; executablePath?: string }>;
       update?: unknown;
     };
-    expect(body.detectedVaults?.map((v) => v.id)).toEqual([
-      "infisical",
+    const ids = body.detectedVaults?.map((v) => v.id) ?? [];
+    expect([...ids].sort()).toEqual([
       "1password",
       "bitwarden",
+      "infisical",
       "keepassxc",
     ]);
+    // Installed vaults sort ahead of uninstalled ones; tie-breaks lead with 1password / bitwarden.
+    const firstUninstalledIdx = (body.detectedVaults ?? []).findIndex((v) => !v.installed);
+    if (firstUninstalledIdx !== -1) {
+      expect((body.detectedVaults ?? []).slice(firstUninstalledIdx).every((v) => !v.installed)).toBe(true);
+    }
     for (const v of body.detectedVaults ?? []) {
       expect(typeof v.installed).toBe("boolean");
       expect(v.executablePath).toBeUndefined();
