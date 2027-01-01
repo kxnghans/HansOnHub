@@ -17,6 +17,7 @@ import { hasTakeoverVaultEntry } from "./takeover-autofill";
 import type { RuntimeContext } from "./types";
 
 function wireDialogAndPermissionHandlers(ctx: RuntimeContext): void {
+  ctx.tabs.setDialogChangeListener((page) => ctx.takeoverSessions.notifyDialogChanged(page));
   ctx.takeoverSessions.setDialogAndPermissionHandlers({
     getDialogPrompt: (page) => ctx.tabs.getActiveTakeoverDialogPrompt(page),
     resolveDialog: (page, dialogId, action, promptText) =>
@@ -273,6 +274,7 @@ export async function runtimeTakeOver(
       if (takeoverPages.get(id) === page) takeoverPages.delete(id);
     });
   }
+  ctx.tabs.attachTakeoverPageDialogListener(page);
   // Disconnect the previous stream before navigating or switching back to local control.
   await ctx.takeoverSessions.stop(id);
   if (origin && (existingTakeover !== page || ctx.policy.normalizeOrigin(page.url()) !== origin)) {

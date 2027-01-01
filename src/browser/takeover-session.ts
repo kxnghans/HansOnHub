@@ -4,10 +4,12 @@ import { HansonError } from "../contracts";
 import type { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 import { ActiveProfileSessions } from "./active-profile-sessions";
 import {
+  buildDialogBlockedFrame,
   captureSnapshot,
   collectOpenPages,
   ensureStreamQuietWatchdog,
   maybeUnchangedFrame,
+  pushDialogStateToSession,
 } from "./takeover/capture";
 import {
   dispatchEncryptedInput,
@@ -144,6 +146,15 @@ export class TakeoverSessionManager {
     this.ctx.getDialogPrompt = handlers.getDialogPrompt;
     this.ctx.resolveDialog = handlers.resolveDialog;
     this.ctx.resolvePermission = handlers.resolvePermission;
+  }
+
+  public notifyDialogChanged(page: Page): void {
+    const prompt = this.ctx.getDialogPrompt ? this.ctx.getDialogPrompt(page) : null;
+    for (const [, session] of this.sessions.entries()) {
+      if (session.page === page && !session.page.isClosed()) {
+        pushDialogStateToSession(session, prompt);
+      }
+    }
   }
 
   /** Return the authoritative live Playwright Page currently attached to an active stream, or `null`. */
@@ -522,6 +533,14 @@ export class TakeoverSessionManager {
       return null;
     }
     const clientHash = options?.ifNoneMatch?.trim() || options?.lastFrameHash?.trim() || "";
+    // Modal JS dialogs pause Chromium's renderer (page.title / Page.captureScreenshot hang).
+    // Short-circuit immediately with the cached frame + active dialogPrompt so the Portal HUD renders it.
+    const activeDialog = this.ctx.getDialogPrompt ? this.ctx.getDialogPrompt(session.page) : null;
+    if (activeDialog && session.latestFrame) {
+      session.lastClientAccessAt = Date.now();
+      const blocked = buildDialogBlockedFrame(session, activeDialog);
+      if (blocked) return maybeUnchangedFrame(session, blocked, clientHash);
+    }
     // Passive frame polling never extends operator idle timeout; only start(), reconnect(), setMode(), and dispatchInput() do.
     // It does wake a paused screencast and records client access so GPU encoding stops again once the viewer goes idle.
     await ensureScreencastActive(this.ctx, session);

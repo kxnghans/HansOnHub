@@ -14,8 +14,10 @@ import {
   describeBlockingTabsForProfile,
 } from "./tabs/binding";
 import {
+  attachTakeoverPageDialogListener,
   getActiveTakeoverDialogPromptForPage,
   resolveTakeoverDialogForPage,
+  setDialogChangeListenerForTabs,
 } from "./tabs/dialogs";
 import {
   detachAllTabsPreservingPages,
@@ -168,6 +170,14 @@ export class ClientTabManager {
   /**
    * Return the active unmodified JavaScript dialog prompt on `page` for live Take Over overlays.
    */
+  public attachTakeoverPageDialogListener(page: Page): void {
+    attachTakeoverPageDialogListener(this.tabsById, page);
+  }
+
+  public setDialogChangeListener(listener: ((page: Page) => void) | undefined): void {
+    setDialogChangeListenerForTabs(this.tabsById, listener);
+  }
+
   public getActiveTakeoverDialogPrompt(page: Page): TakeoverDialogPrompt | null {
     return getActiveTakeoverDialogPromptForPage(this.tabsById, this.policy, page);
   }

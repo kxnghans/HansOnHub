@@ -402,6 +402,7 @@ export function attachScreencastListener(
     const prevSnap = session.latestFrame;
     const width = session.overrideWidth ?? payload.metadata?.deviceWidth ?? session.maxWidth;
     const height = session.overrideHeight ?? payload.metadata?.deviceHeight ?? session.maxHeight;
+    const dialogPrompt = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : undefined;
     // Never downgrade an already-settled HiDPI keyframe with an unchanged 1x screencast duplicate.
     if (
       !hashChanged &&
@@ -412,7 +413,8 @@ export function attachScreencastListener(
       prevSnap.agentAction?.ts === freshAgentAction?.ts &&
       prevSnap.width === width &&
       prevSnap.height === height &&
-      prevSnap.barrier?.barrierKind === session.lastBarrier?.barrierKind
+      prevSnap.barrier?.barrierKind === session.lastBarrier?.barrierKind &&
+      (prevSnap.dialogPrompt?.dialogId ?? null) === (dialogPrompt?.dialogId ?? null)
     ) {
       return;
     }
@@ -438,6 +440,7 @@ export function attachScreencastListener(
       lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
       bandwidthProfile: session.bandwidthProfile,
       barrier: session.lastBarrier,
+      ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
       ...(prevSnap?.url === url ? { activeInput: prevSnap.activeInput } : {}),
       ...(session.lastOpenPages ? { openPages: session.lastOpenPages } : {}),
     };

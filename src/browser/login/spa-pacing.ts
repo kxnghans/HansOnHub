@@ -27,6 +27,8 @@ export interface AuthCooldownEntry {
  * expired OTP challenge or explicit provider rate limit, surfacing clear cooldown /
  * Tier 1 / Tier 3 escalation guidance instead.
  */
+const MAX_AUTH_COOLDOWN_ENTRIES = 256;
+
 export class AuthCooldownTracker {
   private readonly entries = new Map<string, Omit<AuthCooldownEntry, "remainingMs">>();
 
@@ -41,6 +43,9 @@ export class AuthCooldownTracker {
     options?: { durationMs?: number; nowMs?: number },
   ): AuthCooldownEntry {
     const nowMs = options?.nowMs ?? Date.now();
+    for (const [k, existing] of this.entries) {
+      if (existing.expiresAt <= nowMs) this.entries.delete(k);
+    }
     const durationMs = Math.max(0, options?.durationMs ?? DEFAULT_AUTH_COOLDOWN_MS);
     const entry = {
       profileId,
@@ -49,7 +54,14 @@ export class AuthCooldownTracker {
       startedAt: nowMs,
       expiresAt: nowMs + durationMs,
     };
-    this.entries.set(this.key(profileId, origin), entry);
+    const key = this.key(profileId, origin);
+    this.entries.delete(key);
+    while (this.entries.size >= MAX_AUTH_COOLDOWN_ENTRIES) {
+      const oldest = this.entries.keys().next().value;
+      if (!oldest) break;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key, entry);
     return { ...entry, remainingMs: durationMs };
   }
 

@@ -138,7 +138,7 @@ export async function bindOwnedPage(
     errors.consoleErrors = counts.consoleErrors;
     errors.networkErrors = counts.networkErrors;
   };
-  const onDialog = createTabDialogHandler(ownedTab);
+  const onDialog = createTabDialogHandler(ownedTab, deps.tabsById);
   const onFrameNavigated = (frame: unknown) => {
     if (frame === page.mainFrame()) ownedTab.softAuthRedirectUrl = undefined;
   };

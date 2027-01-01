@@ -643,7 +643,7 @@ describe("custom_cli adapter family", () => {
 
     expect(res.provider).toBe("custom_cli");
     expect(res.verified).toBe("remote");
-    expect(capturedFile).toBe("/opt/bin/upload-tool");
+    expect(capturedFile).toBe(path.normalize("/opt/bin/upload-tool"));
     expect(capturedArgs[0]).toContain("report.txt");
     expect(capturedArgs[2]).toBe(res.name);
     expect(capturedArgs[4]).toBe(receipt.sha256);

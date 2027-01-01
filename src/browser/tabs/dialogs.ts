@@ -5,6 +5,26 @@ import type { IPolicyEvaluator } from "../../contracts";
 import { normalizeTakeoverDialogType } from "../browser-permissions";
 import type { OwnedClientTab } from "./types";
 
+interface PendingExternalDialog {
+  dialog: Dialog;
+  dialogId: string;
+}
+
+const externalPageDialogs = new WeakMap<Page, PendingExternalDialog>();
+const externalDialogListenersAttached = new WeakSet<Page>();
+const dialogChangeListeners = new WeakMap<Map<string, OwnedClientTab>, (page: Page) => void>();
+
+export function setDialogChangeListenerForTabs(
+  tabsById: Map<string, OwnedClientTab>,
+  listener: ((page: Page) => void) | undefined,
+): void {
+  if (listener) {
+    dialogChangeListeners.set(tabsById, listener);
+  } else {
+    dialogChangeListeners.delete(tabsById);
+  }
+}
+
 function findOwnerTabForPage(tabsById: Map<string, OwnedClientTab>, page: Page): OwnedClientTab | undefined {
   return [...tabsById.values()].find(
     (tab) =>
@@ -13,20 +33,12 @@ function findOwnerTabForPage(tabsById: Map<string, OwnedClientTab>, page: Page):
   );
 }
 
-/**
- * Return the active unmodified JavaScript dialog prompt on `page` for live Take Over overlays.
- */
-export function getActiveTakeoverDialogPromptForPage(
-  tabsById: Map<string, OwnedClientTab>,
+function buildDialogPrompt(
   policy: IPolicyEvaluator,
   page: Page,
-): TakeoverDialogPrompt | null {
-  if (page.isClosed()) return null;
-  const ownerTab = findOwnerTabForPage(tabsById, page);
-  if (!ownerTab?.pendingDialog) return null;
-  const dialog = ownerTab.pendingDialog;
-  const dialogId = ownerTab.pendingDialogId ?? `dlg_${randomUUID()}`;
-  ownerTab.pendingDialogId = dialogId;
+  dialog: Dialog,
+  dialogId: string,
+): TakeoverDialogPrompt {
   const dialogType = normalizeTakeoverDialogType(dialog.type());
   const rawUrl = page.url();
   const origin =
@@ -49,6 +61,54 @@ export function getActiveTakeoverDialogPromptForPage(
 }
 
 /**
+ * Attach an idempotent JS dialog interceptor to a dedicated takeover page (not tracked
+ * as an agent `OwnedClientTab`) so modal `alert`/`confirm`/`prompt` dialogs surface in
+ * the Take Over HUD instead of being auto-dismissed by Playwright.
+ */
+export function attachTakeoverPageDialogListener(
+  tabsById: Map<string, OwnedClientTab>,
+  page: Page,
+): void {
+  if (page.isClosed() || externalDialogListenersAttached.has(page)) return;
+  if (findOwnerTabForPage(tabsById, page)) return;
+  externalDialogListenersAttached.add(page);
+  page.on?.("dialog", (dialog: Dialog) => {
+    const existing = externalPageDialogs.get(page);
+    if (existing) {
+      void existing.dialog.dismiss().catch(() => {});
+    }
+    externalPageDialogs.set(page, {
+      dialog,
+      dialogId: `dlg_${randomUUID()}`,
+    });
+    dialogChangeListeners.get(tabsById)?.(page);
+  });
+  page.once?.("close", () => {
+    externalPageDialogs.delete(page);
+  });
+}
+
+/**
+ * Return the active unmodified JavaScript dialog prompt on `page` for live Take Over overlays.
+ */
+export function getActiveTakeoverDialogPromptForPage(
+  tabsById: Map<string, OwnedClientTab>,
+  policy: IPolicyEvaluator,
+  page: Page,
+): TakeoverDialogPrompt | null {
+  if (page.isClosed()) return null;
+  const ownerTab = findOwnerTabForPage(tabsById, page);
+  if (ownerTab?.pendingDialog) {
+    const dialogId = ownerTab.pendingDialogId ?? `dlg_${randomUUID()}`;
+    ownerTab.pendingDialogId = dialogId;
+    return buildDialogPrompt(policy, page, ownerTab.pendingDialog, dialogId);
+  }
+  const external = externalPageDialogs.get(page);
+  if (!external) return null;
+  return buildDialogPrompt(policy, page, external.dialog, external.dialogId);
+}
+
+/**
  * Resolve the exact active Take Over JavaScript dialog matching `dialogId`.
  * Returns `false` if no dialog is pending or `dialogId` is stale.
  */
@@ -60,21 +120,32 @@ export async function resolveTakeoverDialogForPage(
   promptText?: string,
 ): Promise<boolean> {
   const ownerTab = findOwnerTabForPage(tabsById, page);
-  if (!ownerTab?.pendingDialog || ownerTab.pendingDialogId !== dialogId) {
+  if (ownerTab?.pendingDialog && ownerTab.pendingDialogId === dialogId) {
+    const dialog = ownerTab.pendingDialog;
+    ownerTab.pendingDialog = null;
+    ownerTab.pendingDialogId = null;
+    ownerTab.lastHandledDialog = {
+      dialogType: dialog.type(),
+      message: dialog.message().slice(0, 240),
+      action,
+    };
+    if (action === "accept") {
+      await dialog.accept(promptText).catch(() => {});
+    } else {
+      await dialog.dismiss().catch(() => {});
+    }
+    return true;
+  }
+
+  const external = externalPageDialogs.get(page);
+  if (!external || external.dialogId !== dialogId) {
     return false;
   }
-  const dialog = ownerTab.pendingDialog;
-  ownerTab.pendingDialog = null;
-  ownerTab.pendingDialogId = null;
-  ownerTab.lastHandledDialog = {
-    dialogType: dialog.type(),
-    message: dialog.message().slice(0, 240),
-    action,
-  };
+  externalPageDialogs.delete(page);
   if (action === "accept") {
-    await dialog.accept(promptText).catch(() => {});
+    await external.dialog.accept(promptText).catch(() => {});
   } else {
-    await dialog.dismiss().catch(() => {});
+    await external.dialog.dismiss().catch(() => {});
   }
   return true;
 }
@@ -83,7 +154,10 @@ export async function resolveTakeoverDialogForPage(
  * Create the per-tab Playwright `dialog` listener that either applies an armed rule
  * immediately or records the pending dialog for Take Over / explicit tool resolution.
  */
-export function createTabDialogHandler(ownedTab: OwnedClientTab): (dialog: Dialog) => void {
+export function createTabDialogHandler(
+  ownedTab: OwnedClientTab,
+  tabsById?: Map<string, OwnedClientTab>,
+): (dialog: Dialog) => void {
   return (dialog: Dialog) => {
     if (ownedTab.armedDialog) {
       const rule = ownedTab.armedDialog;
@@ -106,5 +180,8 @@ export function createTabDialogHandler(ownedTab: OwnedClientTab): (dialog: Dialo
     }
     ownedTab.pendingDialog = dialog;
     ownedTab.pendingDialogId = `dlg_${randomUUID()}`;
+    if (tabsById) {
+      dialogChangeListeners.get(tabsById)?.(ownedTab.page);
+    }
   };
 }

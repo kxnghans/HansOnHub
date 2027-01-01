@@ -16,6 +16,11 @@ import { LiveSessions, SessionIcons } from "../../portal/src/components/LiveSess
 import { ScopedControls } from "../../portal/src/components/ScopedControls";
 import { SetupWizardModal } from "../../portal/src/components/SetupWizardModal";
 import { SkillsPanel, type PortalSkillEntry } from "../../portal/src/components/SkillsPanel";
+import {
+  extractUnchangedMetadata,
+  mergeUnchangedFrameMetadata,
+  samePreviewMetadata,
+} from "../../portal/src/components/recovery/protocol";
 import { deriveHudPresentation } from "../../portal/src/components/recovery/recovery-model";
 import { TakeoverOverlayHud } from "../../portal/src/components/recovery/TakeoverOverlayHud";
 import type {
@@ -365,6 +370,32 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       phone: "5550100",
     });
 
+    // Bound JWE envelope matches daemon decryptAndVerifyCompleteFormJwe contract verbatim
+    const boundPubJwk = { ...pubJwk, kid: "kid-live-1" };
+    const boundExpiresMs = Date.now() + 300_000;
+    const boundJwe = await encryptCompleteFormValues(
+      boundPubJwk,
+      { cvv: "412" },
+      {
+        challengeId: "cf-bound",
+        profileId: "work",
+        origin: "https://bank.example.com",
+        nonce: "nonce-1234567890abcdef",
+        expiresAtMs: boundExpiresMs,
+      },
+    );
+    const boundDec = await compactDecrypt(boundJwe, pair.privateKey);
+    expect(boundDec.protectedHeader.typ).toBe("hansonhub-complete-form-v1");
+    expect(boundDec.protectedHeader.kid).toBe("kid-live-1");
+    expect(JSON.parse(new TextDecoder().decode(boundDec.plaintext))).toEqual({
+      challengeId: "cf-bound",
+      profileId: "work",
+      origin: "https://bank.example.com",
+      nonce: "nonce-1234567890abcdef",
+      exp: boundExpiresMs,
+      values: { cvv: "412" },
+    });
+
     await expect(encryptCompleteFormValues(undefined, { cvv: "412" })).rejects.toThrow(/encryption key/i);
 
     await withDom(async (win, container) => {
@@ -372,6 +403,7 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       const resolvedIds: string[] = [];
       const challenge: Extract<PortalLiveChallenge, { kind: "complete_form" }> = {
         id: "cf-1",
+        profileId: "work",
         kind: "complete_form",
         nodeId: "node-1",
         domain: "bank.example.com",
@@ -381,7 +413,9 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
           title: "Verify billing details",
           description: "Enter security code and phone",
           saveToVaultEligible: true,
-          e2eePublicKey: pubJwk,
+          e2eePublicKey: boundPubJwk,
+          nonce: "nonce-card-1234567890",
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
           fields: [
             { fieldId: "cvv", label: "CVV", inputType: "cvv", maxLength: 4, required: true },
             { fieldId: "ssn", label: "Last 4 SSN", inputType: "ssn", maxLength: 4 },
@@ -443,6 +477,15 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       expect(submitted, container.textContent ?? "").toHaveLength(1);
       expect(typeof submitted[0]!.sealedFormValues).toBe("string");
       expect((submitted[0]!.sealedFormValues as string).split(".")).toHaveLength(5);
+      const cardDec = await compactDecrypt(submitted[0]!.sealedFormValues as string, pair.privateKey);
+      expect(cardDec.protectedHeader.typ).toBe("hansonhub-complete-form-v1");
+      expect(cardDec.protectedHeader.kid).toBe("kid-live-1");
+      const cardEnv = JSON.parse(new TextDecoder().decode(cardDec.plaintext)) as Record<string, unknown>;
+      expect(cardEnv.challengeId).toBe("cf-1");
+      expect(cardEnv.profileId).toBe("work");
+      expect(cardEnv.origin).toBe("https://bank.example.com");
+      expect(cardEnv.nonce).toBe("nonce-card-1234567890");
+      expect(cardEnv.values).toEqual({ cvv: "987" });
       expect(submitted[0]!.saveToVault).toBe(true);
       expect(submitted[0]!.resolvedBySurface).toBe("portal");
       expect(cvvInput.value).toBe("");
@@ -746,6 +789,28 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
         rememberBtn.click();
       });
       expect(permResp).toEqual({ promptId: "perm-1", decision: "remember_site" });
+
+      // Protocol unchanged-frame extraction & merge must preserve dialogPrompt and permissionPrompt transitions
+      const baseFrame: TakeoverFrameSnapshot = { ...frameWithDialog, dialogPrompt: null, permissionPrompt: null };
+      const unchangedMeta = extractUnchangedMetadata({
+        unchanged: true,
+        dialogPrompt: frameWithDialog.dialogPrompt,
+        permissionPrompt: frameWithPerm.permissionPrompt,
+      });
+      expect(unchangedMeta?.dialogPrompt?.dialogId).toBe("dlg-1");
+      expect(unchangedMeta?.permissionPrompt?.promptId).toBe("perm-1");
+      const merged = mergeUnchangedFrameMetadata(baseFrame, unchangedMeta!);
+      expect(merged.dialogPrompt?.dialogId).toBe("dlg-1");
+      expect(merged.permissionPrompt?.promptId).toBe("perm-1");
+      expect(samePreviewMetadata(baseFrame, merged)).toBe(false);
+      const clearedMeta = extractUnchangedMetadata({
+        unchanged: true,
+        dialogPrompt: null,
+        permissionPrompt: null,
+      });
+      const cleared = mergeUnchangedFrameMetadata(merged, clearedMeta!);
+      expect(cleared.dialogPrompt).toBeNull();
+      expect(cleared.permissionPrompt).toBeNull();
 
       await act(async () => root.unmount());
     });

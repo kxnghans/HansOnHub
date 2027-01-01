@@ -1,7 +1,7 @@
 import { constants as cryptoConstants, privateDecrypt } from "node:crypto";
 import { HansonError } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
-import { captureSnapshot } from "./capture";
+import { captureSnapshot, pushDialogStateToSession } from "./capture";
 import { detectTakeoverBarrier, inspectActiveInput, readRemoteClipboardSafe } from "./dom-probes";
 import { dispatchSequentialKey, dispatchSmartPaste } from "./keyboard-and-otp";
 import { assertSessionOwnership } from "./ownership";
@@ -625,6 +625,12 @@ export async function dispatchTakeoverInput(
   }
   if (ctx.sessions.get(profileId) !== session || session.page.isClosed()) {
     return null;
+  }
+  // If this input (e.g. clicking a confirm/alert trigger) opened a modal JS dialog,
+  // avoid hanging on detectTakeoverBarrier / inspectActiveInput / Page.captureScreenshot.
+  const activeDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
+  if (activeDialog && session.latestFrame) {
+    return pushDialogStateToSession(session, activeDialog);
   }
   const urlChanged = session.page.url() !== preInputUrl;
   const isInteractiveLiveEvent = isRapidInput || event.type === "click";

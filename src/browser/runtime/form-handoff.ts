@@ -260,6 +260,16 @@ async function fillSingleBoundField(binding: BoundFormFieldBinding, value: strin
   }
 }
 
+const MAX_BOUND_FORMS = 64;
+
+function disposeBindings(bindings: Iterable<BoundFormFieldBinding>): void {
+  for (const binding of bindings) {
+    if (typeof binding.handle.dispose === "function") {
+      void binding.handle.dispose().catch(() => {});
+    }
+  }
+}
+
 /**
  * In-memory manager for Tier 2 `complete_form` challenges.
  * Binds live `@e...` refs strictly inside local daemon memory with per-challenge
@@ -267,6 +277,19 @@ async function fillSingleBoundField(binding: BoundFormFieldBinding, value: strin
  */
 export class CompleteFormHandoffManager {
   private readonly records = new Map<string, BoundFormRecord>();
+
+  public pruneExpired(nowMs = Date.now()): number {
+    let removed = 0;
+    for (const [id, rec] of this.records) {
+      if (rec.expiresAt <= nowMs) {
+        disposeBindings(rec.bindings.values());
+        rec.bindings.clear();
+        this.records.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
 
   public async createChallenge(params: {
     authChallenges: SignInChallengeRegistry;
@@ -283,6 +306,18 @@ export class CompleteFormHandoffManager {
     ttlMs?: number;
     resolveFieldRef?: (page: Page, ref: string) => Promise<{ handle: ElementHandle<HTMLElement | SVGElement>; targetUrl: string }>;
   }): Promise<CompleteFormCreateResult> {
+    this.pruneExpired();
+    while (this.records.size >= MAX_BOUND_FORMS) {
+      const oldestKey = this.records.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.records.get(oldestKey);
+      if (oldest) {
+        disposeBindings(oldest.bindings.values());
+        oldest.bindings.clear();
+      }
+      this.records.delete(oldestKey);
+    }
+
     const origin = parseCanonicalOrigin(params.origin);
     if (params.fields.length === 0 || params.fields.length > MAX_COMPLETE_FORM_FIELDS) {
       throw new HansonError(
@@ -373,15 +408,17 @@ export class CompleteFormHandoffManager {
     return this.records.get(challengeId);
   }
 
-  public cleanup(challengeId: string): void {
+  public cleanup(challengeId: string, disposeHandles = true): void {
     const rec = this.records.get(challengeId);
     if (!rec) return;
+    if (disposeHandles) disposeBindings(rec.bindings.values());
     rec.bindings.clear();
     this.records.delete(challengeId);
   }
 
   public disposeAll(): void {
     for (const rec of this.records.values()) {
+      disposeBindings(rec.bindings.values());
       rec.bindings.clear();
     }
     this.records.clear();
@@ -505,27 +542,31 @@ export class CompleteFormHandoffManager {
 
       // Single-use: snapshot bindings, then detach record immediately so private key cannot be reused.
       const boundEntries = [...bound.bindings.entries()];
-      this.cleanup(challengeId);
+      this.cleanup(challengeId, false);
 
       const filledFieldIds: string[] = [];
       let hasSaveToVaultKey = false;
-      for (const [fieldId, binding] of boundEntries) {
-        if (!(fieldId in values)) continue;
-        const val = values[fieldId]!;
-        const ok = await fillSingleBoundField(binding, val, bound.page);
-        if (!ok) {
-          return {
-            ok: false,
-            status: "stale_form_target",
-            challengeId,
-            filledFieldIds,
-            errorCode: "STALE_FORM_TARGET",
-            fallbackTier: 3,
-            message: "One or more bound form inputs became stale. Escalate to Tier 3 takeover_handoff.",
-          };
+      try {
+        for (const [fieldId, binding] of boundEntries) {
+          if (!(fieldId in values)) continue;
+          const val = values[fieldId]!;
+          const ok = await fillSingleBoundField(binding, val, bound.page);
+          if (!ok) {
+            return {
+              ok: false,
+              status: "stale_form_target",
+              challengeId,
+              filledFieldIds,
+              errorCode: "STALE_FORM_TARGET",
+              fallbackTier: 3,
+              message: "One or more bound form inputs became stale. Escalate to Tier 3 takeover_handoff.",
+            };
+          }
+          filledFieldIds.push(fieldId);
+          if (binding.spec.saveToVaultKey) hasSaveToVaultKey = true;
         }
-        filledFieldIds.push(fieldId);
-        if (binding.spec.saveToVaultKey) hasSaveToVaultKey = true;
+      } finally {
+        disposeBindings(boundEntries.map(([, b]) => b));
       }
 
       return {

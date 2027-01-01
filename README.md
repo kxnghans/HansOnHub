@@ -50,10 +50,10 @@
 
 ## Controls and data
 
-- **Permissions follow the connection and site.** Hub resolves Global → Device → Profile → Site / Client controls. Read and Write start on in standard Chrome, Files and Submit & delete start off, and Secrets & sign-in and Payments default to Ask. Once Files is on, transfers up to 5 GiB run automatically and larger files request Portal approval. Ask actions pause, blocked actions never run, and Strict Mode enforces per-origin allowlists and worker isolation.
+- **Permissions follow the connection and site.** Hub resolves Global → Device → Profile → Site / Client controls. Read and Write start on in standard Chrome, Files and Submit & delete start off, Pop-ups defaults to Auto, and Secrets & sign-in and Payments default to Ask. Once Files is on, transfers up to 5 GiB run automatically and larger files request Portal approval. Ask actions pause, blocked actions never run, and Strict Mode enforces per-origin allowlists and worker isolation.
 - **The browser runs on the Hub host.** Relay forwards permitted MCP traffic in memory without storing browser payloads. Permitted page results reach the client; paired devices sync only non-secret control-plane metadata. See [data boundaries](docs/architecture.md#data-and-permissions).
-- **You control sign-in.** Bound local vaults fill credentials without exposing them to agents. Use 60 FPS WebP Take Over in the Control Portal for 2FA, passkeys, or anti-bot walls (typed and pasted input is end-to-end encrypted to the host).
-- **The tool catalog follows scope.** Query `tools/list` for a client's active tools. Files and Advanced tools depend on profile and client controls. HansOn Cloud and HansOn Teams remain waitlist offerings.
+- **You control sign-in and sensitive forms.** Bound local vaults fill credentials without exposing them to agents. Use Portal cards for 2FA (`request_verification`) and encrypted multi-field forms (`Complete form`), or WebP/WebRTC Take Over for passkeys and anti-bot walls (typed and pasted input is end-to-end encrypted to the host).
+- **The tool catalog follows scope.** Query `tools/list` for a client's active tools. Files, Skills, and Advanced tools depend on profile and client controls. HansOn Cloud and HansOn Teams remain waitlist offerings.
 
 ## Documentation
 
@@ -75,6 +75,6 @@
 
 ## Status and license
 
-The current stable release is [`v0.1.0`](https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.0) (`@hansonhub/cli@latest`; Beta builds ship on `@hansonhub/cli@beta`). Verify npm dist-tags, Ed25519 manifest signatures, and physical-device acceptance with the [release handoff](docs/launch-release-handoff.md).
+The current stable release is [`v0.1.1`](https://github.com/kxnghans/HansOnHub/releases/tag/v0.1.1) (`@hansonhub/cli@latest`; Beta builds ship on `@hansonhub/cli@beta`). Verify npm dist-tags, Ed25519 manifest signatures, and device acceptance with the [release handoff](docs/launch-release-handoff.md).
 
 The open-source core (`src/`, `packages/`, `portal/`, `relay/`, `guides/`, `docs/`) is licensed under the [MIT License](LICENSE). The hosted website (`https://hansonhub.dev`), Edge Worker billing handlers, and Supabase migrations live in private `kxnghans/hansonhub-cloud`.

@@ -17,14 +17,15 @@ bun run lint
 bun run typecheck
 bunx tsc -p portal/tsconfig.json --noEmit
 bunx tsc -p relay/tsconfig.json --noEmit
+bunx tsc -p apps/tray/tsconfig.json --noEmit
 bun run test:unit
 bun scripts/browser-retention.mjs
 ```
 
-- `bun run lint` enforces ESLint rules from [eslint.config.mjs](../eslint.config.mjs) (no `any`, `import type`, UI token rules, telemetry guardrails).
-- The three `tsc --noEmit` commands typecheck the root daemon/CLI, the shared Control Portal UI (`portal/`), and the Cloudflare Workers Relay (`relay/`).
-- `bun run test:unit` runs all fast unit tests under `tests/unit/`.
-- `bun scripts/browser-retention.mjs` verifies Playwright driver RSS does not grow excessively across repeated captures after warmup.
+- `bun run lint` enforces [eslint.config.mjs](../eslint.config.mjs) (no `any`, `import type`, UI token rules, telemetry guardrails).
+- The four `tsc --noEmit` commands typecheck the root daemon/CLI, Control Portal (`portal/`), Relay (`relay/`), and desktop tray (`apps/tray/`).
+- `bun run test:unit` runs all unit tests under `tests/unit/`.
+- `bun scripts/browser-retention.mjs` verifies Playwright driver RSS stays bounded after warmup.
 
 ### Layer 2: Real-Chromium Local E2E
 
