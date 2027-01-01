@@ -308,7 +308,7 @@ describe("Beta.3 Tier 2: Complete Form E2EE (synthetic form)", () => {
       status: "filled",
       challengeId: created.challengeId,
       filledFieldIds: ["tax_id", "secret_pin", "country"],
-      saveToVaultAvailable: true,
+      saveToVaultAvailable: false,
     });
     // Zero leaked raw values in result!
     const resJson = JSON.stringify(fulfilled);
@@ -675,4 +675,34 @@ describe("Beta.3 Tier 3 last-resort gating & Direct LAN/Tailscale preference", (
     const invalidProbe = await probeDirectPeerReachability("https://public.example.com");
     expect(invalidProbe).toMatchObject({ reachable: false, error: "INVALID_DIRECT_PEER_URL" });
   });
+});
+
+test("only a sealed choice for the displayed provider writes a login after fill", async () => {
+  const origin = "https://app.synthetic.test";
+  for (const saveProvider of [undefined, "1password", "bitwarden"] as const) {
+    const mock = createSyntheticPage(origin);
+    const { authChallenges, formHandoffs, clientId, profileId } = createTestHost({origin, page: mock.page});
+    const {challengeId} = await formHandoffs.createChallenge({
+      authChallenges, profileId, clientId, origin, page: mock.page, tabId: "tab_1",
+      portalUrl: "https://portal.synthetic.test", resolveFieldRef: mock.resolveRef, saveToVaultEligible: true, saveProvider: "bitwarden",
+      fields: [
+        {ref: "@e1", fieldId: "login", label: "Login", inputType: "text", saveToVaultKey: "username"},
+        {ref: "@e3", fieldId: "pass", label: "Password", inputType: "password", saveToVaultKey: "password"},
+      ],
+    });
+    const bound = formHandoffs.getBinding(challengeId)!;
+    const sealedFormValues = await encryptCompleteFormValues({
+      challengeId, profileId, origin, publicKeyJwk: bound.publicJwk, nonce: bound.nonce,
+      expiresAtMs: bound.expiresAt, saveProvider, values: {login:"synthetic", pass:"sample-value"},
+    });
+    const writes: unknown[] = [];
+    const result = await formHandoffs.fulfillChallenge({
+      authChallenges, challengeId, sealedFormValues, resolvedBySurface: "portal", saveToVault: true,
+      writer: () => ({provider:"bitwarden", writeEntry: async entry => { writes.push({...entry}); return {saved:true}; }}),
+    });
+    expect(result.status).toBe("filled");
+    expect(JSON.stringify(result)).not.toContain("sample-value");
+    expect(writes.length).toBe(saveProvider === "bitwarden" ? 1 : 0);
+    if (writes.length) expect(writes[0]).toMatchObject({username:"synthetic", secretValue:"sample-value", origin});
+  }
 });

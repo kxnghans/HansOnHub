@@ -388,6 +388,7 @@ describe("Portal policy notifications", () => {
   test("WorkspaceView renders owned device re-pair requests and system/device advisories inside Notifications", () => {
     const adapter = {
       mode: "cloud",
+      triggerNodeUpdate: async () => {},
       denyOwnedDevicePairing: async () => {},
     } as unknown as PortalAdapter;
     const now = Date.now();
@@ -430,7 +431,12 @@ describe("Portal policy notifications", () => {
             status: "online",
             transport: "relay",
             lastSeenAt: new Date(now).toISOString(),
-            loginService: "missing",
+            serviceUpdate: {installMode:"managed", canRemoteUpdate:true, activeTabs:0, updateState:"current"},
+            loginService: "installed",
+          },
+          {
+            id: "mac", name: "Mac", platform:"darwin", daemonVersion:"0.1.0-beta.22",
+            status:"online", transport:"relay", lastSeenAt:new Date(now).toISOString(), loginService:"missing",
           },
         ],
         profiles: [],
@@ -490,7 +496,7 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("Manage billing");
     expect(html).toContain("System &amp; devices");
     expect(html).toContain("v0.1.0-beta.21 → beta.22");
-    expect(html).toContain(">How to update<");
-    expect(html).toContain("Startup at login off · Asus ZenBook (Beta)");
+    expect(html).toContain(">Update<");
+    expect(html).toContain("Startup at login off · Mac");
   });
 });

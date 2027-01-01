@@ -1,3 +1,4 @@
+import type { ServiceUpdateSnapshot } from "./relay-protocol";
 import type { ApprovalStatus, PermissionTier, VaultHealthState } from "./schemas";
 import type { ProviderIssue } from "./provider-issues";
 import type { InteractMode } from "./presets";
@@ -862,6 +863,7 @@ export interface DaemonStatusResponse {
   peers?: LocalPeerNodeStatus[];
   nodeOrder?: string[];
   loginService?: "installed" | "missing" | "opted_out";
+  serviceUpdate?: ServiceUpdateSnapshot;
   update?: DaemonUpdateStatus | null;
 }
 

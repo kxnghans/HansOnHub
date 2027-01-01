@@ -1,3 +1,5 @@
+import { executeSaveToVaultHandoff, type SaveToVaultAdapter } from "../browser-permissions";
+import type { LoginProvider } from "../vault/save-login";
 import crypto from "node:crypto";
 import { CompactEncrypt, compactDecrypt, importJWK } from "jose";
 import type { ElementHandle, Frame, Page } from "playwright-core";
@@ -49,6 +51,7 @@ export interface BoundFormRecord {
   nonce: string;
   expiresAt: number;
   saveToVaultEligible: boolean;
+  saveProvider?: LoginProvider;
   publicJwk: ChallengePublicJwk;
   privateKey: CryptoKey;
   keyId: string;
@@ -87,6 +90,7 @@ export interface CompleteFormFulfillResult {
   challengeId: string;
   filledFieldIds?: string[];
   saveToVaultAvailable?: boolean;
+  saved?: boolean;
   errorCode?: "STALE_FORM_TARGET";
   fallbackTier?: 3;
   message?: string;
@@ -147,6 +151,7 @@ export async function encryptCompleteFormValues(params: {
   nonce: string;
   expiresAtMs: number;
   values: Record<string, string>;
+  saveProvider?: LoginProvider;
 }): Promise<string> {
   const key = await importJWK(params.publicKeyJwk, "RSA-OAEP-256");
   const kid = params.publicKeyJwk.kid ?? computeKeyId(params.publicKeyJwk);
@@ -158,6 +163,7 @@ export async function encryptCompleteFormValues(params: {
       nonce: params.nonce,
       exp: params.expiresAtMs,
       values: params.values,
+      saveProvider: params.saveProvider,
     }),
   );
   try {
@@ -176,7 +182,7 @@ async function decryptAndVerifyCompleteFormJwe(
   sealed: string,
   bound: BoundFormRecord,
   nowMs: number,
-): Promise<{ ok: true; values: Record<string, string> } | { ok: false; status: "invalid_e2ee_payload" | "binding_mismatch" | "expired" | "origin_mismatch" }> {
+): Promise<{ ok: true; values: Record<string, string>; save: boolean } | { ok: false; status: "invalid_e2ee_payload" | "binding_mismatch" | "expired" | "origin_mismatch" }> {
   let plainBytes: Uint8Array | null = null;
   try {
     const result = await compactDecrypt(sealed, bound.privateKey, {
@@ -200,7 +206,7 @@ async function decryptAndVerifyCompleteFormJwe(
       if (typeof v !== "string") { zeroizeStringMap(values); return { ok: false, status: "invalid_e2ee_payload" }; }
       values[k] = v;
     }
-    return { ok: true, values };
+    return { ok: true, values, save: !!bound.saveProvider && decoded.saveProvider === bound.saveProvider };
   } catch {
     return { ok: false, status: "invalid_e2ee_payload" };
   } finally {
@@ -310,6 +316,7 @@ export class CompleteFormHandoffManager {
     title?: string;
     description?: string;
     saveToVaultEligible?: boolean;
+    saveProvider?: LoginProvider;
     portalUrl: string;
     ttlMs?: number;
     resolveFieldRef?: (page: Page, ref: string) => Promise<{ handle: ElementHandle<HTMLElement | SVGElement>; targetUrl: string }>;
@@ -373,12 +380,16 @@ export class CompleteFormHandoffManager {
       const expiresAt = new Date(expiresAtMs).toISOString();
       const pageId = getPageId(params.page);
       const pageUrl = params.page.url();
-      const saveToVaultEligible = params.saveToVaultEligible === true;
+      const saveProvider = params.saveToVaultEligible && specs.length === 2 &&
+        specs.some(f => f.inputType === "text" && f.saveToVaultKey === "username") &&
+        specs.some(f => f.inputType === "password" && f.saveToVaultKey === "password")
+        ? params.saveProvider : undefined;
+      const saveToVaultEligible = !!saveProvider;
 
       const completeForm: CompleteFormPayload = {
         ...(params.title ? { title: params.title } : {}),
         ...(params.description ? { description: params.description } : {}),
-        fields: specs, saveToVaultEligible, e2eePublicKey: publicJwk, nonce, expiresAt,
+        fields: specs, saveToVaultEligible, saveProvider, e2eePublicKey: publicJwk, nonce, expiresAt,
       };
       const challenge = params.authChallenges.create({
         clientId: params.clientId, profileId: params.profileId, origin, pageId, pageUrl,
@@ -396,7 +407,7 @@ export class CompleteFormHandoffManager {
         challengeId: challenge.challengeId, clientId: params.clientId, profileId: params.profileId,
         ...(params.tabId ? { tabId: params.tabId } : {}),
         page: params.page, pageId, origin, pageUrl, nonce, expiresAt: expiresAtMs,
-        saveToVaultEligible, publicJwk, privateKey, keyId, bindings,
+        saveToVaultEligible, saveProvider, publicJwk, privateKey, keyId, bindings,
         hasPaymentField: specs.some(field => field.inputType === "cvv"),
       });
 
@@ -445,6 +456,7 @@ export class CompleteFormHandoffManager {
     formValues?: Record<string, string>;
     authorize?: (bound: BoundFormRecord) => boolean;
     saveToVault?: boolean;
+    writer?: () => SaveToVaultAdapter | undefined;
     resolvedBySurface?: ChallengeResolvedSurface;
     expectedClientId?: string;
     nowMs?: number;
@@ -565,7 +577,7 @@ export class CompleteFormHandoffManager {
       this.cleanup(challengeId, false);
 
       const filledFieldIds: string[] = [];
-      let hasSaveToVaultKey = false;
+
       try {
         for (const [fieldId, binding] of boundEntries) {
           if (!(fieldId in values)) continue;
@@ -584,18 +596,31 @@ export class CompleteFormHandoffManager {
             };
           }
           filledFieldIds.push(fieldId);
-          if (binding.spec.saveToVaultKey) hasSaveToVaultKey = true;
+
         }
       } finally {
         disposeBindings(boundEntries.map(([, b]) => b));
       }
 
+      let saved: boolean | undefined;
+      if (decrypted.save) {
+        saved = false;
+        const writer = params.writer?.();
+        if (writer && writer.provider === bound.saveProvider && (!params.authorize || params.authorize(bound))) {
+          const value = (key: string) => values[boundEntries.find(([, b]) => b.spec.saveToVaultKey === key)![0]] ?? "";
+          saved = await executeSaveToVaultHandoff({
+            adapter: writer, operatorApproved: true, origin: bound.origin,
+            username: value("username"), secretValue: value("password"),
+          }).then(result => result.saved, () => false);
+        }
+      }
       return {
         ok: true,
         status: "filled",
+        saved,
         challengeId,
         filledFieldIds,
-        saveToVaultAvailable: bound.saveToVaultEligible && hasSaveToVaultKey && filledFieldIds.length > 0,
+        saveToVaultAvailable: bound.saveToVaultEligible,
       };
     } finally {
       zeroizeStringMap(values);

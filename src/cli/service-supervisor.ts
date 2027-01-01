@@ -1,3 +1,5 @@
+import { nextServiceProgram } from "./service-release";
+import { version } from "../../package.json";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -73,7 +75,8 @@ export async function runWindowsService(port: number, homeDir: string): Promise<
       }
 
       try {
-        const child = spawn(executable, [...entry, "start", "--foreground", "--port", String(port)], {
+        const release = nextServiceProgram(homeDir,version);
+        const child = spawn(release ?? executable, [...(release ? [] : entry), "start", "--foreground", "--port", String(port)], {
           windowsHide: true,
           stdio: ["ignore", "ignore", stderr],
           env,

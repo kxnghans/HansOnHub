@@ -1,6 +1,6 @@
 # `@hansonhub/tray`
 
-CLI and menu model for a native tray host. Connects to the local HansOnHub daemon over loopback.
+macOS menu bar and cross-platform CLI. Connects to the local HansOnHub daemon over loopback.
 
 ## Security Model
 
@@ -26,10 +26,9 @@ If the daemon is offline or unreachable, `--once --json` still exits `0` and emi
 
 ## Cross-Platform Setup
 
-### macOS Menu Bar (SwiftBar / xbar / NSStatusItem)
+### macOS menu bar
 
-- **SwiftBar**: Wrap `--once --json` in an executable plugin script (e.g., `hansonhub.10s.sh`) to render the live badge, tooltip, and profile actions directly in the macOS menu bar without Electron.
-- **Native host**: Implement the `NativeHostTrayAdapter` interface from `src/tray-controller.ts` in a thin Swift `NSStatusItem` wrapper that consumes the controller's `TrayMenuModel` and forwards clicked `TrayMenuAction` items.
+Run `hansonhub-tray` with Bun and Apple Command Line Tools installed, or `bun apps/tray/src/native.ts` from source. Quit Tray leaves the daemon running.
 
 ### Linux (Waybar / AppIndicator / StatusNotifierItem)
 

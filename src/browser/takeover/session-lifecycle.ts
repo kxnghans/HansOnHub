@@ -1,3 +1,4 @@
+import { attachPermissionBridge, clearPermissionsForPage } from "./permission-bridge";
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Page } from "playwright-core";
 import { HansonError } from "../../contracts";
@@ -111,6 +112,7 @@ export async function switchSessionPage(
   session.pageSwitchVersion += 1;
   try {
     const prevPage = session.page;
+    clearPermissionsForPage(prevPage);
     const prevCdp = session.cdp;
     await releasePressedMouseButton(session);
     clearScreencastIdleTimer(session);
@@ -130,6 +132,7 @@ export async function switchSessionPage(
     const nextCdp = await nextPage.context().newCDPSession(nextPage);
     session.page = nextPage;
     session.cdp = nextCdp;
+    void attachPermissionBridge(ctx, session);
     session.latestFrame = null;
     session.frameHash = null;
     session.lastScreencastHash = null;
@@ -261,7 +264,9 @@ export function switchSessionMode(
     session.acquiredAt = new Date(now).toISOString();
     void releasePressedMouseButton(session);
   }
+  if (changed || transfer) clearPermissionsForPage(session.page);
   session.mode = mode;
+  void attachPermissionBridge(ctx, session);
   if (changed && !restoringViewport) {
     const cdp = session.cdp;
     void cdp
@@ -482,6 +487,7 @@ export async function stopSession(
     ctx.expiredProfiles.delete(profileId);
   }
   ctx.sessions.delete(profileId);
+  clearPermissionsForPage(session.page);
   clearScreencastIdleTimer(session);
   clearStreamQuietWatchdog(session);
   clearPendingPaint(session);
@@ -646,6 +652,7 @@ export async function startSession(
   session.onClose = handlers.onClose;
   session.onPopup = handlers.onPopup;
   ctx.sessions.set(profileId, session);
+  void attachPermissionBridge(ctx, session);
 
   page.once("close", session.onClose);
   page.on?.("popup", session.onPopup);

@@ -140,6 +140,7 @@ export async function runStartCommand(
   // Keep foreground daemon process alive until interrupted, stopped via API, or recycled by RSS watchdog.
   const stopReason = await stoppedPromise.finally(release);
 
+  if (stopReason === "update" && env.HANSONHUB_SERVICE === "1") return 75;
   if (stopReason === "watchdog") {
     // Under an OS service supervisor, exit non-zero (EX_TEMPFAIL = 75) so Task Scheduler / systemd / launchd restarts immediately.
     if (env.HANSONHUB_SERVICE === "1") {

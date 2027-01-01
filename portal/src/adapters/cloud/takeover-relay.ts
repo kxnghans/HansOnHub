@@ -43,7 +43,7 @@ export function resolveTakeoverStreamUrl(
 
 export async function postNodeUpdate(
   ctx: TakeoverRelayContext,
-  nodeId?: string
+  nodeId?: string, targetVersion?: string
 ): Promise<PortalNodeUpdateResult> {
   const token = ctx.getAccessToken();
   if (!token) throw new Error("Sign in before updating a device.");
@@ -52,13 +52,14 @@ export async function postNodeUpdate(
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     cache: "no-store",
-    body: JSON.stringify({ profileId: "daemon-update", action: "daemon_update" }),
+    body: JSON.stringify({ profileId: "daemon-update", action: "daemon_update", payload:{targetVersion} }),
   });
   const parsed = (await res.json().catch(() => null)) as
-    | { ok?: boolean; data?: PortalNodeUpdateResult; error?: { code?: string; message?: string } }
+    | (Partial<PortalNodeUpdateResult> & { data?: PortalNodeUpdateResult; error?: { message?: string } })
     | null;
-  if (res.ok && parsed?.data && typeof parsed.data.status === "string") {
-    return parsed.data;
+  const result = parsed?.data ?? parsed;
+  if (res.ok && typeof result?.status === "string" && typeof result.ok === "boolean" && typeof result.message === "string") {
+    return result as PortalNodeUpdateResult;
   }
   if (res.status === 400 || res.status === 404 || res.status === 501) {
     return {
@@ -374,7 +375,7 @@ export async function postChallengeResponse(
   challengeId: string,
   payload: ChallengeResponsePayload,
   nodeId?: string
-): Promise<void | "stale"> {
+): Promise<void | "stale" | "saved" | "unsaved"> {
   const token = ctx.getAccessToken();
   if (!token || !nodeId) {
     throw new Error("Select a paired device to respond to this challenge.");
@@ -395,7 +396,7 @@ export async function postChallengeResponse(
   if (!res.ok) {
     throw new Error(`Challenge response failed (${res.status})`);
   }
-  if (action === "cancel" && (await res.json().catch(() => null))?.canceled === false) {
-    return "stale";
-  }
+  const result = await res.json().catch(() => null);
+  if (action === "cancel" && result?.canceled === false) return "stale";
+  if (typeof result?.saved === "boolean") return result.saved ? "saved" : "unsaved";
 }

@@ -264,7 +264,11 @@ jobs:
       - name: Hermetic binary smoke test
         if: matrix.run_smoke
         shell: bash
-        run: bun scripts/smoke-test-binary.ts "release-artifacts/${{ matrix.asset_name }}"
+        run: |
+          # A standalone binary must boot without the build machine's Playwright metadata.
+          mv node_modules node_modules.smoke
+          trap 'mv node_modules.smoke node_modules' EXIT
+          bun scripts/smoke-test-binary.ts "release-artifacts/${{ matrix.asset_name }}"
 
       - name: Upload compiled binary artifact
         uses: actions/upload-artifact@v4

@@ -64,7 +64,7 @@ export interface PermissionCdpSession {
     method: "Browser.setPermission",
     params: {
       origin: string;
-      permission: { name: AllowedBrowserPermission };
+      permission: { name: string };
       setting: BrowserPermissionSetting;
     },
   ): Promise<unknown>;
@@ -139,7 +139,7 @@ export async function applyBrowserPermission(
 
   await cdp.send("Browser.setPermission", {
     origin: canonicalOrigin,
-    permission: { name: permission },
+    permission: { name: permission === "videoCapture" ? "camera" : permission === "audioCapture" ? "microphone" : permission },
     setting,
   });
 

@@ -134,6 +134,14 @@ export const RELAY_NEGOTIATED_CAPABILITIES = [
   RELAY_TAKEOVER_WEBCODECS_CAPABILITY,
 ] as const;
 export type RelayNegotiatedCapability = (typeof RELAY_NEGOTIATED_CAPABILITIES)[number];
+export interface ServiceUpdateSnapshot {
+  installMode: "managed" | "manual";
+  canRemoteUpdate: boolean;
+  activeTabs: number;
+  updateState: "pending" | "downloading" | "waiting" | "restarting" | "failed" | "current";
+  updateVersion?: string;
+}
+
 export const WEBRTC_MAX_SDP_BYTES = 64 * 1024;
 export const WEBRTC_MAX_ICE_CANDIDATE_CHARS = 2 * 1024;
 export const WEBRTC_MAX_CODEC_CONFIG_BASE64_CHARS = 8 * 1024;

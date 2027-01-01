@@ -263,8 +263,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   async listSkills(nodeId?: string): Promise<PortalSkillItem[]> { return fetchNodeSkills(this.relayContext(), nodeId); }
-  async triggerNodeUpdate(nodeId?: string): Promise<PortalNodeUpdateResult> {
-    return postNodeUpdate(this.relayContext(), nodeId);
+  async triggerNodeUpdate(nodeId?: string, targetVersion?: string): Promise<PortalNodeUpdateResult> {
+    return postNodeUpdate(this.relayContext(), nodeId, targetVersion);
   }
 
   async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
@@ -298,7 +298,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string
-  ): Promise<void | "stale"> {
+  ): Promise<void | "stale" | "saved" | "unsaved"> {
     return postChallengeResponse(this.relayContext(), challengeId, payload, nodeId);
   }
 

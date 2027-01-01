@@ -1,3 +1,4 @@
+import {directVideo} from "./direct-video";
 import crypto from "node:crypto";
 import {
   parseTakeoverMotionEvent,
@@ -13,6 +14,9 @@ import type { IBrowserRuntime, IStateStore } from "../../contracts/index.ts";
 export interface LocalTakeoverWsData {
   profileId: string;
   frames: TakeoverFrameWindow;
+  video?: ReturnType<typeof directVideo>;
+  requestedVideo?: boolean;
+  lastPacket?: ArrayBuffer;
   unsub: (() => void) | null;
 }
 
@@ -95,6 +99,17 @@ interface LocalTakeoverWsSocket {
 
 export function createLocalTakeoverWebSocketHandlers(browser: IBrowserRuntime) {
   const browserExt = browser as BrowserWithTakeoverStream;
+  const send = (ws:LocalTakeoverWsSocket, bytes:ArrayBuffer) => {
+    if (ws.data.video) ws.data.lastPacket = bytes;
+    ws.sendBinary(ws.data.video?.packet(bytes) ?? bytes);
+  };
+  function stopVideo(ws:LocalTakeoverWsSocket) {
+    ws.data.video?.close();
+    ws.data.video = undefined;
+    const last = ws.data.lastPacket;
+    ws.data.lastPacket = undefined;
+    return last;
+  }
   return {
     open: (ws: LocalTakeoverWsSocket) => {
       const { profileId } = ws.data;
@@ -107,11 +122,12 @@ export function createLocalTakeoverWebSocketHandlers(browser: IBrowserRuntime) {
           profileId,
           (snap) => {
             ws.data.frames.push(snapshotToStreamPacket(snap).buffer, Date.now(), (bytes) =>
-              ws.sendBinary(bytes),
+              send(ws,bytes),
             );
           },
           {
             onClose: () => {
+              stopVideo(ws);
               ws.data.frames.clear();
               try {
                 ws.close(1000, "Session ended");
@@ -126,7 +142,8 @@ export function createLocalTakeoverWebSocketHandlers(browser: IBrowserRuntime) {
       }
     },
     message: (ws: LocalTakeoverWsSocket, message: string | Buffer | Uint8Array) => {
-      if ((typeof message === "string" ? message.length : message.byteLength) > 512) return;
+      const size = typeof message === "string" ? message.length : message.byteLength;
+      if (size > 512 && (!ws.data.video || size > 65536)) return;
       if (message === "ping") {
         ws.send("pong");
         return;
@@ -142,6 +159,19 @@ export function createLocalTakeoverWebSocketHandlers(browser: IBrowserRuntime) {
         return;
       }
       const rec = parsed as Record<string, unknown>;
+      if (rec.type === "video_start" && ws.data.unsub && !ws.data.requestedVideo) {
+        ws.data.requestedVideo = true;
+        ws.data.video = directVideo(text => ws.send(text));
+        return;
+      }
+      if (rec.type === "video_answer") return ws.data.video?.answer(rec.sdp);
+      if (size > 512) return;
+      if (rec.type === "video_playing") return ws.data.video?.playing();
+      if (rec.type === "video_stop") {
+        const last = stopVideo(ws);
+        if (last) ws.data.frames.push(last,Date.now(), bytes => ws.sendBinary(bytes));
+        return;
+      }
       if (rec.type === "input") {
         const event = parseTakeoverMotionEvent(rec.event);
         if (!event || !browser.sendTakeoverInput) return;
@@ -173,10 +203,11 @@ export function createLocalTakeoverWebSocketHandlers(browser: IBrowserRuntime) {
         ws.close(1000, "Session ended");
         return;
       }
-      const rttMs = ws.data.frames.ack(Date.now(), (bytes) => ws.sendBinary(bytes));
+      const rttMs = ws.data.frames.ack(Date.now(), (bytes) => send(ws,bytes));
       if (rttMs !== undefined) browserExt.reportTakeoverViewerRtt?.(ws.data.profileId, rttMs);
     },
     close: (ws: LocalTakeoverWsSocket) => {
+      stopVideo(ws);
       ws.data.frames.clear();
       ws.data.unsub?.();
       ws.data.unsub = null;

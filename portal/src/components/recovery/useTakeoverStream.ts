@@ -1,3 +1,4 @@
+import { receiveDirectVideo } from "./direct-video";
 import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import {
   decodeTakeoverStreamPacket,
@@ -303,6 +304,7 @@ export function useTakeoverStream({
     }
 
     let closed = false;
+    let video:ReturnType<typeof receiveDirectVideo>;
     let firstFrameSeen = false;
     let connectedAt = 0;
     let firstFrameTimer: number | null = null;
@@ -327,6 +329,7 @@ export function useTakeoverStream({
       if (closed) return;
       closed = true;
       clearTimers();
+      video?.close();
       link.dispose();
       if (streamWsRef.current !== ws) return;
       viewerLinkRef.current = null;
@@ -382,6 +385,15 @@ export function useTakeoverStream({
         ws.close(1000, "Stale session");
         return;
       }
+      if (path.startsWith("/api/profiles/") && new URLSearchParams(window.location.search).get("transport") === "webrtc") {
+        try {
+          video = receiveDirectVideo(text => ws.send(text), source => {
+            if (closed || streamWsRef.current !== ws || switchingRef.current || takeoverSessionSeqRef.current !== seq) return;
+            painter.video(source);
+            setStageTransitioning(false);
+          });
+        } catch { /* Continue using WebSocket images. */ }
+      }
       // Keep HTTP fallback armed until the first valid WS binary frame arrives.
       firstFrameTimer = window.setTimeout(() => {
         if (!firstFrameSeen) {
@@ -396,6 +408,7 @@ export function useTakeoverStream({
         link.pong();
         return;
       }
+      if (video && typeof evt.data === "string") { void video.signal(evt.data); return; }
       if (!(evt.data instanceof ArrayBuffer)) {
         fallbackToHttp("Unexpected frame type");
         return;
@@ -423,6 +436,7 @@ export function useTakeoverStream({
         streamWsActiveRef.current = true;
       }
       const hdr = decoded.header;
+      video?.metadata(hdr.frameHash);
       const mimeType: "image/jpeg" | "image/webp" = hdr.mimeType === "image/webp" ? "image/webp" : "image/jpeg";
       // A visible viewer can acknowledge immediately. Withhold credits
       // while backgrounded so a hidden tab doesn't consume a live stream.
@@ -510,6 +524,7 @@ export function useTakeoverStream({
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("online", probeViewer);
       connection?.removeEventListener("change", probeViewer);
+      video?.close();
       link.dispose();
       if (viewerLinkRef.current === link) viewerLinkRef.current = null;
       closed = true;

@@ -109,6 +109,13 @@ export function createPreviewPainter() {
 
   return {
     reset,
+    video(source: HTMLVideoElement) {
+      if (!canvas || !source.videoWidth) return;
+      reset();
+      if (canvas.width !== source.videoWidth) canvas.width = source.videoWidth;
+      if (canvas.height !== source.videoHeight) canvas.height = source.videoHeight;
+      canvas.getContext("2d",{alpha:false})?.drawImage(source,0,0);
+    },
     attach(node: HTMLCanvasElement | null) {
       canvas = node;
       if (!node) reset();

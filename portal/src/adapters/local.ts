@@ -239,17 +239,18 @@ export class LocalDaemonAdapter implements PortalAdapter {
   public async respondChallenge(
     challengeId: string,
     payload: ChallengeResponsePayload,
-  ): Promise<void | "stale"> {
+  ): Promise<void | "stale" | "saved" | "unsaved"> {
     const endpoint =
       payload.decision === "cancel" || payload.decision === "deny"
         ? `/api/challenges/${encodeURIComponent(challengeId)}/cancel`
         : `/api/challenges/${encodeURIComponent(challengeId)}/respond`;
     try {
-      const result = await localFetch<{ canceled?: boolean }>(endpoint, {
+      const result = await localFetch<{ canceled?: boolean; saved?: boolean }>(endpoint, {
         method: "POST",
         body: JSON.stringify(payload),
       });
       if (result.canceled === false) return "stale";
+      if (typeof result.saved === "boolean") return result.saved ? "saved" : "unsaved";
     } catch (error) {
       if (error instanceof LocalFetchError && error.status === 404) return "stale";
       throw error;
@@ -307,10 +308,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
-  public async triggerNodeUpdate() {
+  public async triggerNodeUpdate(_nodeId?: string, targetVersion?: string) {
     return localFetch<import("../types").PortalNodeUpdateResult>("/api/daemon/update", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({targetVersion}),
     });
   }
 
@@ -419,6 +420,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         vaultStates?: import("@hansonhub/contracts/provider-issues").LiveVault[];
       }>;
       runtimeWarning?: string;
+      serviceUpdate?: import("../types").PortalNode["serviceUpdate"];
       loginService?: import("../types").PortalNode["loginService"];
       update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
     };
@@ -671,6 +673,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
             issues: statusRes.issues,
             platform: statusRes.platform || "local",
             daemonVersion: statusRes.version,
+            serviceUpdate: statusRes.serviceUpdate,
             status: (statusRes.paused ?? statusRes.settings?.paused) ? "paused" : "online",
             transport: statusRes.transport || "local",
             lastSeenAt: new Date().toISOString(),

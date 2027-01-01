@@ -1,5 +1,6 @@
 import { assertSafeProfileId, HansonError } from "../../contracts";
-import { applyBrowserPermission, isAllowedBrowserPermission } from "../browser-permissions";
+import { resolvePermission } from "../takeover/permission-bridge";
+import { resolveControls } from "../../contracts/controls";
 import { cancelDownloads } from "../download-jobs";
 import type {
   TakeoverBandwidthProfile,
@@ -22,23 +23,15 @@ function wireDialogAndPermissionHandlers(ctx: RuntimeContext): void {
     getDialogPrompt: (page) => ctx.tabs.getActiveTakeoverDialogPrompt(page),
     resolveDialog: (page, dialogId, action, promptText) =>
       ctx.tabs.resolveTakeoverDialog(page, dialogId, action, promptText),
-    resolvePermission: async (page, input) => {
-      if (!isAllowedBrowserPermission(input.permission)) {
-        throw new HansonError("VALIDATION_ERROR", `Unsupported browser permission "${input.permission}".`, {
-          reasonCode: "UNSUPPORTED_BROWSER_PERMISSION",
-        });
-      }
-      const cdp = await page.context().newCDPSession(page);
-      try {
-        if (page.isClosed() || ctx.policy.normalizeOrigin(page.url()) !== input.origin) {
-          throw new HansonError("FORBIDDEN", "Permission origin changed.");
-        }
-        await applyBrowserPermission(cdp, input.origin, input.permission, input.decision === "deny" ? "denied" : "granted");
-        return true;
-      } finally {
-        if (typeof cdp.detach === "function") await cdp.detach().catch(() => {});
-      }
+    permissionMode: (page, profileId, origin) => {
+      const owner = ctx.tabs.getPageOwner(page);
+      const profile = ctx.store?.getProfile(profileId);
+      if (!profile || profile.isProtected || profile.unmanaged || ctx.store?.getPaused()) return "block";
+      if (owner) return ctx.policy.evaluatePopups?.(owner.clientId, profileId, origin).mode ?? "block";
+      const controls = ctx.store?.controls?.read().controls;
+      return controls ? resolveControls(controls, { profileId, origin }).popups : "block";
     },
+    resolvePermission: async (page, input) => resolvePermission(page, input.promptId, input.decision),
   });
 }
 

@@ -139,12 +139,14 @@ export class TakeoverSessionManager {
   }
 
   public setDialogAndPermissionHandlers(handlers: {
+    permissionMode?: TakeoverRuntimeContext["permissionMode"];
     getDialogPrompt?: TakeoverRuntimeContext["getDialogPrompt"];
     resolveDialog?: TakeoverRuntimeContext["resolveDialog"];
     resolvePermission?: TakeoverRuntimeContext["resolvePermission"];
   }): void {
     this.ctx.getDialogPrompt = handlers.getDialogPrompt;
     this.ctx.resolveDialog = handlers.resolveDialog;
+    this.ctx.permissionMode = handlers.permissionMode;
     this.ctx.resolvePermission = handlers.resolvePermission;
   }
 

@@ -255,46 +255,32 @@ export function deriveOutdatedNodes(
   referenceVersion?: string | null,
 ): { targetVersion: string | null; outdatedNodes: PortalOutdatedNode[] } {
   const activeNodes = nodes.filter((node) => node.status !== "revoked");
-  const candidates: string[] = [];
-  if (update?.updateAvailable && update.latestVersion && parseVersionTuple(update.latestVersion)) {
-    candidates.push(update.latestVersion.trim().replace(/^v/i, ""));
+  const latest = new Map<boolean, string>();
+  function consider(raw?: string | null) {
+    if (!raw || !parseVersionTuple(raw)) return;
+    const version = raw.trim().replace(/^v/i, "");
+    const beta = version.includes("-beta.");
+    const prev = latest.get(beta);
+    if (!prev || compareDaemonSemver(version, prev) > 0) latest.set(beta, version);
   }
-  if (referenceVersion && parseVersionTuple(referenceVersion)) {
-    candidates.push(referenceVersion.trim().replace(/^v/i, ""));
-  }
-  for (const node of activeNodes) {
-    if (node.daemonVersion && parseVersionTuple(node.daemonVersion)) {
-      candidates.push(node.daemonVersion.trim().replace(/^v/i, ""));
-    }
-  }
-  if (candidates.length === 0) {
-    return { targetVersion: null, outdatedNodes: [] };
-  }
-  let targetVersion = candidates[0]!;
-  for (let i = 1; i < candidates.length; i += 1) {
-    if (compareDaemonSemver(candidates[i]!, targetVersion) > 0) {
-      targetVersion = candidates[i]!;
-    }
-  }
+  if (update?.updateAvailable) consider(update.latestVersion);
+  consider(referenceVersion);
+  for (const node of activeNodes) consider(node.daemonVersion);
   const outdatedNodes: PortalOutdatedNode[] = activeNodes
-    .filter((node) => {
-      const current = node.daemonVersion?.trim().replace(/^v/i, "");
-      return Boolean(current && parseVersionTuple(current) && compareDaemonSemver(current, targetVersion) < 0);
+    .flatMap(node => {
+      const currentVersion = node.daemonVersion?.trim().replace(/^v/i, "");
+      if (!currentVersion || !parseVersionTuple(currentVersion)) return [];
+      const targetVersion = latest.get(currentVersion.includes("-beta."));
+      if (!targetVersion || compareDaemonSemver(currentVersion, targetVersion) >= 0) return [];
+      return [{ nodeId: node.id, nodeName: node.name?.trim() || node.id, platform: node.platform || "unknown",
+        status: node.status, currentVersion, targetVersion }];
     })
-    .map((node) => ({
-      nodeId: node.id,
-      nodeName: node.name?.trim() || node.id,
-      platform: node.platform || "unknown",
-      status: node.status,
-      currentVersion: node.daemonVersion!.trim().replace(/^v/i, ""),
-      targetVersion,
-    }))
     .sort((a, b) => {
       if (a.status === "online" && b.status !== "online") return -1;
       if (a.status !== "online" && b.status === "online") return 1;
       return a.nodeName.localeCompare(b.nodeName);
     });
-  return { targetVersion, outdatedNodes };
+  return { targetVersion: outdatedNodes[0]?.targetVersion ?? latest.values().next().value ?? null, outdatedNodes };
 }
 
 export interface DerivePortalNotificationsInput {
@@ -648,9 +634,10 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
     input.status?.update,
     input.referenceVersion,
   );
+  const targets = [...new Set(rawOutdatedNodes.map(node => node.targetVersion))].sort();
   const rawUpdateGroupId =
     rawOutdatedNodes.length > 0 && rawUpdateTarget
-      ? `advisory:daemon-update:${rawUpdateTarget}`
+      ? `advisory:daemon-update:${targets.join(",")}`
       : null;
   const updateDismissed = Boolean(rawUpdateGroupId && dismissedAdvisories.has(rawUpdateGroupId));
   const outdatedNodes = updateDismissed ? [] : rawOutdatedNodes;

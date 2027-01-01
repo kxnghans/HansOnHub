@@ -212,6 +212,7 @@ export function createAdminStatusHelpers(ctx: AdminRouteContext): AdminStatusHel
         detectedPayments,
         providerControls?.payments,
       ),
+      serviceUpdate: options.getServiceUpdate?.(),
       update: getUpdateStatus?.() ?? null,
       onboarding: buildOnboardingConfig({ host, port }),
     };
@@ -494,7 +495,8 @@ export async function handleStatusAndPeersRoutes(
         restarting: false,
       });
     }
-    const result = await triggerDaemonUpdate();
+    const body = await readJsonBody(request, {allowEmpty:true}) as {targetVersion?:unknown} | null;
+    const result = await triggerDaemonUpdate(typeof body?.targetVersion === "string" ? body.targetVersion : undefined);
     return jsonResponse(result);
   }
 
