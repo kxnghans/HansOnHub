@@ -1,4 +1,5 @@
 import { assertSafeProfileId, HansonError } from "../../contracts";
+import { applyBrowserPermission, isAllowedBrowserPermission } from "../browser-permissions";
 import { cancelDownloads } from "../download-jobs";
 import type {
   TakeoverBandwidthProfile,
@@ -14,6 +15,28 @@ import type {
 import { dismissTakeoverTargets, isTakeoverTargetAvailable } from "./auth-challenges";
 import { hasTakeoverVaultEntry } from "./takeover-autofill";
 import type { RuntimeContext } from "./types";
+
+function wireDialogAndPermissionHandlers(ctx: RuntimeContext): void {
+  ctx.takeoverSessions.setDialogAndPermissionHandlers({
+    getDialogPrompt: (page) => ctx.tabs.getActiveTakeoverDialogPrompt(page),
+    resolveDialog: (page, dialogId, action, promptText) =>
+      ctx.tabs.resolveTakeoverDialog(page, dialogId, action, promptText),
+    resolvePermission: async (page, input) => {
+      if (!isAllowedBrowserPermission(input.permission)) {
+        throw new HansonError("VALIDATION_ERROR", `Unsupported browser permission "${input.permission}".`, {
+          reasonCode: "UNSUPPORTED_BROWSER_PERMISSION",
+        });
+      }
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        await applyBrowserPermission(cdp, input.origin, input.permission, input.decision === "deny" ? "denied" : "granted");
+        return true;
+      } finally {
+        if (typeof cdp.detach === "function") await cdp.detach().catch(() => {});
+      }
+    },
+  });
+}
 
 export function runtimeAssertTakeoverAllowed(ctx: RuntimeContext, id: string) {
   if (ctx.store?.getPaused()) {
@@ -103,6 +126,7 @@ async function takeOverObservedTab(
   ctx.onPendingRequestCreated();
   let starting = false;
   try {
+    wireDialogAndPermissionHandlers(ctx);
     cancelDownloads((owner) => owner.homeDir === ctx.homeDir && owner.profileId === id);
     await Promise.allSettled(work.map(([, task]) => task));
     check();
@@ -143,6 +167,7 @@ export async function runtimeTakeOver(
   },
 ): Promise<TakeoverFrameSnapshot | undefined> {
   runtimeAssertTakeoverAllowed(ctx, id);
+  wireDialogAndPermissionHandlers(ctx);
   const mode: TakeoverMode = options?.mode ?? "control";
   if (options?.handoffId) {
     if (!options.remote || mode !== "control") {
@@ -435,6 +460,7 @@ export async function runtimeStartTakeoverStream(
   options?: TakeoverStreamOptions,
 ): Promise<TakeoverFrameSnapshot> {
   runtimeAssertTakeoverAllowed(ctx, id);
+  wireDialogAndPermissionHandlers(ctx);
   const mode: TakeoverMode = options?.mode ?? "control";
   if (mode === "control" && !ctx.store?.recovery?.state(id).paused) {
     throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to stream frames.");
@@ -463,6 +489,7 @@ export async function runtimeGetTakeoverFrame(
     return null;
   }
   runtimeAssertTakeoverAllowed(ctx, id);
+  wireDialogAndPermissionHandlers(ctx);
   const owner = options?.streamOwner;
   const frame = await ctx.takeoverSessions.getLatestFrame(id, options);
   runtimeAssertTakeoverAllowed(ctx, id);
@@ -477,6 +504,7 @@ export async function runtimeSendTakeoverInput(
   options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean },
 ): Promise<TakeoverFrameSnapshot | null> {
   runtimeAssertTakeoverAllowed(ctx, id);
+  wireDialogAndPermissionHandlers(ctx);
   if (!ctx.takeoverSessions.isActive(id) && !ctx.store?.recovery?.state(id).paused) {
     throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
   }

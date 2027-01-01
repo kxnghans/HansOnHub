@@ -64,6 +64,17 @@ export interface PortalVaultKeySummary {
   canBind?: true;
 }
 
+export interface PortalSkillItem {
+  name: string;
+  description: string;
+  scope: string;
+  version: string;
+  revision: string;
+  trustLabel: "[TRUSTED HANSONHUB SKILL]" | "[USER-AUTHORED PLAYBOOK]";
+  files: string[];
+  content?: string;
+}
+
 export interface PortalUpdateSummary {
   latestVersion: string | null;
   updateAvailable: boolean;
@@ -627,7 +638,9 @@ export type TakeoverInputEvent =
   | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean }
   | { type: "reset_viewport" }
   | { type: "switch_page"; pageIndex: number }
-  | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
+  | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile }
+  | { type: "resolve_dialog"; dialogId: string; action: "accept" | "dismiss"; promptText?: string }
+  | { type: "resolve_permission"; promptId: string; origin: string; permission: string; decision: "allow_once" | "remember" | "deny" };
 
 export interface TakeoverCallInput {
   targetId?: string;
@@ -777,6 +790,7 @@ export interface PortalAdapter {
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
+  listSkills?(nodeId?: string): Promise<PortalSkillItem[]>;
   bindVaultKey?(input: {
     profileId: string;
     origin: string;

@@ -592,6 +592,14 @@ export async function dispatchTakeoverInput(
       }
       break;
     }
+
+    case "resolve_dialog":
+      await ctx.resolveDialog?.(session.page, event.dialogId, event.action, event.promptText);
+      break;
+
+    case "resolve_permission":
+      await ctx.resolvePermission?.(session.page, event);
+      break;
   }
 
   if (motion && motionIsStale()) return null;

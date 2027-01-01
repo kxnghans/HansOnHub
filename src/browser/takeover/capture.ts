@@ -160,10 +160,17 @@ async function captureSnapshotUncached(
   }
   session.lastKnownUrl = url;
   session.lastKnownTitle = title;
+  const dialogPrompt = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : undefined;
   // A newer compositor frame wins over a slow screenshot. Still return the
   // fresh editability probe to the operator who just tapped a field.
   if (session.latestFrame && session.latestFrame !== priorFrame) {
-    return { ...session.latestFrame, activeInput, openPages, barrier: session.lastBarrier };
+    return {
+      ...session.latestFrame,
+      activeInput,
+      openPages,
+      barrier: session.lastBarrier,
+      ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
+    };
   }
   if (priorPending === session.pendingPaint) clearPendingPaint(session);
   const frameHash = hashFrameData(result.data);
@@ -201,6 +208,7 @@ async function captureSnapshotUncached(
     barrier: session.lastBarrier,
     activeInput,
     ...(openPages ? { openPages } : {}),
+    ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
   };
   session.latestFrame = snapshot;
   if (
@@ -213,6 +221,7 @@ async function captureSnapshotUncached(
       priorFrame.bandwidthProfile !== snapshot.bandwidthProfile ||
       priorFrame.barrier?.barrierKind !== snapshot.barrier?.barrierKind ||
       priorFrame.agentAction?.ts !== snapshot.agentAction?.ts ||
+      priorFrame.dialogPrompt?.dialogId !== snapshot.dialogPrompt?.dialogId ||
       priorFrame.openPages !== openPages)
   ) {
     for (const listener of session.listeners) {
@@ -306,6 +315,8 @@ export function maybeUnchangedFrame(
       barrier: snap.barrier,
       activeInput: snap.activeInput,
       ...(snap.openPages ? { openPages: snap.openPages } : {}),
+      ...(snap.dialogPrompt !== undefined ? { dialogPrompt: snap.dialogPrompt } : {}),
+      ...(snap.permissionPrompt !== undefined ? { permissionPrompt: snap.permissionPrompt } : {}),
     };
   }
   return snap;

@@ -591,12 +591,17 @@ export function Recovery({
       onShowHud={showHud} onTuckHud={tuckHud} onToggleHud={toggleHud}
       onNavigateBack={() => { void inputHandlers.sendInput({ type: "key", key: "ArrowLeft", code: "ArrowLeft", modifiers: 1 }); s.setStatusNote("Navigated back"); }}
       onReloadPage={() => { void inputHandlers.sendInput({ type: "key", key: "F5", code: "F5" }); s.setStatusNote("Reloaded"); }}
-      onRespondDialog={({ accept, promptText }) => {
-        if (accept && promptText !== undefined) void inputHandlers.sendInput({ type: "type", text: promptText });
-        void inputHandlers.sendInput({ type: "key", key: accept ? "Enter" : "Escape" });
+      onRespondDialog={({ dialogId, accept, promptText }) => {
+        void inputHandlers.sendInput({ type: "resolve_dialog", dialogId, action: accept ? "accept" : "dismiss", ...(promptText !== undefined ? { promptText } : {}) });
         s.setStatusNote(accept ? "Done" : "Dismissed");
       }}
-      onRespondPermission={({ decision }) => { s.setStatusNote(decision === "deny" ? "Denied" : decision === "remember_site" ? "Saved for site" : "Allowed once"); }}
+      onRespondPermission={({ promptId, decision }) => {
+        const perm = s.frame?.permissionPrompt;
+        if (perm?.promptId === promptId) {
+          void inputHandlers.sendInput({ type: "resolve_permission", promptId, origin: perm.origin, permission: perm.permission, decision: decision === "remember_site" ? "remember" : decision });
+        }
+        s.setStatusNote(decision === "deny" ? "Denied" : decision === "remember_site" ? "Saved for site" : "Allowed once");
+      }}
       onTogglePagesExpanded={() => s.setPagesExpanded((prev) => !prev)}
       onClosePagesExpanded={() => s.setPagesExpanded(false)}
       onBeginTabChipHold={beginTabChipHold}

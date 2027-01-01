@@ -280,6 +280,18 @@ export class LocalDaemonAdapter implements PortalAdapter {
     }
   }
 
+  public async listSkills(): Promise<import("../types").PortalSkillItem[]> {
+    try {
+      const res = await localFetch<{ skills?: import("../types").PortalSkillItem[] }>(
+        "/api/skills",
+        { method: "GET" },
+      );
+      return Array.isArray(res.skills) ? res.skills : [];
+    } catch {
+      return [];
+    }
+  }
+
   public async bindVaultKey(input: {
     profileId: string;
     origin: string;

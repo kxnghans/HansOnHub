@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual, type KeyObject } from "node:crypto";
 import type { CDPSession, Page } from "playwright-core";
 import { z } from "zod";
+import type { BrowserPermissionPrompt, TakeoverDialogPrompt } from "@hansonhub/contracts/relay-protocol";
 import type { ActiveProfileSessions } from "../active-profile-sessions";
 
 export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
@@ -101,6 +102,23 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("set_bandwidth"),
       bandwidthProfile: z.enum(["high", "balanced", "low", "cellular"]),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("resolve_dialog"),
+      dialogId: z.string().min(1).max(128),
+      action: z.enum(["accept", "dismiss"]),
+      promptText: z.string().max(4_096).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("resolve_permission"),
+      promptId: z.string().min(1).max(128),
+      origin: z.string().min(1).max(512),
+      permission: z.string().min(1).max(64),
+      decision: z.enum(["allow_once", "remember", "deny"]),
     })
     .strict(),
 ]);
@@ -293,6 +311,10 @@ export interface TakeoverFrameSnapshot {
   activeInput?: TakeoverActiveInputInfo | null;
   /** Open tabs/popups in this operator-authenticated profile context when >= 2 pages exist. */
   openPages?: TakeoverOpenPageSummary[];
+  /** Active unmodified JavaScript dialog (`alert`/`confirm`/`prompt`/`beforeunload`) during Take Over. */
+  dialogPrompt?: TakeoverDialogPrompt | null;
+  /** Active browser permission prompt surfaced during Take Over. */
+  permissionPrompt?: BrowserPermissionPrompt | null;
   /** Transient clipboard result returned only on `clipboard_read`; never cached on latestFrame or logged. */
   copiedText?: string;
   /** True when `clipboard_read` refused to read a password or secret-tagged field. */
@@ -321,6 +343,8 @@ export interface TakeoverUnchangedFrame {
   barrier?: TakeoverBarrierClassification | null;
   activeInput?: TakeoverActiveInputInfo | null;
   openPages?: TakeoverOpenPageSummary[];
+  dialogPrompt?: TakeoverDialogPrompt | null;
+  permissionPrompt?: BrowserPermissionPrompt | null;
   /** Transient clipboard result returned only on `clipboard_read`; never cached on latestFrame or logged. */
   copiedText?: string;
   /** True when `clipboard_read` refused to read a password or secret-tagged field. */
@@ -435,6 +459,22 @@ export interface TakeoverRuntimeContext {
   readonly onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
   readonly onSessionClosed?: (profileId: string, mode: TakeoverMode) => void;
   readonly onPageSwitched?: (profileId: string, page: Page) => void;
+  getDialogPrompt?: (page: Page) => TakeoverDialogPrompt | null;
+  resolveDialog?: (
+    page: Page,
+    dialogId: string,
+    action: "accept" | "dismiss",
+    promptText?: string,
+  ) => Promise<boolean>;
+  resolvePermission?: (
+    page: Page,
+    input: {
+      promptId: string;
+      origin: string;
+      permission: string;
+      decision: "allow_once" | "remember" | "deny";
+    },
+  ) => Promise<boolean>;
 }
 
 export const DEFAULT_OPERATOR_ID = "operator";

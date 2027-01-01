@@ -116,6 +116,9 @@ export class TakeoverSessionManager {
     onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
     onSessionClosed?: (profileId: string, mode: TakeoverMode) => void;
     onPageSwitched?: (profileId: string, page: Page) => void;
+    getDialogPrompt?: TakeoverRuntimeContext["getDialogPrompt"];
+    resolveDialog?: TakeoverRuntimeContext["resolveDialog"];
+    resolvePermission?: TakeoverRuntimeContext["resolvePermission"];
   }) {
     this.defaultScreencastIdlePauseMs = Math.max(
       100,
@@ -127,7 +130,20 @@ export class TakeoverSessionManager {
       onSessionExpired: options?.onSessionExpired,
       onSessionClosed: options?.onSessionClosed,
       onPageSwitched: options?.onPageSwitched,
+      getDialogPrompt: options?.getDialogPrompt,
+      resolveDialog: options?.resolveDialog,
+      resolvePermission: options?.resolvePermission,
     };
+  }
+
+  public setDialogAndPermissionHandlers(handlers: {
+    getDialogPrompt?: TakeoverRuntimeContext["getDialogPrompt"];
+    resolveDialog?: TakeoverRuntimeContext["resolveDialog"];
+    resolvePermission?: TakeoverRuntimeContext["resolvePermission"];
+  }): void {
+    this.ctx.getDialogPrompt = handlers.getDialogPrompt;
+    this.ctx.resolveDialog = handlers.resolveDialog;
+    this.ctx.resolvePermission = handlers.resolvePermission;
   }
 
   /** Return the authoritative live Playwright Page currently attached to an active stream, or `null`. */
@@ -517,6 +533,7 @@ export class TakeoverSessionManager {
       session.lastKnownUrl = url;
       const openPages = await collectOpenPages(session, false);
       if (!session.latestFrame || this.sessions.get(profileId) !== session) return null;
+      const dialogPrompt = this.ctx.getDialogPrompt ? this.ctx.getDialogPrompt(session.page) : undefined;
       session.latestFrame = {
         ...session.latestFrame,
         url,
@@ -532,6 +549,7 @@ export class TakeoverSessionManager {
         lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
         bandwidthProfile: session.bandwidthProfile,
         barrier: session.lastBarrier,
+        ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
         ...(openPages ? { openPages } : { openPages: undefined }),
       };
       return maybeUnchangedFrame(session, session.latestFrame, clientHash);

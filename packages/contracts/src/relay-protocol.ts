@@ -233,6 +233,10 @@ export const RELAY_TAKEOVER_ACTIONS = [
   "challenge_cancel",
   "vault_setup",
   "vault_plugin_decision",
+  "vaults_keys",
+  "vaults_infisical_scope",
+  "vaults_bindings",
+  "skills_list",
   "daemon_update",
 ] as const;
 

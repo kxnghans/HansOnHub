@@ -147,17 +147,80 @@ export async function preflightTargetInteraction(params: {
 
   const rawTarget = await handle
     .evaluate((el) => {
-      const control = el.closest('button, a, [role="button"], [role="menuitem"], input[type="button"]');
+      const SKIP_TAGS = new Set(["TEMPLATE", "SCRIPT", "STYLE", "NOSCRIPT"]);
+      const isHiddenElement = (node: Element): boolean => {
+        if (SKIP_TAGS.has(node.tagName.toUpperCase())) return true;
+        if (node.hasAttribute?.("hidden") || (node as HTMLElement).hidden === true) return true;
+        if (node.getAttribute?.("aria-hidden") === "true") return true;
+        const inlineStyle = node.getAttribute?.("style") ?? "";
+        if (/\b(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(inlineStyle)) return true;
+        if (typeof getComputedStyle === "function") {
+          try {
+            const style = getComputedStyle(node);
+            if (style.display === "none" || style.visibility === "hidden") return true;
+          } catch {
+            // Ignore detached or synthetic nodes where getComputedStyle throws.
+          }
+        }
+        return false;
+      };
+      const extractVisibleText = (root: Element | null | undefined): string => {
+        if (!root || isHiddenElement(root)) return "";
+        const childNodes = root.childNodes;
+        if (!childNodes || childNodes.length === 0) {
+          return typeof root.textContent === "string" ? root.textContent.replace(/\s+/g, " ").trim() : "";
+        }
+        const parts: string[] = [];
+        const walk = (node: Node): void => {
+          if (node.nodeType === 3) {
+            const text = (node.nodeValue ?? "").replace(/\s+/g, " ").trim();
+            if (text) parts.push(text);
+            return;
+          }
+          if (node.nodeType !== 1) return;
+          const child = node as Element;
+          if (isHiddenElement(child)) return;
+          const kids = child.childNodes;
+          if (!kids || kids.length === 0) return;
+          for (let i = 0; i < kids.length; i += 1) {
+            walk(kids[i]!);
+          }
+        };
+        for (let i = 0; i < childNodes.length; i += 1) {
+          walk(childNodes[i]!);
+        }
+        return parts.join(" ").replace(/\s+/g, " ").trim();
+      };
+      const resolveVisibleLabelledBy = (node: Element | null | undefined): string => {
+        const rawIds = node?.getAttribute?.("aria-labelledby")?.trim();
+        if (!rawIds || !node?.ownerDocument?.getElementById) return "";
+        const parts: string[] = [];
+        for (const id of rawIds.split(/\s+/)) {
+          if (!id) continue;
+          const refEl = node.ownerDocument.getElementById(id);
+          const refText = extractVisibleText(refEl);
+          if (refText) parts.push(refText);
+        }
+        return parts.join(" ").replace(/\s+/g, " ").trim();
+      };
+
+      const control = el.closest(
+        'button, a, [role="button"], [role="menuitem"], input[type="button"], input[type="submit"]',
+      );
+      const visibleControl = control && !isHiddenElement(control) ? control : null;
       const label =
-        control?.getAttribute("aria-label") ||
-        (control?.tagName === "INPUT" ? control.getAttribute("value") : control?.textContent) ||
-        control?.getAttribute("title");
+        visibleControl?.getAttribute?.("aria-label")?.trim() ||
+        resolveVisibleLabelledBy(visibleControl) ||
+        (visibleControl?.tagName === "INPUT"
+          ? visibleControl.getAttribute?.("value")?.trim()
+          : extractVisibleText(visibleControl)) ||
+        visibleControl?.getAttribute?.("title")?.trim();
       return {
         target: [
           el.id,
           el.getAttribute("name"),
-          el.getAttribute("aria-label"),
-          el.tagName === "BUTTON" ? el.textContent?.slice(0, 100) : "",
+          isHiddenElement(el) ? "" : el.getAttribute("aria-label"),
+          el.tagName === "BUTTON" ? extractVisibleText(el).slice(0, 100) : "",
         ].join(" "),
         activationLabel: label?.trim().slice(0, 120) ?? "",
       };
@@ -181,6 +244,7 @@ export async function preflightTargetInteraction(params: {
       DELETE_ACTION_PATTERN.test(rawTarget?.activationLabel ?? "")) ||
     ((isClick || isEnterPress) &&
       (PAYMENT_SUBMIT_PATTERN.test(target) ||
+        PAYMENT_SUBMIT_PATTERN.test(rawTarget?.activationLabel ?? "") ||
         (await handle
           .evaluate((el, enterPress) => {
             if (el instanceof HTMLButtonElement) {
@@ -205,10 +269,10 @@ export async function preflightTargetInteraction(params: {
           }, isEnterPress)
           .catch(() => false))));
 
-  const sensitiveCategory = detectSensitiveActionCategory(
-    effectiveAction.type,
-    rawTarget?.activationLabel || target || effectiveAction.selector,
-  );
+  const sensitiveCategory =
+    detectSensitiveActionCategory(effectiveAction.type, rawTarget?.activationLabel ?? "") ??
+    detectSensitiveActionCategory(effectiveAction.type, target) ??
+    detectSensitiveActionCategory(effectiveAction.type, effectiveAction.selector);
 
   // Preflight validation BEFORE approval consumption or recovery journal entry so invalid
   // secret targets, oversized pastes, or invalid drag destinations never burn one-use approvals.

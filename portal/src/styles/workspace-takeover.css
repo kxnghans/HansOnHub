@@ -1371,14 +1371,14 @@
 
 @media (max-width: 480px) {
   .takeover-floating-bottom:has(.is-control-dock) {
-    padding-inline: 3px;
+    padding-inline: 6px;
   }
 
   .takeover-dock-pill.is-control-dock {
     /* Keep balanced breathing room between icons, input toggle, and Hand back / Done pill. */
     max-width: calc(100vw - 12px);
     flex-wrap: nowrap;
-    gap: 6px;
+    gap: 4px;
     padding: 4px 6px;
     border-radius: 999px;
   }
@@ -1390,16 +1390,111 @@
   }
 
   .is-control-dock .takeover-dock-primary {
-    padding: 0 12px;
-    gap: 5px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 11px;
+    gap: 4px;
     font-size: 12px;
+    flex-shrink: 0;
   }
 
   .is-control-dock .takeover-dock-icon-btn {
-    flex: 0 1 36px;
+    flex: 0 0 36px;
     min-width: 34px;
     width: 36px;
     height: 36px;
+    min-height: 36px;
+  }
+
+  .is-control-dock .takeover-input-toggle {
+    grid-template-columns: repeat(2, 34px);
+    height: 38px;
+    padding: 2px;
+  }
+
+  .is-control-dock .takeover-input-opt {
+    width: 34px;
+    height: 32px;
+  }
+
+  .is-control-dock .takeover-input-thumb {
+    width: 34px;
+    height: 32px;
+  }
+
+  .is-control-dock .takeover-input-toggle.is-trackpad .takeover-input-thumb {
+    transform: translate3d(34px, 0, 0);
+  }
+}
+
+/* Keep all control-dock buttons permanently visible on one single row at 320px–360px.
+   320px budget: 8px outer + 10px dock pad + 10px gaps (5x2) + 120px icons (4x30)
+   + 62px toggle (2x28 + 4 + 2) + <=96px Hand back (14 pad + 13 icon + 3 gap + 2 border + <=64 text)
+   = <=306px <= 320px (no overflow, no wrap, full hit-testing). */
+@media (max-width: 360px) {
+  .takeover-floating-bottom:has(.is-control-dock) {
+    padding-inline: 4px;
+  }
+
+  .takeover-dock-pill.is-control-dock {
+    max-width: calc(100vw - 8px);
+    gap: 2px;
+    padding: 3px 5px;
+  }
+
+  .is-control-dock .takeover-dock-icon-btn {
+    flex: 0 0 30px;
+    min-width: 30px;
+    width: 30px;
+    height: 34px;
+    min-height: 34px;
+  }
+
+  .is-control-dock .takeover-dock-icon-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .is-control-dock .takeover-input-toggle {
+    grid-template-columns: repeat(2, 28px);
+    height: 34px;
+    padding: 2px;
+  }
+
+  .is-control-dock .takeover-input-opt {
+    width: 28px;
+    height: 28px;
+  }
+
+  .is-control-dock .takeover-input-opt svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .is-control-dock .takeover-input-thumb {
+    width: 28px;
+    height: 28px;
+  }
+
+  .is-control-dock .takeover-input-toggle.is-trackpad .takeover-input-thumb {
+    transform: translate3d(28px, 0, 0);
+  }
+
+  .is-control-dock .takeover-dock-primary {
+    height: 34px;
+    min-height: 34px;
+    min-width: 0;
+    padding: 0 7px;
+    gap: 3px;
+    font-size: 11px;
+    letter-spacing: -0.015em;
+    flex-shrink: 0;
+  }
+
+  .is-control-dock .takeover-dock-primary svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
   }
 }
 

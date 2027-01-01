@@ -3,6 +3,7 @@ import type {
   ApprovalReviewScreenshot,
   ChallengeResponsePayload,
   PortalNodeUpdateResult,
+  PortalSkillItem,
   TakeoverAction,
   TakeoverCallInput,
   TakeoverCallResult,
@@ -73,6 +74,27 @@ export async function postNodeUpdate(
     updateCommand: "hansonhub update",
     message: parsed?.error?.message || "Could not reach the device to update.",
   };
+}
+
+export async function fetchNodeSkills(
+  ctx: TakeoverRelayContext,
+  nodeId?: string
+): Promise<PortalSkillItem[]> {
+  const token = ctx.getAccessToken();
+  if (!token || !nodeId) return [];
+  const res = await fetch(`${ctx.getRelayUrl()}/nodes/${encodeURIComponent(nodeId)}/takeover`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    cache: "no-store",
+    body: JSON.stringify({ profileId: "skills", action: "skills_list" }),
+  });
+  if (!res.ok) return [];
+  const parsed = (await res.json().catch(() => null)) as
+    | { skills?: PortalSkillItem[]; data?: { skills?: PortalSkillItem[] } }
+    | null;
+  if (Array.isArray(parsed?.skills)) return parsed.skills;
+  if (Array.isArray(parsed?.data?.skills)) return parsed.data.skills;
+  return [];
 }
 
 export async function postVaultSetupEnvelope(

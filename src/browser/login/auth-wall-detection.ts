@@ -1,6 +1,7 @@
 import jsQR from "jsqr";
 import type { Page } from "playwright-core";
 import type { AgentAuthBlockerPayload, QrChallengeMetadata } from "../../contracts";
+import { build2faGuidance, type TwoFactorGuidanceResult } from "./blind-fill-diagnostics";
 import {
   AUTH_METHOD_PATH_SOURCE,
   AUTH_METHOD_TEXT_SOURCE,
@@ -112,6 +113,14 @@ export interface DetectedAuthWall {
   isChallengeSelectionPage?: boolean;
   /** Redacted, enum-only auth rejection category detected on the wall (zero raw DOM text). */
   authErrorCode?: "identity_verification_failed" | "invalid_credentials" | "rate_limited" | null;
+  /** True when the page is a 2FA / authenticator setup or enrollment screen. */
+  isTwoFactorEnrollment?: boolean;
+  /** True when visible copy indicates a previous OTP / verification code was rejected or expired. */
+  otpCodeRejected?: boolean;
+  /** Remaining seconds in the current 30-second TOTP window for authenticator/enrollment walls. */
+  totpRolloverSecondsRemaining?: number;
+  /** Structured non-secret 2FA operator/agent guidance derived from wall signals. */
+  twoFactorGuidance?: TwoFactorGuidanceResult;
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
@@ -521,6 +530,17 @@ async function detectAuthWallOnTarget(
         /\b(?:select a verification method|choose how (?:you want )?to verify|choose a way to sign in|verify your identity)\b/i.test(
           bodyText,
         );
+      const isTwoFactorEnrollment =
+        /\b(?:set\s+up|setup|enroll(?:ment)?|enable|configure|link)\s+(?:your\s+|an?\s+)?(?:two[\s-]?factor|2fa|mfa|totp|authenticator(?:\s+app)?)\b/i.test(
+          bodyText,
+        ) ||
+        /\b(?:save\s+(?:your\s+|these\s+)?(?:recovery|backup)\s+codes|manual\s+(?:entry|setup)\s+key|scan\s+(?:this\s+|the\s+)?qr\s+code\s+with\s+(?:your\s+)?authenticator)\b/i.test(
+          bodyText,
+        );
+      const otpCodeRejected =
+        /\b(?:(?:invalid|incorrect|wrong|expired)\s+(?:verification\s+|security\s+|one-time\s+|otp\s+|2fa\s+|authenticator\s+)?code|code\s+(?:is\s+)?(?:invalid|incorrect|expired|wrong))\b/i.test(
+          bodyText,
+        );
 
       // Classify locally. Multiple channels (e.g. a method picker) are ambiguous.
       const channels = [
@@ -591,6 +611,8 @@ async function detectAuthWallOnTarget(
         hasChallengeRoute,
         isChallengeSelectionPage: isChallengeSelectionPage && !blocker,
         authErrorCode,
+        isTwoFactorEnrollment,
+        otpCodeRejected,
       };
     },
     {
@@ -698,6 +720,32 @@ async function detectAuthWallOnTarget(
       : "unclassified"
     : undefined;
 
+  const isTwoFactorEnrollment =
+    Boolean(raw.isTwoFactorEnrollment) || qrSuppressionReason === "sensitive_provisioning";
+  const otpCodeRejected = Boolean(raw.otpCodeRejected);
+  const needsTotpGuidance =
+    isTwoFactorEnrollment ||
+    (raw.blocker === "otp_required" && (raw.otpMethod === "authenticator" || otpCodeRejected));
+  const totpRolloverSecondsRemaining =
+    isTwoFactorEnrollment || (raw.blocker === "otp_required" && raw.otpMethod === "authenticator")
+      ? 30 - (Math.floor(Date.now() / 1000) % 30)
+      : undefined;
+  const twoFactorGuidance = needsTotpGuidance
+    ? build2faGuidance({
+        method:
+          raw.otpMethod === "sms"
+            ? "sms"
+            : raw.otpMethod === "email"
+              ? "email"
+              : "totp",
+        ...(totpRolloverSecondsRemaining !== undefined
+          ? { rolloverSecondsRemaining: totpRolloverSecondsRemaining }
+          : {}),
+        ...(otpCodeRejected ? { previousCodeRejected: true } : {}),
+        ...(isTwoFactorEnrollment ? { isEnrollmentScreen: true } : {}),
+      })
+    : undefined;
+
   return {
     originMatches: raw.originMatches,
     blocker: raw.blocker,
@@ -719,6 +767,10 @@ async function detectAuthWallOnTarget(
     hasChallengeRoute: raw.hasChallengeRoute,
     isChallengeSelectionPage: raw.isChallengeSelectionPage,
     authErrorCode: raw.authErrorCode ?? null,
+    ...(isTwoFactorEnrollment ? { isTwoFactorEnrollment: true } : {}),
+    ...(otpCodeRejected ? { otpCodeRejected: true } : {}),
+    ...(totpRolloverSecondsRemaining !== undefined ? { totpRolloverSecondsRemaining } : {}),
+    ...(twoFactorGuidance ? { twoFactorGuidance } : {}),
   };
 }
 

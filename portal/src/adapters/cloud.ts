@@ -15,6 +15,7 @@ import type {
   PortalAuditPageResult,
   PortalHubControls,
   PortalNodeUpdateResult,
+  PortalSkillItem,
   PortalSnapshot,
   PortalSubscriptionInfo,
   PresetSelection,
@@ -79,6 +80,7 @@ import { projectSignedOutSnapshot } from "./cloud/snapshot-project";
 import {
   executeTakeoverAction,
   fetchApprovalReviewScreenshot,
+  fetchNodeSkills,
   postChallengeResponse,
   postNodeUpdate,
   postVaultPluginDecision,
@@ -260,6 +262,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return saveHubControlsRpc(this.mutationsHost(), hub, expectedRevision);
   }
 
+  async listSkills(nodeId?: string): Promise<PortalSkillItem[]> { return fetchNodeSkills(this.relayContext(), nodeId); }
   async triggerNodeUpdate(nodeId?: string): Promise<PortalNodeUpdateResult> {
     return postNodeUpdate(this.relayContext(), nodeId);
   }
