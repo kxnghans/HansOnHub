@@ -206,7 +206,7 @@ export async function runtimeSignInWithVault(
         ...await observeChoices(),
         ...attachCurrent(),
         summary: `No origin-bound vault login account configured for ${origin}.`,
-        next_action: "Call list_vault_accounts to pick a vault_folder key (1-tap Portal confirmation), bind a local vault account, or sign in via Take Over.",
+        next_action: "Call list_vault_accounts to choose a vault_folder key, bind a local vault account, or sign in via Take Over.",
         takeover_url: takeoverUrl,
       };
     }
@@ -389,9 +389,7 @@ export async function runtimeSignInWithVault(
 
     // Hub Controls are authoritative: `ask` requires 1-tap Portal confirmation, `allow` executes
     // directly (still enforcing exact HTTPS origin, trusted auth frames, redaction, and zero secret exposure).
-    const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true ||
-      matchedBinding.descriptor.scope === "vault_folder" ||
-      Boolean(matchedBinding.sourceOrigin && matchedBinding.sourceOrigin !== matchedBinding.origin);
+    const mustAsk = destCheck.mode === "ask";
     let tab: OwnedClientTab | null = null;
     let pinnedPage: Page;
     if (suppliedChallengeId) {
