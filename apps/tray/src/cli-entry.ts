@@ -62,7 +62,10 @@ export function openLoopbackPortalUrl(rawUrl: string): void {
     return;
   }
   if (process.platform === "win32") {
-    const child = spawn("cmd", ["/c", "start", "", safeUrl], { detached: true, stdio: "ignore" });
+    const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl], {
+      detached: true,
+      stdio: "ignore",
+    });
     child.unref();
     return;
   }

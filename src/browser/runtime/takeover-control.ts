@@ -225,6 +225,7 @@ export async function runtimeTakeOver(
     if (!page) throw new HansonError("BROWSER_UNAVAILABLE", "No open tabs to watch.");
     runtimeAssertTakeoverAllowed(ctx, id);
     takeoverPages.set(id, page, true);
+    ctx.tabs.attachTakeoverPageDialogListener(page);
     const pageOrigin = ctx.policy.normalizeOrigin(page.url()) ?? origin;
     const hasVaultEntry = Boolean(pageOrigin && hasTakeoverVaultEntry(ctx, id, pageOrigin));
     const snap = await ctx.takeoverSessions.start(id, page, {

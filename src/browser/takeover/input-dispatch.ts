@@ -117,7 +117,7 @@ export async function dispatchSealedInput(
           profileId,
           trimmed,
           options.e2eeBox,
-          { settleMs: options.settleMs, requireBound: options.requireBound },
+          { ...options, settleMs: options.settleMs, requireBound: options.requireBound },
           setBandwidthProfile,
         );
       }
@@ -603,9 +603,11 @@ export async function dispatchTakeoverInput(
   }
 
   if (motion && motionIsStale()) return null;
-  // Leave the live cache intact for motion. Invalidating it on every move
-  // bypasses both preset pacing and idle dedupe.
-  if (!session.streamSubscribers) session.latestFrame = null;
+  const cachedFrame = session.latestFrame;
+  // Leave the live cache intact for motion or active JS dialogs.
+  if (!session.streamSubscribers && !(ctx.getDialogPrompt?.(session.page))) {
+    session.latestFrame = null;
+  }
   session.lastActivityAt = Date.now();
 
   if (event.type === "move" || event.type === "mouse_down") {
@@ -629,8 +631,9 @@ export async function dispatchTakeoverInput(
   // If this input (e.g. clicking a confirm/alert trigger) opened a modal JS dialog,
   // avoid hanging on detectTakeoverBarrier / inspectActiveInput / Page.captureScreenshot.
   const activeDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
-  if (activeDialog && session.latestFrame) {
-    return pushDialogStateToSession(session, activeDialog);
+  if (activeDialog) {
+    if (!session.latestFrame && cachedFrame) session.latestFrame = cachedFrame;
+    if (session.latestFrame) return pushDialogStateToSession(session, activeDialog);
   }
   const urlChanged = session.page.url() !== preInputUrl;
   const isInteractiveLiveEvent = isRapidInput || event.type === "click";

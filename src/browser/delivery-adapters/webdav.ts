@@ -151,6 +151,7 @@ export const webdavAdapter: StorageAdapter = {
     const timeoutMs = safeStorageTimeoutMs(ctx.receipt.bytes);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("WebDAV upload timeout")), timeoutMs);
+    timer.unref?.();
     const onParentAbort = () => controller.abort(ctx.signal.reason);
     ctx.signal.addEventListener("abort", onParentAbort, { once: true });
 
@@ -169,13 +170,15 @@ export const webdavAdapter: StorageAdapter = {
 
     try {
       const fetchFn = ctx.fetchImpl ?? fetch;
-      const response = await fetchFn(targetUrl, {
+      const reqInit: RequestInit & { duplex: "half" } = {
         method: "PUT",
         headers,
         body: webBody,
+        duplex: "half",
         redirect: "error",
         signal: controller.signal,
-      });
+      };
+      const response = await fetchFn(targetUrl, reqInit);
 
       if (!response.ok) {
         throw new Error(`WebDAV upload failed with HTTP ${response.status}`);

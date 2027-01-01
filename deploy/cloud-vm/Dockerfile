@@ -56,14 +56,19 @@ RUN groupadd --system --gid "${HANSONHUB_GID}" hansonhub \
        --home-dir /var/lib/hansonhub --shell /usr/sbin/nologin hansonhub \
   && mkdir -p /opt/hansonhub /var/lib/hansonhub /etc/hansonhub \
   && chown -R hansonhub:hansonhub /var/lib/hansonhub /opt/hansonhub \
-  && chmod 0700 /var/lib/hansonhub /etc/hansonhub
+  && chown root:hansonhub /etc/hansonhub \
+  && chmod 0700 /var/lib/hansonhub \
+  && chmod 0750 /etc/hansonhub
 
 WORKDIR /opt/hansonhub
 
-# Copy pre-built application bundle at image build time (no secrets or .env files).
-COPY --chown=hansonhub:hansonhub package.json ./
+# Copy pre-built application bundle and install externalized production runtime deps (no secrets).
+COPY --chown=hansonhub:hansonhub package.json bun.lock ./
+COPY --chown=hansonhub:hansonhub packages/ ./packages/
 COPY --chown=hansonhub:hansonhub dist/ ./dist/
 COPY --chown=hansonhub:hansonhub bin/ ./bin/
+RUN bun install --production --frozen-lockfile --ignore-scripts \
+  && chown -R hansonhub:hansonhub /opt/hansonhub/node_modules
 
 # Ensure Chromium resolves deterministically without downloading Playwright browsers.
 ENV CHROME_EXECUTABLE_PATH=/usr/bin/chromium \
