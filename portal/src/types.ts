@@ -721,6 +721,8 @@ export interface PortalVaultPluginProposal {
   profileId: string;
   origin: string;
   adapterId: string;
+  /** Reviewed save contract, e.g. `helper --store` or `tool save_login`. Absent when read-only. */
+  save?: string;
   createdAt?: string | null;
   expiresAt: string;
 }

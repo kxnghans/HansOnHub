@@ -131,7 +131,7 @@ describe("device-local reviewed vault adapter proposals", () => {
       const tool = (name: string, input: Record<string, unknown>) => chat.callTool({ name, arguments: input });
       const forged = await tool("propose_vault_plugin", { ...args, adapterId, executable: "/unreviewed" });
       expect(forged.isError).toBe(true);
-      const proposal = payload(await tool("propose_vault_plugin", { ...args, adapterId }));
+      const proposal = payload(await tool("propose_vault_plugin", { ...args, adapterId, write: { writeArgs: ["--save"] } }));
       expect(proposal.status).toBe("pending");
       const accountsBefore = payload(await tool("list_vault_accounts", args));
       expect(accountsBefore.accounts).toEqual([]);
@@ -143,6 +143,7 @@ describe("device-local reviewed vault adapter proposals", () => {
       const content = await list.text();
       expect(content).toContain(String(proposal.proposalId));
       expect(content).not.toContain(executable);
+      expect(content).toContain("reviewed-helper --save");
       expect(content).not.toContain("test-key-reference");
       const decision = route + "/" + proposal.proposalId + "/approve";
       expect((await fetch(decision, { method: "POST", headers: { ...auth, Origin: "https://evil.example" } })).status).toBe(403);
