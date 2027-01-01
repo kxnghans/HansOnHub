@@ -41,7 +41,7 @@ function createSyntheticPage(origin: string, initialUrl?: string) {
   const urlState = { current: initialUrl ?? `${origin}/synthetic-form`, closed: false };
   const submitState = { clicked: false };
   const mainFrameUrl = { current: urlState.current };
-  const iframeUrl = { current: `${origin}/secure-field` };
+  const iframeUrl = { current: "https://js.stripe.com/secure-field" };
   const iframeDetached = { current: false };
   const iframeHostAttrs: Record<string, string> = {};
 
@@ -55,6 +55,7 @@ function createSyntheticPage(origin: string, initialUrl?: string) {
 
   const iframeFrame = {
     url: () => iframeUrl.current,
+    parentFrame: () => mainFrame,
     isDetached: () => iframeDetached.current,
     frameElement: async () =>
       ({
@@ -463,6 +464,11 @@ describe("Beta.3 Tier 2: Complete Form E2EE (synthetic form)", () => {
       fallbackTier: 3,
     });
 
+    await expect(formHandoffs.createChallenge({
+      authChallenges, clientId, profileId, page: mock.page, origin,
+      portalUrl: "https://portal.synthetic.test/", resolveFieldRef: mock.resolveRef,
+      fields: [{ ref: "@e2", label: "Login", inputType: "password" }],
+    })).rejects.toThrow(/another origin/);
     mock.iframeUrl.current = "https://other.example.org/";
     await expect(formHandoffs.createChallenge({
       authChallenges, clientId, profileId, page: mock.page, origin,

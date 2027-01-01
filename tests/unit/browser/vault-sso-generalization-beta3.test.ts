@@ -339,7 +339,7 @@ describe("Beta.3 Item 4: Symmetric eTLD+1 & generalized SSO/IdP matching", () =>
     }
   });
 
-  test("runtimeSignInWithVault enforces Block/Ask policy across same-site sourceOrigin AND observed IdP origins", async () => {
+  test("same-site sign-in honors source Block and Ask without adding a prompt under Allow", async () => {
     const home = makeTempHome();
     try {
       const bwBin = writeFakeCli(home, "bw");
@@ -391,7 +391,7 @@ describe("Beta.3 Item 4: Symmetric eTLD+1 & generalized SSO/IdP matching", () =>
         normalizeOrigin: (u: string) => new URL(u).origin,
       } as unknown as IPolicyEvaluator;
 
-      const blocked = await runtimeSignInWithVault(
+      const run = () => runtimeSignInWithVault(
         {
           homeDir: home,
           policy,
@@ -407,14 +407,24 @@ describe("Beta.3 Item 4: Symmetric eTLD+1 & generalized SSO/IdP matching", () =>
           surfacePageAuthChallenge: async () => null,
           tryAutoHeadedFallback: async () => null,
           watchPageChallenges: () => {},
+          yieldForHumanActivity: async () => { throw new Error("reached local fill"); },
         },
         "cli_1",
         "work",
         "https://dash.cloudflare.com",
       );
 
+      const blocked = await run();
       expect(blocked.status).toBe("blocked");
       expect(blocked.summary).toContain("SOURCE_BLOCKED");
+      for (const mode of ["ask", "allow"] as const) {
+        policy.evaluateAgentSecretsSignIn = (_c, _p, origin) => ({
+          mode: origin === "https://cloudflare.com" ? mode : "allow",
+          allowed: true, requiresApproval: mode === "ask", reasonCode: "OK", origin,
+        });
+        if (mode === "ask") expect((await run()).status).toBe("consent_required");
+        else await expect(run()).rejects.toThrow("reached local fill");
+      }
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

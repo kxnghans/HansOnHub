@@ -146,7 +146,8 @@ export async function runtimeRequestVerification(
   };
 }
 
-function canFillForm(host: RuntimeVaultChallengesHost, clientId: string, profileId: string, origin: string) {
+function canFillForm(host: RuntimeVaultChallengesHost, clientId: string, profileId: string, origin: string, hasPaymentField: boolean) {
+  if (hasPaymentField && host.policy.evaluateAgentPayments?.(clientId, profileId, origin)?.mode === "block") return false;
   if (host.store?.getPaused() || host.store?.recovery?.state(profileId).paused) return false;
   if (!host.policy.evaluateNavigation(clientId, profileId, origin).allowed ||
       host.policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin)?.mode === "block") return false;
@@ -183,7 +184,7 @@ export async function runtimeRequestFormInput(
     if (!origin.startsWith("https://")) {
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Complete Form requests require a canonical HTTPS origin.");
     }
-    if (!canFillForm(host, clientId, safeId, origin)) {
+    if (!canFillForm(host, clientId, safeId, origin, input.fields.some(field => field.inputType === "cvv"))) {
       throw new HansonError("FORBIDDEN", "Form input is blocked by current controls.", { origin });
     }
     const portalUrl = host.buildTakeoverUrl(safeId, input.dashboardBaseUrl);
@@ -275,7 +276,7 @@ export async function runtimeRespondAuthChallenge(
         expectedClientId: payload.expectedClientId,
         authorize: bound => tab.page === bound.page && !bound.page.isClosed() &&
           host.policy.normalizeOrigin(bound.page.url()) === bound.origin &&
-          canFillForm(host, bound.clientId, bound.profileId, bound.origin),
+          canFillForm(host, bound.clientId, bound.profileId, bound.origin, bound.hasPaymentField),
       });
     }, { tabId: record.tabId });
     return {

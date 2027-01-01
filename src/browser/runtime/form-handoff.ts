@@ -10,6 +10,7 @@ import {
 } from "@hansonhub/contracts/agent-secrets";
 import { HansonError, parseCanonicalOrigin } from "../../contracts";
 import type { ChallengePublicJwk } from "../../crypto/challenge-e2ee";
+import { isTrustedPaymentFrame } from "../vault/payments";
 import { resolveRef } from "../element-refs";
 import { getPageId, type SignInChallengeRegistry } from "../local-login";
 
@@ -51,6 +52,7 @@ export interface BoundFormRecord {
   publicJwk: ChallengePublicJwk;
   privateKey: CryptoKey;
   keyId: string;
+  hasPaymentField: boolean;
   bindings: Map<string, BoundFormFieldBinding>;
 }
 
@@ -234,21 +236,27 @@ async function markIframeHostSecret(frame: Frame, page: Page): Promise<void> {
   }
 }
 
-async function verifyBindingLive(binding: BoundFormFieldBinding): Promise<boolean> {
+function trustedFieldFrame(frame: Frame, page: Page, origin: string, type: CompleteFormFieldSpec["inputType"]) {
+  return type === "cvv" ? isTrustedPaymentFrame(frame, page.mainFrame(), origin)
+    : parseCanonicalOrigin(frame.url()) === origin;
+}
+
+async function verifyBindingLive(binding: BoundFormFieldBinding, bound: BoundFormRecord): Promise<boolean> {
   try {
     if (typeof binding.frame.isDetached === "function" && binding.frame.isDetached()) return false;
-    if (binding.frame.url() !== binding.frameUrl) return false;
+    if (binding.frame.url() !== binding.frameUrl || parseCanonicalOrigin(bound.page.url()) !== bound.origin ||
+        !trustedFieldFrame(binding.frame, bound.page, bound.origin, binding.spec.inputType)) return false;
     return (await binding.handle.evaluate((el) => el.isConnected && (!el.ownerDocument || el.ownerDocument === document))) === true;
   } catch {
     return false;
   }
 }
 
-async function fillSingleBoundField(binding: BoundFormFieldBinding, value: string, page: Page): Promise<boolean> {
-  if (!(await verifyBindingLive(binding))) return false;
+async function fillSingleBoundField(binding: BoundFormFieldBinding, value: string, bound: BoundFormRecord): Promise<boolean> {
+  if (!(await verifyBindingLive(binding, bound))) return false;
   try {
     await binding.handle.evaluate((el, attr) => { el.setAttribute(attr, "1"); }, SECRET_FIELD_ATTR);
-    await markIframeHostSecret(binding.frame, page);
+    await markIframeHostSecret(binding.frame, bound.page);
     if (binding.spec.inputType === "select" && typeof binding.handle.selectOption === "function") {
       await binding.handle.selectOption(value);
     } else {
@@ -334,7 +342,7 @@ export class CompleteFormHandoffManager {
 
         const resolved = await resolveFn(params.page, field.ref);
         const ownerFrame = await resolved.handle.ownerFrame();
-        if (!ownerFrame || parseCanonicalOrigin(ownerFrame.url()) !== origin) {
+        if (!ownerFrame || !trustedFieldFrame(ownerFrame, params.page, origin, field.inputType)) {
           throw new HansonError("ORIGIN_NOT_ALLOWED", "Use Take Over for fields on another origin.");
         }
         const frameUrl = ownerFrame.url();
@@ -389,6 +397,7 @@ export class CompleteFormHandoffManager {
         ...(params.tabId ? { tabId: params.tabId } : {}),
         page: params.page, pageId, origin, pageUrl, nonce, expiresAt: expiresAtMs,
         saveToVaultEligible, publicJwk, privateKey, keyId, bindings,
+        hasPaymentField: specs.some(field => field.inputType === "cvv"),
       });
 
       return {
@@ -562,7 +571,7 @@ export class CompleteFormHandoffManager {
           if (!(fieldId in values)) continue;
           const val = values[fieldId]!;
           const ok = (!params.authorize || params.authorize(bound)) &&
-            await fillSingleBoundField(binding, val, bound.page);
+            await fillSingleBoundField(binding, val, bound);
           if (!ok) {
             return {
               ok: false,
