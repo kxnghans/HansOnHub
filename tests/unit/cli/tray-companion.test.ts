@@ -68,7 +68,7 @@ function writeDaemonFiles(
   token?: string,
 ): void {
   fs.mkdirSync(homeDir, { recursive: true });
-  fs.writeFileSync(path.join(homeDir, "daemon.json"), JSON.stringify(stateObj), "utf8");
+  fs.writeFileSync(path.join(homeDir, "daemon.json"), JSON.stringify({ instanceId: "test-instance", ...stateObj }), "utf8");
   if (token !== undefined) {
     fs.writeFileSync(path.join(homeDir, "admin.token"), `${token}\n`, "utf8");
   }
@@ -131,6 +131,11 @@ async function startMockDaemon(overrides?: Partial<MockDaemonState>): Promise<Mo
     state.receivedPaths.push(`${req.method ?? "GET"} ${pathname}`);
 
     const authHeader = req.headers[ADMIN_TOKEN_HEADER];
+    if (pathname === "/api/health") {
+      expect(authHeader).toBeUndefined();
+      res.end(JSON.stringify({ ok: true, service: "hansonhub", instanceId: "test-instance" }));
+      return;
+    }
     if (authHeader !== token) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: `bad token ${token}` } }));
@@ -335,6 +340,15 @@ describe("tray daemon loopback enforcement & secret hygiene", () => {
     const homeDir = createTempHome();
     writeDaemonFiles(homeDir, { host: "0.0.0.0", port: 4321, pid: 123, version: "0.9.0" }, "tok");
     expect(() => discoverDaemon(homeDir)).toThrow(/non-loopback/i);
+  });
+
+  test("never sends credentials to a different loopback instance", async () => {
+    const daemon = await startMockDaemon();
+    writeDaemonFiles(daemon.homeDir, {
+      host: "127.0.0.1", port: daemon.port, pid: process.pid, version: "0.9.0", instanceId: "stale",
+    });
+    await expect(new TrayDaemonClient({ homeDir: daemon.homeDir }).fetchSnapshot()).rejects.toThrow(/instance/);
+    expect(daemon.state.receivedPaths).toEqual(["GET /api/health"]);
   });
 
   test("redacts admin token from daemon error messages and never puts it in portal URLs", async () => {

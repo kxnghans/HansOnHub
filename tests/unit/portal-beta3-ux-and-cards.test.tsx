@@ -21,7 +21,6 @@ import {
   mergeUnchangedFrameMetadata,
   samePreviewMetadata,
 } from "../../portal/src/components/recovery/protocol";
-import { deriveHudPresentation } from "../../portal/src/components/recovery/recovery-model";
 import { TakeoverOverlayHud } from "../../portal/src/components/recovery/TakeoverOverlayHud";
 import type {
   ControlState,
@@ -203,56 +202,6 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
     expect(takeoverCss).toContain(".takeover-paste-fallback:focus-within");
     expect(takeoverCss).toContain(".takeover-paste-input:focus-visible");
     expect(takeoverCss).toContain("outline: none;");
-  });
-
-  test("2. Bottom tray stays permanently visible even inside cross-origin iframes (activeInput editable=false)", () => {
-    const frame: TakeoverFrameSnapshot = {
-      profileId: "work",
-      mimeType: "image/jpeg",
-      base64: "eA==",
-      width: 390,
-      height: 844,
-      url: "https://checkout.example.com/pay",
-      origin: "https://checkout.example.com",
-      title: "Checkout",
-      timestamp: new Date().toISOString(),
-      hasVaultEntry: false,
-      activeInput: { editable: false, hasSelection: false, hasLoginForm: false },
-    };
-
-    const vm = deriveHudPresentation({
-      profile: makeBaseSnapshot().profiles[0]!,
-      client: undefined,
-      device: makeBaseSnapshot().nodes[0],
-      nodes: makeBaseSnapshot().nodes,
-      origin: frame.origin ?? undefined,
-      pending: null,
-      optional: true,
-      frame,
-      connState: "connected",
-      streamMode: "control",
-      statusNote: "",
-      bandwidthProfile: "auto",
-      fullscreen: true,
-      hudHidden: false,
-      touchKeyboardOpen: false,
-      pasteFallbackOpen: false,
-      vaultKey: "",
-      vaultOpen: false,
-      takeover: true,
-      canTakeover: true,
-      trackpadMode: false,
-      cursorPos: null,
-      stageSize: { width: 390, height: 844 },
-      visualHeight: 844,
-      nowMs: Date.now(),
-      onDismiss: undefined,
-    });
-
-    expect(vm.showCopyBtn).toBe(true);
-    expect(vm.showPasteBtn).toBe(true);
-    expect(vm.showKeyboardBtn).toBe(true);
-    expect(vm.showVaultBtn).toBe(true);
   });
 
   test("3 & 4 & 5. CSS defines glassmorphic semantic toasts, visible reveal eye button, and smooth keyboard lift", () => {
@@ -657,10 +606,6 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
         barrierKey: null,
         tapRipple: null,
         virtualCursorPx: null,
-        showCopyBtn: true,
-        showPasteBtn: true,
-        showKeyboardBtn: true,
-        showVaultBtn: true,
         vaultKey: "vk",
         vaultOrigin: "https://example.com",
         vaultOpen: false,

@@ -55,11 +55,10 @@ import {
 import type { KeychainBackend } from "../../core/index.ts";
 import type { LocalNotificationEventBus } from "../event-bus";
 import type { RelayTakeoverDispatcher } from "../../cloud/relay-client.ts";
-import { listVisibleSkills, readVisibleSkill } from "../skills-registry";
+import { listSkillPreviews } from "../skills-registry";
 import type { VaultHealthMonitor } from "../vault-health-monitor";
 import type { VaultSetupEnrollment } from "../vault-setup";
 
-const SKILL_PREVIEW_MAX_CHARS = 16_384;
 
 const RelayVaultBindingSchema = z
   .object({
@@ -336,18 +335,7 @@ export async function dispatchRelayOperatorAction(
       visibleProfileIds: store.listProfiles().map((p) => p.id),
       grantedOrigins: store.listPolicies({ activeOnly: true }).map((p) => p.origin),
     };
-    const skills = listVisibleSkills(scope).map((summary) => {
-      try {
-        const doc = readVisibleSkill(scope, { name: summary.name });
-        const content =
-          doc.content.length > SKILL_PREVIEW_MAX_CHARS
-            ? `${doc.content.slice(0, SKILL_PREVIEW_MAX_CHARS)}\n…`
-            : doc.content;
-        return { ...summary, content };
-      } catch {
-        return summary;
-      }
-    });
+    const skills = listSkillPreviews(scope);
     return { status: 200, ok: true, data: { skills } };
   }
 

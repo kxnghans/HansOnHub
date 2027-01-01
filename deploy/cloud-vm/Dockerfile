@@ -2,7 +2,7 @@
 # Runs headless Chromium + the loopback-only HansOnHub daemon as an unprivileged user.
 # Zero baked-in secrets, zero publicly exposed CDP or admin ports.
 
-ARG BUN_IMAGE=oven/bun:1.2-slim
+ARG BUN_IMAGE=oven/bun:1.5.0-slim
 FROM ${BUN_IMAGE} AS bun-bin
 
 FROM debian:bookworm-slim AS runtime
@@ -65,13 +65,16 @@ WORKDIR /opt/hansonhub
 # Copy pre-built application bundle and install externalized production runtime deps (no secrets).
 COPY --chown=hansonhub:hansonhub package.json bun.lock ./
 COPY --chown=hansonhub:hansonhub packages/ ./packages/
-COPY --chown=hansonhub:hansonhub dist/ ./dist/
+COPY --chown=hansonhub:hansonhub portal/package.json ./portal/
+COPY --chown=hansonhub:hansonhub relay/package.json ./relay/
+COPY --chown=hansonhub:hansonhub skills/ ./skills/
+COPY --chown=hansonhub:hansonhub dist/cli.js ./dist/cli.js
 COPY --chown=hansonhub:hansonhub bin/ ./bin/
 RUN bun install --production --frozen-lockfile --ignore-scripts \
   && chown -R hansonhub:hansonhub /opt/hansonhub/node_modules
 
 # Ensure Chromium resolves deterministically without downloading Playwright browsers.
-ENV CHROME_EXECUTABLE_PATH=/usr/bin/chromium \
+ENV HANSONHUB_BROWSER_PATH=/usr/bin/chromium \
     NODE_ENV=production
 
 USER hansonhub:hansonhub
@@ -83,4 +86,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD curl --fail --silent --max-time 4 http://127.0.0.1:43123/api/health > /dev/null || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["bun", "run", "/opt/hansonhub/dist/cli.js", "start", "--foreground", "--host", "127.0.0.1", "--port", "43123"]
+CMD ["bun", "run", "/opt/hansonhub/dist/cli.js", "start", "--foreground", "--port", "43123"]

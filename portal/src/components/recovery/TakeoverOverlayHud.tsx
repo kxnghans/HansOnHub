@@ -88,10 +88,6 @@ export interface TakeoverOverlayHudProps {
   barrierKey: string | null;
   tapRipple: { id: number; left: number; top: number } | null;
   virtualCursorPx: { left: number; top: number; scale: number } | null;
-  showCopyBtn: boolean;
-  showPasteBtn: boolean;
-  showKeyboardBtn: boolean;
-  showVaultBtn: boolean;
   vaultKey: string;
   vaultOrigin: string;
   vaultOpen: boolean;
@@ -213,10 +209,6 @@ export function TakeoverOverlayHud({
   barrierKey,
   tapRipple,
   virtualCursorPx,
-  showCopyBtn,
-  showPasteBtn,
-  showKeyboardBtn,
-  showVaultBtn,
   vaultKey,
   vaultOrigin,
   vaultOpen,
@@ -403,10 +395,6 @@ export function TakeoverOverlayHud({
           busy={busy}
           switchingMode={switchingMode}
           canTakeover={canTakeover}
-          showCopyBtn={showCopyBtn}
-          showPasteBtn={showPasteBtn}
-          showKeyboardBtn={showKeyboardBtn}
-          showVaultBtn={showVaultBtn}
           touchKeyboardOpen={touchKeyboardOpen}
           trackpadMode={trackpadMode}
           vaultKey={vaultKey}

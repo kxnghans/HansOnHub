@@ -15,10 +15,6 @@ export interface TakeoverBottomDockProps {
   busy: boolean;
   switchingMode: boolean;
   canTakeover: boolean;
-  showCopyBtn: boolean;
-  showPasteBtn: boolean;
-  showKeyboardBtn: boolean;
-  showVaultBtn: boolean;
   touchKeyboardOpen: boolean;
   trackpadMode: boolean;
   vaultKey: string;
@@ -51,10 +47,6 @@ export function TakeoverBottomDock({
   busy,
   switchingMode,
   canTakeover,
-  showCopyBtn,
-  showPasteBtn,
-  showKeyboardBtn,
-  showVaultBtn,
   touchKeyboardOpen,
   trackpadMode,
   vaultKey,
@@ -184,44 +176,38 @@ export function TakeoverBottomDock({
         </div>
       ) : (
         <div className="takeover-dock-pill is-control-dock">
-          {showCopyBtn && (
-            <button
-              type="button"
-              className="takeover-dock-icon-btn"
-              aria-label="Copy from remote browser"
-              title="Copy (Ctrl/Cmd+C)"
-              disabled={busy || !takeover || !canTakeover}
-              onClick={onQuickCopy}
-            >
-              <PortalIcon name="copy" size={15} />
-            </button>
-          )}
-          {showPasteBtn && (
-            <button
-              type="button"
-              className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
-              aria-label="Paste to remote browser"
-              title="Paste (Ctrl/Cmd+V)"
-              disabled={busy || !takeover || !canTakeover}
-              onClick={onQuickPaste}
-            >
-              <PortalIcon name="clipboard" size={15} />
-            </button>
-          )}
-          {showKeyboardBtn && (
-            <button
-              type="button"
-              className={touchKeyboardOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
-              aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
-              aria-pressed={touchKeyboardOpen}
-              title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
-              disabled={busy || !takeover || !canTakeover}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={onToggleKeyboard}
-            >
-              <PortalIcon name="keyboard" size={15} />
-            </button>
-          )}
+          <button
+            type="button"
+            className="takeover-dock-icon-btn"
+            aria-label="Copy from remote browser"
+            title="Copy (Ctrl/Cmd+C)"
+            disabled={busy || !takeover || !canTakeover}
+            onClick={onQuickCopy}
+          >
+            <PortalIcon name="copy" size={15} />
+          </button>
+          <button
+            type="button"
+            className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+            aria-label="Paste to remote browser"
+            title="Paste (Ctrl/Cmd+V)"
+            disabled={busy || !takeover || !canTakeover}
+            onClick={onQuickPaste}
+          >
+            <PortalIcon name="clipboard" size={15} />
+          </button>
+          <button
+            type="button"
+            className={touchKeyboardOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+            aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
+            aria-pressed={touchKeyboardOpen}
+            title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
+            disabled={busy || !takeover || !canTakeover}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onToggleKeyboard}
+          >
+            <PortalIcon name="keyboard" size={15} />
+          </button>
           <div
             className={trackpadMode ? "takeover-input-toggle is-trackpad" : "takeover-input-toggle"}
             role="group"
@@ -251,18 +237,16 @@ export function TakeoverBottomDock({
               <PortalIcon name="mousePointer" size={14} />
             </button>
           </div>
-          {showVaultBtn && (
-            <button
-              type="button"
-              className="takeover-dock-icon-btn"
-              aria-label="Open vaults"
-              title={vaultKey ? "Vaults" : "Vault unavailable on this page"}
-              disabled={busy || !takeover || !canTakeover || !vaultKey}
-              onClick={onShowVault}
-            >
-              <PortalIcon name="key" size={15} />
-            </button>
-          )}
+          <button
+            type="button"
+            className="takeover-dock-icon-btn"
+            aria-label="Open vaults"
+            title={vaultKey ? "Vaults" : "Vault unavailable on this page"}
+            disabled={busy || !takeover || !canTakeover || !vaultKey}
+            onClick={onShowVault}
+          >
+            <PortalIcon name="key" size={15} />
+          </button>
           <span className="takeover-dock-divider" aria-hidden="true" />
           {studioOnly && !profilePaused && !pending ? (
             <button

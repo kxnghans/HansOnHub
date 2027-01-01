@@ -577,10 +577,6 @@ export function Recovery({
       barrierKey={barrierKey}
       tapRipple={s.tapRipple}
       virtualCursorPx={vm.virtualCursorPx}
-      showCopyBtn={vm.showCopyBtn}
-      showPasteBtn={vm.showPasteBtn}
-      showKeyboardBtn={vm.showKeyboardBtn}
-      showVaultBtn={vm.showVaultBtn}
       vaultKey={vaultKey}
       vaultOrigin={vaultOrigin}
       vaultOpen={vaultOpen}

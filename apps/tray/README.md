@@ -1,6 +1,6 @@
 # `@hansonhub/tray`
 
-Lightweight, zero-Electron desktop tray companion for the local loopback **HansOnHub** daemon (`http://127.0.0.1:<port>`).
+CLI and menu model for a native tray host. Connects to the local HansOnHub daemon over loopback.
 
 ## Security Model
 

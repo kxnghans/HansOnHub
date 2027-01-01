@@ -19,9 +19,9 @@ Environment=HANSONHUB_HEADLESS=1
 Environment=HANSONHUB_HOME=/var/lib/hansonhub
 Environment=HANSONHUB_HOST=127.0.0.1
 Environment=HANSONHUB_PORT=43123
-Environment=CHROME_EXECUTABLE_PATH=/usr/bin/chromium
+Environment=HANSONHUB_BROWSER_PATH=/usr/bin/chromium
 
-ExecStart=/usr/local/bin/bun run /opt/hansonhub/dist/cli.js start --foreground --host 127.0.0.1 --port 43123
+ExecStart=/usr/local/bin/bun run /opt/hansonhub/dist/cli.js start --foreground --port 43123
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

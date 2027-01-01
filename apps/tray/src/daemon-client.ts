@@ -101,7 +101,7 @@ export class TrayDaemonClient {
   }
 
   public async fetchSnapshot(): Promise<DaemonStatusSnapshot> {
-    const info = this.discoverAndCache();
+    const info = await this.verifiedDaemon();
     const [statusRaw, profilesRaw, challengesRaw] = await Promise.all([
       this.requestJson(info, "/api/status?includePeers=0", { method: "GET" }),
       this.requestJson(info, "/api/profiles", { method: "GET" }),
@@ -136,7 +136,7 @@ export class TrayDaemonClient {
   }
 
   public async setPaused(paused: boolean): Promise<{ paused: boolean }> {
-    const raw = await this.requestJson(this.discoverAndCache(), "/api/pause", {
+    const raw = await this.requestJson(await this.verifiedDaemon(), "/api/pause", {
       method: "POST",
       body: JSON.stringify({ paused }),
     });
@@ -145,7 +145,7 @@ export class TrayDaemonClient {
 
   public async launchProfile(profileId: string): Promise<void> {
     const safeId = this.assertProfileId(profileId);
-    await this.requestJson(this.discoverAndCache(), `/api/profiles/${encodeURIComponent(safeId)}/launch`, {
+    await this.requestJson(await this.verifiedDaemon(), `/api/profiles/${encodeURIComponent(safeId)}/launch`, {
       method: "POST",
       body: JSON.stringify({}),
     });
@@ -154,7 +154,7 @@ export class TrayDaemonClient {
   public async stopProfile(profileId: string): Promise<{ stopped: boolean }> {
     const safeId = this.assertProfileId(profileId);
     const raw = await this.requestJson(
-      this.discoverAndCache(),
+      await this.verifiedDaemon(),
       `/api/profiles/${encodeURIComponent(safeId)}/stop`,
       { method: "POST", body: JSON.stringify({}) },
     );
@@ -182,8 +182,16 @@ export class TrayDaemonClient {
     this.setConnectionState("stopped");
   }
 
-  private discoverAndCache(): DaemonDiscoveryInfo {
+  private async verifiedDaemon(signal?: AbortSignal): Promise<DaemonDiscoveryInfo> {
     const info = discoverDaemon(this.homeDir);
+    const timeout = AbortSignal.timeout(this.requestTimeoutMs);
+    const health = await this.fetchImpl(`${assertLoopbackBaseUrl(info.baseUrl)}/api/health`, {
+      redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+    }).catch(() => null);
+    const data = health?.ok ? asRecord(await health.json().catch(() => null)) : null;
+    if (!info.instanceId || data?.ok !== true || data.service !== "hansonhub" || data.instanceId !== info.instanceId) {
+      throw new DaemonClientError("UNAVAILABLE", "Could not verify the local daemon instance");
+    }
     this.lastKnownBaseUrl = info.baseUrl;
     return info;
   }
@@ -204,7 +212,7 @@ export class TrayDaemonClient {
     };
 
     try {
-      const response = await this.fetchImpl(targetUrl, { ...init, headers, signal: controller.signal });
+      const response = await this.fetchImpl(targetUrl, { ...init, headers, redirect: "error", signal: controller.signal });
       if (!response.ok) {
         const text = redactSecret((await response.text().catch(() => "")).slice(0, 200), info.adminToken);
         throw new DaemonClientError(
@@ -228,22 +236,18 @@ export class TrayDaemonClient {
     if (!this.streamRunning) {
       return;
     }
-    let info: DaemonDiscoveryInfo;
-    try {
-      info = this.discoverAndCache();
-    } catch (err: unknown) {
-      this.handleStreamFailure(err instanceof Error ? err.message : "Daemon unavailable");
-      return;
-    }
     this.setConnectionState("connecting");
     const controller = new AbortController();
     this.sseAbort = controller;
-    void this.consumeSse(info, controller);
+    void this.consumeSse(controller);
   }
 
-  private async consumeSse(info: DaemonDiscoveryInfo, controller: AbortController): Promise<void> {
+  private async consumeSse(controller: AbortController): Promise<void> {
+    let info: DaemonDiscoveryInfo | undefined;
     try {
+      info = await this.verifiedDaemon(controller.signal);
       const response = await this.fetchImpl(`${assertLoopbackBaseUrl(info.baseUrl)}/api/events`, {
+        redirect: "error",
         method: "GET",
         headers: { Accept: "text/event-stream", [ADMIN_TOKEN_HEADER]: info.adminToken },
         signal: controller.signal,
@@ -290,7 +294,7 @@ export class TrayDaemonClient {
       }
     } catch (err: unknown) {
       if (this.streamRunning && !controller.signal.aborted) {
-        this.handleStreamFailure(err instanceof Error ? err.message : "SSE connection failed", info.adminToken);
+        this.handleStreamFailure(err instanceof Error ? err.message : "SSE connection failed", info?.adminToken);
       }
     } finally {
       if (this.sseAbort === controller) {
