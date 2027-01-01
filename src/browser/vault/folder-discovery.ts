@@ -30,6 +30,7 @@ import {
   listVaultAccounts,
   resolveIdpOriginsForOrigin,
   resolveVaultBindingByHandle,
+  type OriginBoundLookupOptions,
   type ResolvedVaultBinding,
 } from "./bindings";
 
@@ -347,6 +348,7 @@ export async function listBitwardenLoginBindings(
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   runBw: BitwardenListRunner = defaultBitwardenListRunner,
   exactOnly = false,
+  observedIdpOrigins?: readonly string[],
 ): Promise<ResolvedVaultBinding[]> {
   let canonicalOrigin: string;
   try {
@@ -376,8 +378,13 @@ export async function listBitwardenLoginBindings(
   );
   if (bwEntries.length === 0) return [];
 
-  const queryOrigins = exactOnly ? [canonicalOrigin] : [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
+  const queryOrigins = exactOnly
+    ? [canonicalOrigin]
+    : [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin, observedIdpOrigins)];
   const results: ResolvedVaultBinding[] = [];
+  const exactBindings: ResolvedVaultBinding[] = [];
+  const sameSiteBindings: ResolvedVaultBinding[] = [];
+  const idpBindings: ResolvedVaultBinding[] = [];
   const seenItemKeys = new Set<string>();
 
   for (const [providerName, rawSource] of bwEntries) {
@@ -408,8 +415,6 @@ export async function listBitwardenLoginBindings(
 
     for (const { queryOrigin, rows } of settled) {
       const isIdpMatch = queryOrigin !== canonicalOrigin;
-      const exactBindings: ResolvedVaultBinding[] = [];
-      const sameSiteBindings: ResolvedVaultBinding[] = [];
       for (const row of rows) {
         if (!row || typeof row !== "object" || Array.isArray(row)) continue;
         const item = row as Record<string, unknown>;
@@ -468,17 +473,19 @@ export async function listBitwardenLoginBindings(
           ...(hasTotp ? { totpKey: itemId } : {}),
           sources: [effectiveSource],
         };
-        if (matchTier === "exact") {
+        if (isIdpMatch) {
+          idpBindings.push(resolvedBinding);
+        } else if (matchTier === "exact") {
           exactBindings.push(resolvedBinding);
         } else {
           sameSiteBindings.push(resolvedBinding);
         }
       }
-      // Rank exact-origin matches before safe same-site base-domain matches.
-      results.push(...exactBindings, ...sameSiteBindings);
     }
   }
 
+  // Rank exact-origin matches first, then safe same-site base-domain matches, then IdP matches.
+  results.push(...exactBindings, ...sameSiteBindings, ...idpBindings);
   return results;
 }
 
@@ -712,6 +719,7 @@ export async function listOnePasswordBindings(
   runOp: BitwardenListRunner = defaultBitwardenListRunner,
   exactOnly = false,
   takeoverSearch = false,
+  observedIdpOrigins?: readonly string[],
 ): Promise<{ boundLogins: ResolvedVaultBinding[]; unboundItems: ResolvedVaultBinding[] }> {
   let canonicalOrigin: string;
   try {
@@ -741,9 +749,12 @@ export async function listOnePasswordBindings(
   );
   if (opEntries.length === 0) return { boundLogins: [], unboundItems: [] };
 
-  const queryOrigins = exactOnly ? [canonicalOrigin] : [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
+  const queryOrigins = exactOnly
+    ? [canonicalOrigin]
+    : [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin, observedIdpOrigins)];
   const boundExact: ResolvedVaultBinding[] = [];
   const boundSameSite: ResolvedVaultBinding[] = [];
+  const boundIdp: ResolvedVaultBinding[] = [];
   const unboundItems: ResolvedVaultBinding[] = [];
   const seenItemKeys = new Set<string>();
 
@@ -836,7 +847,8 @@ export async function listOnePasswordBindings(
           totpKey: itemId,
           sources: [itemJsonSource],
         };
-        if (matchTier === "exact") boundExact.push(binding);
+        if (isIdpMatch) boundIdp.push(binding);
+        else if (matchTier === "exact") boundExact.push(binding);
         else boundSameSite.push(binding);
       } else if (!exactOnly) {
         const itemKind: "login" | "secret" = category === "LOGIN" ? "login" : "secret";
@@ -885,7 +897,7 @@ export async function listOnePasswordBindings(
   }
 
   return {
-    boundLogins: [...boundExact, ...boundSameSite],
+    boundLogins: [...boundExact, ...boundSameSite, ...boundIdp],
     unboundItems,
   };
 }
@@ -996,6 +1008,13 @@ export async function listTakeoverSearchBindings(
   return [...configured, ...bw, ...op.unboundItems, ...others.flat()];
 }
 
+export interface ListResolvedVaultBindingsOptions extends OriginBoundLookupOptions {
+  /** Surface user-identified unbound Bitwarden and 1Password login items (`scope: "vault_folder"`). */
+  includeUnbound?: boolean;
+  /** Optional search term forwarded to unbound Bitwarden discovery. */
+  query?: string;
+}
+
 export async function listResolvedVaultBindingsAsync(
   home: string,
   profile: string,
@@ -1003,29 +1022,61 @@ export async function listResolvedVaultBindingsAsync(
   kind: "login" | "secret",
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   exactOnly = false,
+  options?: ListResolvedVaultBindingsOptions,
 ): Promise<ResolvedVaultBinding[]> {
-  const direct = listResolvedVaultBindings(home, profile, origin, kind, vaultControls)
+  const boundOptions: OriginBoundLookupOptions | undefined = exactOnly
+    ? undefined
+    : {
+        ...(options?.includeSameSite ? { includeSameSite: true } : {}),
+        ...(options?.observedIdpOrigins?.length ? { observedIdpOrigins: options.observedIdpOrigins } : {}),
+      };
+  const direct = listResolvedVaultBindings(home, profile, origin, kind, vaultControls, boundOptions)
     .filter(item => !exactOnly || (item.origin === origin && !item.descriptor.scope));
   if (kind === "secret") return direct;
-  const [bwDiscovered, opDiscovered] = await Promise.all([
-    listBitwardenLoginBindings(home, origin, vaultControls, undefined, exactOnly),
-    listOnePasswordBindings(home, origin, vaultControls, undefined, exactOnly),
+  const observedIdpOrigins = exactOnly ? undefined : options?.observedIdpOrigins;
+  const includeUnbound = !exactOnly && Boolean(options?.includeUnbound);
+  const [bwDiscovered, opDiscovered, bwUnbound] = await Promise.all([
+    listBitwardenLoginBindings(home, origin, vaultControls, undefined, exactOnly, observedIdpOrigins),
+    listOnePasswordBindings(home, origin, vaultControls, undefined, exactOnly, false, observedIdpOrigins),
+    includeUnbound
+      ? listBitwardenUnboundBindings(home, origin, vaultControls, defaultBitwardenListRunner, options?.query)
+      : Promise.resolve([]),
   ]);
   const discovered = [...bwDiscovered, ...opDiscovered.boundLogins];
-  if (discovered.length === 0) return direct;
+  const matchedBwItemIds = new Set(bwDiscovered.map((item) => item.secretKey));
   // The picker keeps distinct provider accounts even if they share an email.
   const loginKey = (item: ResolvedVaultBinding) =>
     `${item.origin}\0${(item.username ?? "").toLowerCase()}\0${exactOnly ? item.descriptor.vault : ""}`;
   const explicitKeys = new Set(direct.map(loginKey));
   const seenHandles = new Set(direct.map((item) => item.descriptor.account_handle));
-  const extra: ResolvedVaultBinding[] = [];
+  const extraExact: ResolvedVaultBinding[] = [];
+  const extraSameSiteOrIdp: ResolvedVaultBinding[] = [];
   for (const item of discovered) {
     const key = loginKey(item);
     if ((item.username && explicitKeys.has(key)) || seenHandles.has(item.descriptor.account_handle)) continue;
     seenHandles.add(item.descriptor.account_handle);
-    extra.push(item);
+    if (item.origin === origin && item.descriptor.scope !== "idp_bound") {
+      extraExact.push(item);
+    } else {
+      extraSameSiteOrIdp.push(item);
+    }
   }
-  return [...direct, ...extra];
+  const extraUnbound: ResolvedVaultBinding[] = [];
+  if (includeUnbound) {
+    // KeePassXC stays operator-only in listTakeoverSearchBindings; Infisical vault_folder keeps its
+    // mandatory confirmation flow via listVaultAccountsAsync / resolveVaultBindingByHandleAsync.
+    for (const item of [
+      ...bwUnbound.filter((b) => b.kind === "login" && !matchedBwItemIds.has(b.secretKey)),
+      ...opDiscovered.unboundItems.filter((b) => b.kind === "login"),
+    ]) {
+      if (seenHandles.has(item.descriptor.account_handle)) continue;
+      seenHandles.add(item.descriptor.account_handle);
+      extraUnbound.push(item);
+    }
+  }
+  const directExact = direct.filter((item) => item.origin === origin && !item.sourceOrigin && item.descriptor.scope !== "idp_bound");
+  const directCross = direct.filter((item) => item.origin !== origin || Boolean(item.sourceOrigin) || item.descriptor.scope === "idp_bound");
+  return [...directExact, ...extraExact, ...directCross, ...extraSameSiteOrIdp, ...extraUnbound];
 }
 
 const inFlightVaultAccountLookups = new Map<string, Promise<VaultAccountDescriptor[]>>();
@@ -1112,16 +1163,20 @@ export async function resolveVaultBindingByHandleAsync(
   handle: string,
   kind: "login" | "secret",
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  options?: OriginBoundLookupOptions,
 ): Promise<ResolvedVaultBinding | null> {
-  const direct = resolveVaultBindingByHandle(home, profile, origin, handle, kind, vaultControls);
+  const direct = resolveVaultBindingByHandle(home, profile, origin, handle, kind, vaultControls, options);
   if (direct) return direct;
 
+  const observedIdpOrigins = options?.observedIdpOrigins;
   const [bwLogins, bwUnbound, opResult, folderBindings] = await Promise.all([
-    kind === "login" ? listBitwardenLoginBindings(home, origin, vaultControls) : Promise.resolve([]),
+    kind === "login"
+      ? listBitwardenLoginBindings(home, origin, vaultControls, undefined, false, observedIdpOrigins)
+      : Promise.resolve([]),
     listBitwardenUnboundBindings(home, origin, vaultControls, defaultBitwardenListRunner, undefined, {
       includeUriLogins: true,
     }),
-    listOnePasswordBindings(home, origin, vaultControls),
+    listOnePasswordBindings(home, origin, vaultControls, undefined, false, false, observedIdpOrigins),
     loadScopedVaultFolderBindings(home, origin, vaultControls),
   ]);
 

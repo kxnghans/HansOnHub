@@ -10,6 +10,58 @@ import { isLikelySsoTarget, LOGIN_PATH_PATTERN, withBoundedTimeout } from "../pa
 import type { OwnedClientTab } from "../tab-manager";
 import type { RuntimeContext, SurfacedAuthChallengeSummary } from "./types";
 
+export type EscalationTier = 1 | 2 | 3;
+
+export interface EscalationGuidance {
+  tier: EscalationTier;
+  tool: "request_verification" | "request_form_input" | "takeover_handoff";
+  reason: string;
+}
+
+const TIER1_CHALLENGE_KINDS = new Set(["otp", "phone_push", "qr_link", "qr_opaque"]);
+const TIER1_BLOCKER_STATUSES = new Set(["otp_required", "push_approval_required", "qr_required"]);
+
+/**
+ * Enforce the Beta.3 3-tier hybrid escalation ladder so Tier 3 `takeover_handoff`
+ * is reserved strictly as a last resort for genuine human-surface blockers.
+ */
+export function classifyEscalationTier(context: {
+  activeChallengeKind?: string | null;
+  blockerStatus?: string | null;
+  hasFormFields?: boolean;
+  isCaptcha?: boolean;
+  isPasskey?: boolean;
+  isStaleSelector?: boolean;
+  isComplexInteraction?: boolean;
+  explicitUserTakeover?: boolean;
+}): EscalationGuidance {
+  if (context.explicitUserTakeover) {
+    return { tier: 3, tool: "takeover_handoff", reason: "Explicit operator takeover requested." };
+  }
+  if (context.isCaptcha || context.blockerStatus === "captcha_required") {
+    return { tier: 3, tool: "takeover_handoff", reason: "CAPTCHA requires direct human browser interaction." };
+  }
+  if (context.isPasskey || context.blockerStatus === "passkey_required") {
+    return { tier: 3, tool: "takeover_handoff", reason: "Passkey/WebAuthn prompt requires direct human verification." };
+  }
+  if (context.isStaleSelector) {
+    return { tier: 3, tool: "takeover_handoff", reason: "Bound form target became stale; fall back to Take Over." };
+  }
+  if (context.isComplexInteraction) {
+    return { tier: 3, tool: "takeover_handoff", reason: "Complex canvas/drag interaction requires human browser control." };
+  }
+  if (
+    (context.activeChallengeKind && TIER1_CHALLENGE_KINDS.has(context.activeChallengeKind)) ||
+    (context.blockerStatus && TIER1_BLOCKER_STATUSES.has(context.blockerStatus))
+  ) {
+    return { tier: 1, tool: "request_verification", reason: "Structured 2FA/push/QR prompt should use Tier 1 request_verification." };
+  }
+  if (context.activeChallengeKind === "complete_form" || context.hasFormFields) {
+    return { tier: 2, tool: "request_form_input", reason: "Multi-field sensitive form input should use Tier 2 Complete Form E2EE." };
+  }
+  return { tier: 3, tool: "takeover_handoff", reason: "No structured Tier 1 or Tier 2 prompt matched; use Take Over as last resort." };
+}
+
 export function isAuthPopupUrl(origin: string, url: string): boolean {
   if (isLikelySsoTarget(origin, url)) return true;
   try {

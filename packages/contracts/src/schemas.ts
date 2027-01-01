@@ -307,6 +307,63 @@ export const FormFieldInputSchema = z
   })
   .strict();
 
+export const COMPLETE_FORM_FIELD_INPUT_TYPES = [
+  "text",
+  "password",
+  "ssn",
+  "cvv",
+  "tel",
+  "date",
+  "select",
+] as const;
+export type CompleteFormFieldInputType = (typeof COMPLETE_FORM_FIELD_INPUT_TYPES)[number];
+export const CompleteFormFieldInputTypeSchema = z.enum(COMPLETE_FORM_FIELD_INPUT_TYPES);
+
+const FORM_FIELD_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+export const CompleteFormFieldSpecSchema = z
+  .object({
+    fieldId: z.string().trim().min(1).max(64).regex(FORM_FIELD_ID_PATTERN),
+    ref: z.string().regex(/^@e[0-9]+$/).optional(),
+    label: z.string().trim().min(1).max(120),
+    inputType: CompleteFormFieldInputTypeSchema,
+    mask: z.string().max(64).optional(),
+    maxLength: z.number().int().min(1).max(4096).optional(),
+    required: z.boolean().optional(),
+    options: z.array(z.string().max(160)).max(100).optional(),
+    sensitive: z.boolean().optional(),
+    saveToVaultKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type CompleteFormFieldSpec = z.infer<typeof CompleteFormFieldSpecSchema>;
+
+export const RequestFormInputFieldSchema = z
+  .object({
+    ref: z.string().regex(/^@e[0-9]+$/),
+    fieldId: z.string().trim().min(1).max(64).regex(FORM_FIELD_ID_PATTERN).optional(),
+    label: z.string().trim().min(1).max(120),
+    inputType: CompleteFormFieldInputTypeSchema,
+    mask: z.string().max(64).optional(),
+    maxLength: z.number().int().min(1).max(4096).optional(),
+    required: z.boolean().optional(),
+    options: z.array(z.string().max(160)).max(100).optional(),
+    saveToVaultKey: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type RequestFormInputField = z.infer<typeof RequestFormInputFieldSchema>;
+
+/** Tier 2 `interact(type: "request_form_input")` action payload schema. */
+export const RequestFormInputActionSchema = z
+  .object({
+    type: z.literal("request_form_input"),
+    fields: z.array(RequestFormInputFieldSchema).min(1).max(20),
+    title: z.string().trim().min(1).max(120).optional(),
+    description: z.string().trim().min(1).max(400).optional(),
+    saveToVaultEligible: z.boolean().optional(),
+  })
+  .strict();
+export type RequestFormInputAction = z.infer<typeof RequestFormInputActionSchema>;
+
 export const InteractActionTypeSchema = z.enum([
   "click",
   "double_click",
@@ -331,6 +388,7 @@ export const InteractActionTypeSchema = z.enum([
   "upload_file",
   "capture_download",
   "cleanup_staged_file",
+  "request_form_input",
 ]);
 
 export const OriginInputSchema = z.string().trim().min(1).transform((raw, ctx) => {
@@ -649,6 +707,7 @@ export const InteractToolInputShape = {
     "upload_file",
     "capture_download",
     "cleanup_staged_file",
+    "request_form_input",
   ]),
   ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().max(512).optional(),
@@ -665,6 +724,10 @@ export const InteractToolInputShape = {
   timeMs: z.number().int().min(50).max(15_000).optional(),
   waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
   fields: z.array(FormFieldInputSchema).min(1).max(25).optional(),
+  formFields: z.array(RequestFormInputFieldSchema).min(1).max(20).optional(),
+  title: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().min(1).max(400).optional(),
+  saveToVaultEligible: z.boolean().optional(),
   modifiers: z.array(KeyModifierSchema).max(4).optional(),
   promptText: z.string().max(1_024).optional(),
   expression: z.string().trim().min(1).max(4_096).optional(),
@@ -693,3 +756,21 @@ export const InteractToolInputShape = {
 };
 
 export const InteractInputSchema = z.object(InteractToolInputShape);
+
+export const DAEMON_LOG_SCOPES = ["live", "audit", "recovery", "watchdog"] as const;
+export type DaemonLogScope = (typeof DAEMON_LOG_SCOPES)[number];
+export const DaemonLogScopeSchema = z.enum(DAEMON_LOG_SCOPES);
+
+export const DAEMON_LOG_MAX_LIMIT = 200;
+export const DAEMON_LOG_MAX_SINCE_MINUTES = 43_200;
+
+/** Bounded query filters for `read_daemon_logs` (SQLite diagnostic & audit scopes). */
+export const ReadDaemonLogsInputSchema = z.object({
+  lines: z.number().int().min(1).max(DAEMON_LOG_MAX_LIMIT).optional(),
+  scope: DaemonLogScopeSchema.optional(),
+  profileId: SafeIdentifierSchema.optional(),
+  reasonCode: z.string().regex(/^[a-zA-Z0-9_.-]{1,80}$/).optional(),
+  sinceMinutes: z.number().int().min(1).max(DAEMON_LOG_MAX_SINCE_MINUTES).optional(),
+  limit: z.number().int().min(1).max(DAEMON_LOG_MAX_LIMIT).optional(),
+});
+export type ReadDaemonLogsInput = z.infer<typeof ReadDaemonLogsInputSchema>;

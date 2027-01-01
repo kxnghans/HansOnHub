@@ -3,6 +3,7 @@ import type {
   ApprovalReviewScreenshot,
   ChallengeResponsePayload,
   PortalNodeUpdateResult,
+  PortalSkillItem,
   TakeoverAction,
   TakeoverCallInput,
   TakeoverCallResult,
@@ -73,6 +74,27 @@ export async function postNodeUpdate(
     updateCommand: "hansonhub update",
     message: parsed?.error?.message || "Could not reach the device to update.",
   };
+}
+
+export async function fetchNodeSkills(
+  ctx: TakeoverRelayContext,
+  nodeId?: string
+): Promise<PortalSkillItem[]> {
+  const token = ctx.getAccessToken();
+  if (!token || !nodeId) return [];
+  const res = await fetch(`${ctx.getRelayUrl()}/nodes/${encodeURIComponent(nodeId)}/takeover`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    cache: "no-store",
+    body: JSON.stringify({ profileId: "skills", action: "skills_list" }),
+  });
+  if (!res.ok) return [];
+  const parsed = (await res.json().catch(() => null)) as
+    | { skills?: PortalSkillItem[]; data?: { skills?: PortalSkillItem[] } }
+    | null;
+  if (Array.isArray(parsed?.skills)) return parsed.skills;
+  if (Array.isArray(parsed?.data?.skills)) return parsed.data.skills;
+  return [];
 }
 
 export async function postVaultSetupEnvelope(
@@ -158,9 +180,10 @@ export async function executeTakeoverAction(
     };
   } else if (action === "input") {
     const rawEvent = input.event as Record<string, unknown> | undefined;
-    if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste")) {
+    const dialogReply = rawEvent?.type === "resolve_dialog" && rawEvent.promptText !== undefined;
+    if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste" || dialogReply)) {
       // HH-54: Never transmit plaintext typed or pasted secrets through the Relay.
-      const plaintext = typeof rawEvent.text === "string" ? rawEvent.text : "";
+      const plaintext = dialogReply ? JSON.stringify(rawEvent) : typeof rawEvent.text === "string" ? rawEvent.text : "";
       const cached = ctx.takeoverE2eeKeys.get(sessionKey);
       const inlineMeta = extractTakeoverE2eeMeta(input);
       const effectiveMeta: TakeoverE2eeMeta = {
@@ -172,7 +195,7 @@ export async function executeTakeoverAction(
         plaintext,
         id,
         effectiveMeta,
-        rawEvent.type === "paste" ? "paste" : "type"
+        dialogReply ? "resolve_dialog" : rawEvent.type === "paste" ? "paste" : "type"
       );
       if (!sealedCiphertext) {
         const err = new Error(

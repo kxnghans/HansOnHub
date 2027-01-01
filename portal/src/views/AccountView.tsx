@@ -1,9 +1,10 @@
 import { Button } from "@hansonhub/ui";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Connections } from "../components/Connections";
 import { PortalIcon } from "../components/Icons";
 import { ByoTunnelPanel, PortalModal } from "../components/Modals";
 import { PageHeading } from "../components/PageHeading";
+import { SkillsPanel, type PortalSkillEntry } from "../components/SkillsPanel";
 import { useRestoreAction } from "../components/useRestoreAction";
 import type {
   CloudEnvKey,
@@ -100,6 +101,10 @@ export function AccountView({
   const [savingPayments, setSavingPayments] = useState(false);
   const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
   const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
+  const [skillsExpanded, setSkillsExpanded] = useState(false);
+  const [skills, setSkills] = useState<PortalSkillEntry[]>([]);
+  const [skillsLoaded, setSkillsLoaded] = useState(false);
+  const [skillsLoading, setSkillsLoading] = useState(false);
   const [verifyingVault, setVerifyingVault] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importTargetVaultId, setImportTargetVaultId] = useState<string>("bitwarden");
@@ -172,6 +177,37 @@ export function AccountView({
     if ((!force && vaultKeysLoaded) || !adapter.listVaultKeys || mode !== "local") return;
     setVaultKeysLoaded(true);
     void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
+  };
+
+  const skillsTargetNodeId = mode === "local" ? localNodeId : (focusedNodeId ?? onlineDevices[0]?.id);
+  const skillsNodeRef = useRef(skillsTargetNodeId);
+  skillsNodeRef.current = skillsTargetNodeId;
+  useEffect(() => {
+    setSkills([]);
+    setSkillsLoaded(false);
+    setSkillsLoading(false);
+  }, [skillsTargetNodeId]);
+
+  const toggleSkills = () => {
+    const next = !skillsExpanded;
+    setSkillsExpanded(next);
+    if (next && !skillsLoaded && adapter.listSkills) {
+      const requestedNodeId = skillsTargetNodeId;
+      setSkillsLoading(true);
+      void adapter.listSkills(requestedNodeId)
+        .then((items) => {
+          if (skillsNodeRef.current !== requestedNodeId) return;
+          setSkills(items);
+          setSkillsLoaded(true);
+        })
+        .catch(() => {
+          if (skillsNodeRef.current !== requestedNodeId) return;
+          setSkillsLoaded(true);
+        })
+        .finally(() => {
+          if (skillsNodeRef.current === requestedNodeId) setSkillsLoading(false);
+        });
+    }
   };
 
   const openImportPasswords = (vaultId = "bitwarden") => {
@@ -393,6 +429,32 @@ export function AccountView({
           clients={activeClients}
           paused={status.paused}
         />
+      </section>
+
+      <section className="panel-card" id="skills" tabIndex={-1}>
+        <div className="line-row">
+          <div>
+            <h2 className="card-title">Skills &amp; Playbooks</h2>
+            <p className="card-sub">
+              Read-only built-in guidance and local playbooks for connected agents.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            aria-expanded={skillsExpanded}
+            aria-controls="skills-panel-body"
+            onClick={toggleSkills}
+          >
+            <PortalIcon name={skillsExpanded ? "chevronUp" : "chevronDown"} size={14} />
+            {skillsExpanded ? "Hide skills" : "Show skills"}
+          </button>
+        </div>
+        {skillsExpanded && (
+          <div id="skills-panel-body">
+            <SkillsPanel skills={skills} loading={skillsLoading} />
+          </div>
+        )}
       </section>
 
       <ByoTunnelPanel onCopy={onCopy} />

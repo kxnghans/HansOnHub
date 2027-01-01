@@ -535,8 +535,14 @@ export async function runtimeRestartProfileForClient(
             `Unable to launch profile "${safeId}" in ${targetHeadless ? "headless" : "headed"} mode.`,
           );
         }
-        // Explicit user/agent visibility changes own the window mode (never auto-step-down an explicit headed choice).
-        host.clearAutoEscalated?.(safeId);
+        // Track agent-initiated headed restarts under `runInBackground: "auto"` so idle maintenance
+        // steps the browser back down to headless instead of leaving it stuck on the desktop.
+        // Profiles set to `runInBackground: "off"` remain pinned headed.
+        if (!launched.headless && bgMode === "auto") {
+          host.markAutoEscalated?.(safeId, clientId);
+        } else {
+          host.clearAutoEscalated?.(safeId);
+        }
 
         let restoreSummary: ModeSwitchRestoreSummary | null = null;
         if (capturedTabs.length > 0 && host.restoreOwnedTabsAfterModeSwitch) {

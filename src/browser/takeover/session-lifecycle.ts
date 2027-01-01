@@ -31,6 +31,23 @@ import {
   type TakeoverStreamOptions,
 } from "./types";
 
+/** True when driven remotely (Portal/Relay/phone) rather than from the local desk. */
+export function isRemoteTakeoverSession(
+  session: Pick<ActiveTakeoverSession, "ownerSessionId" | "operatorId">,
+): boolean {
+  if (session.ownerSessionId) return true;
+  const op = (session.operatorId ?? "").trim().toLowerCase();
+  if (!op || op === "local" || op === "desk" || op === "host" || op === "operator") return false;
+  return /\b(?:remote|portal|relay|phone|mobile|ws|stream)\b/i.test(op);
+}
+
+/** Guard `bringToFront()`: only headless or local desk Control sessions may raise OS windows. */
+export function shouldBringPageToFront(
+  session: Pick<ActiveTakeoverSession, "mode" | "isHeadless" | "ownerSessionId" | "operatorId">,
+): boolean {
+  return session.mode === "control" && (session.isHeadless || !isRemoteTakeoverSession(session));
+}
+
 export async function releasePressedMouseButton(session: ActiveTakeoverSession): Promise<void> {
   const held = session.pressedMouseButton;
   if (!held) return;
@@ -130,8 +147,9 @@ export async function switchSessionPage(
     nextPage.on?.("popup", session.onPopup);
     attachScreencastListener(ctx, session);
 
-    // Only raise the OS window when in exclusive Control mode; passive Watch must stay invisible.
-    if (session.mode === "control") {
+    // Only raise the OS window when in Control mode AND either headless or a local desk session;
+    // remote headed Control sessions must not yank macOS/desktop focus on tab/popup switches.
+    if (shouldBringPageToFront(session)) {
       await nextPage.bringToFront?.().catch(() => {});
     }
     if (session.mode === "control" && session.overrideWidth && session.overrideHeight) {

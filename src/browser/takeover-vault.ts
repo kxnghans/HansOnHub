@@ -10,7 +10,11 @@ import {
   OTP_INPUT_SELECTOR,
   SPLIT_OTP_INPUT_SELECTOR,
 } from "./login/trusted-frames";
-import { parseLoginSecretValue, type ResolvedVaultBinding } from "./vault/bindings";
+import {
+  parseLoginSecretValue,
+  resolveIdpOriginsForOrigin,
+  type ResolvedVaultBinding,
+} from "./vault/bindings";
 import { listResolvedVaultBindingsAsync, listTakeoverSearchBindings } from "./vault/folder-discovery";
 import {
   hasLoginTotp,
@@ -383,12 +387,12 @@ export async function runTakeoverVault(
       return truncated ? { accounts, truncated: true } : { accounts };
     }
 
-    // Default open: return exact-origin logins first, plus smart same-site/brand matches when exact is empty.
-    const exactBindings = await listResolvedVaultBindingsAsync(home, profileId, origin, "login", vaults, true);
+    // Default open: show exact-origin logins first, followed cleanly by valid same-site and IdP matches.
+    const originBindings = await listResolvedVaultBindingsAsync(home, profileId, origin, "login", vaults, false);
     recheck();
     const accounts = [];
-    for (let start = 0; start < exactBindings.length; start += 4) {
-      accounts.push(...await Promise.all(exactBindings.slice(start, start + 4).map(async ({ descriptor, sources, totpKey }) => ({
+    for (let start = 0; start < originBindings.length; start += 4) {
+      accounts.push(...await Promise.all(originBindings.slice(start, start + 4).map(async ({ descriptor, sources, totpKey }) => ({
         id: descriptor.account_handle,
         provider: descriptor.vault,
         username: descriptor.username,
@@ -425,12 +429,18 @@ export async function runTakeoverVault(
 
   const bindings = isSearch
     ? await getCachedSearchBindings(home, profileId, origin, vaults)
-    : await listResolvedVaultBindingsAsync(home, profileId, origin, "login", vaults, true);
+    : await listResolvedVaultBindingsAsync(home, profileId, origin, "login", vaults, false);
   recheck();
 
+  const allowedIdpOrigins = isSearch ? [] : resolveIdpOriginsForOrigin(origin);
   const binding = isSearch
     ? bindings.find(b => b.descriptor.account_handle === request.accountId)
-    : bindings.find(b => b.origin === origin && b.descriptor.account_handle === request.accountId);
+    : bindings.find(
+        b =>
+          b.descriptor.account_handle === request.accountId &&
+          (b.origin === origin ||
+            (b.descriptor.scope === "idp_bound" && allowedIdpOrigins.includes(b.origin))),
+      );
   if (!binding) throw new HansonError("FORBIDDEN", "No matching vault item.");
 
   if (request.action === "autofill" && request.fillMode === "totp") {

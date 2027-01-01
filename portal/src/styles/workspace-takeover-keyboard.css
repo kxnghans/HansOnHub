@@ -22,7 +22,16 @@
 .is-vault-open :is(.takeover-floating-top, .takeover-floating-bottom, .takeover-stage-hint) {
   display: none;
 }
+.takeover-floating-bottom {
+  transition:
+    bottom 220ms var(--ease-silk),
+    transform 220ms var(--ease-silk),
+    opacity 220ms var(--ease-silk);
+}
 .is-keyboard-open .takeover-floating-bottom { bottom: var(--takeover-accessory-height); background: none; }
+@media (prefers-reduced-motion: reduce) {
+  .takeover-floating-bottom { transition: none; }
+}
 .takeover-accessory, .takeover-vault-sheet {
   background: var(--glass-bg-dense);
   color: var(--ink);

@@ -31,6 +31,10 @@ import {
   type AuthEvalTarget,
 } from "./trusted-frames";
 import { resolveRef } from "../element-refs";
+import { fillMultiBoxOtpAtomically } from "../takeover/keyboard-and-otp";
+
+/** Shared atomic multi-box OTP helper re-exported for callers/Tier 1 OTP cards. */
+export { fillMultiBoxOtpAtomically };
 
 /**
  * Insert an origin-bound secret into a matching input without ever exposing the raw secret value.
@@ -440,7 +444,7 @@ export async function executeHeuristicSubmitOtp(params: {
 
   const fillOtpOnTarget = (target: AuthEvalTarget, origin: string) =>
     target.evaluate(
-      ({ origin: expected, otp, otpSel, apple2faSel }: { origin: string; otp: string; otpSel: string; apple2faSel: string }) => {
+      ({ origin: expected, otp, otpSel, splitOtpSel }: { origin: string; otp: string; otpSel: string; splitOtpSel: string }) => {
         if (document.location.origin !== expected) return false;
         const isVis = (el: Element): el is HTMLInputElement =>
           el instanceof HTMLInputElement &&
@@ -452,6 +456,9 @@ export async function executeHeuristicSubmitOtp(params: {
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
           if (setter) setter.call(el, val);
           else el.value = val;
+          const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue?: (v: string) => void } })
+            ._valueTracker;
+          if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
         };
@@ -502,15 +509,56 @@ export async function executeHeuristicSubmitOtp(params: {
           );
         };
 
-        // Handle split single-digit boxes (e.g. Apple 6-digit security code input).
-        const splitBoxes = Array.from(document.querySelectorAll(apple2faSel))
+        // Handle split single-digit OTP boxes (e.g. Apple, Frontier Vue/React 6-box modals).
+        let splitBoxes = Array.from(document.querySelectorAll(splitOtpSel))
           .filter(isVis)
           .filter((el) => el.maxLength === 1);
+        if (splitBoxes.length < 4) {
+          const genericBoxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVis);
+          if (genericBoxes.length === otp.length && genericBoxes.length >= 4) {
+            splitBoxes = genericBoxes;
+          }
+        }
         if (splitBoxes.length === otp.length && splitBoxes.length >= 4) {
           const btn = findOtpButton(splitBoxes[0]!);
           if (!checkSameOriginForm(splitBoxes[0]!, btn)) return false;
-          for (let i = 0; i < splitBoxes.length; i += 1) {
-            setNative(splitBoxes[i]!, otp[i]!);
+          for (const box of splitBoxes) {
+            box.setAttribute("data-hansonhub-secret-field", "1");
+          }
+          // Try atomic synthetic ClipboardEvent("paste") first for paste-aware Vue/React OTP modals.
+          const first = splitBoxes[0]!;
+          first.focus?.();
+          let pastedAtomically = false;
+          try {
+            let clipboardData: DataTransfer | null = null;
+            if (typeof DataTransfer === "function") {
+              clipboardData = new DataTransfer();
+              clipboardData.setData("text/plain", otp);
+            }
+            if (typeof ClipboardEvent === "function") {
+              const pasteEvent = new ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                ...(clipboardData ? { clipboardData } : {}),
+              });
+              if (!pasteEvent.clipboardData && clipboardData) {
+                Object.defineProperty(pasteEvent, "clipboardData", { value: clipboardData });
+              }
+              first.dispatchEvent(pasteEvent);
+              pastedAtomically = splitBoxes.map((b) => b.value ?? "").join("") === otp;
+            }
+          } catch {
+            pastedAtomically = false;
+          }
+          if (!pastedAtomically) {
+            for (let i = 0; i < splitBoxes.length; i += 1) {
+              const box = splitBoxes[i]!;
+              const ch = otp[i]!;
+              box.focus?.();
+              box.dispatchEvent(new KeyboardEvent("keydown", { key: ch, bubbles: true, cancelable: true }));
+              setNative(box, ch);
+              box.dispatchEvent(new KeyboardEvent("keyup", { key: ch, bubbles: true, cancelable: true }));
+            }
           }
           if (btn) btn.click();
           return true;
@@ -524,7 +572,7 @@ export async function executeHeuristicSubmitOtp(params: {
         if (btn) btn.click();
         return true;
       },
-      { origin, otp: cleaned, otpSel: OTP_INPUT_SELECTOR, apple2faSel: SPLIT_OTP_INPUT_SELECTOR },
+      { origin, otp: cleaned, otpSel: OTP_INPUT_SELECTOR, splitOtpSel: SPLIT_OTP_INPUT_SELECTOR },
     );
 
   // Try top-level page first when the credential belongs to the host origin; otherwise target only the matching verified auth child frame.

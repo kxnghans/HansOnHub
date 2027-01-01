@@ -1,22 +1,77 @@
+import { z } from "zod";
+import type { ChallengeResolvedSurface } from "@hansonhub/contracts/agent-secrets";
 import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
-import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../../browser/credential-provider";
+
+interface RelayExtendedChallengeResponder {
+  respondAuthChallenge?(
+    challengeId: string,
+    payload: {
+      action?: string;
+      code?: string;
+      encryptedCode?: string;
+      sealedFormValues?: string;
+      formValues?: Record<string, string>;
+      saveToVault?: boolean;
+      resolvedBySurface?: ChallengeResolvedSurface;
+      viaRelay?: boolean;
+      rememberAccount?: boolean;
+      accountHandle?: string;
+      accountHandles?: string[];
+      secretHandle?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: string;
+    challengeId: string;
+    alreadyResolved?: boolean;
+    resolvedBySurface?: ChallengeResolvedSurface;
+    filledFieldIds?: string[];
+    saveToVaultAvailable?: boolean;
+    errorCode?: string;
+    fallbackTier?: 3;
+  }>;
+}
+import {
+  bindScopedInfisicalKey,
+  configureInfisicalApiProvider,
+  listVaultKeyNamesForPortal,
+  readInfisicalScopeMetadata,
+} from "../../browser/credential-provider";
+import { clearTakeoverVaultSearchCache } from "../../browser/takeover-vault";
 import {
   allowedVaultPluginScope,
   decideVaultPluginProposal,
   listVaultPluginProposals,
 } from "../../browser/vault-plugin-proposals";
 import { VaultPluginDecisionSchema } from "../../contracts/vault-setup";
-import type {
-  IBrowserRuntime,
-  IPolicyEvaluator,
-  IStateStore,
-  RelayConfig,
+import {
+  HansonError,
+  SafeIdentifierSchema,
+  type IBrowserRuntime,
+  type IPolicyEvaluator,
+  type IStateStore,
+  type RelayConfig,
 } from "../../contracts/index.ts";
 import type { KeychainBackend } from "../../core/index.ts";
 import type { LocalNotificationEventBus } from "../event-bus";
 import type { RelayTakeoverDispatcher } from "../../cloud/relay-client.ts";
+import { listVisibleSkills, readVisibleSkill } from "../skills-registry";
 import type { VaultHealthMonitor } from "../vault-health-monitor";
 import type { VaultSetupEnrollment } from "../vault-setup";
+
+const SKILL_PREVIEW_MAX_CHARS = 16_384;
+
+const RelayVaultBindingSchema = z
+  .object({
+    profileId: SafeIdentifierSchema,
+    origin: z.string().trim().min(1).max(320),
+    vault: z.string().trim().min(1).max(120),
+    key: z.string().trim().min(1).max(128),
+    kind: z.enum(["secret", "login"]).optional(),
+    username: z.string().trim().min(1).max(160).optional(),
+    label: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
 
 export type RelayDispatchResponse = Awaited<ReturnType<RelayTakeoverDispatcher>>;
 
@@ -274,6 +329,152 @@ export async function dispatchRelayOperatorAction(
     };
   }
 
+  if (action === "skills_list") {
+    const scope = {
+      homeDir,
+      nodeId: relayConfig.nodeId ?? null,
+      visibleProfileIds: store.listProfiles().map((p) => p.id),
+      grantedOrigins: store.listPolicies({ activeOnly: true }).map((p) => p.origin),
+    };
+    const skills = listVisibleSkills(scope).map((summary) => {
+      try {
+        const doc = readVisibleSkill(scope, { name: summary.name });
+        const content =
+          doc.content.length > SKILL_PREVIEW_MAX_CHARS
+            ? `${doc.content.slice(0, SKILL_PREVIEW_MAX_CHARS)}\n…`
+            : doc.content;
+        return { ...summary, content };
+      } catch {
+        return summary;
+      }
+    });
+    return { status: 200, ok: true, data: { skills } };
+  }
+
+  if (action === "vaults_keys") {
+    const rawKeys = await listVaultKeyNamesForPortal(homeDir);
+    const keys = rawKeys.map(({ vault, key, folder, boundOrigins, canBind }) => ({
+      vault,
+      key,
+      ...(folder ? { folder } : {}),
+      boundOrigins,
+      ...(canBind ? { canBind: true as const } : {}),
+    }));
+    return { status: 200, ok: true, data: { keys } };
+  }
+
+  if (action === "vaults_infisical_scope") {
+    const meta = readInfisicalScopeMetadata(homeDir);
+    return {
+      status: 200,
+      ok: true,
+      data: {
+        configured: meta.configured,
+        apiUrl: meta.apiUrl,
+        projectId: meta.projectId,
+        environment: meta.environment,
+        folder: meta.folder,
+        authMode: meta.authMode,
+        cliInstalled: meta.cliInstalled,
+      },
+    };
+  }
+
+  if (action === "vaults_bindings") {
+    if (store.getSettings().paused) {
+      return {
+        status: 403,
+        ok: false,
+        error: { code: "FORBIDDEN", message: "Vault bindings cannot be modified while paused." },
+      };
+    }
+    const parsed = RelayVaultBindingSchema.safeParse(payload);
+    if (!parsed.success) {
+      return {
+        status: 400,
+        ok: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Invalid binding payload. Only non-secret reference metadata is accepted.",
+        },
+      };
+    }
+    const input = parsed.data;
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(input.origin);
+    } catch {
+      return {
+        status: 400,
+        ok: false,
+        error: { code: "VALIDATION_ERROR", message: "Use a valid exact HTTPS origin." },
+      };
+    }
+    if (
+      parsedOrigin.protocol !== "https:" ||
+      parsedOrigin.username ||
+      parsedOrigin.password ||
+      input.origin.includes("*") ||
+      parsedOrigin.search ||
+      parsedOrigin.hash ||
+      (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "")
+    ) {
+      return {
+        status: 400,
+        ok: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Only exact HTTPS origins without paths, credentials, or wildcards are allowed.",
+        },
+      };
+    }
+    const assertEligible = () => {
+      const profile = store.getProfile(input.profileId);
+      if (!profile) {
+        throw new HansonError("PROFILE_NOT_FOUND", "Select an existing profile.");
+      }
+      if (profile.isProtected) {
+        throw new HansonError("FORBIDDEN", "Bindings cannot be added to a protected profile.");
+      }
+      if (
+        store.controls
+          ?.read()
+          .controls.vaults?.some((v) => v.id.toLowerCase() === input.vault.toLowerCase() && !v.enabled)
+      ) {
+        throw new HansonError("FORBIDDEN", "Selected vault provider is disabled.");
+      }
+    };
+    try {
+      assertEligible();
+      const result = await bindScopedInfisicalKey(homeDir, input, undefined, assertEligible);
+      clearTakeoverVaultSearchCache();
+      if (result.created) {
+        store.appendAudit({
+          profileId: input.profileId,
+          action: "relay.vault.binding.add",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+      }
+      return { status: result.created ? 201 : 200, ok: true, data: result };
+    } catch (err) {
+      if (err instanceof HansonError) {
+        const status =
+          err.code === "FORBIDDEN" ? 403 : err.code === "PROFILE_NOT_FOUND" ? 404 : 400;
+        return {
+          status,
+          ok: false,
+          error: { code: err.code, message: err.message },
+        };
+      }
+      return {
+        status: 400,
+        ok: false,
+        error: { code: "VALIDATION_ERROR", message: "Could not save vault binding." },
+      };
+    }
+  }
+
   if (action === "vault_plugin_decision") {
     const parsed = VaultPluginDecisionSchema.safeParse(payload);
     if (parsed.success && frame.profileId === "vault-setup" && relayConfig) {
@@ -323,7 +524,30 @@ export async function dispatchRelayOperatorAction(
         error: { code: "VALIDATION_ERROR", message: "Challenge ID is required" },
       };
     }
-    const result = await browser.respondAuthChallenge?.(challengeId, {
+    // Fail closed: plaintext formValues are strictly forbidden over Relay.
+    if (payload?.formValues !== undefined) {
+      store.appendAudit({
+        action: "relay.challenge.respond",
+        decision: "deny",
+        reasonCode: "E2EE_REQUIRED",
+      });
+      return {
+        status: 400,
+        ok: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          message: "Plaintext formValues are rejected over Relay; submit E2EE sealedFormValues.",
+        },
+      };
+    }
+    const resolvedBySurface: ChallengeResolvedSurface | undefined =
+      payload?.resolvedBySurface === "chat"
+        ? "chat"
+        : payload?.resolvedBySurface === "portal"
+          ? "portal"
+          : undefined;
+    const responder = browser as RelayExtendedChallengeResponder;
+    const result = await responder.respondAuthChallenge?.(challengeId, {
       action:
         typeof payload?.action === "string"
           ? payload.action
@@ -332,6 +556,10 @@ export async function dispatchRelayOperatorAction(
             : undefined,
       code: typeof payload?.code === "string" ? payload.code : undefined,
       encryptedCode: typeof payload?.encryptedCode === "string" ? payload.encryptedCode : undefined,
+      sealedFormValues:
+        typeof payload?.sealedFormValues === "string" ? payload.sealedFormValues : undefined,
+      ...(typeof payload?.saveToVault === "boolean" ? { saveToVault: payload.saveToVault } : {}),
+      ...(resolvedBySurface ? { resolvedBySurface } : {}),
       viaRelay: true,
       rememberAccount: payload?.rememberAccount === true,
       accountHandle:
@@ -360,18 +588,30 @@ export async function dispatchRelayOperatorAction(
     if (result?.ok) {
       eventBus.publish("challenge");
     }
-    const failStatus = !result || result.status === "not_found" ? 404 : 400;
+    const failStatus =
+      !result || result.status === "not_found"
+        ? 404
+        : result.status === "portal_only_required"
+          ? 403
+          : 400;
     return result?.ok
       ? { status: 200, ok: true, data: result }
       : {
           status: failStatus,
           ok: false,
           error: {
-            code: failStatus === 400 ? "VALIDATION_ERROR" : "CHALLENGE_NOT_FOUND",
+            code:
+              failStatus === 403
+                ? "FORBIDDEN"
+                : failStatus === 400
+                  ? "VALIDATION_ERROR"
+                  : "CHALLENGE_NOT_FOUND",
             message:
-              failStatus === 400
-                ? "Invalid challenge response action or selection"
-                : "Challenge not found or expired",
+              failStatus === 403
+                ? "Sensitive challenge responses are restricted to Control Portal"
+                : failStatus === 400
+                  ? (result?.errorCode ?? "Invalid challenge response action or selection")
+                  : "Challenge not found or expired",
           },
         };
   }

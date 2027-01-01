@@ -409,6 +409,8 @@ function describeChallenge(ch: PortalLiveChallenge): { title: string; message: s
       return { title: "Choose a secret", message: `Select a vault secret for ${host()}`, urgent: true };
     case "secret_insert":
       return { title: "Secret fill approval", message: `Approve secret fill on ${host()}`, urgent: true };
+    case "complete_form":
+      return { title: "Form input needed", message: `Complete form on ${host()}`, urgent: true };
     case "auto_launch":
       return { title: "Browser launch needed", message: `Start ${ch.browserName} for ${ch.profileName}`, urgent: false };
   }

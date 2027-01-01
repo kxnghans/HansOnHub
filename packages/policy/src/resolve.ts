@@ -14,6 +14,7 @@ const POLICY_CONTROL_KEYS: readonly PolicyControlKey[] = [
   "securityConfig",
   "agentPayments",
   "internalPages",
+  "popups",
 ];
 
 export const POLICY_DEFAULT_CONTROLS = defaults;

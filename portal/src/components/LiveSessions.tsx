@@ -357,6 +357,7 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   };
   const longPressTimerRef = useRef<number | null>(null);
   const longPressedRef = useRef(false);
+  const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => () => {
     if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
@@ -369,6 +370,7 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
   }, [menu]);
 
   const clearLongPress = () => {
+    pressOriginRef.current = null;
     if (longPressTimerRef.current !== null) {
       window.clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
@@ -390,10 +392,21 @@ function WatchButton({ session, compact }: { session: Session; compact?: boolean
         const button = e.currentTarget;
         longPressedRef.current = false;
         clearLongPress();
+        pressOriginRef.current = { x: e.clientX, y: e.clientY };
         longPressTimerRef.current = window.setTimeout(() => {
           longPressedRef.current = true;
+          if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+            navigator.vibrate(10);
+          }
           showMenu(button);
         }, 480);
+      }}
+      onPointerMove={(e) => {
+        const start = pressOriginRef.current;
+        if (!start || longPressTimerRef.current === null) return;
+        if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8) {
+          clearLongPress();
+        }
       }}
       onPointerUp={clearLongPress}
       onPointerLeave={clearLongPress}

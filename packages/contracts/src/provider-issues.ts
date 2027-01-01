@@ -18,6 +18,7 @@ export function providerIssues(vaults: readonly Health[], controls?: Access, pay
   const enabled = (entries: readonly Health[], rules?: Access) =>
     entries.filter(entry => !rules?.some(control => control.id.toLowerCase() === entry.id && !control.enabled));
   for (const entry of [...enabled(vaults, controls), ...enabled(payments, paymentControls)]) {
+    if (entry.id === NO_VAULT_SELECTION) continue;
     if (!entry.configured || entry.verification === "unverified" || !Object.hasOwn(providerLabels, entry.id)) continue;
     const reason = entry.diagnostic === "runtime_error" || entry.diagnostic === "unauthenticated" ? entry.diagnostic
       : entry.verification === "locked" || entry.state === "locked" ? "locked"
@@ -37,6 +38,15 @@ export const vaultStates = [
 export type VaultState = typeof vaultStates[number];
 export const vaultIds = ["bitwarden", "infisical", "1password", "keepassxc"] as const;
 export type LiveVault = { id: typeof vaultIds[number]; state: VaultState };
+
+/** First-class non-error selection when an operator chooses to use no password vault. */
+export const NO_VAULT_SELECTION = "none" as const;
+export const VAULT_SELECTIONS = [NO_VAULT_SELECTION, ...vaultIds] as const;
+export type VaultSelection = (typeof VAULT_SELECTIONS)[number];
+
+export function isNoVaultSelection(value: unknown): value is typeof NO_VAULT_SELECTION {
+  return value === NO_VAULT_SELECTION;
+}
 
 export function vaultState(row: Health, enabled: boolean): VaultState {
   if (!enabled) return "disabled";

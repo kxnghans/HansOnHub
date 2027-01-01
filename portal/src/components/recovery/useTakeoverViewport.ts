@@ -148,9 +148,14 @@ export function useTakeoverViewport({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    const updateVisualHeight = () => {
+    let vvRaf: number | null = null;
+    let lastVvHeight = -1;
+    let lastVvTop = -1;
+    const applyVisualHeight = () => {
+      vvRaf = null;
       const vv = window.visualViewport;
-      const height = vv ? Math.round(vv.height) : window.innerHeight;
+      const height = Math.round(vv ? vv.height : window.innerHeight);
+      const offsetTop = Math.round(vv?.offsetTop ?? 0);
       // Android Back can dismiss the keyboard without firing blur on the proxy.
       const keyboard = keyboardViewport.current;
       if (keyboard && height < keyboard.height - 100) keyboard.reduced = true;
@@ -160,10 +165,23 @@ export function useTakeoverViewport({
       if (keyboard && document.activeElement === kbdProxyRef.current && !touchKeyboardOpenRef.current) {
         return;
       }
-      overlayRef.current?.style.setProperty("--takeover-top", `${Math.round(vv?.offsetTop ?? 0)}px`);
-      setVisualHeight(height);
+      if (lastVvHeight === height && lastVvTop === offsetTop) {
+        return;
+      }
+      lastVvHeight = height;
+      lastVvTop = offsetTop;
+      overlayRef.current?.style.setProperty("--takeover-top", `${offsetTop}px`);
+      setVisualHeight((prev) => (prev === height ? prev : height));
     };
-    updateVisualHeight();
+    const updateVisualHeight = () => {
+      if (vvRaf !== null) return;
+      if (typeof window.requestAnimationFrame === "function") {
+        vvRaf = window.requestAnimationFrame(applyVisualHeight);
+      } else {
+        applyVisualHeight();
+      }
+    };
+    applyVisualHeight();
     const vv = window.visualViewport;
     vv?.addEventListener("resize", updateVisualHeight);
     vv?.addEventListener("scroll", updateVisualHeight);
@@ -235,6 +253,7 @@ export function useTakeoverViewport({
     window.addEventListener("keydown", onModalKeyDown);
     return () => {
       window.cancelAnimationFrame(focusRaf);
+      if (vvRaf !== null) window.cancelAnimationFrame(vvRaf);
       document.body.style.overflow = prevOverflow;
       vv?.removeEventListener("resize", updateVisualHeight);
       vv?.removeEventListener("scroll", updateVisualHeight);

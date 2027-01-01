@@ -41,7 +41,12 @@ export function hasTakeoverVaultEntry(
   if (loginSite(ctx.homeDir, id, origin, vaults)) return true;
   if (listResolvedVaultBindings(ctx.homeDir, id, origin, "login", vaults).length > 0) return true;
   if (isGoogleSignInOrigin(origin)) {
-    const diag = diagnoseMappedAccount(ctx.homeDir, id, undefined, vaults);
+    const diag = diagnoseMappedAccount(
+      ctx.homeDir,
+      id,
+      origin === "https://accounts.google.com" ? origin : undefined,
+      vaults,
+    );
     return diag.ok && diag.binding.flow === "google";
   }
   return false;
@@ -107,7 +112,12 @@ export async function runtimeAutofill(
   }
 
   if (isGoogleSignInOrigin(origin) || isGoogleSignInOrigin(pageOrigin)) {
-    const diag = diagnoseMappedAccount(ctx.homeDir, id, undefined, vaults);
+    const diag = diagnoseMappedAccount(
+      ctx.homeDir,
+      id,
+      pageOrigin === "https://accounts.google.com" ? pageOrigin : undefined,
+      vaults,
+    );
     if (diag.ok && diag.binding.flow === "google") {
       const googleBinding = diag.binding;
       const alreadyOnGoogleAuth = pageOrigin === "https://accounts.google.com";

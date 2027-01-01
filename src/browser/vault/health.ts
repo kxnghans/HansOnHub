@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { isNoVaultSelection, NO_VAULT_SELECTION } from "@hansonhub/contracts/provider-issues";
 import { z } from "zod";
 import { type DetectedVaultSummary } from "../../contracts";
 import {
@@ -10,6 +11,8 @@ import {
   detectInstalledVaultProviders,
   detectPresetForSource,
   hasScopedInfisicalBinding,
+  isNoVaultConfigured,
+  VAULT_PRESET_ORDER,
   VAULT_PRESETS,
   type CredentialProvider,
   type RuntimeCredentialProvider,
@@ -47,10 +50,11 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
     return count;
   };
 
+  const noVaultSelected = isNoVaultConfigured(parsedConfig);
   const presetSummaries: DetectedVaultSummary[] = [];
   const matchedConfigProviders = new Set<string>();
 
-  for (const presetId of ["infisical", "1password", "bitwarden", "keepassxc"] as const) {
+  for (const presetId of VAULT_PRESET_ORDER) {
     const meta = VAULT_PRESETS[presetId];
     const detected = detectedMap.get(presetId);
     const matchingNames = new Set<string>();
@@ -105,6 +109,41 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
     });
   }
 
+  const hasReadyConfiguredPreset = presetSummaries.some(
+    (entry) => entry.configured === true && entry.state === "ready",
+  );
+  const quietedPresets = presetSummaries.map((entry) => {
+    if ((noVaultSelected || hasReadyConfiguredPreset) && !entry.configured && entry.setupHint) {
+      const { setupHint: _quietHint, ...rest } = entry;
+      return rest;
+    }
+    return entry;
+  });
+
+  // Sort ready/configured and installed presets ahead of missing ones while preserving VAULT_PRESET_ORDER.
+  const presetRank = (entry: DetectedVaultSummary): number => {
+    if (entry.configured && entry.state === "ready") return 0;
+    if (entry.configured) return 1;
+    if (entry.installed) return 2;
+    return 3;
+  };
+  quietedPresets.sort((a, b) => presetRank(a) - presetRank(b));
+
+  const out: DetectedVaultSummary[] = noVaultSelected
+    ? [
+        {
+          id: NO_VAULT_SELECTION,
+          label: "No vault (browser session only)",
+          installed: true,
+          state: "ready",
+          configured: true,
+          mappedCount: 0,
+          verification: "verified",
+        },
+        ...quietedPresets,
+      ]
+    : quietedPresets;
+
   // Surface configured custom CLI/MCP vaults honestly.
   if (parsedConfig) {
     for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
@@ -112,7 +151,7 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
       const installed = src.kind === "infisical-api" ? true : existsSync(src.executable);
       const mappedCount = countMappingsForProvider(new Set([providerName]));
       const state = !installed ? "not_installed" : mappedCount > 0 ? "ready" : "needs_setup";
-      presetSummaries.push({
+      out.push({
         id: providerName,
         label: providerName,
         installed,
@@ -124,7 +163,7 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
     }
   }
 
-  return presetSummaries;
+  return out;
 }
 
 export function isCliRuntimeFailure(error: unknown): boolean {
@@ -216,8 +255,22 @@ export async function verifyVaultHealth(
     }
   } catch { /* Absent or invalid config is never authenticated. */ }
 
+  const noVaultSelected =
+    isNoVaultConfigured(settings) || summaries.some((summary) => isNoVaultSelection(summary.id));
   let remaining = 4;
-  return Promise.all(summaries.map(async (summary) => {
+  const probed: DetectedVaultSummary[] = await Promise.all(summaries.map(async (summary): Promise<DetectedVaultSummary> => {
+    if (isNoVaultSelection(summary.id)) {
+      const { diagnostic: _d, setupHint: _h, ...rest } = summary;
+      return {
+        ...rest,
+        label: rest.label || "No vault (browser session only)",
+        installed: true,
+        state: "ready" as const,
+        configured: true,
+        mappedCount: 0,
+        verification: "verified" as const,
+      };
+    }
     const candidates = Object.entries(settings?.providers ?? {}).filter(([id, src]) =>
       summary.custom ? id === summary.id
         : id.toLowerCase() === summary.id || detectPresetForSource(src) === summary.id ||
@@ -225,6 +278,11 @@ export async function verifyVaultHealth(
     const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
     let diagnostic: DetectedVaultSummary["diagnostic"];
     let verification: VaultProbeResult = "unverified";
+    // When the operator opted into "no vault", do not run spurious CLI probes for unselected presets.
+    if (noVaultSelected && !summary.configured) {
+      const { setupHint: _quietHint, diagnostic: _quietDiag, ...rest } = summary;
+      return { ...rest, verification: "unverified" as const };
+    }
     // A registered CLI may already be signed in before a project has been selected.
     const unscopedCli = source?.kind === "cli" && summary.id === "infisical" && detectPresetForSource(source) === "infisical";
     if (!source || (!summary.configured && !unscopedCli)) return { ...summary, verification };
@@ -236,7 +294,7 @@ export async function verifyVaultHealth(
         ...summary,
         verification,
         ...(verification === "locked" || verification === "disconnected" ? {
-          state: verification === "locked" ? "locked" : "needs_setup",
+          state: verification === "locked" ? ("locked" as const) : ("needs_setup" as const),
           setupHint: verification === "locked"
             ? "Check or rotate the Infisical Direct API credentials in the local Guest Console."
             : "Check network connectivity to the configured Infisical API host.",
@@ -316,7 +374,7 @@ export async function verifyVaultHealth(
       ...summary,
       verification,
       ...(verification === "locked" || verification === "disconnected" ? {
-        state: verification === "locked" ? "locked" : "needs_setup",
+        state: verification === "locked" ? ("locked" as const) : ("needs_setup" as const),
         ...(diagnostic ? { diagnostic } : {}),
         setupHint: diagnostic === "runtime_error" ? "Check the installed CLI and login service PATH."
           : diagnostic === "unauthenticated" ? "Sign in to Bitwarden on this device."
@@ -332,6 +390,40 @@ export async function verifyVaultHealth(
       } : {}),
     };
   }));
+
+  // Quiet unconfigured/expired-CLI preset noise when another configured vault (e.g. Bitwarden/1Password)
+  // is ready & unlocked, or when the operator explicitly selected "no vault".
+  // Explicitly configured providers always retain their honest verification state and diagnostics.
+  const hasReadyConfiguredVault = probed.some(
+    (item) =>
+      !isNoVaultSelection(item.id) &&
+      item.configured === true &&
+      item.state === "ready" &&
+      item.verification === "verified",
+  );
+  const quieted = probed.map((item) => {
+    if (isNoVaultSelection(item.id)) return item;
+    if ((hasReadyConfiguredVault || noVaultSelected) && !item.configured) {
+      const { setupHint: _quietHint, diagnostic: _quietDiag, ...rest } = item;
+      const quietState: DetectedVaultSummary["state"] = item.installed ? "needs_setup" : "not_installed";
+      return {
+        ...rest,
+        state: quietState,
+        verification: "unverified" as const,
+      };
+    }
+    return item;
+  });
+
+  const verifiedRank = (item: DetectedVaultSummary): number => {
+    if (isNoVaultSelection(item.id)) return 0;
+    if (item.configured && item.state === "ready" && item.verification === "verified") return 1;
+    if (item.configured && item.state === "ready") return 2;
+    if (item.configured) return 3;
+    if (item.installed) return 4;
+    return 5;
+  };
+  return [...quieted].sort((a, b) => verifiedRank(a) - verifiedRank(b));
 }
 
 export interface EnsureVaultConfigResult {
@@ -379,6 +471,10 @@ export function ensureVaultProviderConfig(home: string, onlyPreset?: VaultPreset
       };
 
   const existingProviders = Object.keys(next.providers);
+  // Respect an explicit "no vault" selection unless the operator asked for a specific preset.
+  if (isNoVaultConfigured(existing) && onlyPreset === undefined) {
+    return { changed: false, addedProviders: [], existingProviders, configPath };
+  }
   const addedProviders: string[] = [];
 
   for (const item of detected) {

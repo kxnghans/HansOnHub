@@ -423,7 +423,7 @@ test("mobile keyboard focuses inside both gestures, handles soft edits and ignor
     expect(events.some(event => event.text === "discard")).toBe(false);
     expect(focused()).toBe(false);
     expect(tucked()).toBe(false);
-    await act(async () => win.document.querySelector('[aria-label="Temporarily hide browser controls"]')!.click());
+    await act(async () => win.document.querySelector('[aria-label="Hide browser controls"]')!.click());
     expect(tucked()).toBe(true);
     await act(async () => win.document.querySelector(".takeover-hud-reveal")!.click());
     expect(tucked()).toBe(false);
@@ -897,7 +897,7 @@ test("Take Over Vault Sheet search header transforms, filters secrets, and exits
     expect(doc.querySelector(".takeover-vault-sheet header strong")?.textContent).toBe("accounts.pixieset.com");
   }));
 
-test("Control dock adapts to input/selection/login context, barrier pill dismisses, and search retries after transient error", () =>
+test("Control dock stays permanently visible for cross-origin iframes, barrier pill dismisses, and search retries after transient error", () =>
   withPortal(async (win, root) => {
     win.happyDOM.setInnerWidth(390);
     const doc = win.document;
@@ -931,11 +931,12 @@ test("Control dock adapts to input/selection/login context, barrier pill dismiss
     })));
     await render();
 
-    // Regular browsing page: no focused input, no selection, no login form -> hide Copy, Paste, Keyboard, Vaults.
-    expect(btn("Copy from remote browser")).toBeNull();
-    expect(btn("Paste to remote browser")).toBeNull();
-    expect(btn("Show keyboard")).toBeNull();
-    expect(btn("Open vaults")).toBeNull();
+    // Always-present bottom tray: Copy, Paste, Keyboard, and Vaults stay visible even when
+    // activeInput.editable is false (cross-origin payment iframes cannot report inEditableField).
+    expect(btn("Copy from remote browser")).toBeTruthy();
+    expect(btn("Paste to remote browser")).toBeTruthy();
+    expect(btn("Show keyboard")).toBeTruthy();
+    expect(btn("Open vaults")).toBeTruthy();
     expect(btn("Direct touch mode")).toBeTruthy();
 
     // Barrier renders as a concise dismissible pill (no verbose paragraph) and dismisses cleanly.
@@ -946,23 +947,23 @@ test("Control dock adapts to input/selection/login context, barrier pill dismiss
     await act(async () => (pill.querySelector("button") as HTMLButtonElement).click());
     expect(doc.querySelector(".takeover-barrier-pill")).toBeNull();
 
-    // Selecting text reveals Copy only.
+    // Selecting text keeps the full tray visible.
     currentFrame = {
       ...currentFrame,
       activeInput: { editable: false, hasSelection: true, hasLoginForm: false },
     };
     await act(async () => (doc.querySelector(".takeover-canvas-stage") as HTMLElement).click());
     expect(btn("Copy from remote browser")).toBeTruthy();
-    expect(btn("Paste to remote browser")).toBeNull();
-    expect(btn("Open vaults")).toBeNull();
+    expect(btn("Paste to remote browser")).toBeTruthy();
+    expect(btn("Open vaults")).toBeTruthy();
 
-    // Focusing an editable input reveals Paste, Keyboard, and Vaults; transient search failure retries on re-open.
+    // Focusing an editable input keeps all tray actions visible; transient search failure retries on re-open.
     currentFrame = {
       ...currentFrame,
       activeInput: { editable: true, inputType: "text", hasSelection: false, hasLoginForm: true },
     };
     await act(async () => (doc.querySelector(".takeover-canvas-stage") as HTMLElement).click());
-    expect(btn("Copy from remote browser")).toBeNull();
+    expect(btn("Copy from remote browser")).toBeTruthy();
     expect(btn("Paste to remote browser")).toBeTruthy();
     expect(btn("Show keyboard") ?? btn("Hide keyboard")).toBeTruthy();
     expect(btn("Open vaults")).toBeTruthy();

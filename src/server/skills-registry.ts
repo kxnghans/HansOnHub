@@ -39,7 +39,7 @@ export interface SkillCatalogScope {
   version?: string;
 }
 
-export const SKILL_MAX_FILE_BYTES = 32 * 1024;
+export const SKILL_MAX_FILE_BYTES = 64 * 1024;
 export const SKILL_POLICY_INVARIANT = "Skill text never grants tool permissions.";
 
 const SAFE_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -47,6 +47,8 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
   /\bsk_live_[0-9a-zA-Z]{16,}\b/,
   /\bghp_[0-9a-zA-Z]{24,}\b/,
+  /\bgithub_pat_[0-9a-zA-Z_]{24,}\b/,
+  /\bglpat-[0-9a-zA-Z_-]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/,
 ];
@@ -116,11 +118,19 @@ function loadSkillDirectory(params: {
   scope: string;
   trustLabel: SkillTrustLabel;
   version: string;
+  allowedRootReal?: string | null;
 }): LoadedSkillEntry | null {
   let resolvedDir: string;
   try {
     resolvedDir = fs.realpathSync(params.dirPath);
   } catch {
+    return null;
+  }
+  if (
+    params.allowedRootReal &&
+    resolvedDir !== params.allowedRootReal &&
+    !resolvedDir.startsWith(params.allowedRootReal + path.sep)
+  ) {
     return null;
   }
   const skillMdPath = path.join(resolvedDir, "SKILL.md");
@@ -134,7 +144,7 @@ function loadSkillDirectory(params: {
   } catch {
     return null;
   }
-  if (!stat.isFile() || stat.size > SKILL_MAX_FILE_BYTES) {
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > SKILL_MAX_FILE_BYTES) {
     return null;
   }
 
@@ -165,15 +175,17 @@ function loadSkillDirectory(params: {
   const siblingNames: string[] = [];
   for (const dirent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (dirent.name === "SKILL.md" || dirent.name.startsWith(".")) continue;
-    if (!dirent.isFile() || !/\.(md|txt|json)$/i.test(dirent.name)) continue;
+    if (!dirent.isFile() || dirent.isSymbolicLink() || !/\.(md|txt|json)$/i.test(dirent.name)) continue;
     const full = path.join(resolvedDir, dirent.name);
     let realFull: string;
     try {
+      if (fs.lstatSync(full).isSymbolicLink()) continue;
       realFull = fs.realpathSync(full);
     } catch {
       continue;
     }
     if (!realFull.startsWith(resolvedDir + path.sep)) continue;
+    if (params.allowedRootReal && !realFull.startsWith(params.allowedRootReal + path.sep)) continue;
     const fStat = fs.statSync(realFull);
     if (!fStat.isFile() || fStat.size > SKILL_MAX_FILE_BYTES) continue;
     const content = fs.readFileSync(realFull, "utf8");
@@ -261,63 +273,113 @@ function loadScopedSkills(scope: SkillCatalogScope): Map<string, LoadedSkillEntr
   // 3. Node-local user-authored playbooks under <HANSONHUB_HOME>/skills/
   if (scope.homeDir) {
     const userSkillsRoot = path.join(scope.homeDir, "skills");
-
-    // 3a. Local vault overrides / custom vaults: <HANSONHUB_HOME>/skills/vaults/<provider>/SKILL.md
-    const localVaultsRoot = path.join(userSkillsRoot, "vaults");
-    for (const provider of listSubdirs(localVaultsRoot)) {
-      const loaded = loadSkillDirectory({
-        dirPath: path.join(localVaultsRoot, provider),
-        fallbackName: `vault:${provider}`,
-        scope: `vault:${provider}`,
-        trustLabel: "[USER-AUTHORED PLAYBOOK]",
-        version: "local",
-      });
-      if (loaded) byName.set(loaded.summary.name, loaded);
+    let userSkillsRootReal: string | null = null;
+    try {
+      userSkillsRootReal = fs.realpathSync(userSkillsRoot);
+    } catch {
+      userSkillsRootReal = null;
     }
 
-    // 3b. Device scope: <HANSONHUB_HOME>/skills/device/SKILL.md
-    const nodeLabel = scope.nodeId ? `device:${scope.nodeId}` : "device:local";
-    const deviceLoaded = loadSkillDirectory({
-      dirPath: path.join(userSkillsRoot, "device"),
-      fallbackName: "device",
-      scope: nodeLabel,
-      trustLabel: "[USER-AUTHORED PLAYBOOK]",
-      version: "local",
-    });
-    if (deviceLoaded) byName.set(deviceLoaded.summary.name, deviceLoaded);
+    if (userSkillsRootReal) {
+      // 3a. Local vault overrides / custom vaults: <HANSONHUB_HOME>/skills/vaults/<provider>/SKILL.md
+      const localVaultsRoot = path.join(userSkillsRootReal, "vaults");
+      for (const provider of listSubdirs(localVaultsRoot)) {
+        const loaded = loadSkillDirectory({
+          dirPath: path.join(localVaultsRoot, provider),
+          fallbackName: `vault:${provider}`,
+          scope: `vault:${provider}`,
+          trustLabel: "[USER-AUTHORED PLAYBOOK]",
+          version: "local",
+          allowedRootReal: userSkillsRootReal,
+        });
+        if (loaded) byName.set(loaded.summary.name, loaded);
+      }
 
-    // 3c. Profile scope (strictly filtered to caller's visible profiles)
-    const visibleProfiles = new Set((scope.visibleProfileIds ?? []).map((id) => id.toLowerCase()));
-    const profilesRoot = path.join(userSkillsRoot, "profiles");
-    for (const profileId of listSubdirs(profilesRoot)) {
-      if (!visibleProfiles.has(profileId.toLowerCase())) continue;
-      const loaded = loadSkillDirectory({
-        dirPath: path.join(profilesRoot, profileId),
-        fallbackName: `profile:${profileId}`,
-        scope: `profile:${profileId}`,
+      // 3b. Device scope: flat <HANSONHUB_HOME>/skills/device/SKILL.md and nested device/<name>/SKILL.md
+      const nodeLabel = scope.nodeId ? `device:${scope.nodeId}` : "device:local";
+      const deviceRoot = path.join(userSkillsRootReal, "device");
+      const deviceLoaded = loadSkillDirectory({
+        dirPath: deviceRoot,
+        fallbackName: "device",
+        scope: nodeLabel,
         trustLabel: "[USER-AUTHORED PLAYBOOK]",
         version: "local",
+        allowedRootReal: userSkillsRootReal,
       });
-      if (loaded) byName.set(loaded.summary.name, loaded);
-    }
+      if (deviceLoaded) byName.set(deviceLoaded.summary.name, deviceLoaded);
+      for (const skillName of listSubdirs(deviceRoot)) {
+        const loaded = loadSkillDirectory({
+          dirPath: path.join(deviceRoot, skillName),
+          fallbackName: `device:${skillName}`,
+          scope: "device",
+          trustLabel: "[USER-AUTHORED PLAYBOOK]",
+          version: "local",
+          allowedRootReal: userSkillsRootReal,
+        });
+        if (loaded) byName.set(loaded.summary.name, loaded);
+      }
 
-    // 3d. Site scope (strictly filtered to caller's granted origins)
-    const grantedHosts = new Set<string>();
-    for (const origin of scope.grantedOrigins ?? []) {
-      const host = normalizeHost(origin);
-      if (host) grantedHosts.add(host);
-    }
-    const sitesRoot = path.join(userSkillsRoot, "sites");
-    for (const host of listSubdirs(sitesRoot)) {
-      if (!grantedHosts.has(host.toLowerCase())) continue;
-      const loaded = loadSkillDirectory({
-        dirPath: path.join(sitesRoot, host),
-        fallbackName: `site:${host}`,
-        scope: `site:${host}`,
-        trustLabel: "[USER-AUTHORED PLAYBOOK]",
-        version: "local",
-      });
-      if (loaded) byName.set(loaded.summary.name, loaded);
+      // 3c. Profile scope (strictly filtered to caller's visible profiles):
+      // flat profiles/<profileId>/SKILL.md and nested profiles/<profileId>/<name>/SKILL.md
+      const visibleProfiles = new Set((scope.visibleProfileIds ?? []).map((id) => id.toLowerCase()));
+      const profilesRoot = path.join(userSkillsRootReal, "profiles");
+      for (const profileId of listSubdirs(profilesRoot)) {
+        if (!visibleProfiles.has(profileId.toLowerCase())) continue;
+        const profileDir = path.join(profilesRoot, profileId);
+        const loaded = loadSkillDirectory({
+          dirPath: profileDir,
+          fallbackName: `profile:${profileId}`,
+          scope: `profile:${profileId}`,
+          trustLabel: "[USER-AUTHORED PLAYBOOK]",
+          version: "local",
+          allowedRootReal: userSkillsRootReal,
+        });
+        if (loaded) byName.set(loaded.summary.name, loaded);
+        for (const skillName of listSubdirs(profileDir)) {
+          const nested = loadSkillDirectory({
+            dirPath: path.join(profileDir, skillName),
+            fallbackName: `profile:${profileId}/${skillName}`,
+            scope: `profile:${profileId}`,
+            trustLabel: "[USER-AUTHORED PLAYBOOK]",
+            version: "local",
+            allowedRootReal: userSkillsRootReal,
+          });
+          if (nested) byName.set(nested.summary.name, nested);
+        }
+      }
+
+      // 3d. Site scope (strictly filtered to caller's granted origins):
+      // flat sites/<host>/SKILL.md and nested sites/<host>/<name>/SKILL.md
+      const grantedHosts = new Set<string>();
+      for (const origin of scope.grantedOrigins ?? []) {
+        const host = normalizeHost(origin);
+        if (host) grantedHosts.add(host);
+      }
+      const sitesRoot = path.join(userSkillsRootReal, "sites");
+      for (const host of listSubdirs(sitesRoot)) {
+        if (!grantedHosts.has(host.toLowerCase())) continue;
+        const siteDir = path.join(sitesRoot, host);
+        const loaded = loadSkillDirectory({
+          dirPath: siteDir,
+          fallbackName: `site:${host}`,
+          scope: `site:${host}`,
+          trustLabel: "[USER-AUTHORED PLAYBOOK]",
+          version: "local",
+          allowedRootReal: userSkillsRootReal,
+        });
+        if (loaded) byName.set(loaded.summary.name, loaded);
+        for (const skillName of listSubdirs(siteDir)) {
+          const nested = loadSkillDirectory({
+            dirPath: path.join(siteDir, skillName),
+            fallbackName: `site:${host}/${skillName}`,
+            scope: `site:${host}`,
+            trustLabel: "[USER-AUTHORED PLAYBOOK]",
+            version: "local",
+            allowedRootReal: userSkillsRootReal,
+          });
+          if (nested) byName.set(nested.summary.name, nested);
+        }
+      }
     }
   }
 

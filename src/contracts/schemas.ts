@@ -59,6 +59,13 @@ export {
   InteractToolInputShape,
   InteractInputSchema,
   NavigateInputSchema,
+  DAEMON_LOG_SCOPES,
+  type DaemonLogScope,
+  DaemonLogScopeSchema,
+  DAEMON_LOG_MAX_LIMIT,
+  DAEMON_LOG_MAX_SINCE_MINUTES,
+  ReadDaemonLogsInputSchema,
+  type ReadDaemonLogsInput,
 } from "@hansonhub/contracts/schemas";
 
 /** Return true only when explicit local dev/E2E loopback opt-in is active. */

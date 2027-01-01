@@ -34,6 +34,38 @@ export interface PrivacyExportDeps {
   listApprovals: () => WriteApprovalRecord[];
 }
 
+export interface ScopedDiagnosticsQuery {
+  clientId: string;
+  profileIds: readonly string[];
+  scope: "audit" | "recovery" | "watchdog";
+  sinceMinutes?: number;
+  sinceIso?: string;
+  reasonCode?: string;
+  limit?: number;
+}
+
+export interface ScopedDiagnosticRow {
+  ts: string;
+  profileId: string;
+  action: string | null;
+  origin: string | null;
+  decision: string | null;
+  reasonCode: string;
+  opId: string | null;
+  subcode: string | null;
+  dispatchOutcome: string | null;
+  elapsedMs: number | null;
+}
+
+function toHostOnlyOrigin(rawOrigin: string | null): string | null {
+  if (!rawOrigin || !rawOrigin.trim()) return null;
+  try {
+    return new URL(rawOrigin).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** SQLite repository managing audit logs, blocked-origin telemetry, privacy export, and retention. */
 export class AuditAndRecoveryRepository {
   constructor(
@@ -116,6 +148,121 @@ export class AuditAndRecoveryRepository {
       .all(boundedLimit);
 
     return rows.map(mapAuditRow);
+  }
+
+  /**
+   * Bounded, strictly parameterized, read-only diagnostics query scoped to one caller `clientId`
+   * and its explicitly permitted `profileIds`. Returns ONLY safe metadata columns with host-only
+   * `origin` (zero raw SQL, zero DOM text, zero query strings, zero headers/cookies/secrets).
+   */
+  queryScopedDiagnostics(params: ScopedDiagnosticsQuery): ScopedDiagnosticRow[] {
+    if (!params.clientId || params.profileIds.length === 0) {
+      return [];
+    }
+    const rawLimit = params.limit ?? 25;
+    const boundedLimit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 25)));
+    const safeSinceMinutes = Math.max(
+      1,
+      Math.min(43_200, Math.floor(Number.isFinite(params.sinceMinutes ?? 60) ? (params.sinceMinutes ?? 60) : 60)),
+    );
+    const sinceIso = params.sinceIso ?? new Date(Date.now() - safeSinceMinutes * 60_000).toISOString();
+    if (params.reasonCode !== undefined && !/^[a-zA-Z0-9_.-]{1,80}$/.test(params.reasonCode)) {
+      return [];
+    }
+    const reasonFilter = params.reasonCode ?? null;
+    const profilesJson = JSON.stringify(params.profileIds);
+
+    type RawDiagRow = {
+      ts: string;
+      profile_id: string;
+      action: string | null;
+      origin: string | null;
+      decision: string | null;
+      reason_code: string;
+      op_id: string | null;
+      subcode: string | null;
+      dispatch_outcome: string | null;
+      elapsed_ms: number | null;
+    };
+
+    const sql =
+      params.scope === "recovery"
+        ? `SELECT
+             recorded_at AS ts,
+             profile AS profile_id,
+             action,
+             origin,
+             NULL AS decision,
+             coalesce(subcode, state) AS reason_code,
+             op_id,
+             subcode,
+             dispatch_outcome,
+             NULL AS elapsed_ms
+           FROM profile_ops
+           WHERE client_id = ?
+             AND recorded_at >= ?
+             AND profile IN (SELECT value FROM json_each(?))
+             AND (? IS NULL OR coalesce(subcode, state) = ?)
+           ORDER BY recorded_at DESC, rowid DESC
+           LIMIT ?`
+        : params.scope === "watchdog"
+          ? `SELECT
+               ts,
+               profile_id,
+               action,
+               origin,
+               decision,
+               reason_code,
+               NULL AS op_id,
+               NULL AS subcode,
+               NULL AS dispatch_outcome,
+               NULL AS elapsed_ms
+             FROM audit_logs
+             WHERE client_id = ?
+               AND ts >= ?
+               AND profile_id IN (SELECT value FROM json_each(?))
+               AND reason_code IN ('CDP_OPERATION_TIMEOUT', 'CDP_CONNECT_TIMEOUT', 'WATCHDOG_RESTART', 'IDLE_RSS_THRESHOLD')
+               AND (? IS NULL OR reason_code = ?)
+             ORDER BY ts DESC, id DESC
+             LIMIT ?`
+          : `SELECT
+               ts,
+               profile_id,
+               action,
+               origin,
+               decision,
+               reason_code,
+               NULL AS op_id,
+               NULL AS subcode,
+               NULL AS dispatch_outcome,
+               NULL AS elapsed_ms
+             FROM audit_logs
+             WHERE client_id = ?
+               AND ts >= ?
+               AND profile_id IN (SELECT value FROM json_each(?))
+               AND (? IS NULL OR reason_code = ?)
+             ORDER BY ts DESC, id DESC
+             LIMIT ?`;
+
+    const rows = this.db
+      .query<RawDiagRow, [string, string, string, string | null, string | null, number]>(sql)
+      .all(params.clientId, sinceIso, profilesJson, reasonFilter, reasonFilter, boundedLimit);
+
+    return rows.map((row) => ({
+      ts: row.ts,
+      profileId: row.profile_id,
+      action: row.action && /^[a-zA-Z0-9_.-]{1,64}$/.test(row.action) ? row.action : null,
+      origin: toHostOnlyOrigin(row.origin),
+      decision: row.decision,
+      reasonCode: /^[a-zA-Z0-9_.-]{1,80}$/.test(row.reason_code) ? row.reason_code : "UNKNOWN",
+      opId: row.op_id,
+      subcode: row.subcode && /^[a-zA-Z0-9_.-]{1,80}$/.test(row.subcode) ? row.subcode : null,
+      dispatchOutcome:
+        row.dispatch_outcome && /^[a-zA-Z0-9_.-]{1,80}$/.test(row.dispatch_outcome)
+          ? row.dispatch_outcome
+          : null,
+      elapsedMs: typeof row.elapsed_ms === "number" && Number.isFinite(row.elapsed_ms) ? row.elapsed_ms : null,
+    }));
   }
 
   /**

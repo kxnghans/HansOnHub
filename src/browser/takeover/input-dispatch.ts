@@ -1,8 +1,9 @@
 import { constants as cryptoConstants, privateDecrypt } from "node:crypto";
 import { HansonError } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
-import { captureSnapshot } from "./capture";
+import { captureSnapshot, pushDialogStateToSession } from "./capture";
 import { detectTakeoverBarrier, inspectActiveInput, readRemoteClipboardSafe } from "./dom-probes";
+import { dispatchSequentialKey, dispatchSmartPaste } from "./keyboard-and-otp";
 import { assertSessionOwnership } from "./ownership";
 import {
   clearPendingPaint,
@@ -116,7 +117,7 @@ export async function dispatchSealedInput(
           profileId,
           trimmed,
           options.e2eeBox,
-          { settleMs: options.settleMs, requireBound: options.requireBound },
+          { ...options, settleMs: options.settleMs, requireBound: options.requireBound },
           setBandwidthProfile,
         );
       }
@@ -167,7 +168,8 @@ export async function dispatchSealedInput(
         checked.success &&
         (checked.data.type === "type" ||
           checked.data.type === "key" ||
-          checked.data.type === "paste")
+          checked.data.type === "paste" ||
+          checked.data.type === "resolve_dialog")
       ) {
         return dispatchTakeoverInput(ctx, profileId, checked.data, options, setBandwidthProfile);
       }
@@ -449,8 +451,9 @@ export async function dispatchTakeoverInput(
       break;
 
     case "paste":
-      // Uses CDP Input.insertText directly without synthesizing Enter (safe for single-line inputs); never logs or persists pasted text.
-      await cdp.send("Input.insertText", { text: event.text });
+      // Atomic synthetic ClipboardEvent("paste") for multi-box OTP inputs (falling back to
+      // sequential per-char keyDown -> insertText -> keyUp), or direct Input.insertText otherwise.
+      await dispatchSmartPaste(session.page, cdp, event.text);
       break;
 
     case "clipboard_read": {
@@ -484,20 +487,8 @@ export async function dispatchTakeoverInput(
     }
 
     case "key":
-      await Promise.all([
-        cdp.send("Input.dispatchKeyEvent", {
-          type: "keyDown",
-          key: event.key,
-          ...(event.code ? { code: event.code } : {}),
-          modifiers: event.modifiers,
-        }),
-        cdp.send("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: event.key,
-          ...(event.code ? { code: event.code } : {}),
-          modifiers: event.modifiers,
-        }),
-      ]);
+      // Sequential keyDown -> await -> keyUp with full virtual key codes and modifier bitmasks.
+      await dispatchSequentialKey(cdp, event);
       break;
 
     case "resize": {
@@ -602,12 +593,30 @@ export async function dispatchTakeoverInput(
       }
       break;
     }
+
+    case "resolve_dialog":
+      await ctx.resolveDialog?.(session.page, event.dialogId, event.action, event.promptText);
+      break;
+
+    case "resolve_permission": {
+      const prompt = session.latestFrame?.permissionPrompt;
+      if (!prompt || prompt.promptId !== event.promptId || prompt.origin !== event.origin ||
+          prompt.permission !== event.permission || prompt.decisionMode === "block" ||
+          !event.origin.startsWith("https://") || safeOrigin(session.page.url()) !== event.origin) {
+        throw new HansonError("FORBIDDEN", "No matching live permission request.");
+      }
+      session.latestFrame = { ...session.latestFrame!, permissionPrompt: null };
+      await ctx.resolvePermission?.(session.page, event);
+      break;
+    }
   }
 
   if (motion && motionIsStale()) return null;
-  // Leave the live cache intact for motion. Invalidating it on every move
-  // bypasses both preset pacing and idle dedupe.
-  if (!session.streamSubscribers) session.latestFrame = null;
+  const cachedFrame = session.latestFrame;
+  // Leave the live cache intact for motion or active JS dialogs.
+  if (!session.streamSubscribers && !(ctx.getDialogPrompt?.(session.page))) {
+    session.latestFrame = null;
+  }
   session.lastActivityAt = Date.now();
 
   if (event.type === "move" || event.type === "mouse_down") {
@@ -627,6 +636,13 @@ export async function dispatchTakeoverInput(
   }
   if (ctx.sessions.get(profileId) !== session || session.page.isClosed()) {
     return null;
+  }
+  // If this input (e.g. clicking a confirm/alert trigger) opened a modal JS dialog,
+  // avoid hanging on detectTakeoverBarrier / inspectActiveInput / Page.captureScreenshot.
+  const activeDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
+  if (activeDialog) {
+    if (!session.latestFrame && cachedFrame) session.latestFrame = cachedFrame;
+    if (session.latestFrame) return pushDialogStateToSession(session, activeDialog);
   }
   const urlChanged = session.page.url() !== preInputUrl;
   const isInteractiveLiveEvent = isRapidInput || event.type === "click";

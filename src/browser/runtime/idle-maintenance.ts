@@ -80,8 +80,9 @@ export async function runtimeRestoreOwnedTabsAfterModeSwitch(
 
 /**
  * Principle #6: Automatically return `auto` profiles that were escalated from headless -> headed
- * back to background headless mode once completely idle, preserving caller-owned tabs and
- * never disturbing profiles explicitly set to headed by the operator or agent.
+ * (either by auto-fallback or agent-initiated `restart_profile(mode: "headed")`) back to
+ * background headless mode once completely idle, preserving caller-owned tabs and never
+ * disturbing profiles pinned to headed (`runInBackground: "off"`).
  */
 export async function runtimeSweepAutoStepDown(
   ctx: RuntimeContext,
@@ -99,7 +100,12 @@ export async function runtimeSweepAutoStepDown(
     if (ctx.authChallenges.listPending().some((c) => c.profileId === profileId)) continue;
 
     const storedProfile = ctx.store?.getProfile(profileId);
-    if (!storedProfile || storedProfile.isProtected || storedProfile.unmanaged) {
+    if (
+      !storedProfile ||
+      storedProfile.isProtected ||
+      storedProfile.unmanaged ||
+      isExternalAttachOnlyProfile(storedProfile)
+    ) {
       ctx.autoEscalatedProfiles.delete(profileId);
       continue;
     }

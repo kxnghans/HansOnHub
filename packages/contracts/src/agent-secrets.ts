@@ -1,6 +1,29 @@
 import { z } from "zod";
 import type { TriStateControlMode } from "./controls";
-import { SafeIdentifierSchema } from "./schemas";
+import {
+  COMPLETE_FORM_FIELD_INPUT_TYPES,
+  CompleteFormFieldInputTypeSchema,
+  CompleteFormFieldSpecSchema,
+  RequestFormInputActionSchema,
+  RequestFormInputFieldSchema,
+  SafeIdentifierSchema,
+  type CompleteFormFieldInputType,
+  type CompleteFormFieldSpec,
+  type RequestFormInputAction,
+  type RequestFormInputField,
+} from "./schemas";
+
+export {
+  COMPLETE_FORM_FIELD_INPUT_TYPES,
+  CompleteFormFieldInputTypeSchema,
+  CompleteFormFieldSpecSchema,
+  RequestFormInputActionSchema,
+  RequestFormInputFieldSchema,
+  type CompleteFormFieldInputType,
+  type CompleteFormFieldSpec,
+  type RequestFormInputAction,
+  type RequestFormInputField,
+};
 
 /** Built-in viewport presets for `set_viewport` MCP tool (always allowed, no permission toggle). */
 export const VIEWPORT_PRESETS = ["mobile", "tablet", "desktop", "reset"] as const;
@@ -255,3 +278,147 @@ export interface ApprovalReviewScreenshotResult {
   height: number;
   capturedAt: string;
 }
+
+// --- Beta.3 3-Tier Escalation Ladder & Dual-Surface Challenge Contracts ---
+
+export const VERIFICATION_CHALLENGE_KINDS = ["otp", "phone_push", "qr_link", "qr_opaque"] as const;
+export type VerificationChallengeKind = (typeof VERIFICATION_CHALLENGE_KINDS)[number];
+export const VerificationChallengeKindSchema = z.enum(VERIFICATION_CHALLENGE_KINDS);
+
+export const PORTAL_CHALLENGE_KINDS = [
+  "otp",
+  "phone_push",
+  "qr_link",
+  "qr_opaque",
+  "account_select",
+  "secret_insert",
+  "secret_select",
+  "payment_fill",
+  "complete_form",
+  "auto_launch",
+  "takeover_handoff",
+] as const;
+export type PortalChallengeKind = (typeof PORTAL_CHALLENGE_KINDS)[number];
+export const PortalChallengeKindSchema = z.enum(PORTAL_CHALLENGE_KINDS);
+
+export const CHALLENGE_DELIVERY_SURFACES = ["dual", "portal_only"] as const;
+export type ChallengeDeliverySurface = (typeof CHALLENGE_DELIVERY_SURFACES)[number];
+export const ChallengeDeliverySurfaceSchema = z.enum(CHALLENGE_DELIVERY_SURFACES);
+
+export const CHALLENGE_RESOLVED_SURFACES = ["portal", "chat"] as const;
+export type ChallengeResolvedSurface = (typeof CHALLENGE_RESOLVED_SURFACES)[number];
+export const ChallengeResolvedSurfaceSchema = z.enum(CHALLENGE_RESOLVED_SURFACES);
+
+/** Sensitive challenge kinds MUST always route strictly through Control Portal (`portal_only`). */
+export const PORTAL_ONLY_CHALLENGE_KINDS = [
+  "otp",
+  "secret_insert",
+  "payment_fill",
+  "complete_form",
+] as const;
+const PORTAL_ONLY_CHALLENGE_KIND_SET: ReadonlySet<string> = new Set(PORTAL_ONLY_CHALLENGE_KINDS);
+
+/** Return true when a challenge kind carries sensitive input and must stay `portal_only`. */
+export function isPortalOnlyChallengeKind(kind: string): boolean {
+  return PORTAL_ONLY_CHALLENGE_KIND_SET.has(kind);
+}
+
+/** Resolve effective delivery surface, enforcing `portal_only` for all sensitive challenge kinds. */
+export function resolveChallengeDeliverySurface(
+  kind: string,
+  requested?: ChallengeDeliverySurface,
+): ChallengeDeliverySurface {
+  if (isPortalOnlyChallengeKind(kind)) return "portal_only";
+  return requested ?? "dual";
+}
+
+/** Tier 1 standalone `request_verification` input schema (2FA / push / QR). */
+export const RequestVerificationInputSchema = z
+  .object({
+    profileId: SafeIdentifierSchema,
+    tabId: SafeIdentifierSchema.optional(),
+    kind: VerificationChallengeKindSchema,
+    origin: z.string().trim().min(1).max(320).optional(),
+    destinationHint: z.string().trim().min(1).max(160).optional(),
+    digitCount: z.number().int().min(4).max(10).optional(),
+    expiresInSeconds: z.number().int().min(30).max(900).optional(),
+    prompt: z.string().trim().min(1).max(500).optional(),
+    qrData: z.string().min(1).max(4096).optional(),
+    qrUrl: z.string().trim().url().max(2048).optional(),
+    challengeNumber: z.string().trim().min(1).max(16).optional(),
+    surface: ChallengeDeliverySurfaceSchema.optional(),
+  })
+  .strict();
+export type RequestVerificationInput = z.infer<typeof RequestVerificationInputSchema>;
+
+export interface RequestVerificationResult {
+  challengeId: string;
+  kind: VerificationChallengeKind;
+  status: "otp_required" | "push_approval_required" | "qr_required";
+  deliverySurface: ChallengeDeliverySurface;
+  portalUrl?: string;
+  expiresAt: string;
+}
+
+/** Compact 5-part JWE serialization for E2EE `complete_form` responses. */
+export const CompactJweSchema = z
+  .string()
+  .max(65_536)
+  .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){4}$/);
+
+export const ChallengePublicJwkSchema = z
+  .object({
+    kty: z.string().min(1).max(32),
+    crv: z.string().min(1).max(32).optional(),
+    x: z.string().min(1).max(1024).optional(),
+    y: z.string().min(1).max(1024).optional(),
+    n: z.string().min(1).max(4096).optional(),
+    e: z.string().min(1).max(64).optional(),
+    alg: z.string().min(1).max(64).optional(),
+    use: z.string().min(1).max(32).optional(),
+    key_ops: z.array(z.string().min(1).max(32)).max(8).optional(),
+    ext: z.boolean().optional(),
+    kid: z.string().min(1).max(128).optional(),
+  })
+  .passthrough();
+
+export const CompleteFormPayloadSchema = z
+  .object({
+    title: z.string().trim().min(1).max(120).optional(),
+    description: z.string().trim().min(1).max(400).optional(),
+    fields: z.array(CompleteFormFieldSpecSchema).min(1).max(20),
+    saveToVaultEligible: z.boolean().optional(),
+    e2eePublicKey: ChallengePublicJwkSchema.optional(),
+    nonce: z.string().min(16).max(256).optional(),
+    expiresAt: z.string().datetime({ offset: true }).optional(),
+  })
+  .strict();
+
+export interface CompleteFormPayload {
+  title?: string;
+  description?: string;
+  fields: CompleteFormFieldSpec[];
+  saveToVaultEligible?: boolean;
+  e2eePublicKey?: JsonWebKey;
+  nonce?: string;
+  expiresAt?: string;
+}
+
+/** Optional dual-surface and Tier 2 E2EE metadata attached to challenge records. */
+export interface ChallengeSurfaceMetadata {
+  deliverySurface?: ChallengeDeliverySurface;
+  resolvedBySurface?: ChallengeResolvedSurface;
+  completeForm?: CompleteFormPayload;
+}
+
+/** Challenge response payload supporting compact JWE `complete_form` submission and first-answer-wins surface tracking. */
+export const ChallengeResponsePayloadSchema = z
+  .object({
+    challengeId: z.string().trim().min(1).max(128),
+    decision: z.enum(["approve", "deny", "submit"]).optional(),
+    sealedFormValues: CompactJweSchema.optional(),
+    saveToVault: z.boolean().optional(),
+    resolvedBySurface: ChallengeResolvedSurfaceSchema.optional(),
+  })
+  .strict();
+export type ChallengeResponsePayload = z.infer<typeof ChallengeResponsePayloadSchema>;

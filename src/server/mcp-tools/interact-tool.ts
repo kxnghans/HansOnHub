@@ -1,4 +1,22 @@
+import type { RequestFormInputField } from "@hansonhub/contracts/agent-secrets";
+import type { CompleteFormCreateResult } from "../../browser/runtime/form-handoff";
+import { classifyEscalationTier } from "../../browser/runtime/auth-challenges";
 import { mcpRequestSignal } from "../../core/recovery";
+
+interface FormInputCapableRuntime {
+  requestFormInput?(
+    clientId: string,
+    profileId: string,
+    input: {
+      tabId?: string;
+      fields: ReadonlyArray<RequestFormInputField>;
+      title?: string;
+      description?: string;
+      saveToVaultEligible?: boolean;
+      dashboardBaseUrl?: string;
+    },
+  ): Promise<CompleteFormCreateResult>;
+}
 import { logDaemonEvent } from "../daemon-log";
 import { fileTransferSteps, frictionSteps } from "../mcp-recovery-guidance";
 import {
@@ -80,6 +98,48 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
         const selector = args.ref ?? args.selector?.trim() ?? "";
         const hasCoords = args.x !== undefined && args.y !== undefined;
         const hasText = Boolean(args.text && args.text.trim().length > 0);
+        if (normalizedType === "request_form_input") {
+          const pausedRecovery = store.recovery?.state(args.profileId);
+          if (pausedRecovery?.paused) {
+            throw new HansonError(
+              "PROFILE_PAUSED",
+              `Profile "${args.profileId}" is paused for operator takeover.`,
+              { resumeUrl: portalUrl("takeover", args.profileId) },
+            );
+          }
+          if (!Array.isArray(args.formFields) || args.formFields.length === 0) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              'Action "request_form_input" requires a non-empty formFields array (1..20 items with @e... refs).',
+            );
+          }
+          const formRuntime = browser as FormInputCapableRuntime;
+          if (typeof formRuntime.requestFormInput !== "function") {
+            throw new HansonError("INTERNAL_ERROR", "Complete Form handoff is unavailable on this runtime");
+          }
+          const created = await formRuntime.requestFormInput(clientId, args.profileId, {
+            ...(args.tabId ? { tabId: args.tabId } : {}),
+            fields: args.formFields,
+            title: args.title,
+            description: args.description,
+            saveToVaultEligible: args.saveToVaultEligible,
+            dashboardBaseUrl,
+          });
+          store.appendAudit({
+            clientId,
+            profileId: args.profileId,
+            action: "mcp.interact.request_form_input",
+            origin: created.origin,
+            decision: "pending_approval",
+            reasonCode: "COMPLETE_FORM_REQUIRED",
+          });
+          onPendingRequestCreated?.();
+          return jsonTextResult({
+            ...created,
+            escalation: classifyEscalationTier({ hasFormFields: true }),
+            portalUrl: portalUrl("challenge", created.challengeId),
+          });
+        }
         const selectorOptional = [
           "wait",
           "scroll",
@@ -92,6 +152,7 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
           "print_to_pdf",
           "fill_form",
           "evaluate",
+          "request_form_input",
         ].includes(normalizedType);
         const allowsPointerOrTextFallback = [
           "click",
@@ -195,13 +256,17 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
             ? {
                 ...authReadGuidance(args.profileId, result.origin, "needs_reauth", result.activeChallenge,
                   true, undefined, undefined, { tabId: result.tabId ?? args.tabId, popupIndex: args.popupIndex }),
+                escalation: classifyEscalationTier({ activeChallengeKind: result.activeChallenge.kind }),
                 takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
               }
             : result.takeoverHandoffId
               ? {
                   takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
+                  escalation: classifyEscalationTier({
+                    isComplexInteraction: normalizedType === "drag",
+                  }),
                   recommended_next_steps: [
-                    "A sign-in popup is open on this tab. Inspect it with read_page(tabId, popupIndex) or share takeoverUrl so the operator can sign in directly on that popup.",
+                    "A sign-in popup is open on this tab. Prefer Tier 1 request_verification for 2FA/push/QR or Tier 2 interact(type='request_form_input') for multi-field sensitive forms; reserve takeoverUrl (Tier 3) strictly for CAPTCHAs, passkeys, stale selectors, or explicit user takeover.",
                   ],
                 }
               : {};

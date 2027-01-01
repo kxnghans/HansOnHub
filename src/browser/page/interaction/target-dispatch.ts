@@ -30,6 +30,7 @@ import {
 } from "../download-dispatch";
 import { applyCheckState } from "./dom-actions";
 import {
+  attachOpenPopupsToError,
   consumedApproval,
   enforceCompactReceiptCeiling,
   recordInterruption,
@@ -286,6 +287,11 @@ export async function authorizeAndDispatch(params: {
   const centerX = targetBox ? Math.round(targetBox.x + targetBox.width / 2) : undefined;
   const centerY = targetBox ? Math.round(targetBox.y + targetBox.height / 2) : undefined;
 
+  const previousPopups = new Set(
+    typeof tab.interceptor.getAllowedPopups === "function"
+      ? tab.interceptor.getAllowedPopups()
+      : [],
+  );
   try {
     assertRequestNotAborted(effectiveAction.type);
     if (effectiveAction.type !== "copy") {
@@ -484,15 +490,16 @@ export async function authorizeAndDispatch(params: {
       else if (dispatch) {
         recordInterruption(store, tab, dispatch, currentOrigin, effectiveAction.type, reasonCode, "post_dispatch_timeout", startedAt);
       }
-      throw err;
+      throw await attachOpenPopupsToError({ error: err, tab, policy, targetPage, previousPopups });
     }
     const blocked = interceptor.getLastBlocked();
     if (blocked) {
       complete();
-      throw new HansonError("ORIGIN_NOT_ALLOWED", "Interaction triggered a blocked origin request", {
+      const blockedError = new HansonError("ORIGIN_NOT_ALLOWED", "Interaction triggered a blocked origin request", {
         origin: blocked.origin,
         reasonCode: blocked.reasonCode,
       });
+      throw await attachOpenPopupsToError({ error: blockedError, tab, policy, targetPage, previousPopups });
     }
     if (
       targetPage.isClosed() ||
@@ -526,9 +533,10 @@ export async function authorizeAndDispatch(params: {
         startedAt,
       );
       if (isPreDispatchTimeout) {
-        throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
+        const preError = classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
+        throw await attachOpenPopupsToError({ error: preError, tab, policy, targetPage, previousPopups });
       }
-      throw new HansonError(
+      const unknownError = new HansonError(
         "UNKNOWN_OUTCOME",
         "The prior write was interrupted before confirmation. Inspect the live page state before deciding whether to retry.",
         {
@@ -538,9 +546,11 @@ export async function authorizeAndDispatch(params: {
           ...interruption,
         },
       );
+      throw await attachOpenPopupsToError({ error: unknownError, tab, policy, targetPage, previousPopups });
     }
     complete();
-    throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
+    const classifiedError = classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
+    throw await attachOpenPopupsToError({ error: classifiedError, tab, policy, targetPage, previousPopups });
   }
 
   complete();
@@ -553,10 +563,11 @@ export async function authorizeAndDispatch(params: {
     if (effectiveAction.popupIndex === undefined) {
       tab.lastHttpStatus = null;
     }
-    throw new HansonError("ORIGIN_NOT_ALLOWED", "Interaction navigated to a disallowed origin", {
+    const navError = new HansonError("ORIGIN_NOT_ALLOWED", "Interaction navigated to a disallowed origin", {
       origin: postNav.origin ?? finalOrigin,
       reasonCode: postNav.reasonCode,
     });
+    throw await attachOpenPopupsToError({ error: navError, tab, policy, targetPage, previousPopups });
   }
 
   const openedPendingDialog = openedPendingDialogRef.current;

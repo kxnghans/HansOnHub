@@ -7,6 +7,7 @@ import type {
   PortalVaultItemChoice,
 } from "../types";
 import { ClientBadge } from "./ClientBadge";
+import { CompleteFormCard } from "./CompleteFormCard";
 import { NotificationAge } from "./NotificationAge";
 import { PortalIcon, VaultIdentityIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
@@ -182,12 +183,16 @@ function ChallengeCard({
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true"><PortalIcon name="lock" size={14} /></span>
             <strong>Sign-in takeover</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+          <span className="badge is-warn">Sign in</span>
         </div>
         <div className="needs-you-meta-line">
           <SiteFavicon originOrHost={challenge.origin} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span>{formatHost(challenge.origin)}</span>
+          <span className="needs-you-vdivider" aria-hidden="true" />
           <span>{challenge.profileName ?? challenge.profileId}</span>
         </div>
         <div className="needs-you-actions">
@@ -198,6 +203,22 @@ function ChallengeCard({
         </div>
         {error && <p className="needs-you-error" role="alert">{error}</p>}
       </section>
+    );
+  }
+
+  /* 01b: Tier 2 Complete Form (multi-field E2EE JWE submission) */
+  if (challenge.kind === "complete_form") {
+    return (
+      <CompleteFormCard
+        challenge={challenge}
+        adapter={adapter}
+        clientLabel={clientLabel}
+        highlighted={highlighted}
+        nowMs={nowMs}
+        onRefresh={onRefresh}
+        onResolved={onResolved}
+        onNotify={onNotify}
+      />
     );
   }
 

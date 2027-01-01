@@ -391,6 +391,10 @@ export class PagePolicyInterceptor implements OwnedInterceptorHandle {
       return;
     }
 
+    if (this.policy.evaluatePopups?.(this.clientId, this.profileId, this.page.url()).mode === "block") {
+      await popup.close().catch(() => {});
+      return;
+    }
     // Track immediately (before any await) so closing the opener also closes pending popups.
     this.popupPages.add(popup);
     if (!this.attached || this.page.isClosed()) {

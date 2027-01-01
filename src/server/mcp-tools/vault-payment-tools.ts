@@ -12,11 +12,25 @@ import { allowedVaultPluginScope, listVaultPluginBindings } from "../../browser/
 import { SIGN_IN_REMINDER } from "../../contracts/mcp-guidance";
 import { agentAuthResponse, verificationFollowUp } from "../mcp-recovery-guidance";
 import {
+  RequestVerificationInputSchema,
+  type RequestVerificationInput,
+  type RequestVerificationResult,
+} from "@hansonhub/contracts/agent-secrets";
+import {
   HansonError,
   SafeIdentifierSchema,
   parseCanonicalOrigin,
   type AuditDecision,
 } from "../../contracts/index.ts";
+
+interface VerificationCapableRuntime {
+  requestVerification?(
+    clientId: string,
+    profileId: string,
+    input: Omit<RequestVerificationInput, "profileId">,
+    options?: { dashboardBaseUrl?: string },
+  ): Promise<RequestVerificationResult>;
+}
 import {
   jsonTextResult,
   safeOriginFromUrl,
@@ -706,6 +720,59 @@ export function registerVaultPaymentTools(ctx: McpToolRegistrationContext): void
           profileId: profileId || null,
           action: "mcp.fill_payment_method",
           origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
+        });
+      }
+    }
+  ));
+
+  // Tier 1 standalone `request_verification` MCP tool (otp | phone_push | qr_link | qr_opaque).
+  catalog.set("request_verification", server.registerTool(
+    "request_verification",
+    {
+      title: "Request Verification",
+      description:
+        "Tier 1 escalation: proactively request a structured verification challenge (otp, phone_push, qr_link, qr_opaque) instead of jumping to Take Over. OTP prompts are strictly portal_only with E2EE key advertising; non-sensitive prompts (phone_push, qr_link, qr_opaque) default to dual-surface sync (first answer wins). Never returns secrets.",
+      inputSchema: RequestVerificationInputSchema.shape,
+    },
+    async (args) => {
+      try {
+        const { profile } = assertProfileVisible(args.profileId, false);
+        const verificationRuntime = browser as VerificationCapableRuntime;
+        if (typeof verificationRuntime.requestVerification !== "function") {
+          throw new HansonError("INTERNAL_ERROR", "Standalone verification requests are unavailable on this runtime");
+        }
+        const effectivePortalBase = cloudEnabled() ? hostedPortal() : dashboardBaseUrl;
+        const { profileId: _omitProfileId, ...rest } = args;
+        const result = await verificationRuntime.requestVerification(clientId, profile.id, rest, {
+          dashboardBaseUrl: effectivePortalBase,
+        });
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: `mcp.request_verification.${args.kind}`,
+          origin: safeOriginFromUrl(args.origin ?? null),
+          decision: "pending_approval",
+          reasonCode: result.status.toUpperCase(),
+        });
+        onPendingRequestCreated?.();
+        return jsonTextResult({
+          ...result,
+          escalation: {
+            tier: 1 as const,
+            tool: "request_verification" as const,
+            deliverySurface: result.deliverySurface,
+          },
+          portalUrl: portalUrl("challenge", result.challengeId),
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          portalUrl: portalUrl("takeover", args.profileId || undefined),
+          store,
+          clientId,
+          profileId: args.profileId || null,
+          action: "mcp.request_verification",
+          origin: safeOriginFromUrl(args.origin ?? null),
         });
       }
     }

@@ -351,7 +351,8 @@ export function createRelayTakeoverDispatcher(deps: RelayDispatchDeps): RelayTak
                 error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" },
               };
             }
-            if (parsed.data.type === "type" || parsed.data.type === "paste") {
+            if (parsed.data.type === "type" || parsed.data.type === "paste" ||
+                (parsed.data.type === "resolve_dialog" && parsed.data.promptText !== undefined)) {
               return {
                 status: 400,
                 ok: false,

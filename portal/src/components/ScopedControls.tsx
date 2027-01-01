@@ -9,7 +9,11 @@ import type {
   ControlState,
 } from "../types";
 import { useEffect, useRef, useState } from "react";
-import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
+import type {
+  KeepAwakeMode,
+  PopupDecision,
+  RunInBackgroundMode,
+} from "../../../src/contracts/controls";
 import { canonicalLayer, controlOverrides, PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
@@ -265,6 +269,7 @@ export function ScopedControls({
   const hubPaymentsDrift = hubDriftFor((eff) => eff.agentPayments, { paymentsOnly: true });
   const hubAutoLaunchDrift = hubDriftFor((eff) => eff.autoLaunchBrowser);
   const hubRunInBgDrift = hubDriftFor((eff) => eff.runInBackground);
+  const hubPopupsDrift = hubDriftFor((eff) => eff.popups, { extendedOnly: true });
   const hubKeepAwakeDrift = hubDriftFor((eff) => eff.keepAwake);
   const hubAutoUpdateDrift = hubDriftFor((eff) => eff.autoUpdate, { extendedOnly: true });
 
@@ -550,6 +555,18 @@ export function ScopedControls({
       } else {
         target.runInBackground = mode;
       }
+    }, scope === "hub");
+  };
+
+  const setPopups = (mode: PopupDecision) => {
+    change((c) => {
+      const target = getLayer(c);
+      if (scope !== "hub" && mode === parentEffective.popups) {
+        delete target.popups;
+      } else {
+        target.popups = mode;
+      }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
@@ -922,6 +939,29 @@ export function ScopedControls({
               { value: "off", label: "Off", tone: "deny" },
               { value: "auto", label: "Auto", tone: "accent" },
               { value: "on", label: "On", tone: "allow" },
+            ]}
+          />
+        </div>
+
+        <div className="hub-runtime-row">
+          <div className="hub-runtime-copy">
+            <strong>Pop-ups</strong>
+          </div>
+          <SegmentedControl
+            className="compact-seg popups-seg"
+            ariaLabel="Pop-ups"
+            role="radiogroup"
+            display="text-only"
+            size="sm"
+            equalWidth
+            disabled={isProfileLocked}
+            value={hubPopupsDrift ? null : effective.popups}
+            onChange={setPopups}
+            options={[
+              { value: "auto", label: "Auto", tone: "accent" },
+              { value: "allow", label: "Allow", tone: "allow" },
+              { value: "ask", label: "Ask", tone: "approve" },
+              { value: "block", label: "Block", tone: "deny" },
             ]}
           />
         </div>

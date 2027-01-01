@@ -15,6 +15,9 @@ export type AgentPaymentsMode = (typeof AGENT_PAYMENTS_MODES)[number];
 export const SECURITY_CONFIG_MODES = ["block", "ask"] as const;
 export type SecurityConfigMode = (typeof SECURITY_CONFIG_MODES)[number];
 
+export const POPUP_DECISIONS = ["auto", "allow", "ask", "block"] as const;
+export type PopupDecision = (typeof POPUP_DECISIONS)[number];
+
 export const PERMISSIONS_PRESETS = ["block", "custom", "ask", "allow"] as const;
 export type PermissionsPreset = (typeof PERMISSIONS_PRESETS)[number];
 
@@ -47,6 +50,9 @@ export const securityConfigSchema = z.preprocess((value) => {
   if (value === "allow") return "ask";
   return value;
 }, z.enum(SECURITY_CONFIG_MODES));
+
+/** Accept canonical `auto | allow | ask | block` for Pop-ups (`auto` default). */
+export const popupDecisionSchema = z.enum(POPUP_DECISIONS);
 
 /** Accept canonical `block | custom | ask | allow` for Permissions Preset. */
 export const permissionsPresetSchema = z.enum(PERMISSIONS_PRESETS);
@@ -81,6 +87,7 @@ export const flags = z.object({
   securityConfig: securityConfigSchema,
   agentPayments: agentPaymentsSchema,
   internalPages: agentSecretsSignInSchema,
+  popups: popupDecisionSchema,
 
   // Backward-compatible legacy & shorthand aliases (safely deserialized and normalized in resolveControls)
   submitDelete: z.boolean(),
@@ -182,6 +189,7 @@ export type Flags = Partial<z.infer<typeof flags>>;
 export type ScopeFlags = z.infer<typeof scope>;
 export {
   AGENT_ACTIONS_PRESET_CONFIGS,
+  BETA3_CONTROL_KEYS,
   PERMISSION_PRESET_CONFIGS,
   applyAgentActionsPreset,
   applyPermissionsPreset,
@@ -191,8 +199,10 @@ export {
   normalizeAgentPayments,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
+  normalizePopupDecision,
   normalizeSecurityConfig,
   resolveControls,
+  stripControlsForLegacyDaemon,
   syncPermissionsPreset,
   type AgentActionControlSet,
   type ControlScopeTarget,

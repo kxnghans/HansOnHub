@@ -1,4 +1,5 @@
 import { liveVaultStates } from "@hansonhub/contracts/provider-issues";
+import { classifyDirectPeerUrl, resolveDirectPeerRoute } from "../cloud/peer-direct";
 import type {
   DetectedVaultSummary,
   LocalPeerNodeConfig,
@@ -18,13 +19,52 @@ const PEER_CACHE_TTL_MS = 5_000;
 const SNAPSHOT_PERSIST_MIN_INTERVAL_MS = 30_000;
 export const PEER_PROBE_HEADER = "x-hansonhub-peer-probe";
 
+export type PeerTransportRoute = "direct_lan" | "direct_tailscale" | "relay";
+
+export interface ProbedPeerNodeStatus extends LocalPeerNodeStatus {
+  transportRoute?: PeerTransportRoute;
+}
+
+export function classifyPeerTransportRoute(url: string): PeerTransportRoute {
+  const kind = classifyDirectPeerUrl(url);
+  if (kind === "lan") return "direct_lan";
+  if (kind === "tailscale") return "direct_tailscale";
+  return "relay";
+}
+
+export async function resolvePeerPreferredRoute(
+  config: Parameters<typeof resolveDirectPeerRoute>[0],
+  options?: Parameters<typeof resolveDirectPeerRoute>[1],
+): Promise<{
+  transportRoute: PeerTransportRoute;
+  url: string;
+  latencyMs: number | null;
+  cached: boolean;
+  fallbackReason?: string;
+}> {
+  const resolved = await resolveDirectPeerRoute(config, options);
+  const transportRoute: PeerTransportRoute =
+    resolved.kind === "lan"
+      ? "direct_lan"
+      : resolved.kind === "tailscale"
+        ? "direct_tailscale"
+        : "relay";
+  return {
+    transportRoute,
+    url: resolved.url,
+    latencyMs: resolved.latencyMs,
+    cached: resolved.cached,
+    ...(resolved.fallbackReason ? { fallbackReason: resolved.fallbackReason } : {}),
+  };
+}
+
 interface CachedPeerProbe {
   probedAt: number;
-  peers: LocalPeerNodeStatus[];
+  peers: ProbedPeerNodeStatus[];
 }
 
 const probeCache = new Map<string, CachedPeerProbe>();
-const inFlightProbes = new Map<string, Promise<LocalPeerNodeStatus[]>>();
+const inFlightProbes = new Map<string, Promise<ProbedPeerNodeStatus[]>>();
 const cacheGeneration = new Map<string, number>();
 const lastPersistedByPeer = new Map<string, number>();
 
@@ -34,12 +74,13 @@ export function invalidatePeerProbeCache(homeDir: string): void {
   cacheGeneration.set(homeDir, (cacheGeneration.get(homeDir) ?? 0) + 1);
 }
 
-function toOfflinePeerStatus(peer: LocalPeerNodeConfig, hasAdminToken: boolean): LocalPeerNodeStatus {
+function toOfflinePeerStatus(peer: LocalPeerNodeConfig, hasAdminToken: boolean): ProbedPeerNodeStatus {
   return {
     id: peer.id,
     name: peer.name,
     url: peer.url,
     transport: peer.transport,
+    transportRoute: classifyPeerTransportRoute(peer.url),
     status: "offline",
     platform: peer.lastPlatform ?? "unknown",
     version: peer.lastVersion ?? "",
@@ -56,8 +97,9 @@ async function probeSinglePeer(
   adminToken: string | null,
   fetchImpl: typeof fetch,
   expectedGen: number,
-): Promise<LocalPeerNodeStatus> {
+): Promise<ProbedPeerNodeStatus> {
   const hasAdminToken = Boolean(adminToken);
+  const transportRoute = classifyPeerTransportRoute(peer.url);
   const nowIso = new Date().toISOString();
 
   // When an admin token is stored locally in the OS Keychain, query /api/status server-side
@@ -123,6 +165,7 @@ async function probeSinglePeer(
             name: peer.name,
             url: peer.url,
             transport: peer.transport,
+            transportRoute,
             status: body.paused === true ? "paused" : "online",
             platform,
             version,
@@ -180,6 +223,7 @@ async function probeSinglePeer(
           name: peer.name,
           url: peer.url,
           transport: peer.transport,
+          transportRoute,
           status: "online",
           platform: peer.lastPlatform ?? "unknown",
           version,
@@ -208,7 +252,7 @@ export async function probeLocalPeerNodes(
     fetchImpl?: typeof fetch;
     keychain?: KeychainBackend;
   },
-): Promise<LocalPeerNodeStatus[]> {
+): Promise<ProbedPeerNodeStatus[]> {
   const peers = listLocalPeerNodes(homeDir);
   if (peers.length === 0) {
     probeCache.delete(homeDir);

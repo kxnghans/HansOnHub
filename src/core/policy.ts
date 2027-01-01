@@ -1,13 +1,19 @@
 import { resolveEffectiveSiteTier } from "@hansonhub/policy/site-tier";
+import {
+  evaluatePopups as evaluateSharedPopups,
+  type PopupContextKind,
+  type PopupPolicyDecision,
+} from "@hansonhub/policy";
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
-import { resolveControls, type ResolvedControls } from "../contracts/controls";
+import { resolveControls, type Controls, type ResolvedControls } from "../contracts/controls";
 import type { AgentSecretsPolicyDecision } from "../contracts/agent-secrets";
 import { resolveEffectiveFilePolicy } from "../browser/file-policy";
 import { isSilentTrackerOrigin } from "../browser/interceptor";
 import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
   isSsrfBlockedHostname,
+  isLoopbackOriginsAllowed,
   parseCanonicalOrigin,
   parseWebSocketCanonicalOrigin,
 } from "../contracts/schemas";
@@ -48,6 +54,7 @@ export function mapInteractActionToCategory(actionType: InteractActionType): Act
       return "evaluate";
     case "paste":
     case "fill_form":
+    case "request_form_input":
       return "fill";
     case "check":
     case "uncheck":
@@ -541,6 +548,10 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     const { origin, policy } = lookup;
     const category = params.actionCategory ?? mapInteractActionToCategory(params.actionType);
     const globalDefaults = this.store.getDefaultActionRules();
+    const popupMode = category === "dialog" ? this.evaluatePopups(params.clientId, params.profileId, origin).mode : null;
+    if (popupMode === "block") {
+      return { allowed: false, requiresApproval: false, reasonCode: "ACTION_BLOCKED", policyId: policy?.id ?? null, origin };
+    }
 
     const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
     const actionCascade = cascadeRules.length ? evaluatePolicyCascade(cascadeRules, {
@@ -607,7 +618,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
             ? { allowed: true, requiresApproval: false, reasonCode: "APPROVAL_CONSUMED", policyId, origin }
             : { allowed: false, requiresApproval: false, reasonCode: "APPROVAL_INVALID", policyId, origin };
         };
-        const explicitAsk = globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
+        const explicitAsk = popupMode === "ask" || globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
         const askPolicyId = actionCascade?.tier === "ask" ? actionCascade.matchedRuleId : null;
 
         // Write=Off (e.g. a read-only client) always blocks mutating page actions; downloads & staged cleanup are governed by Files.
@@ -692,7 +703,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       }
     }
 
-    switch (tier) {
+    switch (tier === "auto" && popupMode === "ask" ? "ask" : tier) {
       case "block":
         return {
           allowed: false,
@@ -717,7 +728,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       case "ask": {
         const approvalId = params.approvalId?.trim();
         // A remembered target only replaces Ask after all scope, intent and block checks.
-        if (!approvalId && policy.grantedBy!=="agent" && !this.store.getProfile(params.profileId)?.isProtected &&
+        if (popupMode !== "ask" && !approvalId && policy.grantedBy!=="agent" && !this.store.getProfile(params.profileId)?.isProtected &&
             !["password_change","account_delete","submit"].includes(category) &&
             this.store.remembers?.(policy,origin,params.targetHash)) {
           return {allowed:true,requiresApproval:false,reasonCode:"ALLOWED",policyId:policy.id,origin};
@@ -989,6 +1000,75 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       requiresApproval: true,
       reasonCode: "PAYMENT_APPROVAL_REQUIRED",
       origin,
+    };
+  }
+
+  /**
+   * Evaluate the inherited 4-state `popups` policy (`auto | allow | ask | block`)
+   * via the single authoritative `@hansonhub/policy` resolver.
+   */
+  public evaluatePopups(
+    clientId: string,
+    profileId: string,
+    originInput: string,
+    options?: { popupContext?: PopupContextKind; allowLoopback?: boolean }
+  ): PopupPolicyDecision {
+    const client = this.store.getClient(clientId);
+    if (!client) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_NOT_FOUND",
+        origin: this.normalizeOrigin(originInput),
+        winningScope: "client",
+        explanation: "Access is blocked because this client was not found.",
+        conflict: null,
+      };
+    }
+
+    const profile = this.store.getProfile(profileId);
+    if (!profile) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "PROFILE_NOT_FOUND",
+        origin: this.normalizeOrigin(originInput),
+        winningScope: "profile",
+        explanation: "Access is blocked because this profile was not found.",
+        conflict: null,
+      };
+    }
+
+    const controls: Controls = this.store.controls?.read().controls ?? {
+      hub: {},
+      node: {},
+      profiles: {},
+      advanced: [],
+      grants: [],
+    };
+    const origin = this.normalizeOrigin(originInput);
+    const sitePolicy = origin ? this.store.getActivePolicy(clientId, profile.id, origin) : null;
+    const result = evaluateSharedPopups({
+      controls,
+      target: { clientId, profileId: profile.id, origin: origin ?? originInput },
+      popupContext: options?.popupContext,
+      globalPaused: this.store.getPaused?.() === true,
+      clientRevoked: client.revokedAt !== null,
+      profileProtected: profile.isProtected === true,
+      allowLoopback: options?.allowLoopback ?? isLoopbackOriginsAllowed(),
+      sitePolicy,
+    });
+    return {
+      mode: result.mode,
+      allowed: result.allowed,
+      requiresApproval: result.requiresApproval,
+      reasonCode: result.reasonCode,
+      origin: result.origin,
+      winningScope: result.winningScope,
+      explanation: result.explanation,
+      conflict: result.conflict,
     };
   }
 }

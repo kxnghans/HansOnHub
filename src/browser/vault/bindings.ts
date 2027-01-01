@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { isNoVaultSelection } from "@hansonhub/contracts/provider-issues";
 import type { z } from "zod";
 import { inspectCloudEnv, pairedSyncToken } from "../../cloud/config";
-import { parseCanonicalOrigin, type VaultAccountDescriptor } from "../../contracts";
+import {
+  matchSafeSameSiteVaultOrigin,
+  parseCanonicalOrigin,
+  type VaultAccountDescriptor,
+} from "../../contracts";
 import { mergeConfigIntoEnv } from "../../core/config-store";
 import { computeVaultPairingIdentityHash } from "./setup";
 import {
@@ -62,10 +67,29 @@ export function diagnoseMappedAccount(
     return { ok: false, reason: "invalid-config", matchedCount: 0, matchedAccounts: [] };
   }
 
+  const normalizedQueryOrigin = (() => {
+    if (!origin) return null;
+    try {
+      const parsed = new URL(parseCanonicalOrigin(origin));
+      if (parsed.protocol !== "https:" || parsed.port !== "") return undefined;
+      return parsed.origin;
+    } catch {
+      return undefined;
+    }
+  })();
+
   const profileMatches = data.logins.filter((entry) => {
     if (entry.profile !== profile && entry.profile !== "*") return false;
-    if (entry.flow === "google") return !origin;
-    if (entry.flow === "form") return new URL(entry.loginUrl).origin === origin;
+    if (entry.flow === "google") {
+      return !origin || (typeof normalizedQueryOrigin === "string" && isGoogleIdpOrigin(normalizedQueryOrigin));
+    }
+    if (entry.flow === "form") {
+      try {
+        return new URL(entry.loginUrl).origin === origin;
+      } catch {
+        return false;
+      }
+    }
     return false;
   });
   const exactMatches = profileMatches.filter((entry) => entry.profile === profile);
@@ -106,6 +130,7 @@ export function diagnoseMappedAccount(
   const seen = new Set<string>();
   let primaryName: string | undefined;
   for (const providerName of requestedProviderNames) {
+    if (isNoVaultSelection(providerName)) continue;
     if (seen.has(providerName)) continue;
     seen.add(providerName);
     if (disabledVaultIds.has(providerName.toLowerCase())) {
@@ -174,6 +199,8 @@ export function mappedAccount(
 
 export interface ResolvedVaultBinding {
   descriptor: VaultAccountDescriptor;
+  /** Original vault entry origin when matched via safe same-site (`eTLD+1`); host-internal policy check only. */
+  sourceOrigin?: string;
   /** Hostnames only, for operator search. Never used for origin authorization. */
   searchHosts?: string[];
   /** Content-derived fingerprint binding operator consent to this exact credential definition. */
@@ -196,7 +223,87 @@ export interface ResolvedVaultBinding {
   sources: CredentialProvider[];
 }
 
+export interface OriginBoundLookupOptions {
+  /** Include safe same-site (`eTLD+1`) login bindings, ranked after exact-origin matches. */
+  includeSameSite?: boolean;
+  /** Live redirect/popup HTTPS origins observed from the active tab context for generalized SSO/IdP matching. */
+  observedIdpOrigins?: readonly string[];
+}
+
 export const GOOGLE_IDP_ORIGIN = "https://accounts.google.com";
+
+const GOOGLE_IDP_ORIGINS = new Set<string>([
+  GOOGLE_IDP_ORIGIN,
+  "https://myaccount.google.com",
+  "https://accounts.youtube.com",
+]);
+
+/** Return true when `origin` is a canonical HTTPS default-port Google identity origin. */
+export function isGoogleIdpOrigin(origin: string): boolean {
+  try {
+    const canonical = parseCanonicalOrigin(origin);
+    const parsed = new URL(canonical);
+    if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.username || parsed.password) {
+      return false;
+    }
+    return GOOGLE_IDP_ORIGINS.has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
+const KNOWN_IDP_EXACT_ORIGINS = new Set<string>([
+  GOOGLE_IDP_ORIGIN,
+  "https://myaccount.google.com",
+  "https://accounts.youtube.com",
+  "https://idmsa.apple.com",
+  "https://appleid.apple.com",
+  "https://login.microsoftonline.com",
+  "https://login.live.com",
+  "https://login.yahoo.com",
+]);
+
+const KNOWN_IDP_HOST_SUFFIXES: readonly string[] = [
+  "okta.com",
+  "oktapreview.com",
+  "okta-emea.com",
+  "auth0.com",
+  "clerk.accounts.dev",
+  "workos.com",
+  "onelogin.com",
+  "pingidentity.com",
+  "duosecurity.com",
+  "stytch.com",
+  "amazoncognito.com",
+];
+
+const GENERAL_IDP_SUBDOMAIN_RE = /^(?:login|signin|sign-in|auth|sso|accounts|id|idp|identity|oauth|oidc)\./i;
+
+/**
+ * Return true when `origin` is a valid canonical HTTPS default-port Identity Provider / SSO origin
+ * (Google, Apple, Microsoft, Yahoo, Okta, Auth0, Cognito, Clerk, WorkOS, or dedicated auth subdomain).
+ */
+export function isRecognizedIdpOrigin(origin: string): boolean {
+  try {
+    const canonical = parseCanonicalOrigin(origin);
+    const parsed = new URL(canonical);
+    if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.username || parsed.password) {
+      return false;
+    }
+    if (KNOWN_IDP_EXACT_ORIGINS.has(parsed.origin)) return true;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === "localhost" || host.endsWith(".localhost") || /^[\d.]+$/.test(host) || host.includes(":")) {
+      return false;
+    }
+    if (KNOWN_IDP_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) {
+      return true;
+    }
+    const labels = host.split(".").filter(Boolean);
+    return labels.length >= 3 && GENERAL_IDP_SUBDOMAIN_RE.test(host);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Resolve trusted first-party Identity Provider origins for well-known multi-host app suites
@@ -346,35 +453,80 @@ export function parseLoginSecretValue(
   };
 }
 
-export function resolveIdpOriginsForOrigin(canonicalOrigin: string): string[] {
+export function resolveIdpOriginsForOrigin(
+  canonicalOrigin: string,
+  observedOrigins?: readonly string[],
+): string[] {
+  const results: string[] = [];
+  const add = (candidate: string) => {
+    try {
+      const normalized = parseCanonicalOrigin(candidate);
+      const parsed = new URL(normalized);
+      if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.username || parsed.password) return;
+      if (normalized === canonicalOrigin || results.includes(normalized)) return;
+      results.push(normalized);
+    } catch {
+      // Ignore malformed candidate origins.
+    }
+  };
   try {
     const parsed = new URL(canonicalOrigin);
     if (parsed.protocol !== "https:" || parsed.port !== "") return [];
     const host = parsed.hostname.toLowerCase();
     if (host === "google.com" || (host.endsWith(".google.com") && host !== "accounts.google.com")) {
-      return [GOOGLE_IDP_ORIGIN];
-    }
-    if (
+      add(GOOGLE_IDP_ORIGIN);
+    } else if (
       host === "microsoft.com" ||
       host.endsWith(".microsoft.com") ||
+      host === "microsoftonline.com" ||
+      host.endsWith(".microsoftonline.com") ||
       host.endsWith(".office.com") ||
       host.endsWith(".office365.com") ||
-      (host.endsWith(".live.com") && host !== "login.live.com")
+      host.endsWith(".live.com")
     ) {
-      return ["https://login.microsoftonline.com", "https://login.live.com"];
+      if (host === "login.microsoftonline.com") {
+        add("https://login.live.com");
+      } else if (host === "login.live.com") {
+        add("https://login.microsoftonline.com");
+      } else {
+        add("https://login.microsoftonline.com");
+        add("https://login.live.com");
+      }
+    } else if (host === "login.yahoo.com") {
+      // Reverse lookup so mail.yahoo.com / yahoo.com credentials match while on login.yahoo.com.
+      add("https://mail.yahoo.com");
+      add("https://yahoo.com");
+    } else if (host === "yahoo.com" || host.endsWith(".yahoo.com")) {
+      add("https://login.yahoo.com");
+    } else if (host === "icloud.com" || host.endsWith(".icloud.com") || host === "apple.com" || host.endsWith(".apple.com")) {
+      add("https://idmsa.apple.com");
+      add("https://appleid.apple.com");
     }
-    if (host === "yahoo.com" || (host.endsWith(".yahoo.com") && host !== "login.yahoo.com")) {
-      return ["https://login.yahoo.com"];
-    }
-    if (host === "icloud.com" || host.endsWith(".icloud.com") || host === "apple.com" || host.endsWith(".apple.com")) {
-      return ["https://idmsa.apple.com", "https://appleid.apple.com"].filter(
-        (origin) => origin !== canonicalOrigin,
-      );
+
+    // Generalized SSO/IdP matching from live observed redirect/popup HTTPS origins.
+    if (observedOrigins && observedOrigins.length > 0) {
+      for (const observed of observedOrigins) {
+        let norm: string;
+        try {
+          norm = parseCanonicalOrigin(observed);
+          const obsUrl = new URL(norm);
+          if (obsUrl.protocol !== "https:" || obsUrl.port !== "" || obsUrl.username || obsUrl.password) continue;
+        } catch {
+          continue;
+        }
+        if (norm === canonicalOrigin) continue;
+        if (
+          isRecognizedIdpOrigin(norm) ||
+          matchSafeSameSiteVaultOrigin(norm, canonicalOrigin) === "same_site"
+        ) {
+          add(norm);
+        }
+      }
     }
   } catch {
     // Ignore malformed origins.
   }
-  return [];
+  return results;
 }
 
 export function computeStableHandle(
@@ -402,6 +554,7 @@ export function loadOriginBoundEntries(
   profile: string,
   originInput: string,
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  options?: OriginBoundLookupOptions,
 ): ResolvedVaultBinding[] {
   let canonicalOrigin: string;
   try {
@@ -412,7 +565,7 @@ export function loadOriginBoundEntries(
   // All origin-bound credential lookups require HTTPS destinations.
   if (!canonicalOrigin.startsWith("https://")) return [];
 
-  return configuredEntries(home, profile, canonicalOrigin, vaultControls);
+  return configuredEntries(home, profile, canonicalOrigin, vaultControls, options);
 }
 
 /** Only the authenticated Take Over picker may enumerate this profile across origins. */
@@ -425,9 +578,16 @@ export function listTakeoverConfiguredEntries(
 function configuredEntries(
   home: string, profile: string, canonicalOrigin: string | null,
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  options?: OriginBoundLookupOptions,
 ): ResolvedVaultBinding[] {
-  const idpOrigins = canonicalOrigin ? resolveIdpOriginsForOrigin(canonicalOrigin) : [];
-  const results: ResolvedVaultBinding[] = [];
+  const includeSameSite = Boolean(canonicalOrigin && options?.includeSameSite);
+  const idpOrigins = canonicalOrigin
+    ? resolveIdpOriginsForOrigin(canonicalOrigin, options?.observedIdpOrigins)
+    : [];
+  const exactResults: ResolvedVaultBinding[] = [];
+  const sameSiteResults: ResolvedVaultBinding[] = [];
+  const idpResults: ResolvedVaultBinding[] = [];
+  const secretResults: ResolvedVaultBinding[] = [];
   const seenHandles = new Set<string>();
   const duplicateHandles = new Set<string>();
   const handleKeyFor = (kind: string, origin: string, handle: string) =>
@@ -623,7 +783,16 @@ function configuredEntries(
       }
       const isDirectMatch = !canonicalOrigin || entryOrigin === canonicalOrigin;
       const isIdpMatch = !isDirectMatch && idpOrigins.includes(entryOrigin);
-      if (!isDirectMatch && !isIdpMatch) continue;
+      const isSameSiteMatch =
+        !isDirectMatch &&
+        !isIdpMatch &&
+        includeSameSite &&
+        canonicalOrigin !== null &&
+        matchSafeSameSiteVaultOrigin(entryOrigin, canonicalOrigin) === "same_site";
+      if (!isDirectMatch && !isIdpMatch && !isSameSiteMatch) continue;
+      // For safe same-site matches, target origin is the live page origin (so document.location.origin
+      // equality remains strict) while sourceOrigin retains the binding origin for policy evaluation.
+      const resolvedOrigin = isSameSiteMatch && canonicalOrigin ? canonicalOrigin : entryOrigin;
 
       const requested = isSyncedEntry
         ? [
@@ -680,15 +849,16 @@ function configuredEntries(
         vault: primaryName,
         label: entry.label ?? `${entry.username} (${primaryName})`,
         username: entry.username,
-        origin: entryOrigin,
+        origin: resolvedOrigin,
         kind: "login",
         ...(isIdpMatch ? { scope: "idp_bound" as const } : {}),
       };
-      results.push({
+      const resolvedEntry: ResolvedVaultBinding = {
         descriptor,
+        ...(isSameSiteMatch ? { sourceOrigin: entryOrigin } : {}),
         fingerprint,
         kind: "login",
-        origin: entryOrigin,
+        origin: resolvedOrigin,
         username: entry.username,
         secretKey: entry.passwordKey,
         totpKey: entry.flow === "google" ? undefined : entry.totpKey,
@@ -708,7 +878,10 @@ function configuredEntries(
               }
             : {}),
         sources,
-      });
+      };
+      if (isDirectMatch) exactResults.push(resolvedEntry);
+      else if (isSameSiteMatch) sameSiteResults.push(resolvedEntry);
+      else idpResults.push(resolvedEntry);
     }
 
     const exactProfileSecretKeys = new Set<string>();
@@ -802,7 +975,7 @@ function configuredEntries(
         kind: "secret",
         ...(entry.requiresConfirmation ? { requires_confirmation: true } : {}),
       };
-      results.push({
+      secretResults.push({
         descriptor,
         fingerprint,
         kind: "secret",
@@ -818,10 +991,14 @@ function configuredEntries(
     // Missing or invalid credential-providers.json yields no descriptors (never leaks parse errors).
   }
 
+  // Exact-origin matches always precede safe same-site and IdP matches.
+  const combined = [...exactResults, ...sameSiteResults, ...idpResults, ...secretResults];
   // Drop any ambiguous duplicate handles fail-closed.
   return duplicateHandles.size > 0
-    ? results.filter((item) => !duplicateHandles.has(handleKeyFor(item.kind, item.origin, item.descriptor.account_handle)))
-    : results;
+    ? combined.filter(
+        (item) => !duplicateHandles.has(handleKeyFor(item.kind, item.sourceOrigin ?? item.origin, item.descriptor.account_handle)),
+      )
+    : combined;
 }
 
 /**
@@ -853,8 +1030,9 @@ export function resolveVaultBindingByHandle(
   handle: string,
   kind: "login" | "secret",
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  options?: OriginBoundLookupOptions,
 ): ResolvedVaultBinding | null {
-  const entries = loadOriginBoundEntries(home, profile, origin, vaultControls);
+  const entries = loadOriginBoundEntries(home, profile, origin, vaultControls, options);
   return (
     entries.find(
       (item) => item.kind === kind && item.descriptor.account_handle === handle,
@@ -871,8 +1049,9 @@ export function listResolvedVaultBindings(
   origin: string,
   kind: "login" | "secret",
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  options?: OriginBoundLookupOptions,
 ): ResolvedVaultBinding[] {
-  return loadOriginBoundEntries(home, profile, origin, vaultControls).filter(
+  return loadOriginBoundEntries(home, profile, origin, vaultControls, options).filter(
     (item) => item.kind === kind,
   );
 }

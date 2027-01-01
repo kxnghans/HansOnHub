@@ -1,15 +1,25 @@
 import { useState } from "react";
+import { resolvePortalOrigin } from "@hansonhub/contracts/relay";
 import { Select } from "@hansonhub/ui";
 import { CommandSetupActions } from "./CommandSetupActions";
 import { OtherPortalLink } from "./OtherPortalLink";
 import { loginCommand } from "../data/catalog";
 import { verifiedRead } from "../utils/access";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
+import { getFallbackRuntimeConfig } from "../utils/runtime-config";
 import { siteRules } from "../utils/site-policy";
 import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
 import type { PortalAdapter, PortalSnapshot } from "../types";
 import { getActiveHubClients, formatHost, normalizeSiteOriginInput } from "../utils/workspace";
+
+type VaultSetupChoice = "none" | "bitwarden" | "1password" | "infisical" | "keepassxc";
+
+function resolveWizardPortalOrigin(env: PortalSnapshot["auth"]["env"]): string {
+  const runtimeOverride =
+    typeof window !== "undefined" ? window.location.origin : getFallbackRuntimeConfig(env).portalOrigin;
+  return resolvePortalOrigin(runtimeOverride);
+}
 
 interface Props {
   adapter: PortalAdapter;
@@ -21,7 +31,10 @@ interface Props {
 }
 
 export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, refresh }: Props) {
-  const [host, setHost] = useState("hansonhub.dev");
+  const portalOrigin = resolveWizardPortalOrigin(snapshot.auth.env);
+  const portalHost = formatHost(portalOrigin);
+  const [host, setHost] = useState(portalHost);
+  const [vaultChoice, setVaultChoice] = useState<VaultSetupChoice>("none");
   const [clientId, setClient] = useState("");
   const [profileId, setProfile] = useState("");
   const [checkedProfile, setCheckedProfile] = useState("");
@@ -186,6 +199,27 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
 
             {client && (
               <div className="modal-section-card">
+                <label className="field-group">
+                  <span className="field-label">Password vault</span>
+                  <Select
+                    className="select-input"
+                    aria-label="Password vault choice"
+                    value={vaultChoice}
+                    onChange={(e) => setVaultChoice(e.target.value as VaultSetupChoice)}
+                  >
+                    <option value="none">No vault (browser session only)</option>
+                    <option value="bitwarden">Bitwarden</option>
+                    <option value="1password">1Password</option>
+                    <option value="infisical">Infisical</option>
+                    <option value="keepassxc">KeePassXC</option>
+                  </Select>
+                  <small className="card-sub">
+                    {vaultChoice === "none"
+                      ? "Use live sign-in and existing browser sessions — no external vault required."
+                      : `Connect ${vaultChoice} in Account settings after pairing to enable origin-bound autofill.`}
+                  </small>
+                </label>
+
                 <div className="field-row-2">
                   <label className="field-group">
                     <span className="field-label">AI client</span>
@@ -269,7 +303,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
                 </dd>
               </div>
             </dl>
-            {task.origin === "https://hansonhub.dev" && (
+            {task.origin === portalOrigin && (
               <button
                 type="button"
                 className="btn-secondary btn-sm"

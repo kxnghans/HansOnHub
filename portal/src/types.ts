@@ -1,4 +1,13 @@
-import type { VerificationGuidance } from "@hansonhub/contracts/agent-secrets";
+import type {
+  ChallengeDeliverySurface,
+  ChallengeResolvedSurface,
+  CompleteFormPayload,
+  VerificationGuidance,
+} from "@hansonhub/contracts/agent-secrets";
+import type {
+  BrowserPermissionPrompt,
+  TakeoverDialogPrompt,
+} from "@hansonhub/contracts/relay";
 import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
 import type { Controls, TriStateControlMode } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
@@ -53,6 +62,17 @@ export interface PortalVaultKeySummary {
   folder?: string;
   boundOrigins: string[];
   canBind?: true;
+}
+
+export interface PortalSkillItem {
+  name: string;
+  description: string;
+  scope: string;
+  version: string;
+  revision: string;
+  trustLabel: "[TRUSTED HANSONHUB SKILL]" | "[USER-AUTHORED PLAYBOOK]";
+  files: string[];
+  content?: string;
 }
 
 export interface PortalUpdateSummary {
@@ -271,6 +291,8 @@ export interface PortalLiveChallengeBase {
   status?: "pending" | "resolved" | "canceled" | "cancelled" | "expired";
   /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
   e2eePublicKey?: JsonWebKey;
+  deliverySurface?: ChallengeDeliverySurface;
+  resolvedBySurface?: ChallengeResolvedSurface;
 }
 
 export type PortalLiveChallenge =
@@ -346,6 +368,11 @@ export type PortalLiveChallenge =
       label: string;
       amountHint?: string;
       merchantHint?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "complete_form";
+      domain: string;
+      completeForm: CompleteFormPayload;
     });
 
 export interface ChallengeResponsePayload {
@@ -353,6 +380,10 @@ export interface ChallengeResponsePayload {
   code?: string;
   /** Optional WebCrypto RSA-OAEP encrypted payload (base64url) so relays never see typed codes/passwords. */
   encryptedCode?: string;
+  /** Compact 5-part JWE (`RSA-OAEP-256` + `A256GCM`) carrying E2EE `complete_form` values. */
+  sealedFormValues?: string;
+  saveToVault?: boolean;
+  resolvedBySurface?: ChallengeResolvedSurface;
   selectedIds?: string[];
   selectedId?: string;
   rememberAccount?: boolean;
@@ -581,6 +612,8 @@ export interface TakeoverFrameSnapshot {
     hasLoginForm?: boolean;
   } | null;
   openPages?: TakeoverOpenPageSummary[];
+  dialogPrompt?: TakeoverDialogPrompt | null;
+  permissionPrompt?: BrowserPermissionPrompt | null;
   copiedText?: string;
   redacted?: boolean;
 }
@@ -605,7 +638,9 @@ export type TakeoverInputEvent =
   | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean }
   | { type: "reset_viewport" }
   | { type: "switch_page"; pageIndex: number }
-  | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile };
+  | { type: "set_bandwidth"; bandwidthProfile: TakeoverBandwidthProfile }
+  | { type: "resolve_dialog"; dialogId: string; action: "accept" | "dismiss"; promptText?: string }
+  | { type: "resolve_permission"; promptId: string; origin: string; permission: string; decision: "allow_once" | "remember" | "deny" };
 
 export interface TakeoverCallInput {
   targetId?: string;
@@ -755,6 +790,7 @@ export interface PortalAdapter {
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
+  listSkills?(nodeId?: string): Promise<PortalSkillItem[]>;
   bindVaultKey?(input: {
     profileId: string;
     origin: string;

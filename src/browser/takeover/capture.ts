@@ -1,4 +1,7 @@
-import { encodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
+import {
+  encodeTakeoverStreamPacket,
+  type TakeoverDialogPrompt,
+} from "@hansonhub/contracts/relay-protocol";
 import { HansonError } from "../../contracts";
 import { inspectActiveInput } from "./dom-probes";
 import { clearPendingPaint, clearStreamQuietWatchdog } from "./screencast";
@@ -79,6 +82,66 @@ export async function captureSnapshot(
   }
 }
 
+/**
+ * Build an updated frame snapshot while a modal JS dialog blocks Chromium's renderer,
+ * avoiding `page.title()`, `page.evaluate()`, and `Page.captureScreenshot` hangs.
+ */
+export function buildDialogBlockedFrame(
+  session: ActiveTakeoverSession,
+  dialogPrompt: TakeoverDialogPrompt | null,
+): TakeoverFrameSnapshot | null {
+  const prev = session.latestFrame;
+  if (!prev) return null;
+  const changed = (prev.dialogPrompt?.dialogId ?? null) !== (dialogPrompt?.dialogId ?? null);
+  if (changed) {
+    session.frameRevision += 1;
+  }
+  const url = session.page.url();
+  const next: TakeoverFrameSnapshot = {
+    ...prev,
+    url,
+    origin: safeOrigin(url),
+    mode: session.mode,
+    suspendedAgents: session.mode === "control",
+    agentAction: getFreshAgentAction(session),
+    publicKeyPem: session.publicKeyPem,
+    frameHash: prev.frameHash ?? hashFrameData(prev.base64),
+    frameRevision: session.frameRevision,
+    lockId: session.lockId,
+    lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
+    bandwidthProfile: session.bandwidthProfile,
+    barrier: session.lastBarrier,
+    dialogPrompt,
+    timestamp: new Date().toISOString(),
+  };
+  session.latestFrame = next;
+  return next;
+}
+
+/**
+ * Push a JS dialog state change (`dialogPrompt` opened or dismissed) directly to all
+ * subscribed WebSocket stream viewers without waiting for a compositor repaint.
+ */
+export function pushDialogStateToSession(
+  session: ActiveTakeoverSession,
+  dialogPrompt: TakeoverDialogPrompt | null,
+): TakeoverFrameSnapshot | null {
+  const prevId = session.latestFrame?.dialogPrompt?.dialogId ?? null;
+  const next = buildDialogBlockedFrame(session, dialogPrompt);
+  if (!next) return null;
+  if (prevId !== (dialogPrompt?.dialogId ?? null)) {
+    session.lastFanoutAt = Date.now();
+    for (const listener of session.listeners) {
+      try {
+        listener(next);
+      } catch {
+        // Isolate observer callback errors.
+      }
+    }
+  }
+  return next;
+}
+
 async function captureSnapshotUncached(
   ctx: TakeoverRuntimeContext,
   session: ActiveTakeoverSession,
@@ -87,6 +150,16 @@ async function captureSnapshotUncached(
   refreshMetadata: boolean,
   fanOut: boolean,
 ): Promise<TakeoverFrameSnapshot> {
+  // Modal JS dialogs pause Chromium's compositor & JS execution (Page.captureScreenshot,
+  // page.title, and page.evaluate hang until resolved). Short-circuit cleanly with the
+  // cached frame plus the active dialogPrompt so the operator can respond immediately.
+  const preCaptureDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
+  if (preCaptureDialog && session.latestFrame) {
+    const blocked = fanOut
+      ? pushDialogStateToSession(session, preCaptureDialog)
+      : buildDialogBlockedFrame(session, preCaptureDialog);
+    if (blocked) return blocked;
+  }
   const boundCdp = session.cdp;
   const boundPageSwitchVersion = session.pageSwitchVersion;
   const viewportVersion = session.viewportVersion;
@@ -160,10 +233,17 @@ async function captureSnapshotUncached(
   }
   session.lastKnownUrl = url;
   session.lastKnownTitle = title;
+  const dialogPrompt = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : undefined;
   // A newer compositor frame wins over a slow screenshot. Still return the
   // fresh editability probe to the operator who just tapped a field.
   if (session.latestFrame && session.latestFrame !== priorFrame) {
-    return { ...session.latestFrame, activeInput, openPages, barrier: session.lastBarrier };
+    return {
+      ...session.latestFrame,
+      activeInput,
+      openPages,
+      barrier: session.lastBarrier,
+      ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
+    };
   }
   if (priorPending === session.pendingPaint) clearPendingPaint(session);
   const frameHash = hashFrameData(result.data);
@@ -201,6 +281,7 @@ async function captureSnapshotUncached(
     barrier: session.lastBarrier,
     activeInput,
     ...(openPages ? { openPages } : {}),
+    ...(dialogPrompt !== undefined ? { dialogPrompt } : {}),
   };
   session.latestFrame = snapshot;
   if (
@@ -213,6 +294,7 @@ async function captureSnapshotUncached(
       priorFrame.bandwidthProfile !== snapshot.bandwidthProfile ||
       priorFrame.barrier?.barrierKind !== snapshot.barrier?.barrierKind ||
       priorFrame.agentAction?.ts !== snapshot.agentAction?.ts ||
+      priorFrame.dialogPrompt?.dialogId !== snapshot.dialogPrompt?.dialogId ||
       priorFrame.openPages !== openPages)
   ) {
     for (const listener of session.listeners) {
@@ -247,6 +329,13 @@ export function ensureStreamQuietWatchdog(
       session.page.isClosed()
     ) {
       clearStreamQuietWatchdog(session);
+      return;
+    }
+    const activeDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
+    if (activeDialog) {
+      if (session.latestFrame && session.latestFrame.dialogPrompt?.dialogId !== activeDialog.dialogId) {
+        pushDialogStateToSession(session, activeDialog);
+      }
       return;
     }
     if (Date.now() - session.lastFanoutAt < 850 || session.captureInFlight) {
@@ -306,6 +395,8 @@ export function maybeUnchangedFrame(
       barrier: snap.barrier,
       activeInput: snap.activeInput,
       ...(snap.openPages ? { openPages: snap.openPages } : {}),
+      ...(snap.dialogPrompt !== undefined ? { dialogPrompt: snap.dialogPrompt } : {}),
+      ...(snap.permissionPrompt !== undefined ? { permissionPrompt: snap.permissionPrompt } : {}),
     };
   }
   return snap;
@@ -368,6 +459,31 @@ export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Ar
       : snapshot.activeInput === null
         ? null
         : undefined;
+  const safeDialogPrompt =
+    snapshot.dialogPrompt && typeof snapshot.dialogPrompt === "object"
+      ? {
+          dialogId: snapshot.dialogPrompt.dialogId,
+          dialogType: snapshot.dialogPrompt.dialogType,
+          origin: snapshot.dialogPrompt.origin,
+          message: snapshot.dialogPrompt.message.slice(0, 1_000),
+          ...(snapshot.dialogPrompt.defaultValue !== undefined
+            ? { defaultValue: snapshot.dialogPrompt.defaultValue.slice(0, 500) }
+            : {}),
+        }
+      : snapshot.dialogPrompt === null
+        ? null
+        : undefined;
+  const safePermissionPrompt =
+    snapshot.permissionPrompt && typeof snapshot.permissionPrompt === "object"
+      ? {
+          promptId: snapshot.permissionPrompt.promptId,
+          permission: snapshot.permissionPrompt.permission,
+          origin: snapshot.permissionPrompt.origin,
+          decisionMode: snapshot.permissionPrompt.decisionMode,
+        }
+      : snapshot.permissionPrompt === null
+        ? null
+        : undefined;
   return encodeTakeoverStreamPacket(
     {
       type: "takeover_frame_push",
@@ -392,6 +508,8 @@ export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Ar
       ...(snapshot.barrier !== undefined ? { barrier: snapshot.barrier } : {}),
       ...(safeActiveInput !== undefined ? { activeInput: safeActiveInput } : {}),
       ...(safeOpenPages ? { openPages: safeOpenPages } : {}),
+      ...(safeDialogPrompt !== undefined ? { dialogPrompt: safeDialogPrompt } : {}),
+      ...(safePermissionPrompt !== undefined ? { permissionPrompt: safePermissionPrompt } : {}),
     },
     imageBytes,
   );

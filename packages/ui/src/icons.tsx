@@ -62,6 +62,7 @@ export type IconName =
   | "star"
   | "gripVertical"
   | "arrowUpDown"
+  | "arrowLeft"
   | "clientClaude"
   | "clientCursor"
   | "clientCodex"
@@ -748,7 +749,14 @@ function Glyph({
     case "copy":
       return <svg {...common}><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>;
     case "clipboard":
-      return <svg {...common}><rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /></svg>;
+      return (
+        <svg {...common}>
+          <rect x="7" y="2.5" width="7" height="3.5" rx="1" />
+          <path d="M14 4.2h1.5a2 2 0 0 1 2 2V9M17.5 16v3a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2V6.2a2 2 0 0 1 2-2H7" />
+          <path d="M10.5 12.5h11" />
+          <path d="m18.5 9.5 3 3-3 3" />
+        </svg>
+      );
     case "refresh":
       return <svg {...common}><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" /><path d="M16 16h5v5" /></svg>;
     case "user":
@@ -835,6 +843,8 @@ function Glyph({
       return <svg {...common}><circle cx="9" cy="6" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="6" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="18" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="18" r="1.2" fill="currentColor" stroke="none" /></svg>;
     case "arrowUpDown":
       return <svg {...common}><path d="m7 15 5 5 5-5" /><path d="m7 9 5-5 5 5" /></svg>;
+    case "arrowLeft":
+      return <svg {...common}><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></svg>;
     case "osLinux":
       return (
         <svg {...common}>

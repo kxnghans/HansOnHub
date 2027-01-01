@@ -1,7 +1,7 @@
 import type { ApprovalStatus, PermissionTier, VaultHealthState } from "./schemas";
 import type { ProviderIssue } from "./provider-issues";
 import type { InteractMode } from "./presets";
-import type { ObservedViewport } from "./agent-secrets";
+import type { ObservedViewport, RequestFormInputField } from "./agent-secrets";
 import type { RelayStatusSummary } from "./relay";
 
 /**
@@ -67,7 +67,8 @@ export type InteractActionType =
   | "evaluate"
   | "upload_file"
   | "capture_download"
-  | "cleanup_staged_file";
+  | "cleanup_staged_file"
+  | "request_form_input";
 
 export type KeyModifier = "Alt" | "Control" | "Meta" | "Shift";
 
@@ -589,6 +590,10 @@ export interface InteractAction {
   timeMs?: number;
   waitState?: "visible" | "hidden" | "attached" | "detached";
   fields?: FormFieldInput[];
+  formFields?: RequestFormInputField[];
+  title?: string;
+  description?: string;
+  saveToVaultEligible?: boolean;
   modifiers?: KeyModifier[];
   promptText?: string;
   expression?: string;
