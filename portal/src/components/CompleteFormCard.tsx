@@ -54,22 +54,57 @@ function isStaleOrNotFoundError(err: unknown): boolean {
   return /\b404\b|not found|expired|already resolved|stale|no longer pending/i.test(msg);
 }
 
+export interface CompleteFormEncryptionBinding {
+  challengeId: string;
+  profileId: string;
+  origin: string;
+  nonce: string;
+  expiresAtMs: number;
+}
+
 /**
  * Encrypt multi-field form values into a compact 5-part JWE (`RSA-OAEP-256` + `A256GCM`)
- * using the challenge's ephemeral public JWK. Fails closed when the key is missing or invalid.
+ * using the challenge's ephemeral public JWK. When `binding` is supplied (standard daemon
+ * Complete Form challenges), binds `challengeId`, `profileId`, `origin`, `nonce`, and `exp`
+ * with protected header `typ: "hansonhub-complete-form-v1"` and `kid`. Fails closed when
+ * the key is missing or invalid.
  */
 export async function encryptCompleteFormValues(
   publicKeyJwk: JsonWebKey | undefined,
   values: Readonly<Record<string, string>>,
+  binding?: CompleteFormEncryptionBinding,
 ): Promise<string> {
   if (!publicKeyJwk || typeof publicKeyJwk !== "object" || !publicKeyJwk.kty) {
     throw new Error("End-to-end encryption key is unavailable for this form.");
   }
   const key = await importJWK(publicKeyJwk, "RSA-OAEP-256");
-  const plaintext = new TextEncoder().encode(JSON.stringify(values));
+  const payload = binding
+    ? {
+        challengeId: binding.challengeId,
+        profileId: binding.profileId,
+        origin: binding.origin,
+        nonce: binding.nonce,
+        exp: binding.expiresAtMs,
+        values,
+      }
+    : values;
+  const kid =
+    typeof (publicKeyJwk as JsonWebKey & { kid?: unknown }).kid === "string" &&
+    (publicKeyJwk as JsonWebKey & { kid?: string }).kid
+      ? (publicKeyJwk as JsonWebKey & { kid?: string }).kid
+      : undefined;
+  const protectedHeader = binding
+    ? {
+        alg: "RSA-OAEP-256" as const,
+        enc: "A256GCM" as const,
+        typ: "hansonhub-complete-form-v1",
+        ...(kid ? { kid } : {}),
+      }
+    : { alg: "RSA-OAEP-256" as const, enc: "A256GCM" as const };
+  const plaintext = new TextEncoder().encode(JSON.stringify(payload));
   try {
     return await new CompactEncrypt(plaintext)
-      .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM" })
+      .setProtectedHeader(protectedHeader)
       .encrypt(key);
   } finally {
     plaintext.fill(0);
@@ -104,7 +139,6 @@ export function CompleteFormCard({
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [saveToVault, setSaveToVault] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -201,7 +235,7 @@ export function CompleteFormCard({
     }
 
     if (!hasPublicKey) {
-      setError("End-to-end encryption unavailable for this form. Use Take over instead.");
+      setError("Encryption is unavailable for this form. Use Take over instead.");
       return;
     }
 
@@ -210,13 +244,25 @@ export function CompleteFormCard({
 
     // Snapshot and immediately scrub plaintext values from React state before async work.
     const toEncrypt = { ...payloadValues };
-    const shouldSaveToVault = Boolean(completeForm.saveToVaultEligible && saveToVault);
     clearSensitiveState();
 
     try {
+      const parsedExpiry = Date.parse(completeForm.expiresAt ?? challenge.expiresAt ?? "");
+      const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 5 * 60_000;
+      const binding: CompleteFormEncryptionBinding | undefined =
+        completeForm.nonce && challenge.profileId && challenge.origin
+          ? {
+              challengeId: challenge.id,
+              profileId: challenge.profileId,
+              origin: challenge.origin,
+              nonce: completeForm.nonce,
+              expiresAtMs,
+            }
+          : undefined;
       const sealedFormValues = await encryptCompleteFormValues(
         completeForm.e2eePublicKey,
         toEncrypt,
+        binding,
       );
       for (const key of Object.keys(toEncrypt)) {
         toEncrypt[key] = "";
@@ -224,7 +270,6 @@ export function CompleteFormCard({
       await handleRespond({
         decision: "submit",
         sealedFormValues,
-        ...(shouldSaveToVault ? { saveToVault: true } : {}),
         resolvedBySurface: "portal",
       });
     } catch (err) {
@@ -371,21 +416,10 @@ export function CompleteFormCard({
           );
         })}
 
-        {completeForm.saveToVaultEligible && (
-          <label className="needs-you-choice-row complete-form-save-row">
-            <input
-              type="checkbox"
-              checked={saveToVault}
-              disabled={busy}
-              onChange={(e) => setSaveToVault(e.target.checked)}
-            />
-            <span>Save to vault</span>
-          </label>
-        )}
 
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">
-            End-to-end encryption key missing — submission is blocked until the device publishes a key.
+            Encryption key missing. Wait for the device to publish a key.
           </p>
         )}
 

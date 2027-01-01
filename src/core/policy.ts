@@ -13,6 +13,7 @@ import { isSilentTrackerOrigin } from "../browser/interceptor";
 import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
   isSsrfBlockedHostname,
+  isLoopbackOriginsAllowed,
   parseCanonicalOrigin,
   parseWebSocketCanonicalOrigin,
 } from "../contracts/schemas";
@@ -547,6 +548,10 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     const { origin, policy } = lookup;
     const category = params.actionCategory ?? mapInteractActionToCategory(params.actionType);
     const globalDefaults = this.store.getDefaultActionRules();
+    const popupMode = category === "dialog" ? this.evaluatePopups(params.clientId, params.profileId, origin).mode : null;
+    if (popupMode === "block") {
+      return { allowed: false, requiresApproval: false, reasonCode: "ACTION_BLOCKED", policyId: policy?.id ?? null, origin };
+    }
 
     const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
     const actionCascade = cascadeRules.length ? evaluatePolicyCascade(cascadeRules, {
@@ -613,7 +618,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
             ? { allowed: true, requiresApproval: false, reasonCode: "APPROVAL_CONSUMED", policyId, origin }
             : { allowed: false, requiresApproval: false, reasonCode: "APPROVAL_INVALID", policyId, origin };
         };
-        const explicitAsk = globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
+        const explicitAsk = popupMode === "ask" || globalDefaults[category] === "ask" || actionCascade?.tier === "ask";
         const askPolicyId = actionCascade?.tier === "ask" ? actionCascade.matchedRuleId : null;
 
         // Write=Off (e.g. a read-only client) always blocks mutating page actions; downloads & staged cleanup are governed by Files.
@@ -698,7 +703,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       }
     }
 
-    switch (tier) {
+    switch (tier === "auto" && popupMode === "ask" ? "ask" : tier) {
       case "block":
         return {
           allowed: false,
@@ -723,7 +728,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       case "ask": {
         const approvalId = params.approvalId?.trim();
         // A remembered target only replaces Ask after all scope, intent and block checks.
-        if (!approvalId && policy.grantedBy!=="agent" && !this.store.getProfile(params.profileId)?.isProtected &&
+        if (popupMode !== "ask" && !approvalId && policy.grantedBy!=="agent" && !this.store.getProfile(params.profileId)?.isProtected &&
             !["password_change","account_delete","submit"].includes(category) &&
             this.store.remembers?.(policy,origin,params.targetHash)) {
           return {allowed:true,requiresApproval:false,reasonCode:"ALLOWED",policyId:policy.id,origin};
@@ -1052,7 +1057,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       globalPaused: this.store.getPaused?.() === true,
       clientRevoked: client.revokedAt !== null,
       profileProtected: profile.isProtected === true,
-      allowLoopback: options?.allowLoopback,
+      allowLoopback: options?.allowLoopback ?? isLoopbackOriginsAllowed(),
       sitePolicy,
     });
     return {

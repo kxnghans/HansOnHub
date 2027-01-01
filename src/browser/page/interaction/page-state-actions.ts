@@ -398,7 +398,7 @@ export async function executeDialogInteraction(ctx: PageActionContext): Promise<
   }
 
   assertRequestNotAborted("dialog");
-  tab.armedDialog = { action: dialogAction, promptText };
+  tab.armedDialog = { action: dialogAction, promptText, origin: pageOrigin };
   return {
     executed: true,
     status: "executed",

@@ -63,16 +63,17 @@ export async function sealTakeoverText(
   plaintext: string,
   profileId: string,
   meta: TakeoverE2eeMeta | undefined,
-  eventType: "type" | "paste" = "type",
+  eventType: "type" | "paste" | "resolve_dialog" = "type",
 ): Promise<string | null> {
   if (!meta) return null;
   if (plaintext.length === 0) return null;
-  const maxChars = eventType === "paste" ? 16_384 : 1_024;
+  const maxChars = eventType === "type" ? 1_024 : 32_768;
   if (plaintext.length > maxChars) return null;
   const encoded = new TextEncoder().encode(plaintext);
   if (eventType === "type" && encoded.length > 1_024) return null;
   const envelopePayload =
-    eventType === "paste" ? JSON.stringify({ type: "paste", text: plaintext }) : plaintext;
+    eventType === "paste" || (eventType === "type" && plaintext.startsWith("{"))
+      ? JSON.stringify({ type: eventType, text: plaintext }) : plaintext;
   if (meta.jwk) {
     try {
       const { CompactEncrypt, importJWK } = await import("jose");

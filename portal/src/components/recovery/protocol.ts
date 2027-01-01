@@ -1,4 +1,8 @@
 import type {
+  BrowserPermissionPrompt,
+  TakeoverDialogPrompt,
+} from "@hansonhub/contracts/relay-protocol";
+import type {
   TakeoverAgentAction,
   TakeoverBandwidthProfile,
   TakeoverBarrierClassification,
@@ -77,6 +81,78 @@ function openPagesEqual(
   return true;
 }
 
+function parseDialogPrompt(v: unknown): TakeoverDialogPrompt | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const obj = v as Record<string, unknown>;
+  if (
+    typeof obj.dialogId !== "string" ||
+    typeof obj.dialogType !== "string" ||
+    typeof obj.origin !== "string" ||
+    typeof obj.message !== "string"
+  ) {
+    return undefined;
+  }
+  const dialogType =
+    obj.dialogType === "alert" ||
+    obj.dialogType === "confirm" ||
+    obj.dialogType === "prompt" ||
+    obj.dialogType === "beforeunload"
+      ? obj.dialogType
+      : "alert";
+  return {
+    dialogId: obj.dialogId,
+    dialogType,
+    origin: obj.origin,
+    message: obj.message,
+    ...(typeof obj.defaultValue === "string" ? { defaultValue: obj.defaultValue } : {}),
+  };
+}
+
+function parsePermissionPrompt(v: unknown): BrowserPermissionPrompt | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const obj = v as Record<string, unknown>;
+  if (
+    typeof obj.promptId !== "string" ||
+    typeof obj.permission !== "string" ||
+    typeof obj.origin !== "string"
+  ) {
+    return undefined;
+  }
+  const decisionMode =
+    obj.decisionMode === "auto" ||
+    obj.decisionMode === "allow" ||
+    obj.decisionMode === "ask" ||
+    obj.decisionMode === "block"
+      ? obj.decisionMode
+      : "ask";
+  return {
+    promptId: obj.promptId,
+    permission: obj.permission,
+    origin: obj.origin,
+    decisionMode,
+  };
+}
+
+function dialogPromptsEqual(
+  a: TakeoverDialogPrompt | null | undefined,
+  b: TakeoverDialogPrompt | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.dialogId === b.dialogId && a.dialogType === b.dialogType && a.message === b.message;
+}
+
+function permissionPromptsEqual(
+  a: BrowserPermissionPrompt | null | undefined,
+  b: BrowserPermissionPrompt | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.promptId === b.promptId && a.permission === b.permission && a.decisionMode === b.decisionMode;
+}
+
 function agentActionsEqual(
   a: TakeoverAgentAction | null | undefined,
   b: TakeoverAgentAction | null | undefined,
@@ -119,7 +195,9 @@ export function samePreviewMetadata(a: TakeoverFrameSnapshot | null, b: Takeover
     a.origin === b.origin && a.hasVaultEntry === b.hasVaultEntry && a.mode === b.mode &&
     a.bandwidthProfile === b.bandwidthProfile && agentActionsEqual(a.agentAction, b.agentAction) &&
     openPagesEqual(a.openPages, b.openPages) && a.barrier?.barrierKind === b.barrier?.barrierKind &&
-    a.barrier?.message === b.barrier?.message && a.lockId === b.lockId && sameActiveInput(a.activeInput, b.activeInput);
+    a.barrier?.message === b.barrier?.message && a.lockId === b.lockId && sameActiveInput(a.activeInput, b.activeInput) &&
+    dialogPromptsEqual(a.dialogPrompt, b.dialogPrompt) &&
+    permissionPromptsEqual(a.permissionPrompt, b.permissionPrompt);
 }
 
 export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
@@ -144,12 +222,16 @@ export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | n
   const topBw = isBandwidthProfile(top.bandwidthProfile) ? top.bandwidthProfile : rawFrame.bandwidthProfile;
   const topAction = parseAgentAction(top.agentAction);
   const topPages = parseOpenPages(top.openPages);
+  const topDialog = parseDialogPrompt(top.dialogPrompt);
+  const topPermission = parsePermissionPrompt(top.permissionPrompt);
   if (
     topMode === rawFrame.mode &&
     topSuspended === rawFrame.suspendedAgents &&
     topBw === rawFrame.bandwidthProfile &&
     topAction === undefined &&
-    topPages === undefined
+    topPages === undefined &&
+    topDialog === undefined &&
+    topPermission === undefined
   ) {
     return rawFrame;
   }
@@ -160,6 +242,8 @@ export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | n
     ...(topBw ? { bandwidthProfile: topBw } : {}),
     ...(topAction !== undefined ? { agentAction: topAction } : {}),
     ...(topPages !== undefined ? { openPages: topPages } : {}),
+    ...(topDialog !== undefined ? { dialogPrompt: topDialog } : {}),
+    ...(topPermission !== undefined ? { permissionPrompt: topPermission } : {}),
   };
 }
 
@@ -247,6 +331,8 @@ export interface UnchangedFrameMetadata {
   agentAction?: TakeoverAgentAction | null;
   openPages?: TakeoverOpenPageSummary[];
   barrier?: TakeoverBarrierClassification | null;
+  dialogPrompt?: TakeoverDialogPrompt | null;
+  permissionPrompt?: BrowserPermissionPrompt | null;
 }
 
 export function isUnchangedFrameResponse(res: TakeoverCallResult): boolean {
@@ -321,6 +407,10 @@ export function extractUnchangedMetadata(res: TakeoverCallResult): UnchangedFram
   if ("barrier" in candidate) {
     meta.barrier = (candidate.barrier as TakeoverBarrierClassification | null) ?? null;
   }
+  const parsedDialog = parseDialogPrompt(candidate.dialogPrompt);
+  if (parsedDialog !== undefined) meta.dialogPrompt = parsedDialog;
+  const parsedPermission = parsePermissionPrompt(candidate.permissionPrompt);
+  if (parsedPermission !== undefined) meta.permissionPrompt = parsedPermission;
   return meta;
 }
 
@@ -350,6 +440,8 @@ export function mergeUnchangedFrameMetadata(
   const nextAgentAction = meta.agentAction !== undefined ? meta.agentAction : prev.agentAction;
   const nextOpenPages = meta.openPages !== undefined ? meta.openPages : prev.openPages;
   const nextBarrier = meta.barrier !== undefined ? meta.barrier : prev.barrier;
+  const nextDialog = meta.dialogPrompt !== undefined ? meta.dialogPrompt : prev.dialogPrompt;
+  const nextPermission = meta.permissionPrompt !== undefined ? meta.permissionPrompt : prev.permissionPrompt;
   const activeInputSame = sameActiveInput(nextActiveInput, prev.activeInput);
   if (
     nextWidth === prev.width &&
@@ -366,7 +458,9 @@ export function mergeUnchangedFrameMetadata(
     nextBandwidth === prev.bandwidthProfile &&
     agentActionsEqual(nextAgentAction, prev.agentAction) &&
     openPagesEqual(nextOpenPages, prev.openPages) &&
-    nextBarrier === prev.barrier
+    nextBarrier === prev.barrier &&
+    dialogPromptsEqual(nextDialog, prev.dialogPrompt) &&
+    permissionPromptsEqual(nextPermission, prev.permissionPrompt)
   ) {
     return prev;
   }
@@ -386,6 +480,8 @@ export function mergeUnchangedFrameMetadata(
     agentAction: nextAgentAction,
     openPages: nextOpenPages,
     barrier: nextBarrier,
+    dialogPrompt: nextDialog,
+    permissionPrompt: nextPermission,
     ...(nextHash ? { frameHash: nextHash } : {}),
   };
   return merged;

@@ -17,6 +17,7 @@ import { hasTakeoverVaultEntry } from "./takeover-autofill";
 import type { RuntimeContext } from "./types";
 
 function wireDialogAndPermissionHandlers(ctx: RuntimeContext): void {
+  ctx.tabs.setDialogChangeListener((page) => ctx.takeoverSessions.notifyDialogChanged(page));
   ctx.takeoverSessions.setDialogAndPermissionHandlers({
     getDialogPrompt: (page) => ctx.tabs.getActiveTakeoverDialogPrompt(page),
     resolveDialog: (page, dialogId, action, promptText) =>
@@ -29,6 +30,9 @@ function wireDialogAndPermissionHandlers(ctx: RuntimeContext): void {
       }
       const cdp = await page.context().newCDPSession(page);
       try {
+        if (page.isClosed() || ctx.policy.normalizeOrigin(page.url()) !== input.origin) {
+          throw new HansonError("FORBIDDEN", "Permission origin changed.");
+        }
         await applyBrowserPermission(cdp, input.origin, input.permission, input.decision === "deny" ? "denied" : "granted");
         return true;
       } finally {
@@ -224,6 +228,7 @@ export async function runtimeTakeOver(
     if (!page) throw new HansonError("BROWSER_UNAVAILABLE", "No open tabs to watch.");
     runtimeAssertTakeoverAllowed(ctx, id);
     takeoverPages.set(id, page, true);
+    ctx.tabs.attachTakeoverPageDialogListener(page, id);
     const pageOrigin = ctx.policy.normalizeOrigin(page.url()) ?? origin;
     const hasVaultEntry = Boolean(pageOrigin && hasTakeoverVaultEntry(ctx, id, pageOrigin));
     const snap = await ctx.takeoverSessions.start(id, page, {
@@ -273,6 +278,7 @@ export async function runtimeTakeOver(
       if (takeoverPages.get(id) === page) takeoverPages.delete(id);
     });
   }
+  ctx.tabs.attachTakeoverPageDialogListener(page, id);
   // Disconnect the previous stream before navigating or switching back to local control.
   await ctx.takeoverSessions.stop(id);
   if (origin && (existingTakeover !== page || ctx.policy.normalizeOrigin(page.url()) !== origin)) {

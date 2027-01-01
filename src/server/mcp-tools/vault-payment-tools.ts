@@ -762,7 +762,7 @@ export function registerVaultPaymentTools(ctx: McpToolRegistrationContext): void
             tool: "request_verification" as const,
             deliverySurface: result.deliverySurface,
           },
-          portalUrl: result.portalUrl ?? portalUrl("takeover", profile.id),
+          portalUrl: portalUrl("challenge", result.challengeId),
         });
       } catch (err) {
         return handleToolError({

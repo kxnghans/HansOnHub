@@ -197,6 +197,15 @@ describe("Beta.3 contracts & policy: Pop-ups 4-state control", () => {
         explanation: pkg.explanation,
       });
 
+      const dialog = { clientId: client.id, profileId: "work", currentUrl: origin,
+        actionType: "dialog" as const, targetHash: "dialog-target" };
+      expect(evaluator.evaluateInteraction(dialog).requiresApproval).toBe(true);
+      for (const popups of ["block", "allow"] as const) {
+        store.controls.save(store.controls.read().revision, emptyControls({ hub: { popups } }));
+        expect(evaluator.evaluateInteraction(dialog).allowed).toBe(popups === "allow");
+      }
+      store.controls.save(store.controls.read().revision, controls);
+
       // Under `auto`, same-origin/auth_idp/user_gesture allow; third_party/unsolicited ask.
       const autoControls = emptyControls({ hub: { popups: "auto" } });
       expect(
