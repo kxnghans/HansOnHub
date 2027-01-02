@@ -89,73 +89,73 @@
   background: var(--portal-tint-warn-bg);
   box-shadow:
     var(--shadow-sm),
-    inset 0 1px 0 color-mix(in srgb, var(--warm) 18%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--warm) 11%, transparent);
 }
 
 .notif-advisory-row.is-glass-warn::before,
 .notif-advisory-row.is-sync-notice::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--warm) 36%, transparent) 0%,
-    color-mix(in srgb, var(--warm) 16%, transparent) 45%,
-    color-mix(in srgb, var(--warm) 11%, transparent) 78%,
-    color-mix(in srgb, var(--warm) 22%, transparent) 100%
+    color-mix(in srgb, var(--warm) 26%, transparent) 0%,
+    color-mix(in srgb, var(--warm) 11%, transparent) 45%,
+    color-mix(in srgb, var(--warm) 8%, transparent) 78%,
+    color-mix(in srgb, var(--warm) 15%, transparent) 100%
   );
 }
 
 .notif-advisory-row.is-glass-warn .notif-advisory-icon,
 .notif-advisory-row.is-sync-notice .notif-advisory-icon {
-  background: color-mix(in srgb, var(--warm) 18%, transparent);
-  border-color: color-mix(in srgb, var(--warm) 28%, transparent);
+  background: color-mix(in srgb, var(--warm) 13%, transparent);
+  border-color: color-mix(in srgb, var(--warm) 21%, transparent);
   color: var(--warm);
 }
 
 .notif-advisory-row.is-glass-warn .notif-advisory-copy strong,
 .notif-advisory-row.is-sync-notice .notif-advisory-copy strong {
-  color: color-mix(in srgb, var(--warm) 42%, var(--ink));
+  color: color-mix(in srgb, var(--warm) 32%, var(--ink));
 }
 
 .notif-advisory-row.is-glass-danger {
   background: var(--portal-tint-danger-bg);
   box-shadow:
     var(--shadow-sm),
-    inset 0 1px 0 color-mix(in srgb, var(--danger) 18%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 .notif-advisory-row.is-glass-danger::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--danger) 38%, transparent) 0%,
-    color-mix(in srgb, var(--danger) 18%, transparent) 45%,
-    color-mix(in srgb, var(--danger) 12%, transparent) 78%,
-    color-mix(in srgb, var(--danger) 24%, transparent) 100%
+    color-mix(in srgb, var(--danger) 28%, transparent) 0%,
+    color-mix(in srgb, var(--danger) 12%, transparent) 45%,
+    color-mix(in srgb, var(--danger) 8.5%, transparent) 78%,
+    color-mix(in srgb, var(--danger) 16%, transparent) 100%
   );
 }
 
 .notif-advisory-row.is-glass-danger .notif-advisory-icon {
-  background: color-mix(in srgb, var(--danger) 18%, transparent);
-  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 22%, transparent);
   color: var(--danger);
 }
 
 .notif-advisory-row.is-glass-danger .notif-advisory-copy strong {
-  color: color-mix(in srgb, var(--danger) 46%, var(--ink));
+  color: color-mix(in srgb, var(--danger) 36%, var(--ink));
 }
 
 .notif-advisory-row.is-glass-good {
   background: var(--portal-tint-good-bg);
   box-shadow:
     var(--shadow-sm),
-    inset 0 1px 0 color-mix(in srgb, var(--good) 18%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--good) 11%, transparent);
 }
 
 .notif-advisory-row.is-glass-good::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--good) 36%, transparent) 0%,
-    color-mix(in srgb, var(--good) 16%, transparent) 45%,
-    color-mix(in srgb, var(--good) 11%, transparent) 78%,
-    color-mix(in srgb, var(--good) 22%, transparent) 100%
+    color-mix(in srgb, var(--good) 26%, transparent) 0%,
+    color-mix(in srgb, var(--good) 11%, transparent) 45%,
+    color-mix(in srgb, var(--good) 8%, transparent) 78%,
+    color-mix(in srgb, var(--good) 15%, transparent) 100%
   );
 }
 
@@ -804,7 +804,7 @@
   background: var(--portal-tint-accent-bg);
   box-shadow:
     var(--shadow-sm),
-    inset 0 1px 0 color-mix(in srgb, var(--accent) 18%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 12%, transparent);
   overflow: hidden;
 }
 
@@ -816,10 +816,10 @@
   padding: 1px;
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--accent) 36%, transparent) 0%,
-    color-mix(in srgb, var(--accent) 16%, transparent) 45%,
-    color-mix(in srgb, var(--accent) 10%, transparent) 78%,
-    color-mix(in srgb, var(--accent) 22%, transparent) 100%
+    color-mix(in srgb, var(--accent) 26%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 11%, transparent) 45%,
+    color-mix(in srgb, var(--accent) 7.5%, transparent) 78%,
+    color-mix(in srgb, var(--accent) 15%, transparent) 100%
   );
   -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
   -webkit-mask-composite: xor;

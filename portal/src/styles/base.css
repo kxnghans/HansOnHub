@@ -16,49 +16,49 @@
 :root[data-theme="dark"] {
   --portal-panel-bg: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--ink) 0.9%, var(--surface)) 0%,
-    var(--surface) 48%,
-    color-mix(in srgb, var(--bg) 24%, var(--surface)) 100%
+    color-mix(in srgb, var(--surface) 82%, var(--bg)) 0%,
+    color-mix(in srgb, var(--surface) 52%, var(--bg)) 56%,
+    var(--bg) 100%
   );
   --portal-card-bg: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--ink) 1.5%, var(--strip-bg)) 0%,
-    color-mix(in srgb, var(--strip-bg) 94%, var(--bg)) 52%,
-    color-mix(in srgb, var(--bg) 32%, var(--strip-bg)) 100%
+    color-mix(in srgb, var(--strip-bg) 78%, var(--bg)) 0%,
+    color-mix(in srgb, var(--surface) 76%, var(--bg)) 54%,
+    color-mix(in srgb, var(--bg) 78%, var(--surface)) 100%
   );
-  --portal-card-border: color-mix(in srgb, var(--ink) 8.5%, transparent);
-  --portal-card-highlight: inset 0 1px 0 color-mix(in srgb, var(--ink) 3.5%, transparent);
-  --portal-well-bg: color-mix(in srgb, var(--bg) 48%, transparent);
-  --portal-btn-sec-bg: color-mix(in srgb, var(--ink) 5%, var(--surface-elevated));
-  --portal-btn-sec-hover: color-mix(in srgb, var(--ink) 9.5%, var(--surface-elevated));
+  --portal-card-border: color-mix(in srgb, var(--ink) 8%, transparent);
+  --portal-card-highlight: inset 0 1px 0 color-mix(in srgb, var(--ink) 2.8%, transparent);
+  --portal-well-bg: color-mix(in srgb, var(--bg) 72%, var(--surface));
+  --portal-btn-sec-bg: color-mix(in srgb, var(--ink) 3.8%, var(--surface));
+  --portal-btn-sec-hover: color-mix(in srgb, var(--ink) 8%, var(--surface));
   --portal-btn-sec-border: color-mix(in srgb, var(--ink) 10.5%, transparent);
   --portal-btn-sec-shadow:
-    0 1px 2px color-mix(in srgb, var(--bg) 34%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--ink) 5%, transparent);
-  /* Dedicated full-span semantic tinted glass gradients (rich color carried across deep obsidian). */
+    0 1px 2px color-mix(in srgb, var(--bg) 48%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--ink) 4%, transparent);
+  /* Dedicated full-span semantic tinted glass gradients (subdued smoked tint carried across deep obsidian). */
   --portal-tint-danger-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--danger) 22%, var(--bg)) 0%,
-    color-mix(in srgb, var(--danger) 13%, var(--bg)) 48%,
-    color-mix(in srgb, var(--danger) 7%, var(--bg)) 100%
+    color-mix(in srgb, var(--danger) 13%, var(--bg)) 0%,
+    color-mix(in srgb, var(--danger) 7.2%, var(--bg)) 50%,
+    color-mix(in srgb, var(--danger) 3.2%, var(--bg)) 100%
   );
   --portal-tint-warn-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--warm) 19%, var(--bg)) 0%,
-    color-mix(in srgb, var(--warm) 11%, var(--bg)) 48%,
-    color-mix(in srgb, var(--warm) 5.5%, var(--bg)) 100%
+    color-mix(in srgb, var(--warm) 11.5%, var(--bg)) 0%,
+    color-mix(in srgb, var(--warm) 6.2%, var(--bg)) 50%,
+    color-mix(in srgb, var(--warm) 2.8%, var(--bg)) 100%
   );
   --portal-tint-good-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--good) 20%, var(--bg)) 0%,
-    color-mix(in srgb, var(--good) 11.5%, var(--bg)) 48%,
-    color-mix(in srgb, var(--good) 6%, var(--bg)) 100%
+    color-mix(in srgb, var(--good) 11.5%, var(--bg)) 0%,
+    color-mix(in srgb, var(--good) 6.2%, var(--bg)) 50%,
+    color-mix(in srgb, var(--good) 2.8%, var(--bg)) 100%
   );
   --portal-tint-accent-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--accent) 18%, var(--bg)) 0%,
-    color-mix(in srgb, var(--accent) 10%, var(--bg)) 48%,
-    color-mix(in srgb, var(--accent) 5%, var(--bg)) 100%
+    color-mix(in srgb, var(--accent) 11%, var(--bg)) 0%,
+    color-mix(in srgb, var(--accent) 5.8%, var(--bg)) 50%,
+    color-mix(in srgb, var(--accent) 2.5%, var(--bg)) 100%
   );
 }
 
@@ -88,27 +88,27 @@
   --portal-btn-sec-shadow: var(--btn-press-shadow);
   --portal-tint-danger-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--danger) 14%, var(--surface-elevated)) 0%,
-    color-mix(in srgb, var(--danger) 8%, var(--surface-elevated)) 52%,
-    color-mix(in srgb, var(--danger) 4%, var(--surface-elevated)) 100%
+    color-mix(in srgb, var(--danger) 10.5%, var(--surface-elevated)) 0%,
+    color-mix(in srgb, var(--danger) 5.8%, var(--surface-elevated)) 52%,
+    color-mix(in srgb, var(--danger) 2.8%, var(--surface-elevated)) 100%
   );
   --portal-tint-warn-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--warm) 14%, var(--surface-elevated)) 0%,
-    color-mix(in srgb, var(--warm) 8%, var(--surface-elevated)) 52%,
-    color-mix(in srgb, var(--warm) 4%, var(--surface-elevated)) 100%
+    color-mix(in srgb, var(--warm) 10%, var(--surface-elevated)) 0%,
+    color-mix(in srgb, var(--warm) 5.5%, var(--surface-elevated)) 52%,
+    color-mix(in srgb, var(--warm) 2.6%, var(--surface-elevated)) 100%
   );
   --portal-tint-good-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--good) 14%, var(--surface-elevated)) 0%,
-    color-mix(in srgb, var(--good) 8%, var(--surface-elevated)) 52%,
-    color-mix(in srgb, var(--good) 4%, var(--surface-elevated)) 100%
+    color-mix(in srgb, var(--good) 10%, var(--surface-elevated)) 0%,
+    color-mix(in srgb, var(--good) 5.5%, var(--surface-elevated)) 52%,
+    color-mix(in srgb, var(--good) 2.6%, var(--surface-elevated)) 100%
   );
   --portal-tint-accent-bg: linear-gradient(
     132deg,
-    color-mix(in srgb, var(--accent) 13%, var(--surface-elevated)) 0%,
-    color-mix(in srgb, var(--accent) 7.5%, var(--surface-elevated)) 52%,
-    color-mix(in srgb, var(--accent) 3.5%, var(--surface-elevated)) 100%
+    color-mix(in srgb, var(--accent) 9.5%, var(--surface-elevated)) 0%,
+    color-mix(in srgb, var(--accent) 5.2%, var(--surface-elevated)) 52%,
+    color-mix(in srgb, var(--accent) 2.4%, var(--surface-elevated)) 100%
   );
 }
 
@@ -139,27 +139,27 @@
     --portal-btn-sec-shadow: var(--btn-press-shadow);
     --portal-tint-danger-bg: linear-gradient(
       132deg,
-      color-mix(in srgb, var(--danger) 14%, var(--surface-elevated)) 0%,
-      color-mix(in srgb, var(--danger) 8%, var(--surface-elevated)) 52%,
-      color-mix(in srgb, var(--danger) 4%, var(--surface-elevated)) 100%
+      color-mix(in srgb, var(--danger) 10.5%, var(--surface-elevated)) 0%,
+      color-mix(in srgb, var(--danger) 5.8%, var(--surface-elevated)) 52%,
+      color-mix(in srgb, var(--danger) 2.8%, var(--surface-elevated)) 100%
     );
     --portal-tint-warn-bg: linear-gradient(
       132deg,
-      color-mix(in srgb, var(--warm) 14%, var(--surface-elevated)) 0%,
-      color-mix(in srgb, var(--warm) 8%, var(--surface-elevated)) 52%,
-      color-mix(in srgb, var(--warm) 4%, var(--surface-elevated)) 100%
+      color-mix(in srgb, var(--warm) 10%, var(--surface-elevated)) 0%,
+      color-mix(in srgb, var(--warm) 5.5%, var(--surface-elevated)) 52%,
+      color-mix(in srgb, var(--warm) 2.6%, var(--surface-elevated)) 100%
     );
     --portal-tint-good-bg: linear-gradient(
       132deg,
-      color-mix(in srgb, var(--good) 14%, var(--surface-elevated)) 0%,
-      color-mix(in srgb, var(--good) 8%, var(--surface-elevated)) 52%,
-      color-mix(in srgb, var(--good) 4%, var(--surface-elevated)) 100%
+      color-mix(in srgb, var(--good) 10%, var(--surface-elevated)) 0%,
+      color-mix(in srgb, var(--good) 5.5%, var(--surface-elevated)) 52%,
+      color-mix(in srgb, var(--good) 2.6%, var(--surface-elevated)) 100%
     );
     --portal-tint-accent-bg: linear-gradient(
       132deg,
-      color-mix(in srgb, var(--accent) 13%, var(--surface-elevated)) 0%,
-      color-mix(in srgb, var(--accent) 7.5%, var(--surface-elevated)) 52%,
-      color-mix(in srgb, var(--accent) 3.5%, var(--surface-elevated)) 100%
+      color-mix(in srgb, var(--accent) 9.5%, var(--surface-elevated)) 0%,
+      color-mix(in srgb, var(--accent) 5.2%, var(--surface-elevated)) 52%,
+      color-mix(in srgb, var(--accent) 2.4%, var(--surface-elevated)) 100%
     );
   }
 }

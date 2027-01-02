@@ -391,70 +391,70 @@
 
 .toast-bar.is-good {
   background: var(--portal-tint-good-bg);
-  color: color-mix(in srgb, var(--good) 40%, var(--ink));
+  color: color-mix(in srgb, var(--good) 30%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--good) 18%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--good) 12%, transparent);
 }
 
 .toast-bar.is-good .toast-bar-icon {
-  background: color-mix(in srgb, var(--good) 18%, transparent);
+  background: color-mix(in srgb, var(--good) 13%, transparent);
   color: var(--good);
 }
 
 .toast-bar.is-good::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--good) 36%, transparent) 0%,
-    color-mix(in srgb, var(--good) 16%, transparent) 46%,
-    color-mix(in srgb, var(--good) 12%, transparent) 78%,
-    color-mix(in srgb, var(--good) 24%, transparent) 100%
+    color-mix(in srgb, var(--good) 26%, transparent) 0%,
+    color-mix(in srgb, var(--good) 11%, transparent) 46%,
+    color-mix(in srgb, var(--good) 8%, transparent) 78%,
+    color-mix(in srgb, var(--good) 15%, transparent) 100%
   );
 }
 
 .toast-bar.is-warn {
   background: var(--portal-tint-warn-bg);
-  color: color-mix(in srgb, var(--warm) 42%, var(--ink));
+  color: color-mix(in srgb, var(--warm) 32%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--warm) 18%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--warm) 12%, transparent);
 }
 
 .toast-bar.is-warn .toast-bar-icon {
-  background: color-mix(in srgb, var(--warm) 18%, transparent);
+  background: color-mix(in srgb, var(--warm) 13%, transparent);
   color: var(--warm);
 }
 
 .toast-bar.is-warn::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--warm) 38%, transparent) 0%,
-    color-mix(in srgb, var(--warm) 16%, transparent) 46%,
-    color-mix(in srgb, var(--warm) 12%, transparent) 78%,
-    color-mix(in srgb, var(--warm) 24%, transparent) 100%
+    color-mix(in srgb, var(--warm) 27%, transparent) 0%,
+    color-mix(in srgb, var(--warm) 11%, transparent) 46%,
+    color-mix(in srgb, var(--warm) 8%, transparent) 78%,
+    color-mix(in srgb, var(--warm) 15%, transparent) 100%
   );
 }
 
 .toast-bar.is-danger {
   background: var(--portal-tint-danger-bg);
-  color: color-mix(in srgb, var(--danger) 46%, var(--ink));
+  color: color-mix(in srgb, var(--danger) 36%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--danger) 20%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--danger) 13%, transparent);
 }
 
 .toast-bar.is-danger .toast-bar-icon {
-  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger);
 }
 
 .toast-bar.is-danger::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--danger) 40%, transparent) 0%,
-    color-mix(in srgb, var(--danger) 18%, transparent) 46%,
-    color-mix(in srgb, var(--danger) 13%, transparent) 78%,
-    color-mix(in srgb, var(--danger) 26%, transparent) 100%
+    color-mix(in srgb, var(--danger) 28%, transparent) 0%,
+    color-mix(in srgb, var(--danger) 12%, transparent) 46%,
+    color-mix(in srgb, var(--danger) 9%, transparent) 78%,
+    color-mix(in srgb, var(--danger) 16%, transparent) 100%
   );
 }
 
@@ -673,16 +673,16 @@
   margin-bottom: 16px;
   padding: 11px 14px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--warm) 32%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warm) 24%, transparent);
   background: var(--portal-tint-warn-bg);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 16%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 11%, transparent);
   color: var(--ink);
 }
 
 .portal-offline-banner.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 34%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
   background: var(--portal-tint-danger-bg);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--danger) 16%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 .portal-offline-banner-icon {
