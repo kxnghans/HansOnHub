@@ -328,7 +328,10 @@ export class DaemonServer implements IDaemonServer {
       () => this.isDaemonIdle() && this.store.listAgentTabs?.().length === 0 &&
         !this.store.listApprovals({status:"pending"}).length && !this.browser.listAuthChallenges?.().length,
       () => this.onRequestStopHook!({stopBrowsers:false, reason:"update"}),
-      undefined, {identity: () => this.updateIdentity()});
+      undefined, {
+        identity: () => this.updateIdentity(),
+        requiresRelayReconnect: () => Boolean(this.relayConfig || this.relayClient),
+      });
     const getServiceUpdate = () => this.serviceUpdate?.snapshot(this.store.listAgentTabs?.().length ?? 0);
     const vaultSetupEnrollment = this.relayConfig
       ? new VaultSetupEnrollment(this.relayConfig.nodeId)
@@ -352,6 +355,7 @@ export class DaemonServer implements IDaemonServer {
         refreshVaultHealth: () => this.refreshVaultHealth(),
         connectBitwarden: (input, current) => this.connectBitwarden(input, current),
         getServiceUpdate,
+        onRelayConnected: () => this.serviceUpdate?.confirmRelayConnected(),
         triggerDaemonUpdate: (source, target, current) => this.triggerDaemonUpdate(source, target, current),
         nudgeCloudSync: (delayMs) => this.cloudSyncCoordinator?.nudgeSync(delayMs),
         trackInFlight: (fn, opts) => this.trackInFlight(fn, opts),

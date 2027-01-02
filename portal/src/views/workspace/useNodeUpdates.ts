@@ -65,7 +65,7 @@ export function useNodeUpdates(input: {
   }, [readOnly]);
 
   const confirm = useCallback(async (selected: readonly PortalOutdatedNode[]) => {
-    if (dispatching.current || readOnly || !adapter.triggerNodeUpdate) return;
+    if (!selected.length || dispatching.current || readOnly || !adapter.triggerNodeUpdate) return;
     dispatching.current = true;
     setBusy(true);
     const live = new Map(latest.current.map((item) => [installKey(item), item]));

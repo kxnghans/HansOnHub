@@ -163,6 +163,9 @@ test("progress clears a row only for the same install, at the expected version, 
   // New version online but no matching receipt (another update id): still reconnecting, not done.
   const wrong = mk({ receipt: { updateId: "someone-else", version: "0.1.2-beta.4" } }, { daemonVersion: "0.1.2-beta.4" });
   expect(progressOf(tracked(), wrong, at)).toMatchObject({ phase: "restarting", terminal: false });
+  // Transient snapshot omitting serviceUpdate.channel on a receipt-capable install still waits for the receipt.
+  const degraded = { status: "online", daemonVersion: "0.1.2-beta.4" } as PortalNode;
+  expect(progressOf(tracked(), degraded, at)).toMatchObject({ phase: "restarting", terminal: false });
   const done = mk({ receipt: { updateId: "upd-12345678", version: "0.1.2-beta.4" } }, { daemonVersion: "0.1.2-beta.4" });
   expect(progressOf(tracked(), done, at)).toMatchObject({ phase: "updated", terminal: true });
   // Receipt without a relay reconnection is not enough.

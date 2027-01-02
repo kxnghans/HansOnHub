@@ -50,7 +50,7 @@ export function progressOf(update: TrackedUpdate, node: NodeLike, now = Date.now
   const version = node?.daemonVersion?.trim().replace(/^v/i, "");
   const target = update.item.targetVersion;
   const atTarget = Boolean(version) && compareDaemonSemver(version!, target) >= 0;
-  const receipts = su?.channel !== undefined;
+  const receipts = update.item.channelVerified || su?.channel !== undefined;
   const receipt = su?.receipt?.updateId === update.updateId && su.receipt.version === target;
   if (online && atTarget && (!receipts || receipt)) return phase("updated");
   if (now - update.acceptedAt > STALL_MS) return phase("failed", "Timed out waiting for the device to reconnect.");

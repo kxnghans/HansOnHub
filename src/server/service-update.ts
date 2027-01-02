@@ -18,9 +18,14 @@ export interface ServiceUpdateIdentity {
   latestVersion?: string;
 }
 
+export const DEFAULT_RELAY_COMMIT_TIMEOUT_MS = 90_000;
+
 export interface ServiceUpdateOptions {
   identity?: () => ServiceUpdateIdentity;
   preflight?: (home: string) => string | null;
+  requiresRelayReconnect?: () => boolean;
+  relayCommitTimeoutMs?: number;
+  confirmBoot?: (home: string, version: string) => void;
 }
 
 type Dispatch = { updateId: string; target: string; expected: string; done?: boolean };
@@ -42,6 +47,9 @@ export class ServiceUpdate {
   private target?: string;
   private blocker?: string;
   private timer?: ReturnType<typeof setTimeout>;
+  private relayWatchdog?: ReturnType<typeof setTimeout>;
+  private localReadyVersion?: string;
+  private relayConnected = false;
   private stopped = false;
 
   constructor(private readonly home: string, private readonly enabled: () => boolean,
@@ -52,13 +60,75 @@ export class ServiceUpdate {
     if (this.target) this.state = "failed";
   }
 
-  ready(version:string) {
-    confirmServiceBoot(this.home, version);
-    if (this.target === version) { this.target = undefined; this.state = "current"; }
+  private clearRelayWatchdog() {
+    if (this.relayWatchdog !== undefined) {
+      clearTimeout(this.relayWatchdog);
+      this.relayWatchdog = undefined;
+    }
+  }
+
+  private commitBoot(version: string) {
+    this.clearRelayWatchdog();
+    this.localReadyVersion = undefined;
+    (this.options.confirmBoot ?? confirmServiceBoot)(this.home, version);
+    if (this.target === version) {
+      this.target = undefined;
+      this.state = "current";
+      this.blocker = undefined;
+    }
     const dispatch = readJson<Dispatch>(dispatchFile(this.home));
     if (dispatch && !dispatch.done && dispatch.target === version && this.enabled()) {
       writeJson(receiptFile(this.home), { updateId: dispatch.updateId, version });
       writeJson(dispatchFile(this.home), { ...dispatch, done: true });
+    }
+  }
+
+  ready(version:string) {
+    if (this.stopped) return;
+    if (!this.options.requiresRelayReconnect?.() || this.relayConnected) {
+      this.commitBoot(version);
+      return;
+    }
+    // Cloud-paired node: keep the rollback binary and pending dispatch intact
+    // until an authenticated Relay connection confirms this build works upstream.
+    this.localReadyVersion = version;
+    this.clearRelayWatchdog();
+    const isUncommittedTrial = this.enabled() && readRelease(this.home).failed === version;
+    if (!isUncommittedTrial) return;
+    this.target = version;
+    this.state = "restarting";
+    this.blocker = undefined;
+    const timeoutMs = Math.max(0, this.options.relayCommitTimeoutMs ?? DEFAULT_RELAY_COMMIT_TIMEOUT_MS);
+    this.relayWatchdog = setTimeout(() => {
+      void this.handleRelayReconnectTimeout(version);
+    }, timeoutMs);
+    this.relayWatchdog.unref?.();
+  }
+
+  confirmRelayConnected() {
+    if (this.stopped) return;
+    this.relayConnected = true;
+    this.clearRelayWatchdog();
+    if (this.localReadyVersion !== undefined) {
+      this.commitBoot(this.localReadyVersion);
+    }
+  }
+
+  private async handleRelayReconnectTimeout(version: string) {
+    this.relayWatchdog = undefined;
+    if (this.stopped || this.relayConnected || this.localReadyVersion !== version) return;
+    // Never roll back an already-committed version starting offline.
+    if (readRelease(this.home).failed !== version) return;
+    this.localReadyVersion = undefined;
+    this.state = "failed";
+    this.target = version;
+    this.blocker = "relay_reconnect_timeout";
+    // Leave `failed: version` in active.json without calling confirmServiceBoot
+    // or writing a receipt so nextServiceProgram rolls back to `current`.
+    try {
+      await this.restart();
+    } catch {
+      // Keep failed state and rollback manifest intact for the next supervisor launch.
     }
   }
 
@@ -76,7 +146,11 @@ export class ServiceUpdate {
       ...(this.blocker ? {blocker:this.blocker} : {})};
   }
 
-  stop() { this.stopped = true; clearTimeout(this.timer); }
+  stop() {
+    this.stopped = true;
+    clearTimeout(this.timer);
+    this.clearRelayWatchdog();
+  }
 
   private stale(check: UpdateCheckResult, message: string, status = "stale") {
     return {ok:false, status, currentVersion:check.currentVersion, latestVersion:check.latestVersion, installSource:"managed",

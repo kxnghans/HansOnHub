@@ -3,6 +3,7 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync}
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {ServiceUpdate, parseUpdateRequest} from "../../../src/server/service-update";
+import {readRelease, writeRelease} from "../../../src/cli/service-release";
 import {checkChannelMetadata, commitChannelMetadata} from "../../../src/server/update-metadata";
 import {environmentForRelay, resolveUpdateLane, deviceId} from "../../../src/server/update-lane";
 import {backupDatabase, updatePreflight} from "../../../src/server/update-preflight";
@@ -193,4 +194,54 @@ test("reviewed enable registers only this home's own service, then restarts into
     expect(enableManagedStartup({home, port:45123, version:"0.1.2-beta.3", request, platform:"darwin", spawnImpl, userHome, source,
       restart:async () => {throw Error("unexpected");}, whenIdle:async () => {}})).toMatchObject({ok:false, status:"stale"});
   } finally {for (const dir of [home,userHome]) rmSync(dir,{recursive:true,force:true});}
+});
+
+test("paired lane-explicit trial holds receipt until relay reconnect and replays idempotently after rollback", async () => {
+  const home = temp("lane-relay"), installs = {n:0};
+  const request = {updateId:"upd-lanerelay1", installationId:"mac-beta", environment:"beta" as const, channel:"beta" as const,
+    expectedVersion:check.currentVersion, targetVersion:check.latestVersion!};
+  try {
+    writeRelease(home, {current:check.currentVersion});
+    const staging = make(home, installs, () => lane);
+    expect(staging.request(check, request)).toMatchObject({ok:true, status:"pending"});
+    await Bun.sleep(200);
+    expect(installs.n).toBe(1);
+    staging.stop();
+
+    // Simulate supervisor launching the trial binary on a paired node.
+    writeRelease(home, {current:check.currentVersion, failed:check.latestVersion!});
+    let commits = 0;
+    const trial = new ServiceUpdate(home, () => true, () => false, async () => {throw Error("unexpected restart");}, async () => {
+      installs.n++; return {latestVersion:check.latestVersion, verified:true, replaced:true} as PerformUpdateResult;
+    }, {identity:() => lane, preflight:() => null, requiresRelayReconnect:() => true, relayCommitTimeoutMs:50, confirmBoot:() => {commits++;}});
+    trial.ready(check.latestVersion!);
+    expect(commits).toBe(0);
+    expect(trial.snapshot(0)).toMatchObject({updateState:"restarting", updateVersion:check.latestVersion, updateId:"upd-lanerelay1"});
+    expect(trial.snapshot(0).receipt).toBeUndefined();
+    trial.confirmRelayConnected();
+    expect(commits).toBe(1);
+    expect(trial.snapshot(0)).toMatchObject({updateState:"current", receipt:{updateId:"upd-lanerelay1", version:check.latestVersion}});
+    expect(trial.request(check, request)).toMatchObject({ok:true, status:"current", message:"Update already queued."});
+    expect(installs.n).toBe(1);
+    trial.stop();
+
+    // Simulate a second trial whose relay never reconnects: rolls back without receipt and ignores same updateId replay.
+    const badReq = {...request, updateId:"upd-lanerelay2"};
+    writeRelease(home, {current:check.currentVersion, failed:check.latestVersion!});
+    writeFileSync(join(home, "service", "dispatch.json"), JSON.stringify({updateId:badReq.updateId, target:badReq.targetVersion, expected:badReq.expectedVersion}));
+    let badCommits = 0, badRestarts = 0;
+    const badTrial = new ServiceUpdate(home, () => true, () => true, async () => {badRestarts++;}, async () => {
+      installs.n++; return {latestVersion:check.latestVersion, verified:true, replaced:true} as PerformUpdateResult;
+    }, {identity:() => lane, preflight:() => null, requiresRelayReconnect:() => true, relayCommitTimeoutMs:40, confirmBoot:() => {badCommits++;}});
+    badTrial.ready(check.latestVersion!);
+    await Bun.sleep(100);
+    expect(badCommits).toBe(0);
+    expect(badRestarts).toBe(1);
+    expect(readRelease(home)).toEqual({current:check.currentVersion, failed:check.latestVersion!});
+    expect(badTrial.snapshot(0)).toMatchObject({updateState:"failed", blocker:"relay_reconnect_timeout", updateId:"upd-lanerelay2"});
+    expect(badTrial.request(check, badReq)).toMatchObject({ok:true, status:"failed", message:"Update already queued."});
+    await Bun.sleep(150);
+    expect(installs.n).toBe(1);
+    badTrial.stop();
+  } finally {rmSync(home,{recursive:true,force:true});}
 });

@@ -142,6 +142,7 @@ export interface DaemonRelayDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
+  onRelayConnected?: () => void;
   triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean, request?: DaemonUpdateRequest) => Promise<unknown>;
   nudgeCloudSync: (delayMs?: number) => void;
   trackInFlight: <T>(fn: () => Promise<T>, options?: { countsAsActivity?: boolean }) => Promise<T>;
@@ -159,6 +160,10 @@ export async function createDaemonRelayClient(deps: DaemonRelayDeps): Promise<No
   return new NodeRelayClient({
     daemonVersion: deps.version,
     config: deps.relayConfig,
+    onConnected: () => {
+      if (!deps.isRelayActive()) return;
+      deps.onRelayConnected?.();
+    },
     onStatusChange: (relayStatus) => {
       if (!deps.isRelayActive()) return; // Intentional daemon shutdown.
       deps.nudgeCloudSync(0);
