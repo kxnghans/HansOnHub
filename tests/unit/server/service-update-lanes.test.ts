@@ -8,8 +8,10 @@ import {environmentForRelay, resolveUpdateLane, deviceId} from "../../../src/ser
 import {backupDatabase, updatePreflight} from "../../../src/server/update-preflight";
 import {enableManagedStartup, readEnableIntent, startupFacts} from "../../../src/server/managed-startup";
 import {setManagedNpmServiceOptOut} from "../../../src/cli/managed-npm";
+import type {spawnSync as SpawnSyncFn} from "node:child_process";
 import type {PerformUpdateResult, UpdateCheckResult} from "../../../src/cli/update";
 
+type SpawnSync = typeof SpawnSyncFn;
 const check:UpdateCheckResult = {currentVersion:"0.1.2-beta.3",latestVersion:"0.1.2-beta.4",updateAvailable:true,
   source:"npm",status:"update_available",releaseUrl:null,error:null,upgradeCommands:[]};
 const temp = (name:string) => mkdtempSync(join(tmpdir(), `hh-${name}-`));
@@ -154,7 +156,7 @@ function npmSource(root:string, version:string) {
 
 test("startup states stay distinct and opted-out homes are never re-enabled", async () => {
   const home = temp("startup"), userHome = temp("startup-user"), source = npmSource(temp("startup-src"), "0.1.2-beta.3");
-  const spawnImpl = (() => ({status:0, stdout:"", stderr:""})) as unknown as typeof import("node:child_process").spawnSync;
+  const spawnImpl = (() => ({status:0, stdout:"", stderr:""})) as unknown as SpawnSync;
   const request = {updateId:"upd-12345678", targetVersion:"0.1.2-beta.4", expectedVersion:"0.1.2-beta.3", installationId:"mac-beta", environment:"beta" as const, channel:"beta" as const};
   const base = {home, port:45123, version:"0.1.2-beta.3", platform:"darwin" as const, spawnImpl, userHome, restart:async () => {}, whenIdle:async () => {}};
   try {
@@ -175,7 +177,7 @@ test("startup states stay distinct and opted-out homes are never re-enabled", as
 test("reviewed enable registers only this home's own service, then restarts into it", async () => {
   const home = temp("enable"), userHome = temp("enable-user"), source = npmSource(temp("enable-src"), "0.1.2-beta.3");
   const calls:string[] = [];
-  const spawnImpl = ((cmd:string, args:string[]) => {calls.push([cmd,...args].join(" ")); return {status:0, stdout:"", stderr:""};}) as unknown as typeof import("node:child_process").spawnSync;
+  const spawnImpl = ((cmd:string, args:string[]) => {calls.push([cmd,...args].join(" ")); return {status:0, stdout:"", stderr:""};}) as unknown as SpawnSync;
   let restarted = 0;
   const request = {updateId:"upd-12345678", targetVersion:"0.1.2-beta.4", expectedVersion:"0.1.2-beta.3", installationId:"mac-beta", environment:"beta" as const, channel:"beta" as const};
   try {

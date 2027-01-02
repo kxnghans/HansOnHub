@@ -69,3 +69,22 @@ test("Portal sends an explicit target and reads the unwrapped operator response"
     expect(result.status).toBe("pending");
   } finally {globalThis.fetch = original;}
 });
+
+test("Portal dispatch identity reaches the node handler unchanged and old nodes still see a plain target", async () => {
+  const {postNodeUpdate} = await import("../../../portal/src/adapters/cloud/takeover-relay");
+  const {parseUpdateRequest} = await import("../../../src/server/service-update");
+  const original = globalThis.fetch;
+  let body:{payload:Record<string,unknown>} | undefined;
+  try {
+    globalThis.fetch = (async (_url:unknown, options:RequestInit) => {
+      body = JSON.parse(String(options.body));
+      return Response.json({ok:true,status:"pending",message:"Queued"});
+    }) as unknown as typeof fetch;
+    const dispatch = {updateId:"upd-12345678", installationId:"mac-beta", environment:"beta" as const, channel:"beta" as const, expectedVersion:"0.1.2-beta.3"};
+    await postNodeUpdate({getAccessToken:()=>"test", getRelayUrl:()=>"https://relay.test", takeoverE2eeKeys:new Map()}, "mac-beta", "0.1.2-beta.4", dispatch);
+    expect(body!.payload).toEqual({targetVersion:"0.1.2-beta.4", ...dispatch});
+    expect(parseUpdateRequest(body!.payload)).toMatchObject({targetVersion:"0.1.2-beta.4", updateId:"upd-12345678", installationId:"mac-beta", expectedVersion:"0.1.2-beta.3"});
+    // An older node reads only targetVersion and ignores the rest.
+    expect(typeof body!.payload.targetVersion).toBe("string");
+  } finally {globalThis.fetch = original;}
+});

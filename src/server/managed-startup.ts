@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import type { spawnSync } from "node:child_process";
 import type { DaemonUpdateRequest, UpdateServiceState } from "@hansonhub/contracts/relay-protocol";
 import { resolveHansonHome } from "../contracts/paths";
 import { inspectManagedNpmSource, managedNpmServiceOptedOut, stageManagedNpmProgram } from "../cli/managed-npm";

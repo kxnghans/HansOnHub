@@ -45,6 +45,8 @@ export const defaultSelected = (item: Pick<PortalOutdatedNode, "eligibility">) =
 export const installKey = (item: Pick<PortalOutdatedNode, "lane" | "nodeId">) => `${item.lane}:${item.nodeId}`;
 
 const ALL_LANES: readonly UpdateLane[] = ["stable", "beta", "development"];
+/** The local dashboard talks straight to its own daemon with the local admin token, so its own lane is authorized. */
+export const LOCAL_UPDATE_LANES = ALL_LANES;
 const SERVICE_COMMAND = "hansonhub service install";
 const UPDATE_COMMAND = "hansonhub update";
 const IN_FLIGHT = new Set(["pending", "downloading", "waiting", "restarting"]);

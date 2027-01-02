@@ -90,7 +90,7 @@ export function ReviewUpdates({ items, initial, busy, readOnly, onConfirm, onClo
                     <strong>{first.nodeName}</strong>
                   </div>
                   <div className="impact-device-meta">
-                    <span className="impact-device-count">{selectedHere} of {eligible} {eligible === 1 ? "install" : "installs"}</span>
+                    {eligible > 0 && <span className="impact-device-count">{selectedHere} of {eligible} {eligible === 1 ? "install" : "installs"}</span>}
                     <span className={online ? "impact-device-status is-online" : "impact-device-status is-offline"}>
                       <span className="impact-status-dot" aria-hidden="true" />
                       {online ? "Online" : "Offline"}

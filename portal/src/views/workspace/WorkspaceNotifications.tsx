@@ -42,7 +42,7 @@ import {
   type PortalSystemAdvisory,
 } from "../../utils/notifications";
 import { jsonEqual } from "../../utils/snapshot-diff";
-import { LANE_LABEL, installKey, isSelectable } from "../../utils/update-plan";
+import { LANE_LABEL, LOCAL_UPDATE_LANES, installKey, isSelectable } from "../../utils/update-plan";
 import { useNodeUpdates } from "./useNodeUpdates";
 import {
   formatExpiry,
@@ -311,6 +311,7 @@ export function WorkspaceNotifications({
       status,
       referenceVersion: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : status.version,
       env,
+      authorizedLanes: mode === "local" ? LOCAL_UPDATE_LANES : undefined,
       ownedDevicePairings,
       vaultPluginProposals,
       resolvedProposalIds: resolvedProposals,
@@ -347,7 +348,6 @@ export function WorkspaceNotifications({
   const {
     challenges: pendingChallenges,
     outdatedNodes,
-    updateTargetVersion,
     updateGroupId,
     updateReleaseUrl,
     visibleRecoveries,
