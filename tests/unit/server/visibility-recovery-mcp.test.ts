@@ -2,10 +2,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { VisibilityRecovery } from "../../../src/contracts";
+import type { VisibilityNotice, VisibilityRecovery } from "../../../src/contracts";
 import { createMcpHttpHandler } from "../../../src/server/mcp-http";
+import { dispatchRelayOperatorAction } from "../../../src/server/daemon/relay-operator-actions";
 import { PolicyEvaluator } from "../../../src/core/policy";
 import { SqliteStateStore } from "../../../src/core/store";
+import { fetchNodeLiveChallenges, parseNodeVisibilityNotices } from "../../../portal/src/adapters/cloud/snapshot-fetch";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -172,6 +174,102 @@ describe("visibilityRecovery MCP contract", () => {
       ]);
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("visibilityNotices relay forwarding and cloud parsing", () => {
+  it("forwards bounded visibilityNotices through relay challenges_list", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-vr-relay-"));
+    dirs.push(homeDir);
+    const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+    try {
+      const notices: VisibilityNotice[] = Array.from({ length: 7 }, (_, i) => ({
+        id: `n${i + 1}`,
+        profileId: "work",
+        profileLabel: "Work",
+        stage: i % 2 === 0 ? "opening" : "ready",
+        message: `Work: ${i % 2 === 0 ? "Opening visible browser" : "Visible browser ready"}`,
+        createdAt: `2027-01-01T00:00:0${i}.000Z`,
+      }));
+      const res = await dispatchRelayOperatorAction(
+        {
+          homeDir,
+          store,
+          policy: new PolicyEvaluator(store),
+          browser: {
+            listAuthChallenges: () => [],
+            getVisibilityNotices: () => notices,
+            getProfileRuntimeStatus: async () => ({ running: false, attached: false, runtime: null }),
+          } as never,
+          eventBus: { publish: () => {} } as never,
+          relayConfig: { nodeId: "node-1" } as never,
+          getVaultHealth: () => undefined,
+          refreshVaultHealth: async () => {},
+          connectBitwarden: async () => {},
+          triggerDaemonUpdate: async () => ({}),
+          loginService: "installed",
+        },
+        { action: "challenges_list", profileId: "" },
+        undefined,
+        () => null,
+      );
+      expect(res?.ok).toBe(true);
+      const forwarded = (res?.data as { visibilityNotices?: VisibilityNotice[] } | undefined)?.visibilityNotices;
+      expect(forwarded).toHaveLength(5);
+      expect(forwarded?.map((n) => n.id)).toEqual(["n3", "n4", "n5", "n6", "n7"]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("validates, caps, namespaces, and ignores malformed visibilityNotices in cloud snapshot fetch", async () => {
+    const valid = Array.from({ length: 7 }, (_, i) => ({
+      id: `v${i + 1}`,
+      profileId: "work",
+      profileLabel: "Work https://secret.example/tok",
+      stage: i === 6 ? "human_check" : "opening",
+      message: "spoofed https://evil.example/phish",
+      createdAt: `2027-01-01T00:00:0${i}.000Z`,
+    }));
+    const malformed = [
+      null,
+      {},
+      { id: "", profileId: "work", profileLabel: "Work", stage: "opening", createdAt: "2027-01-01T00:00:00.000Z" },
+      { id: "bad-stage", profileId: "work", profileLabel: "Work", stage: "popup", createdAt: "2027-01-01T00:00:00.000Z" },
+      { id: "bad-date", profileId: "work", profileLabel: "Work", stage: "ready", createdAt: "not-a-date" },
+      { id: "x".repeat(129), profileId: "work", profileLabel: "Work", stage: "ready", createdAt: "2027-01-01T00:00:00.000Z" },
+      { id: "bad-label", profileId: "work", profileLabel: "L".repeat(81), stage: "ready", createdAt: "2027-01-01T00:00:00.000Z" },
+    ];
+    const parsed = parseNodeVisibilityNotices([...malformed, ...valid], "node-1");
+    expect(parsed).toHaveLength(5);
+    expect(parsed.map((n) => n.id)).toEqual(["node-1:v3", "node-1:v4", "node-1:v5", "node-1:v6", "node-1:v7"]);
+    expect(parsed.at(-1)).toMatchObject({
+      profileLabel: "Work",
+      stage: "human_check",
+      message: "Work: Passkey or human check needed",
+    });
+    expect(JSON.stringify(parsed)).not.toMatch(/https?:|secret|evil|spoofed/);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ challenges: [], visibilityNotices: [malformed[3], valid[6]] }), { status: 200 })) as unknown as typeof fetch;
+    try {
+      const out = await fetchNodeLiveChallenges({
+        onlineNodes: [{ id: "node-1", name: "Mac", platform: "darwin", daemonVersion: "0.1.0", status: "online", transport: "relay", lastSeenAt: null, keepAwake: false, profilesCount: 1, clientsCount: 1 }],
+        relayUrl: "https://relay.example.test",
+        freshToken: "tok",
+        gen: 1,
+        getSessionToken: () => "tok",
+        getRefreshToken: () => undefined,
+        isCurrentGen: () => true,
+        refreshSessionOnce: async () => null,
+        recordNotificationFailure: () => {},
+      });
+      expect(out.visibilityNotices).toHaveLength(1);
+      expect(out.visibilityNotices[0]?.id).toBe("node-1:v7");
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

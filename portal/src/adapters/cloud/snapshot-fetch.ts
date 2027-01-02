@@ -1,10 +1,15 @@
 import { providerActions, providerLabels, vaultIds, vaultStates, type LiveVault, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
+import {
+  formatVisibilityNoticeMessage,
+  sanitizeVisibilityProfileLabel,
+} from "../../../../packages/contracts/src/visibility-recovery";
 import type {
   PortalLiveChallenge,
   PortalNode,
   PortalProfile,
   PortalSubscriptionInfo,
   PortalVaultPluginProposal,
+  PortalVisibilityNotice,
 } from "../../types";
 import { safeJsonParse, type StoredSession } from "./session";
 
@@ -429,6 +434,47 @@ export async function fetchFallbackSnapshotTables(
   };
 }
 
+const VALID_VISIBILITY_STAGES = new Set<PortalVisibilityNotice["stage"]>([
+  "opening",
+  "ready",
+  "human_check",
+]);
+
+/** Strictly validate and cap remote node visibility notices so malformed payloads cannot inject toast content. */
+export function parseNodeVisibilityNotices(raw: unknown, nodeId: string): PortalVisibilityNotice[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PortalVisibilityNotice[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = rec.id;
+    const profileId = rec.profileId;
+    const profileLabel = rec.profileLabel;
+    const stage = rec.stage;
+    const createdAt = rec.createdAt;
+    if (
+      typeof id !== "string" || id.length === 0 || id.length > 128 ||
+      typeof profileId !== "string" || profileId.length === 0 || profileId.length > 64 ||
+      typeof profileLabel !== "string" || profileLabel.length > 80 ||
+      typeof stage !== "string" || !VALID_VISIBILITY_STAGES.has(stage as PortalVisibilityNotice["stage"]) ||
+      typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt))
+    ) {
+      continue;
+    }
+    const safeLabel = sanitizeVisibilityProfileLabel(profileLabel);
+    const typedStage = stage as PortalVisibilityNotice["stage"];
+    out.push({
+      id: `${nodeId}:${id}`,
+      profileId,
+      profileLabel: safeLabel,
+      stage: typedStage,
+      message: formatVisibilityNoticeMessage(safeLabel, typedStage),
+      createdAt,
+    });
+  }
+  return out.slice(-5);
+}
+
 export async function fetchNodeLiveChallenges(params: {
   onlineNodes: PortalNode[];
   relayUrl: string;
@@ -441,9 +487,11 @@ export async function fetchNodeLiveChallenges(params: {
   recordNotificationFailure: (label: string) => void;
 }): Promise<{
   liveChallenges: PortalLiveChallenge[];
+  visibilityNotices: PortalVisibilityNotice[];
   vaultPluginProposals: PortalVaultPluginProposal[];
   watchHosts: Map<string, Map<string, WatchStatus>>;
 }> {
+  const visibilityNotices: PortalVisibilityNotice[] = [];
   const vaultPluginProposals: PortalVaultPluginProposal[] = [];
   const watchHosts = new Map<string, Map<string, WatchStatus>>();
   const liveChallengesByNode = await Promise.all(
@@ -477,6 +525,7 @@ export async function fetchNodeLiveChallenges(params: {
           loginService?: PortalNode["loginService"];
           watchHosts?: { profileId: string; host?: string; headless?: boolean; tabCount?: number }[];
           challenges?: PortalLiveChallenge[];
+          visibilityNotices?: unknown;
           vaultPluginProposals?: PortalVaultPluginProposal[];
         } | null;
         if (!Array.isArray(data?.challenges)) {
@@ -543,6 +592,9 @@ export async function fetchNodeLiveChallenges(params: {
             }
           }
         }
+        if (data?.visibilityNotices !== undefined) {
+          visibilityNotices.push(...parseNodeVisibilityNotices(data.visibilityNotices, node.id));
+        }
         return Array.isArray(data?.challenges)
           ? data.challenges.map((ch) => ({ ...ch, nodeId: node.id }))
           : [];
@@ -553,5 +605,5 @@ export async function fetchNodeLiveChallenges(params: {
       }
     })
   );
-  return { liveChallenges: liveChallengesByNode.flat(), vaultPluginProposals, watchHosts };
+  return { liveChallenges: liveChallengesByNode.flat(), visibilityNotices, vaultPluginProposals, watchHosts };
 }

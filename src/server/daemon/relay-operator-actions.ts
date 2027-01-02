@@ -294,6 +294,7 @@ export async function dispatchRelayOperatorAction(
 
   if (action === "challenges_list") {
     const challenges = browser.listAuthChallenges?.() ?? [];
+    const visibilityNotices = (browser.getVisibilityNotices?.() ?? []).slice(-5);
     const vaultPluginProposals = listVaultPluginProposals(homeDir, (scope) =>
       allowedVaultPluginScope(store, policy, scope),
     );
@@ -326,7 +327,7 @@ export async function dispatchRelayOperatorAction(
     return {
       status: 200,
       ok: true,
-      data: { challenges, vaultPluginProposals, watchHosts, vaultStates, issues, loginService, serviceUpdate:deps.getServiceUpdate?.() },
+      data: { challenges, visibilityNotices, vaultPluginProposals, watchHosts, vaultStates, issues, loginService, serviceUpdate:deps.getServiceUpdate?.() },
     };
   }
 
