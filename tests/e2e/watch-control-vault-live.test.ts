@@ -1015,8 +1015,8 @@ exit 1
         await customVaultsList.locator('.status-dot.is-active, [aria-label="Connected"]').first().waitFor({ timeout: 6000 }).catch(() => {});
         await evidence(viewer, "vault-06-custom-vaults-account");
 
-        // When >=1 vault is configured, unconfigured built-ins fold cleanly behind "Add vaults"
-        const addVaultsBtn = vaultsSection.getByRole("button", { name: /Add vaults/i });
+        // When >=1 vault is configured, unconfigured built-ins fold cleanly behind "Add vault"
+        const addVaultsBtn = vaultsSection.getByRole("button", { name: /^Add vault$/i });
         await addVaultsBtn.waitFor();
         await addVaultsBtn.click();
         // Expand "Add custom vault" and confirm Agent setup prompt + Manual CLI guidance

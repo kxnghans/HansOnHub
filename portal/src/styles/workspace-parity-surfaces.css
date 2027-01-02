@@ -212,9 +212,9 @@
 }
 
 .needs-you-strip.is-warn-edge {
-  border-color: color-mix(in srgb, var(--warm) 26%, transparent);
+  border-color: color-mix(in srgb, var(--warm) 17%, transparent);
   background: var(--portal-tint-warn-bg);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 11%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 7%, transparent);
 }
 
 .needs-you-divider {

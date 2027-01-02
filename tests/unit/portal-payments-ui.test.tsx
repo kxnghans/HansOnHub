@@ -141,10 +141,10 @@ describe("AccountView unified Vaults section", () => {
     expect(html).not.toContain("<strong>Custom vault</strong>");
     expect(html).not.toContain(">Not checked</span>");
     expect(html).toContain("Ready (2 cards)");
-    expect(html).not.toContain("Add vaults");
+    expect(html).not.toContain("Add vault<");
   });
 
-  test("collapses unconfigured vaults behind Add vaults once at least one vault is configured", () => {
+  test("collapses unconfigured vaults behind Add vault once at least one vault is configured", () => {
     const prevWindow = (globalThis as { window?: unknown }).window;
     (globalThis as { window?: unknown }).window = {
       location: { protocol: "http:", hostname: "127.0.0.1", search: "", href: "http://127.0.0.1:43120/" },
@@ -194,7 +194,8 @@ describe("AccountView unified Vaults section", () => {
     }
 
     expect(html).toContain("Bitwarden");
-    expect(html).toContain("Add vaults");
+    expect(html).toContain("Add vault");
+    expect(html).not.toContain("Add vaults");
     expect(html).not.toContain("1Password");
     expect(html).not.toContain("KeePassXC");
     expect(html).not.toContain("Add custom vault");

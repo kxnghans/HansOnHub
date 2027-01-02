@@ -546,66 +546,107 @@ export function AccountVaultsSection({
     );
   };
 
-  const renderCustomVaultSetupBlock = (inline = false) => (
-    <div className={inline ? "vault-custom-section" : "vault-custom-section"}>
-      <div className="vault-custom-head">
-        <div className="disclosure-title-inline">
-          <strong>Custom vaults</strong>
-          {!hasConfiguredVault && customDetectedVaults.length > 0 && (
-            <span className="badge is-muted tabular-nums">{customDetectedVaults.length}</span>
+  const renderCustomVaultSetupBlock = (inline = false) => {
+    const setupPanel = addCustomVaultOpen && (
+      <div className="vault-detail-panel">
+        <div className="vault-custom-form vault-copy">
+          {vaultKeys.length > 0 && (
+            <div className="vault-keys-list">
+              <p className="field-label">Scoped vault key names (values never leave host)</p>
+              {vaultKeys.map((item) => (
+                <div key={`${item.vault}:${item.key}`} className="line-row readonly-well">
+                  <code className="mono-truncate">
+                    {item.key}
+                    {item.folder ? ` (${item.folder})` : ""}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={() => onCopy(item.key, `Vault key ${item.key}`)}
+                  >
+                    <PortalIcon name="copy" size={14} /> Copy key
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
+          <VaultConnectOptions providerId="custom" mode={mode} onCopy={onCopy} />
         </div>
-        <button
-          type="button"
-          className="btn-secondary btn-sm"
-          aria-expanded={addCustomVaultOpen}
-          onClick={() => {
-            const next = !addCustomVaultOpen;
-            setAddCustomVaultOpen(next);
-            if (next) onLoadVaultKeys(true);
-          }}
-        >
-          <PortalIcon name={addCustomVaultOpen ? "close" : "plus"} size={13} />
-          <span>{addCustomVaultOpen ? "Close" : "Add custom vault"}</span>
-        </button>
       </div>
-      {!hasConfiguredVault && customDetectedVaults.length === 0 && !vaults.some((v) => v.custom && v.id !== "custom") && !addCustomVaultOpen && (
-        <div className="empty-policy-well">
-          <div className="empty-policy-copy">
-            <PortalIcon name="key" size={14} className="empty-policy-icon" />
-            <span>No custom vaults yet — connect any local CLI or MCP secret manager.</span>
-          </div>
-        </div>
-      )}
-      {addCustomVaultOpen && (
-        <div className="vault-detail-panel">
-          <div className="vault-custom-form vault-copy">
-            {vaultKeys.length > 0 && (
-              <div className="vault-keys-list">
-                <p className="field-label">Scoped vault key names (values never leave host)</p>
-                {vaultKeys.map((item) => (
-                  <div key={`${item.vault}:${item.key}`} className="line-row readonly-well">
-                    <code className="mono-truncate">
-                      {item.key}
-                      {item.folder ? ` (${item.folder})` : ""}
-                    </code>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
-                      onClick={() => onCopy(item.key, `Vault key ${item.key}`)}
-                    >
-                      <PortalIcon name="copy" size={14} /> Copy key
-                    </button>
-                  </div>
-                ))}
+    );
+
+    if (inline) {
+      return (
+        <div className="vault-custom-section">
+          <div className="vault-row">
+            <div className="vault-identity">
+              <span className="icon-bay" aria-hidden="true">
+                <PortalIcon name="key" size={15} />
+              </span>
+              <div className="vault-copy">
+                <div className="vault-title-line">
+                  <strong>Custom vault</strong>
+                  <VaultCapabilityIcons capabilities={["passwords", "secrets", "payments"]} />
+                </div>
+                <small>Local CLI or MCP secret manager</small>
               </div>
-            )}
-            <VaultConnectOptions providerId="custom" mode={mode} onCopy={onCopy} />
+            </div>
+            <div className="vault-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                aria-expanded={addCustomVaultOpen}
+                aria-label={addCustomVaultOpen ? "Close custom vault setup" : "Add custom vault"}
+                onClick={() => {
+                  const next = !addCustomVaultOpen;
+                  setAddCustomVaultOpen(next);
+                  if (next) onLoadVaultKeys(true);
+                }}
+              >
+                <span>{addCustomVaultOpen ? "Close" : "Set up"}</span>
+              </button>
+            </div>
           </div>
+          {setupPanel}
         </div>
-      )}
-    </div>
-  );
+      );
+    }
+
+    return (
+      <div className="vault-custom-section">
+        <div className="vault-custom-head">
+          <div className="disclosure-title-inline">
+            <strong>Custom vaults</strong>
+            {customDetectedVaults.length > 0 && (
+              <span className="badge is-muted tabular-nums">{customDetectedVaults.length}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            aria-expanded={addCustomVaultOpen}
+            onClick={() => {
+              const next = !addCustomVaultOpen;
+              setAddCustomVaultOpen(next);
+              if (next) onLoadVaultKeys(true);
+            }}
+          >
+            <PortalIcon name={addCustomVaultOpen ? "close" : "plus"} size={13} />
+            <span>{addCustomVaultOpen ? "Close" : "Add custom vault"}</span>
+          </button>
+        </div>
+        {customDetectedVaults.length === 0 && !vaults.some((v) => v.custom && v.id !== "custom") && !addCustomVaultOpen && (
+          <div className="empty-policy-well">
+            <div className="empty-policy-copy">
+              <PortalIcon name="key" size={14} className="empty-policy-icon" />
+              <span>No custom vaults yet — connect any local CLI or MCP secret manager.</span>
+            </div>
+          </div>
+        )}
+        {setupPanel}
+      </div>
+    );
+  };
 
   return (
     <section className="panel-card" id="vaults" tabIndex={-1}>
@@ -759,7 +800,7 @@ export function AccountVaultsSection({
       ))}
       {mode === "local" && <VaultRemoteSetup clients={activeClients} adapter={adapter} devices={nodes.filter((n) => !n.isPeer)} profiles={profiles} />}
       {hasConfiguredVault ? (
-        <>
+        <div className="vault-add-group">
           <button
             type="button"
             className="vault-add-row"
@@ -769,14 +810,9 @@ export function AccountVaultsSection({
           >
             <span className="vault-add-row-label">
               <PortalIcon name="plus" size={14} />
-              <span>Add vaults</span>
+              <span>Add vault</span>
             </span>
-            <span className="vault-add-row-meta">
-              {unconfiguredBuiltIns.length > 0 && (
-                <span>{unconfiguredBuiltIns.length} more + custom</span>
-              )}
-              <PortalIcon name="chevronDown" size={14} className="disclosure-caret" />
-            </span>
+            <PortalIcon name="chevronDown" size={14} className="disclosure-caret" />
           </button>
           {addVaultsExpanded && (
             <div id="vault-add-drawer" className="vault-add-drawer">
@@ -788,7 +824,7 @@ export function AccountVaultsSection({
               {renderCustomVaultSetupBlock(true)}
             </div>
           )}
-        </>
+        </div>
       ) : (
         renderCustomVaultSetupBlock(false)
       )}

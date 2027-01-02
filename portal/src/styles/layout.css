@@ -365,10 +365,10 @@
   padding: 1px;
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--ink) 18%, transparent) 0%,
-    color-mix(in srgb, var(--line) 85%, transparent) 46%,
-    color-mix(in srgb, var(--line) 55%, transparent) 78%,
-    color-mix(in srgb, var(--ink) 12%, transparent) 100%
+    color-mix(in srgb, var(--ink) 11%, transparent) 0%,
+    color-mix(in srgb, var(--ink) 5%, transparent) 46%,
+    color-mix(in srgb, var(--ink) 3.5%, transparent) 78%,
+    color-mix(in srgb, var(--ink) 7%, transparent) 100%
   );
   -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
   -webkit-mask-composite: xor;
@@ -394,21 +394,21 @@
   color: color-mix(in srgb, var(--good) 30%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--good) 12%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--good) 7%, transparent);
 }
 
 .toast-bar.is-good .toast-bar-icon {
-  background: color-mix(in srgb, var(--good) 13%, transparent);
+  background: color-mix(in srgb, var(--good) 12%, transparent);
   color: var(--good);
 }
 
 .toast-bar.is-good::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--good) 26%, transparent) 0%,
-    color-mix(in srgb, var(--good) 11%, transparent) 46%,
-    color-mix(in srgb, var(--good) 8%, transparent) 78%,
-    color-mix(in srgb, var(--good) 15%, transparent) 100%
+    color-mix(in srgb, var(--good) 17%, transparent) 0%,
+    color-mix(in srgb, var(--good) 7%, transparent) 46%,
+    color-mix(in srgb, var(--good) 4.5%, transparent) 78%,
+    color-mix(in srgb, var(--good) 9%, transparent) 100%
   );
 }
 
@@ -417,21 +417,21 @@
   color: color-mix(in srgb, var(--warm) 32%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--warm) 12%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--warm) 7%, transparent);
 }
 
 .toast-bar.is-warn .toast-bar-icon {
-  background: color-mix(in srgb, var(--warm) 13%, transparent);
+  background: color-mix(in srgb, var(--warm) 12%, transparent);
   color: var(--warm);
 }
 
 .toast-bar.is-warn::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--warm) 27%, transparent) 0%,
-    color-mix(in srgb, var(--warm) 11%, transparent) 46%,
-    color-mix(in srgb, var(--warm) 8%, transparent) 78%,
-    color-mix(in srgb, var(--warm) 15%, transparent) 100%
+    color-mix(in srgb, var(--warm) 18%, transparent) 0%,
+    color-mix(in srgb, var(--warm) 7.5%, transparent) 46%,
+    color-mix(in srgb, var(--warm) 4.5%, transparent) 78%,
+    color-mix(in srgb, var(--warm) 9.5%, transparent) 100%
   );
 }
 
@@ -440,21 +440,21 @@
   color: color-mix(in srgb, var(--danger) 36%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
-    inset 0 1px 0 color-mix(in srgb, var(--danger) 13%, transparent);
+    inset 0 1px 0 color-mix(in srgb, var(--danger) 8%, transparent);
 }
 
 .toast-bar.is-danger .toast-bar-icon {
-  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
   color: var(--danger);
 }
 
 .toast-bar.is-danger::before {
   background: linear-gradient(
     145deg,
-    color-mix(in srgb, var(--danger) 28%, transparent) 0%,
-    color-mix(in srgb, var(--danger) 12%, transparent) 46%,
-    color-mix(in srgb, var(--danger) 9%, transparent) 78%,
-    color-mix(in srgb, var(--danger) 16%, transparent) 100%
+    color-mix(in srgb, var(--danger) 18%, transparent) 0%,
+    color-mix(in srgb, var(--danger) 7.5%, transparent) 46%,
+    color-mix(in srgb, var(--danger) 5%, transparent) 78%,
+    color-mix(in srgb, var(--danger) 10%, transparent) 100%
   );
 }
 
@@ -673,16 +673,16 @@
   margin-bottom: 16px;
   padding: 11px 14px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--warm) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warm) 16%, transparent);
   background: var(--portal-tint-warn-bg);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 11%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 7%, transparent);
   color: var(--ink);
 }
 
 .portal-offline-banner.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 17%, transparent);
   background: var(--portal-tint-danger-bg);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--danger) 7.5%, transparent);
 }
 
 .portal-offline-banner-icon {
