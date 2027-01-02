@@ -283,7 +283,10 @@
     animation: none;
   }
   .mcp-clients-group {
+    display: flex;
     flex-wrap: wrap;
+    flex-shrink: 1;
+    max-width: 100%;
     padding-right: 0;
   }
   .mcp-clients-group[aria-hidden="true"] {
