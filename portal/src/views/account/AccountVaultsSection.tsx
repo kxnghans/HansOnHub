@@ -201,7 +201,7 @@ export function AccountVaultsSection({
         </p>
       )}
       <div className="vault-list" role="list">
-        {vaults.map((vault) => {
+        {vaults.filter((vault) => !vault.custom).map((vault) => {
           const paymentEntry = payments.find((entry) => entry.id === vault.id);
           const detectedPayment = status.detectedPayments?.find((entry) => entry.id === vault.id);
           const paymentBadge = paymentEntry ? paymentStatusBadge(paymentEntry, detectedPayment) : null;
@@ -571,7 +571,7 @@ export function AccountVaultsSection({
           </button>
         </div>
 
-        {customDetectedVaults.length === 0 && !addCustomVaultOpen ? (
+        {customDetectedVaults.length === 0 && !vaults.some((v) => v.custom && v.id !== "custom") && !addCustomVaultOpen ? (
           <div className="empty-policy-well">
             <div className="empty-policy-copy">
               <PortalIcon name="key" size={14} className="empty-policy-icon" />
@@ -582,6 +582,7 @@ export function AccountVaultsSection({
           <div className="vault-list" role="list" aria-label="Custom vaults">
             {customDetectedVaults.map((cv) => {
               const cvState = customState(cv);
+              const controlVault = vaults.find((v) => v.id === cv.id);
               const ownerDevices = nodes.filter((node) =>
                 (node.vaults ?? []).some((entry) => entry.id === cv.id)
               );
@@ -617,7 +618,29 @@ export function AccountVaultsSection({
                       )}
                     </div>
                   </div>
-                  <StatusDot active={cvState.connected} label={cvState.badge} exception={cvState.exception} />
+                  <div className="vault-actions">
+                    <StatusDot active={cvState.connected} label={cvState.badge} exception={cvState.exception} />
+                    {mode === "local" && localNodeId && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        disabled={busy || verifyingVault}
+                        onClick={() => void onVerifyVault()}
+                      >
+                        {verifyingVault ? "Checking…" : "Verify"}
+                      </button>
+                    )}
+                    {mode === "local" && localNodeId && controlVault && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        disabled={busy || savingVaults}
+                        onClick={() => void onChangeVaultAccess(controlVault.id, !controlVault.enabled)}
+                      >
+                        {controlVault.enabled ? "Disable" : "Enable"}
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}

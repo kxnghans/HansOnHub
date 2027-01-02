@@ -113,7 +113,7 @@ export function RecoveryNotificationCard({
 
   return (
     <div className={showDismiss ? "notif-swipe-shell" : undefined}>
-      {showDismiss && (
+      {showDismiss && swipeOffset !== 0 && (
         <div className="notif-swipe-bg" aria-hidden="true">
           <span>Clear</span>
         </div>

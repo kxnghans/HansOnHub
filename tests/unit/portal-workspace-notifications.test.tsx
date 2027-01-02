@@ -492,7 +492,7 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("Re-pair request · Asus ZenBook (Beta)");
     expect(html).toContain("C6**-****");
     expect(html).toContain("Enter code");
-    expect(html).toContain("Billing attention needed");
+    expect(html).toContain("Payment past due");
     expect(html).toContain("Manage billing");
     expect(html).toContain("System &amp; devices");
     expect(html).toContain("v0.1.0-beta.21 → beta.22");

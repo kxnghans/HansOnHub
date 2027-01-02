@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { Page } from "playwright-core";
 import { HansonError } from "../../contracts";
 import { hideAgentVisualOverlay } from "../page/agent-visual-overlay";
-import { captureSnapshot } from "./capture";
+import { captureSnapshot, resetStreamQuietBackoff } from "./capture";
 import { detectTakeoverBarrier } from "./dom-probes";
 import { assertSessionOwnership, createSessionRsaKeyPair, findWatcher, rememberWatcher } from "./ownership";
 import {
@@ -146,6 +146,7 @@ export async function switchSessionPage(
     session.screencastPaused = false;
     session.lastActivityAt = Date.now();
     session.lastClientAccessAt = Date.now();
+    resetStreamQuietBackoff(ctx, session);
     ctx.onPageSwitched?.(session.profileId, nextPage);
 
     nextPage.once?.("close", session.onClose);
@@ -298,6 +299,7 @@ export function switchSessionMode(
   }
   session.lastActivityAt = now;
   session.lastClientAccessAt = now;
+  resetStreamQuietBackoff(ctx, session);
   const lockExpiresAt = new Date(now + session.idleTimeoutMs).toISOString();
   if (session.latestFrame) {
     session.latestFrame = {
@@ -651,6 +653,7 @@ export async function startSession(
     localStreamSubscribers: 0,
     relayViewerCount: 0,
     streamQuietTimer: null,
+    streamQuietBackoffMs: 550,
     retinaSettleTimer: null,
     lastSettledRevision: -1,
     pressedMouseButton: null,

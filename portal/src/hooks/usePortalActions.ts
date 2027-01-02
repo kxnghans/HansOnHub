@@ -27,7 +27,7 @@ import {
 export interface ToastState {
   message: string;
   notificationIds?: readonly string[];
-  tone: "info" | "good" | "danger";
+  tone: "info" | "good" | "warn" | "danger";
 }
 
 export function usePortalActions({

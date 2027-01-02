@@ -9,6 +9,8 @@ import {
   RELAY_REQUEST_TIMEOUT_MS,
   RELAY_TAKEOVER_WS_CAPABILITY,
   RELAY_TAKEOVER_WS_INPUT_CAPABILITY,
+  RELAY_WS_HIBERNATION_PING,
+  RELAY_WS_HIBERNATION_PONG,
   isAllowedMcpMethod,
   isBinaryRelayFrame,
   isCatalogListen,
@@ -161,6 +163,22 @@ export class NodeRelayDO {
       supportsTakeoverWs: (ws) => this.supportsTakeoverWs(ws),
       supportsTakeoverWsInput: (ws) => this.supportsTakeoverWsInput(ws),
     });
+
+    // Answer idle daemon keepalives ("hh:ping" -> "hh:pong") directly at Cloudflare's edge
+    // without waking the hibernated Durable Object ($0 idle GB-s and 0 DO requests per device),
+    // while keeping viewer "ping"/"pong" ordering probes inside webSocketMessage.
+    if (typeof this.ctx.setWebSocketAutoResponse === "function") {
+      const PairCtor = (
+        globalThis as {
+          WebSocketRequestResponsePair?: new (req: string, resp: string) => unknown;
+        }
+      ).WebSocketRequestResponsePair;
+      if (typeof PairCtor === "function") {
+        this.ctx.setWebSocketAutoResponse(
+          new PairCtor(RELAY_WS_HIBERNATION_PING, RELAY_WS_HIBERNATION_PONG)
+        );
+      }
+    }
   }
 
   public verifyNodeToken(
@@ -315,6 +333,16 @@ export class NodeRelayDO {
     const raw =
       typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
     if (raw.length > MAX_INBOUND_WS_FRAME_CHARS) {
+      return;
+    }
+
+    // Local/test fallback when Cloudflare's edge auto-response is not present.
+    if (raw === RELAY_WS_HIBERNATION_PING) {
+      try {
+        ws.send(RELAY_WS_HIBERNATION_PONG);
+      } catch {
+        this.failPendingForSocket(ws, "Failed to write hibernation pong to local HansOnHub node");
+      }
       return;
     }
 

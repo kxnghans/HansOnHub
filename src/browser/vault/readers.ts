@@ -419,8 +419,17 @@ function isOnePasswordItemJsonSource(source: RuntimeCredentialProvider): boolean
 
 /** A discovered 1Password item ID is only a candidate for --otp. Check field types locally
  * before advertising it. Never request a code or return any field values to the picker. */
-export async function hasLoginTotp(sources: readonly CredentialProvider[], key?: string): Promise<boolean> {
+export async function hasLoginTotp(
+  sources: readonly CredentialProvider[],
+  key?: string,
+  secretKey?: string,
+): Promise<boolean> {
   if (!key) return false;
+  const hasDedicatedTotpKey = Boolean(secretKey && key !== secretKey);
+  const supported = sources.some(
+    (s) => deriveTotpProvider(s) !== null || (hasDedicatedTotpKey && (s.kind === "cli" || s.kind === "mcp")),
+  );
+  if (!supported) return false;
   const source = sources[0];
   if (!source || source.kind !== "cli" || !isOnePasswordItemJsonSource(source)) return true;
   if (process.env.DEBUG || process.env.PWDEBUG) return false;
@@ -530,10 +539,20 @@ function deriveTotpProvider(source: RuntimeCredentialProvider): RuntimeCredentia
 
 /**
  * Fetch a 6-8 digit TOTP one-time code from a local CLI vault (`op item get <key> --otp`
- * or `bw get totp <key>`). Rejects any non-numeric output so prompts or errors are never filled.
+ * or `bw get totp <key>`), or from a custom CLI/MCP provider when configured with an explicit
+ * dedicated `totpKey` distinct from `passwordKey`. Rejects any non-numeric output so prompts
+ * or passwords are never filled.
  */
-export async function readTotpCode(source: CredentialProvider, key: string): Promise<string | undefined> {
-  const totpSource = deriveTotpProvider(source);
+export async function readTotpCode(
+  source: CredentialProvider,
+  key: string,
+  secretKey?: string,
+): Promise<string | undefined> {
+  const totpSource =
+    deriveTotpProvider(source) ??
+    (secretKey && key !== secretKey && (source.kind === "cli" || source.kind === "mcp")
+      ? source
+      : null);
   if (!totpSource) return undefined;
   const raw = await readCredential(totpSource, key);
   const cleaned = raw?.trim();
@@ -544,9 +563,10 @@ export async function readTotpCode(source: CredentialProvider, key: string): Pro
 export async function readTotpFromProviders(
   sources: readonly CredentialProvider[],
   key: string,
+  secretKey?: string,
 ): Promise<string | undefined> {
   for (const source of sources) {
-    const code = await readTotpCode(source, key);
+    const code = await readTotpCode(source, key, secretKey);
     if (code !== undefined) {
       return code;
     }

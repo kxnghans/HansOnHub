@@ -292,7 +292,8 @@ describe("Beta.3 Portal UX & craft upgrades", () => {
       }),
     );
     expect(html).toContain("needs-you-sep");
-    expect(html).toContain("Sign in");
+    expect(html).toContain("Sign-in takeover");
+    expect(html).toContain("needs-you-head-meta");
     expect(html).toContain("1m");
   });
 

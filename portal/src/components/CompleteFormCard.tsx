@@ -314,8 +314,10 @@ export function CompleteFormCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-good">Encrypted</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+          <span className="badge is-good">Encrypted</span>
+        </div>
       </div>
 
       <div className="needs-you-meta-line">
@@ -423,8 +425,11 @@ export function CompleteFormCard({
 
 
         {completeForm.saveProvider && (
-          <label><input type="checkbox" checked={save} disabled={busy}
-            onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} /> Save login for {challenge.origin} to {completeForm.saveProvider === "bitwarden" ? "Bitwarden" : "1Password (Private)"}</label>
+          <label className="needs-you-choice-row">
+            <input type="checkbox" checked={save} disabled={busy}
+              onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} />
+            <span>Save login to {completeForm.saveProvider === "bitwarden" ? "Bitwarden" : "1Password (Private)"}</span>
+          </label>
         )}
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">

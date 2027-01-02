@@ -30,6 +30,7 @@ export interface RelayDurableSocket {
 export interface RelayDurableObjectState {
   acceptWebSocket(ws: RelayDurableSocket, tags?: string[]): void;
   getWebSockets(tag?: string): RelayDurableSocket[];
+  setWebSocketAutoResponse?(maybeReqResp?: unknown): void;
 }
 
 export interface RelayDurableObjectStub {

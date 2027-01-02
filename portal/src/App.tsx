@@ -765,7 +765,7 @@ function PortalAppContent({
       showToast({
         message: alert.message,
         notificationIds: [...nextSet].filter(id => !prev.has(id)),
-        tone: alert.urgent ? "danger" : "info",
+        tone: alert.urgent ? "warn" : "info",
       });
     }
     if (browserAlertsEnabled && browserAlertsPermission === "granted") {

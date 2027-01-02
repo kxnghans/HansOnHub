@@ -14,6 +14,9 @@ import {
   RELAY_SECRET_HEADER,
   RELAY_TAKEOVER_WS_CAPABILITY,
   RELAY_TAKEOVER_WS_INPUT_CAPABILITY,
+  RELAY_WS_HIBERNATION_PING,
+  RELAY_WS_HIBERNATION_PING_CAPABILITY,
+  RELAY_WS_HIBERNATION_PONG,
   RelayFrameSchema,
   buildRelayWebSocketUrl,
   buildRemoteMcpUrl,
@@ -586,7 +589,7 @@ export class NodeRelayClient {
           [RELAY_SECRET_HEADER]: this.relaySecret,
           [RELAY_CATALOG_CAPABILITY_HEADER]: "1",
           [PROTOCOL_VERSION_HEADER]: String(PROTOCOL_VERSION),
-          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY},${RELAY_TAKEOVER_WS_INPUT_CAPABILITY}`,
+          [RELAY_PROTOCOL_CAPABILITIES_HEADER]: `catalog_listen,${RELAY_BINARY_DEFLATE_CAPABILITY},${RELAY_TAKEOVER_WS_CAPABILITY},${RELAY_TAKEOVER_WS_INPUT_CAPABILITY},${RELAY_WS_HIBERNATION_PING_CAPABILITY}`,
         },
       });
     } catch (err) {
@@ -678,7 +681,13 @@ export class NodeRelayClient {
       }
 
       this.pendingPingTs = Date.now();
-      if (!this.safeSend(ws, { type: "ping", ts: this.pendingPingTs })) {
+      const useHibernationPing = this.confirmed
+        .get(ws)
+        ?.includes(RELAY_WS_HIBERNATION_PING_CAPABILITY);
+      const pingPayload = useHibernationPing
+        ? RELAY_WS_HIBERNATION_PING
+        : { type: "ping", ts: this.pendingPingTs };
+      if (!this.safeSend(ws, pingPayload)) {
         this.retireSocket(ws, "Relay heartbeat send failed");
       } else if (this.takeoverStreamUnsubs.size && this.pingIntervalMs > 6000) {
         // Existing heartbeat cadence, shorter response deadline while streaming.
@@ -718,7 +727,11 @@ export class NodeRelayClient {
       return false;
     }
     try {
-      ws.send(payload instanceof Uint8Array ? payload : JSON.stringify(payload));
+      ws.send(
+        payload instanceof Uint8Array || typeof payload === "string"
+          ? payload
+          : JSON.stringify(payload)
+      );
       return true;
     } catch {
       this.retireSocket(ws, "Relay send failed");
@@ -783,6 +796,12 @@ export class NodeRelayClient {
       return;
     }
 
+    if (text === RELAY_WS_HIBERNATION_PONG) {
+      clearTimeout(this.pongDeadline);
+      this.pendingPingTs = null;
+      return;
+    }
+
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(text);
@@ -813,6 +832,7 @@ export class NodeRelayClient {
         if (this.wsBinaryDeflate.has(ws)) caps.push(RELAY_BINARY_DEFLATE_CAPABILITY);
         if (frame.capabilities?.includes(RELAY_TAKEOVER_WS_CAPABILITY)) caps.push(RELAY_TAKEOVER_WS_CAPABILITY);
         if (frame.capabilities?.includes(RELAY_TAKEOVER_WS_INPUT_CAPABILITY)) caps.push(RELAY_TAKEOVER_WS_INPUT_CAPABILITY);
+        if (frame.capabilities?.includes(RELAY_WS_HIBERNATION_PING_CAPABILITY)) caps.push(RELAY_WS_HIBERNATION_PING_CAPABILITY);
         this.confirmed.set(ws, caps);
       }
       if (this.pendingPingTs === frame.ts) {

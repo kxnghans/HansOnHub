@@ -297,7 +297,9 @@ export function ProfilePolicies({
                     </div>
                     <div className="notif-card-top-meta">
                       <NotificationAge timestamp={item.createdAt} nowMs={nowMs} />
-                      <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
+                      <span className="badge is-warn">
+                        {((item.actionType || "action").replaceAll("_", " ")).replace(/^[a-z]/, (c) => c.toUpperCase())}
+                      </span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                   </div>
@@ -360,7 +362,7 @@ export function ProfilePolicies({
                           {formatActionCategoryLabel(item.actionCategory)}
                         </span>
                       )}
-                      <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
+                      <span className="badge is-muted">{formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                   </div>

@@ -1,7 +1,7 @@
 import { constants as cryptoConstants, privateDecrypt } from "node:crypto";
 import { HansonError } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
-import { captureSnapshot, pushDialogStateToSession } from "./capture";
+import { captureSnapshot, pushDialogStateToSession, resetStreamQuietBackoff } from "./capture";
 import { detectTakeoverBarrier, inspectActiveInput, readRemoteClipboardSafe } from "./dom-probes";
 import { dispatchSequentialKey, dispatchSmartPaste } from "./keyboard-and-otp";
 import { assertSessionOwnership } from "./ownership";
@@ -628,6 +628,7 @@ export async function dispatchTakeoverInput(
     session.latestFrame = null;
   }
   session.lastActivityAt = Date.now();
+  resetStreamQuietBackoff(ctx, session);
 
   if (event.type === "move" || event.type === "mouse_down") {
     return null;

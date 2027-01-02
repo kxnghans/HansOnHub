@@ -186,7 +186,7 @@ describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
         quality: TAKEOVER_BANDWIDTH_PRESETS.low.quality,
         maxWidth: TAKEOVER_BANDWIDTH_PRESETS.low.maxWidth,
         maxHeight: TAKEOVER_BANDWIDTH_PRESETS.low.maxHeight,
-        everyNthFrame: 1,
+        everyNthFrame: TAKEOVER_BANDWIDTH_PRESETS.low.everyNthFrame,
       });
 
       const afterClick = await manager.dispatchInput(

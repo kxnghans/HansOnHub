@@ -152,13 +152,13 @@ export interface TakeoverBandwidthPreset {
 }
 
 export const TAKEOVER_BANDWIDTH_PRESETS: Readonly<Record<TakeoverBandwidthProfile, TakeoverBandwidthPreset>> = {
-  // Both Watch and Control target 60 FPS whenever an operator is actively viewing (and
-  // multi-viewer streams always enforce 60 FPS). Static pages emit zero compositor frames
-  // and hash-dedupe cleanly; under slow RTTs, scale resolution and quality first so motion stays smooth.
+  // HD and Auto run at full 60 FPS whenever an operator is actively viewing (and multi-viewer
+  // streams always enforce 60 FPS via enforceMultiViewer60Fps). Low and Saver step down FPS
+  // on metered cellular / high-RTT links to cut data usage and mobile decode battery by 50–65%.
   high: { quality: 84, maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1, minFrameIntervalMs: 16 },
   balanced: { quality: 74, maxWidth: 1600, maxHeight: 1080, everyNthFrame: 1, minFrameIntervalMs: 16 },
-  low: { quality: 54, maxWidth: 1024, maxHeight: 680, everyNthFrame: 1, minFrameIntervalMs: 16 },
-  cellular: { quality: 42, maxWidth: 800, maxHeight: 540, everyNthFrame: 1, minFrameIntervalMs: 16 },
+  low: { quality: 54, maxWidth: 1024, maxHeight: 680, everyNthFrame: 2, minFrameIntervalMs: 33 },
+  cellular: { quality: 42, maxWidth: 800, maxHeight: 540, everyNthFrame: 3, minFrameIntervalMs: 42 },
 };
 
 export type TakeoverBarrierKind =
@@ -449,7 +449,8 @@ export interface ActiveTakeoverSession {
   streamSubscribers: number;
   localStreamSubscribers: number;
   relayViewerCount: number;
-  streamQuietTimer: ReturnType<typeof setInterval> | null;
+  streamQuietTimer: ReturnType<typeof setTimeout> | null;
+  streamQuietBackoffMs: number;
   retinaSettleTimer: ReturnType<typeof setTimeout> | null;
   lastSettledRevision: number;
   pressedMouseButton: { button: "left" | "right" | "middle"; x: number; y: number } | null;

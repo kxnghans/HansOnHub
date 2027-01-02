@@ -868,16 +868,15 @@ export function WorkspaceNotifications({
                   </div>
                   <div className="muted-tag">
                     {[
-                      item.nodeId,
                       item.clientGeo || item.clientIp,
                       `v${item.daemonVersion}`,
+                      "Confirm terminal code",
                     ]
                       .filter(Boolean)
-                      .join(" · ")}{" "}
-                    — confirm the 8-character code shown in your terminal.
+                      .join(" · ")}
                   </div>
                 </div>
-                <div className="row-actions">
+                <div className="row-actions notif-row-actions-end">
                   {adapter.denyOwnedDevicePairing && (
                     <button
                       type="button"
@@ -1001,7 +1000,7 @@ export function WorkspaceNotifications({
                                   <span>{item.nodeName}</span>
                                 </span>
                                 <small className="notif-version-delta mono">
-                                  v{item.currentVersion} → v{item.targetVersion}
+                                  {formatVersionDelta(item.currentVersion, item.targetVersion)}
                                 </small>
                               </div>
                               {renderUpdate(item)}
@@ -1064,10 +1063,10 @@ export function WorkspaceNotifications({
                   <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
                   <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
-                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
-                <div className="muted-tag">{item.nodeId ? nodeById.get(item.nodeId)?.name ?? item.nodeId : "This device"} only. Expires shortly. Your Secrets & sign-in setting governs each fill.</div>
+                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · <span className="mono">{formatHost(item.origin)}</span></div>
+                <div className="muted-tag">{item.nodeId ? nodeById.get(item.nodeId)?.name ?? item.nodeId : "This device"} only · governed by Secrets &amp; sign-in</div>
               </div>
-              <div className="row-actions">
+              <div className="row-actions notif-row-actions-end">
                 <button type="button" className="btn-secondary btn-sm" disabled={vaultPluginDecision !== null}
                   onClick={() => void decideVaultPlugin(item, "deny")}>Deny</button>
                 <button type="button" className="btn-primary btn-sm" disabled={vaultPluginDecision !== null}
@@ -1141,7 +1140,7 @@ export function WorkspaceNotifications({
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
                       <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
-                      <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
+                      <span className="badge is-muted">{formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                   </div>
@@ -1196,7 +1195,9 @@ export function WorkspaceNotifications({
                     </div>
                     <div className="notif-card-top-meta">
                       <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
-                      <span className="badge is-warn">{(item.actionType || "action").replaceAll("_", " ")}</span>
+                      <span className="badge is-warn">
+                        {((item.actionType || "action").replaceAll("_", " ")).replace(/^[a-z]/, (c) => c.toUpperCase())}
+                      </span>
                     </div>
                   </div>
                   <div className="notif-divider" aria-hidden="true" />

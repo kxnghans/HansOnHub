@@ -10,6 +10,7 @@ import {
   ensureStreamQuietWatchdog,
   maybeUnchangedFrame,
   pushDialogStateToSession,
+  resetStreamQuietBackoff,
 } from "./takeover/capture";
 import {
   dispatchEncryptedInput,
@@ -290,6 +291,7 @@ export class TakeoverSessionManager {
     session.lastAgentAction = action;
     if (session.streamSubscribers > 0) {
       session.lastClientAccessAt = Date.now();
+      resetStreamQuietBackoff(this.ctx, session);
       void ensureScreencastActive(this.ctx, session).catch(() => {});
     }
     if (session.latestFrame) {

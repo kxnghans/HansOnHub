@@ -8,7 +8,7 @@ import { NotificationAge } from "../NotificationAge";
 import { SiteFavicon } from "../SiteFavicon";
 import {
   extractUrlHost,
-  VerificationDetails,
+  formatExpiryClock,
   type ChallengeCardCommonProps,
 } from "./challenge-helpers";
 
@@ -44,10 +44,12 @@ export function QrLinkChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className={challenge.vetted ? "badge is-good" : "badge is-warn"}>
-          {challenge.vetted ? "Vetted" : "Unvetted"}
-        </span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+          <span className={challenge.vetted ? "badge is-good" : "badge is-warn"}>
+            {challenge.vetted ? "Vetted" : "Unvetted"}
+          </span>
+        </div>
       </div>
 
       <div className="needs-you-inner-box needs-you-qr-box">
@@ -142,8 +144,10 @@ export function QrOpaqueChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-muted">App scan</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+          <span className="badge is-muted">App scan</span>
+        </div>
       </div>
 
       <div className="needs-you-inner-box needs-you-qr-opaque-box">
@@ -154,7 +158,7 @@ export function QrOpaqueChallengeCard({
             <span className="mono">{formatHost(challenge.host)}</span>
           </div>
           <small className="needs-you-subnote">
-            {challenge.qrDataUrl ? "Camera scan required · No web link" : "QR image unavailable — use Take over"}
+            {challenge.qrDataUrl ? "Camera scan only" : "QR image unavailable — use Take over"}
           </small>
         </div>
         <div className="needs-you-qr-opaque-actions">
@@ -221,18 +225,37 @@ export function PhonePushChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-good">Waiting…</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+          {formatExpiryClock(challenge.expiresAt) ? (
+            <span className="badge is-good needs-you-expiry-badge">
+              <PortalIcon name="clock" size={11} />
+              <span>{formatExpiryClock(challenge.expiresAt)}</span>
+            </span>
+          ) : (
+            <span className="badge is-good">Waiting…</span>
+          )}
+        </div>
       </div>
 
-      {challenge.domain && (
+      {(challenge.domain || challenge.account) && (
         <div className="needs-you-meta-line">
-          <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          {challenge.domain && (
+            <>
+              <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
+              <span className="mono">
+                {formatHost(challenge.domain)}
+                {challenge.returnHost && formatHost(challenge.returnHost) !== formatHost(challenge.domain)
+                  ? ` → ${formatHost(challenge.returnHost)}`
+                  : ""}
+              </span>
+            </>
+          )}
+          {challenge.domain && challenge.account && <span className="needs-you-vdivider" aria-hidden="true" />}
+          {challenge.account && <span>{challenge.account}</span>}
         </div>
       )}
 
-      <VerificationDetails challenge={challenge} />
       <div className="needs-you-inner-box needs-you-push-box">
         {challenge.challengeNumber && (
           <span className="needs-you-push-num mono">{challenge.challengeNumber}</span>
@@ -287,8 +310,9 @@ export function PaymentFillChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-warn">Ask</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        </div>
       </div>
 
       <div className="needs-you-meta-line">
@@ -387,8 +411,9 @@ export function SystemActionChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-warn">Ask</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        </div>
       </div>
 
       {(challenge.nodeName || challenge.browserName) && (

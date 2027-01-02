@@ -136,7 +136,15 @@ export const RelayStatusSummarySchema = z.object({
   relayOrigin: z.string().nullable(),
   /** Absent before a pong or on older daemons. An empty list means JSON fallback. */
   negotiatedRelayCapabilities: z
-    .array(z.enum(["catalog_listen", "binary_deflate_v1", "takeover_ws_v1", "takeover_ws_input_v1"]))
+    .array(
+      z.enum([
+        "catalog_listen",
+        "binary_deflate_v1",
+        "takeover_ws_v1",
+        "takeover_ws_input_v1",
+        "ws_hibernation_ping_v1",
+      ]),
+    )
     .optional(),
   nodeId: z.string().nullable(),
   remoteMcpUrl: z.string().nullable(),

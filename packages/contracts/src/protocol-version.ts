@@ -19,6 +19,7 @@ export const PROTOCOL_CAPABILITIES = [
   "binary_deflate_v1",
   "takeover_ws_v1",
   "takeover_ws_input_v1",
+  "ws_hibernation_ping_v1",
 ] as const;
 
 export type ProtocolCapability = (typeof PROTOCOL_CAPABILITIES)[number];

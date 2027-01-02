@@ -411,11 +411,8 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
       id: `advisory:billing:${status.stripeStatus}`,
       kind: "billing_past_due",
       severity: "action",
-      title: "Billing attention needed",
-      message:
-        status.stripeStatus === "past_due"
-          ? "Your subscription payment is past due. Update your payment method to avoid relay interruption."
-          : "Your subscription is unpaid. Update billing to keep remote relay active.",
+      title: status.stripeStatus === "past_due" ? "Payment past due" : "Subscription unpaid",
+      message: "Update billing to keep cloud relay active.",
       dismissible: false,
       actionLabel: "Manage billing",
       actionTarget: { page: "billing" },
@@ -433,7 +430,7 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
         kind: "relay_cap_reached",
         severity: "action",
         title: "Monthly relay limit reached",
-        message: `Used ${used.toLocaleString()} of ${cap.toLocaleString()} monthly relay calls. Local mode still works; upgrade to restore cloud relay.`,
+        message: `${used.toLocaleString()} / ${cap.toLocaleString()} monthly calls used. Local works; upgrade for cloud relay.`,
         dismissible: false,
         actionLabel: "View usage",
         actionTarget: { page: "billing" },
@@ -444,7 +441,7 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
         kind: "relay_cap_warning",
         severity: "action",
         title: `Relay usage at ${Math.min(99, Math.round(ratio * 100))}%`,
-        message: `${used.toLocaleString()} of ${cap.toLocaleString()} monthly relay calls used in the current cycle.`,
+        message: `${used.toLocaleString()} / ${cap.toLocaleString()} monthly calls used.`,
         dismissible: true,
         actionLabel: "View usage",
         actionTarget: { page: "billing" },
@@ -460,8 +457,8 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
       severity: "action",
       title: isRelayAlertsOnly ? "Live relay alerts paused" : "Some alerts delayed",
       message: isRelayAlertsOnly
-        ? "Relay is unreachable for live challenges. Policies and approvals are current, and sync will retry."
-        : "Part of the alert feed couldn't sync. Retrying automatically.",
+        ? "Live challenges unreachable; policies are current. Retrying."
+        : "Part of the alert feed couldn't sync. Retrying.",
       dismissible: false,
     });
   }
@@ -492,8 +489,8 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
           ? `${nodeLabel} pairing token expired`
           : `${nodeLabel} pairing expires ${days <= 1 ? "soon" : `in ${days}d`}`,
         message: expired
-          ? "Re-pair this device to restore cloud relay connectivity."
-          : "Re-run login on this device before expiry so remote relay stays connected.",
+          ? "Re-pair this device to restore cloud relay."
+          : "Re-run login to keep remote relay connected.",
         dismissible: !expired,
         nodeId: node.id,
         actionLabel: "Devices",

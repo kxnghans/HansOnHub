@@ -13,15 +13,19 @@ import {
   inferScrollDirection,
 } from "../../../src/browser/page/interaction/visual-scroll";
 import {
+  TAKEOVER_BANDWIDTH_PRESETS,
   TakeoverSessionManager,
   snapshotToStreamPacket,
   type TakeoverFrameSnapshot,
 } from "../../../src/browser/takeover-session";
 import {
+  RELAY_WS_HIBERNATION_PING,
+  RELAY_WS_HIBERNATION_PONG,
   TakeoverFrameWindow,
   decodeTakeoverStreamPacket,
   encodeTakeoverStreamPacket,
 } from "@hansonhub/contracts/relay-protocol";
+import { NodeRelayDO } from "../../../relay/src/node-relay-do";
 import {
   createSerialInputQueue,
   extractFrame,
@@ -531,6 +535,51 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
       else (globalThis as { window?: unknown }).window = prevWindow;
       if (prevWs === undefined) Reflect.deleteProperty(globalThis, "WebSocket");
       else (globalThis as { WebSocket?: unknown }).WebSocket = prevWs;
+    }
+  });
+
+  test("resource optimizations: DO registers hibernation auto-response, Low/Saver step down FPS while HD/Auto stay 60 FPS", () => {
+    // Bandwidth presets keep HD & Auto at full 60 FPS while stepping Low (30 FPS) and Saver (24 FPS).
+    expect(TAKEOVER_BANDWIDTH_PRESETS.high.everyNthFrame).toBe(1);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.high.minFrameIntervalMs).toBe(16);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.balanced.everyNthFrame).toBe(1);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.balanced.minFrameIntervalMs).toBe(16);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.low.everyNthFrame).toBe(2);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.low.minFrameIntervalMs).toBe(33);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.cellular.everyNthFrame).toBe(3);
+    expect(TAKEOVER_BANDWIDTH_PRESETS.cellular.minFrameIntervalMs).toBe(42);
+
+    // NodeRelayDO registers Cloudflare WebSocket Hibernation auto-response for idle daemon heartbeats.
+    const registered: unknown[] = [];
+    const prevPair = (globalThis as { WebSocketRequestResponsePair?: unknown }).WebSocketRequestResponsePair;
+    class MockPair {
+      constructor(public req: string, public resp: string) {}
+    }
+    (globalThis as { WebSocketRequestResponsePair?: unknown }).WebSocketRequestResponsePair = MockPair;
+    try {
+      const sent: string[] = [];
+      const mockSocket = {
+        send: (msg: string | ArrayBuffer) => { if (typeof msg === "string") sent.push(msg); },
+        close: () => {},
+        readyState: 1,
+      };
+      const doInstance = new NodeRelayDO(
+        {
+          acceptWebSocket: () => {},
+          getWebSockets: () => [mockSocket],
+          setWebSocketAutoResponse: (pair: unknown) => registered.push(pair),
+        },
+        {} as never,
+      );
+      expect(registered).toHaveLength(1);
+      expect(registered[0]).toEqual(new MockPair(RELAY_WS_HIBERNATION_PING, RELAY_WS_HIBERNATION_PONG));
+
+      // Fallback handler also replies hh:pong in non-Cloudflare runtimes.
+      doInstance.webSocketMessage(mockSocket, RELAY_WS_HIBERNATION_PING);
+      expect(sent).toEqual([RELAY_WS_HIBERNATION_PONG]);
+    } finally {
+      if (prevPair === undefined) Reflect.deleteProperty(globalThis, "WebSocketRequestResponsePair");
+      else (globalThis as { WebSocketRequestResponsePair?: unknown }).WebSocketRequestResponsePair = prevPair;
     }
   });
 });

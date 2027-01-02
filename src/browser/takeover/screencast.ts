@@ -138,7 +138,7 @@ export function clearScreencastIdleTimer(session: ActiveTakeoverSession): void {
 
 export function clearStreamQuietWatchdog(session: ActiveTakeoverSession): void {
   if (session.streamQuietTimer !== null) {
-    clearInterval(session.streamQuietTimer);
+    clearTimeout(session.streamQuietTimer);
     session.streamQuietTimer = null;
   }
 }
@@ -446,6 +446,7 @@ export function attachScreencastListener(
     if (hashChanged) {
       session.frameHash = frameHash;
       session.frameRevision += 1;
+      session.streamQuietBackoffMs = 550;
     }
     const prevSnap = session.latestFrame;
     const width = session.overrideWidth ?? payload.metadata?.deviceWidth ?? session.maxWidth;

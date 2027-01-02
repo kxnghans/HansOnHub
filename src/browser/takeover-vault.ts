@@ -369,7 +369,7 @@ export async function runTakeoverVault(
             username = await keepassSearchUsername(binding.sources[0], binding.secretKey).catch(() => null);
           }
           const hasTotp = probeMetadata
-            ? await hasLoginTotp(binding.sources, binding.totpKey)
+            ? await hasLoginTotp(binding.sources, binding.totpKey, binding.secretKey)
             : Boolean(binding.totpKey);
           return {
             id: binding.descriptor.account_handle,
@@ -392,12 +392,12 @@ export async function runTakeoverVault(
     recheck();
     const accounts = [];
     for (let start = 0; start < originBindings.length; start += 4) {
-      accounts.push(...await Promise.all(originBindings.slice(start, start + 4).map(async ({ descriptor, sources, totpKey }) => ({
+      accounts.push(...await Promise.all(originBindings.slice(start, start + 4).map(async ({ descriptor, sources, totpKey, secretKey }) => ({
         id: descriptor.account_handle,
         provider: descriptor.vault,
         username: descriptor.username,
         label: descriptor.label,
-        hasTotp: await hasLoginTotp(sources, totpKey),
+        hasTotp: await hasLoginTotp(sources, totpKey, secretKey),
       }))));
       recheck();
     }
@@ -419,7 +419,7 @@ export async function runTakeoverVault(
           kind: binding.kind,
           ...(binding.searchHosts?.[0] ? { host: binding.searchHosts[0] } : {}),
           scope: "search" as const,
-          hasTotp: await hasLoginTotp(binding.sources, binding.totpKey),
+          hasTotp: await hasLoginTotp(binding.sources, binding.totpKey, binding.secretKey),
         }))));
         recheck();
       }
@@ -444,7 +444,9 @@ export async function runTakeoverVault(
   if (!binding) throw new HansonError("FORBIDDEN", "No matching vault item.");
 
   if (request.action === "autofill" && request.fillMode === "totp") {
-    const code = binding.totpKey && await readTotpFromProviders(binding.sources, binding.totpKey);
+    const code =
+      binding.totpKey &&
+      (await readTotpFromProviders(binding.sources, binding.totpKey, binding.secretKey));
     recheck();
     if (!code) throw new HansonError("FORBIDDEN", "2FA unavailable.");
     await fillFields(page, origin, binding, { code });

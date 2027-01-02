@@ -357,6 +357,10 @@
   border-color: var(--good);
 }
 
+.toast-bar.is-warn {
+  border-color: color-mix(in srgb, var(--warm) 62%, transparent);
+}
+
 .toast-bar.is-danger {
   border-color: var(--danger);
   color: var(--danger);

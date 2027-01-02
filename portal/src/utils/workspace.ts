@@ -126,6 +126,8 @@ export function formatSettingLabel(setting: PortalSettingKey): string {
       return "Keep awake";
     case "telemetry_enabled":
       return "Anonymous telemetry";
+    default:
+      return String(setting);
   }
 }
 

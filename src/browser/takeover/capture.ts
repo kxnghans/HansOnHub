@@ -314,11 +314,28 @@ async function captureSnapshotUncached(
   return snapshot;
 }
 
+const QUIET_WATCHDOG_STEPS_MS = [550, 1200, 2500, 4500] as const;
+
+/**
+ * Reset the headless quiet-repaint probe backoff back to 550ms when live activity occurs
+ * (new compositor frame, agent action, Control input, or mode/page switch).
+ */
+export function resetStreamQuietBackoff(
+  ctx: TakeoverRuntimeContext,
+  session: ActiveTakeoverSession,
+): void {
+  session.streamQuietBackoffMs = QUIET_WATCHDOG_STEPS_MS[0];
+  if (session.isHeadless && session.streamSubscribers > 0 && session.streamQuietTimer !== null) {
+    clearStreamQuietWatchdog(session);
+    ensureStreamQuietWatchdog(ctx, session);
+  }
+}
+
 /**
  * Headless Chromium's `Page.startScreencast` can skip quiet single-frame DOM repaints.
  * While at least one binary WS stream viewer is attached, probe only when screencast has
- * been silent for >= 500ms and emit ONLY when the image hash actually changed (0 WS traffic
- * on static pages, crisp repaint delivery on headless DOM mutations).
+ * been silent and back off exponentially on unchanged idle pages (`550ms -> 1.2s -> 2.5s -> 4.5s`)
+ * so static tabs cut idle headless Chromium screenshot work by ~88% while resetting immediately on activity.
  */
 export function ensureStreamQuietWatchdog(
   ctx: TakeoverRuntimeContext,
@@ -328,7 +345,7 @@ export function ensureStreamQuietWatchdog(
   // periodic Page.captureScreenshot calls on headed macOS windows with mobile device emulation
   // force compositor re-layout flashes on the host desktop window.
   if (!session.isHeadless || session.streamQuietTimer !== null) return;
-  session.streamQuietTimer = setInterval(() => {
+  const scheduleNext = (delayMs: number) => {
     if (
       ctx.sessions.get(session.profileId) !== session ||
       session.streamSubscribers <= 0 ||
@@ -337,40 +354,73 @@ export function ensureStreamQuietWatchdog(
       clearStreamQuietWatchdog(session);
       return;
     }
-    const activeDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
-    if (activeDialog) {
-      if (session.latestFrame && session.latestFrame.dialogPrompt?.dialogId !== activeDialog.dialogId) {
-        pushDialogStateToSession(session, activeDialog);
+    session.streamQuietTimer = setTimeout(() => {
+      session.streamQuietTimer = null;
+      if (
+        ctx.sessions.get(session.profileId) !== session ||
+        session.streamSubscribers <= 0 ||
+        session.page.isClosed()
+      ) {
+        return;
       }
-      return;
-    }
-    if (Date.now() - session.lastFanoutAt < 500 || session.captureInFlight) {
-      return;
-    }
-    const prevHash = session.frameHash;
-    void captureSnapshot(ctx, session, session.maxWidth, session.maxHeight, false, false)
-      .then((snap) => {
-        if (
-          ctx.sessions.get(session.profileId) !== session ||
-          session.streamSubscribers <= 0 ||
-          snap !== session.latestFrame ||
-          !snap.frameHash ||
-          snap.frameHash === prevHash
-        ) {
-          return;
+      const activeDialog = ctx.getDialogPrompt ? ctx.getDialogPrompt(session.page) : null;
+      if (activeDialog) {
+        if (session.latestFrame && session.latestFrame.dialogPrompt?.dialogId !== activeDialog.dialogId) {
+          pushDialogStateToSession(session, activeDialog);
         }
-        session.lastFanoutAt = Date.now();
-        for (const listener of session.listeners) {
-          try {
-            listener(snap);
-          } catch {
-            // Isolate observer callback errors.
+        scheduleNext(QUIET_WATCHDOG_STEPS_MS[0]);
+        return;
+      }
+      const minSilenceMs = Math.max(500, Math.round(session.streamQuietBackoffMs * 0.85));
+      if (Date.now() - session.lastFanoutAt < minSilenceMs || session.captureInFlight) {
+        scheduleNext(session.streamQuietBackoffMs);
+        return;
+      }
+      const prevHash = session.frameHash;
+      void captureSnapshot(ctx, session, session.maxWidth, session.maxHeight, false, false)
+        .then((snap) => {
+          if (
+            ctx.sessions.get(session.profileId) !== session ||
+            session.streamSubscribers <= 0 ||
+            session.page.isClosed()
+          ) {
+            return;
           }
-        }
-      })
-      .catch(() => {});
-  }, 550);
-  session.streamQuietTimer.unref?.();
+          if (snap === session.latestFrame && snap.frameHash && snap.frameHash !== prevHash) {
+            session.lastFanoutAt = Date.now();
+            session.streamQuietBackoffMs = QUIET_WATCHDOG_STEPS_MS[0];
+            for (const listener of session.listeners) {
+              try {
+                listener(snap);
+              } catch {
+                // Isolate observer callback errors.
+              }
+            }
+          } else {
+            const idx = QUIET_WATCHDOG_STEPS_MS.indexOf(
+              session.streamQuietBackoffMs as (typeof QUIET_WATCHDOG_STEPS_MS)[number],
+            );
+            session.streamQuietBackoffMs =
+              idx >= 0 && idx < QUIET_WATCHDOG_STEPS_MS.length - 1
+                ? QUIET_WATCHDOG_STEPS_MS[idx + 1]!
+                : QUIET_WATCHDOG_STEPS_MS[QUIET_WATCHDOG_STEPS_MS.length - 1]!;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (
+            ctx.sessions.get(session.profileId) === session &&
+            session.streamSubscribers > 0 &&
+            !session.page.isClosed() &&
+            session.streamQuietTimer === null
+          ) {
+            scheduleNext(session.streamQuietBackoffMs);
+          }
+        });
+    }, delayMs);
+    session.streamQuietTimer.unref?.();
+  };
+  scheduleNext(session.streamQuietBackoffMs || QUIET_WATCHDOG_STEPS_MS[0]);
 }
 
 export function maybeUnchangedFrame(

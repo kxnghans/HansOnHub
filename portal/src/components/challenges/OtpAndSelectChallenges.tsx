@@ -38,16 +38,17 @@ export function TakeoverHandoffChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-warn">Sign in</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        </div>
       </div>
       <div className="needs-you-meta-line">
         <SiteFavicon originOrHost={challenge.origin} mode={adapter.mode} size={13} className="site-favicon-inline" />
-        <span>{formatHost(challenge.origin)}</span>
+        <span className="mono">{formatHost(challenge.origin)}</span>
         <span className="needs-you-vdivider" aria-hidden="true" />
         <span>{challenge.profileName ?? challenge.profileId}</span>
       </div>
-      <div className="needs-you-actions">
+      <div className="needs-you-footer is-end">
         <button type="button" className="btn-secondary btn-sm" disabled={busy || !adapter.respondChallenge}
           onClick={() => void respond({ decision: "cancel" })}>Dismiss</button>
         <button type="button" className="btn-primary btn-sm" disabled={!adapter.takeover || !onOpenTakeover || !challenge.nodeId}
@@ -119,7 +120,9 @@ export function OtpChallengeCard({
           <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">
             {formatHost(challenge.domain)}
-            {challenge.returnHost ? ` → ${formatHost(challenge.returnHost)}` : ""}
+            {challenge.returnHost && formatHost(challenge.returnHost) !== formatHost(challenge.domain)
+              ? ` → ${formatHost(challenge.returnHost)}`
+              : ""}
           </span>
         </span>
         {challenge.account ? (
@@ -264,15 +267,19 @@ export function AccountSelectChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        </div>
       </div>
       <div className="needs-you-meta-line">
         <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
-        <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
+        <span className="mono">{formatHost(challenge.origin || challenge.domain)}</span>
       </div>
 
       <div className="needs-you-vault-groups">
-        {groups.map((group) => (
+        {groups.map((group) => {
+          const cardHost = formatHost(challenge.origin || challenge.domain);
+          return (
           <div key={group.vaultId} className="needs-you-vault-group">
             <div className="needs-you-divider" aria-hidden="true" />
             <div className="needs-you-vault-header">
@@ -284,6 +291,7 @@ export function AccountSelectChallengeCard({
             <div className="needs-you-choice-list" role={multi ? "group" : "radiogroup"}>
               {group.items.map((acct) => {
                 const checked = selectedAccounts.includes(acct.id);
+                const extraOrigin = acct.origin && formatHost(acct.origin) !== cardHost ? formatHost(acct.origin) : "";
                 return (
                   <label
                     key={acct.id}
@@ -298,9 +306,9 @@ export function AccountSelectChallengeCard({
                     />
                     <span className="needs-you-choice-copy">
                       <strong>{acct.label}</strong>
-                      {(acct.username || acct.origin) && (
+                      {(acct.username || extraOrigin) && (
                         <small className="mono">
-                          {[acct.username, acct.origin].filter(Boolean).join(" · ")}
+                          {[acct.username, extraOrigin].filter(Boolean).join(" · ")}
                         </small>
                       )}
                     </span>
@@ -309,14 +317,15 @@ export function AccountSelectChallengeCard({
               })}
             </div>
           </div>
-        ))}
+        );
+        })}
       </div>
 
       {canRemember && (
         <label className="needs-you-choice-row">
           <input type="checkbox" checked={rememberAccount} disabled={busy}
             onChange={(event) => setRememberAccount(event.currentTarget.checked)} />
-          <span>Remember this account for this client and site after sign-in is verified</span>
+          <span>Remember for this site</span>
         </label>
       )}
       <div className="needs-you-footer is-end">
@@ -340,7 +349,7 @@ export function AccountSelectChallengeCard({
             )
           }
         >
-          {selectedAccounts.length > 0 ? `Sign in (${selectedAccounts.length})` : "Sign in"}
+          {multi && selectedAccounts.length > 1 ? `Sign in (${selectedAccounts.length})` : "Sign in"}
         </button>
       </div>
       {error && <p className="needs-you-error" role="alert">{error}</p>}
@@ -372,12 +381,13 @@ export function SecretInsertChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-        <span className="badge is-warn">Ask</span>
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        </div>
       </div>
       <div className="needs-you-meta-line">
         <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
-        <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
+        <span className="mono">{formatHost(challenge.origin || challenge.domain)}</span>
         {challenge.vaultName && (
           <>
             <span className="needs-you-vdivider" aria-hidden="true" />
@@ -447,11 +457,13 @@ export function SecretSelectChallengeCard({
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        <div className="needs-you-head-meta">
+          <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
+        </div>
       </div>
       <div className="needs-you-meta-line">
         <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
-        <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
+        <span className="mono">{formatHost(challenge.origin || challenge.domain)}</span>
       </div>
 
       <div className="needs-you-vault-groups">
@@ -479,8 +491,8 @@ export function SecretSelectChallengeCard({
                       disabled={busy}
                       onChange={() => setSelectedSecret(item.id)}
                     />
-                    <span className="needs-you-choice-copy">
-                      <strong>{item.label}</strong>
+                    <span className="needs-you-choice-copy is-inline">
+                      <strong className="mono">{item.label}</strong>
                       <code className="needs-you-secret-mask mono">{item.maskedPreview || "••••••••"}</code>
                     </span>
                   </label>
