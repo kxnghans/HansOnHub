@@ -725,6 +725,10 @@ export const InteractToolInputShape = {
   waitState: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
   fields: z.array(FormFieldInputSchema).min(1).max(25).optional(),
   formFields: z.array(RequestFormInputFieldSchema).min(1).max(20).optional(),
+  replaceChallengeId: z.string().trim().min(1).max(128).optional()
+    .describe("Optional pending request_form_input challengeId to replace with only the remaining formFields."),
+  clearChallengeId: z.string().trim().min(1).max(128).optional()
+    .describe("Optional pending request_form_input challengeId to clear once all requested non-sensitive fields were answered in chat."),
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().min(1).max(400).optional(),
   saveToVaultEligible: z.boolean().optional().describe("Offer local vault save for two fields with saveToVaultKey username (text) and password (password)."),

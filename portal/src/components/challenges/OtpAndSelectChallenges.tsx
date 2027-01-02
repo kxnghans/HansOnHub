@@ -203,7 +203,7 @@ export function OtpChallengeCard({
           }}>Paste</button>
         <button
           type="button"
-          className="btn-secondary btn-sm"
+          className="btn-secondary btn-sm approval-btn-deny"
           disabled={busy}
           onClick={() => void respond({ decision: "deny" })}
         >
@@ -331,7 +331,7 @@ export function AccountSelectChallengeCard({
       <div className="needs-you-footer is-end">
         <button
           type="button"
-          className="btn-secondary btn-sm"
+          className="btn-secondary btn-sm approval-btn-deny"
           disabled={busy}
           onClick={() => void respond({ decision: "deny" })}
         >
@@ -408,7 +408,7 @@ export function SecretInsertChallengeCard({
       <div className="needs-you-footer is-end">
         <button
           type="button"
-          className="btn-secondary btn-sm"
+          className="btn-secondary btn-sm approval-btn-deny"
           disabled={busy}
           onClick={() => void respond({ decision: "deny" })}
         >
@@ -506,7 +506,7 @@ export function SecretSelectChallengeCard({
       <div className="needs-you-footer is-end">
         <button
           type="button"
-          className="btn-secondary btn-sm"
+          className="btn-secondary btn-sm approval-btn-deny"
           disabled={busy}
           onClick={() => void respond({ decision: "deny" })}
         >

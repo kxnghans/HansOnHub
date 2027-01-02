@@ -315,6 +315,45 @@
   color: var(--accent);
 }
 
+.needs-you-icon.is-good {
+  background: color-mix(in srgb, var(--good) 14%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--good) 38%, transparent);
+  color: color-mix(in srgb, var(--good) 82%, var(--ink));
+}
+
+.needs-you-icon.is-danger {
+  background: color-mix(in srgb, var(--danger) 15%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  color: color-mix(in srgb, var(--danger) 82%, var(--ink));
+}
+
+.needs-you-prompt-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.needs-you-setting-delta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.complete-form-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+@media (max-width: 560px) {
+  .complete-form-fields-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .needs-you-sep {
   color: var(--ink-muted);
   opacity: 0.65;
@@ -748,8 +787,15 @@
 }
 
 .approval-btn-deny {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 32%, var(--line));
+  color: color-mix(in srgb, var(--danger) 78%, var(--ink));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.approval-btn-deny:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--danger) 36%, transparent);
 }
 
 .approval-review-panel {

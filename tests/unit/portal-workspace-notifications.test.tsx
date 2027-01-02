@@ -330,7 +330,8 @@ describe("Portal policy notifications", () => {
     expect(paired).not.toContain("Setup progress");
     expect(html).toContain("Headed · 4 tabs");
     expect(html).toContain("Headless · 1 tab");
-    expect(html).toContain("Use local vault adapter adapter-");
+    expect(html).toContain("Local vault adapter");
+    expect(html).toContain("adapter-");
     expect(html).toContain("example.net");
     expect(html).toContain("example.org");
     expect(html).toContain("5m ago");

@@ -592,6 +592,8 @@ export interface InteractAction {
   waitState?: "visible" | "hidden" | "attached" | "detached";
   fields?: FormFieldInput[];
   formFields?: RequestFormInputField[];
+  replaceChallengeId?: string;
+  clearChallengeId?: string;
   title?: string;
   description?: string;
   saveToVaultEligible?: boolean;

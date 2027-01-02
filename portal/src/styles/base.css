@@ -634,15 +634,24 @@ summary:focus-visible {
 }
 
 .badge.is-good {
-  color: var(--good);
+  background: color-mix(in srgb, var(--good) 12%, var(--surface-alt));
+  border: 1px solid color-mix(in srgb, var(--good) 22%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--good) 12%, transparent);
+  color: color-mix(in srgb, var(--good) 76%, var(--ink));
 }
 
 .badge.is-warn {
-  color: var(--warm);
+  background: color-mix(in srgb, var(--warm) 12%, var(--surface-alt));
+  border: 1px solid color-mix(in srgb, var(--warm) 22%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--warm) 12%, transparent);
+  color: color-mix(in srgb, var(--warm) 78%, var(--ink));
 }
 
 .badge.is-danger {
-  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 13%, var(--surface-alt));
+  border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
+  color: color-mix(in srgb, var(--danger) 80%, var(--ink));
 }
 
 .inline-notice {

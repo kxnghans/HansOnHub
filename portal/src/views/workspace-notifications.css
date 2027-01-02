@@ -42,22 +42,147 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   margin-top: 1px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--warm) 14%, var(--surface));
-  color: var(--warm);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-elevated) 75%, transparent);
+  border: 1px solid var(--line-strong);
+  color: var(--ink-muted);
   flex-shrink: 0;
 }
 
+.notif-advisory-row.is-glass-warn,
+.notif-advisory-row.is-glass-danger,
+.notif-advisory-row.is-glass-good,
+.notif-advisory-row.is-glass-info,
 .notif-advisory-row.is-sync-notice {
+  position: relative;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--warm) 28%, var(--line));
-  background: color-mix(in srgb, var(--warm-wash) 45%, var(--surface-alt));
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 0;
+  -webkit-backdrop-filter: blur(18px) saturate(1.55);
+  backdrop-filter: blur(18px) saturate(1.55);
+}
+
+.notif-advisory-row.is-glass-warn::before,
+.notif-advisory-row.is-glass-danger::before,
+.notif-advisory-row.is-glass-good::before,
+.notif-advisory-row.is-glass-info::before,
+.notif-advisory-row.is-sync-notice::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.notif-advisory-row.is-glass-warn,
+.notif-advisory-row.is-sync-notice {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--warm) 12%, color-mix(in srgb, var(--surface-alt) 84%, transparent)) 0%,
+    color-mix(in srgb, var(--warm) 5%, color-mix(in srgb, var(--surface-alt) 88%, transparent)) 100%
+  );
+  box-shadow:
+    var(--shadow-sm),
+    inset 0 1px 0 color-mix(in srgb, var(--warm) 14%, transparent);
+}
+
+.notif-advisory-row.is-glass-warn::before,
+.notif-advisory-row.is-sync-notice::before {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--warm) 34%, transparent) 0%,
+    color-mix(in srgb, var(--warm) 11%, transparent) 46%,
+    color-mix(in srgb, var(--warm) 7%, transparent) 74%,
+    color-mix(in srgb, var(--warm) 22%, transparent) 100%
+  );
+}
+
+.notif-advisory-row.is-glass-warn .notif-advisory-icon,
+.notif-advisory-row.is-sync-notice .notif-advisory-icon {
+  background: color-mix(in srgb, var(--warm) 14%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--warm) 24%, transparent);
+  color: color-mix(in srgb, var(--warm) 84%, var(--ink));
+}
+
+.notif-advisory-row.is-glass-warn .notif-advisory-copy strong,
+.notif-advisory-row.is-sync-notice .notif-advisory-copy strong {
+  color: color-mix(in srgb, var(--warm) 62%, var(--ink));
+}
+
+.notif-advisory-row.is-glass-danger {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--danger) 13%, color-mix(in srgb, var(--surface-alt) 84%, transparent)) 0%,
+    color-mix(in srgb, var(--danger) 5%, color-mix(in srgb, var(--surface-alt) 88%, transparent)) 100%
+  );
+  box-shadow:
+    var(--shadow-sm),
+    inset 0 1px 0 color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.notif-advisory-row.is-glass-danger::before {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--danger) 36%, transparent) 0%,
+    color-mix(in srgb, var(--danger) 12%, transparent) 46%,
+    color-mix(in srgb, var(--danger) 7%, transparent) 74%,
+    color-mix(in srgb, var(--danger) 24%, transparent) 100%
+  );
+}
+
+.notif-advisory-row.is-glass-danger .notif-advisory-icon {
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: color-mix(in srgb, var(--danger) 84%, var(--ink));
+}
+
+.notif-advisory-row.is-glass-danger .notif-advisory-copy strong {
+  color: color-mix(in srgb, var(--danger) 68%, var(--ink));
+}
+
+.notif-advisory-row.is-glass-good {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--good) 12%, color-mix(in srgb, var(--surface-alt) 84%, transparent)) 0%,
+    color-mix(in srgb, var(--good) 4%, color-mix(in srgb, var(--surface-alt) 88%, transparent)) 100%
+  );
+  box-shadow:
+    var(--shadow-sm),
+    inset 0 1px 0 color-mix(in srgb, var(--good) 14%, transparent);
+}
+
+.notif-advisory-row.is-glass-good::before {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--good) 32%, transparent) 0%,
+    color-mix(in srgb, var(--good) 10%, transparent) 46%,
+    color-mix(in srgb, var(--good) 7%, transparent) 74%,
+    color-mix(in srgb, var(--good) 20%, transparent) 100%
+  );
+}
+
+.notif-advisory-row.is-glass-info {
+  background: color-mix(in srgb, var(--surface-alt) 86%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+
+.notif-advisory-row.is-glass-info::before {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--hh-mark-specular) 16%, transparent) 0%,
+    color-mix(in srgb, var(--line) 70%, transparent) 55%,
+    color-mix(in srgb, var(--hh-mark-specular) 10%, transparent) 100%
+  );
 }
 
 .notif-header {

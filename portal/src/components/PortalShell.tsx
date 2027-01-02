@@ -164,6 +164,12 @@ export function PortalShell({
 
       {toast && (
         <div className={`toast-bar is-${toast.tone}`} role="status" aria-live="polite">
+          <span className="toast-bar-icon" aria-hidden="true">
+            <PortalIcon
+              name={toast.tone === "good" ? "check" : toast.tone === "warn" || toast.tone === "danger" ? "alert" : "bell"}
+              size={15}
+            />
+          </span>
           <span>{toast.message}</span>
         </div>
       )}

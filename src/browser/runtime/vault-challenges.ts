@@ -14,7 +14,10 @@ import {
 import { isSensitiveProvisioningQr } from "../login/auth-wall-detection";
 import { getPageId } from "../local-login";
 import type { OwnedClientTab } from "../tab-manager";
-import type { CompleteFormCreateResult } from "./form-handoff";
+import type {
+  CompleteFormClearResult,
+  CompleteFormCreateResult,
+} from "./form-handoff";
 import { runtimeFillPaymentMethod } from "./vault-challenges/fill-payment";
 import { runtimeInsertVaultSecret } from "./vault-challenges/insert-secret";
 import { runtimeListAuthChallenges } from "./vault-challenges/list-challenges";
@@ -170,6 +173,7 @@ export async function runtimeRequestFormInput(
     title?: string;
     description?: string;
     saveToVaultEligible?: boolean;
+    replaceChallengeId?: string;
     dashboardBaseUrl?: string;
   },
 ): Promise<CompleteFormCreateResult> {
@@ -200,6 +204,7 @@ export async function runtimeRequestFormInput(
       title: input.title,
       description: input.description,
       saveToVaultEligible: input.saveToVaultEligible,
+      replaceChallengeId: input.replaceChallengeId,
       saveProvider: input.saveToVaultEligible ? loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults)?.provider : undefined,
       portalUrl,
     });
@@ -207,6 +212,28 @@ export async function runtimeRequestFormInput(
     host.onPendingRequestCreated?.();
     return created;
   }, { tabId: explicitTabId });
+}
+
+export function runtimeClearFormInput(
+  host: RuntimeVaultChallengesHost,
+  clientId: string,
+  challengeId: string,
+): CompleteFormClearResult {
+  if (!host.formHandoffs) {
+    return {
+      challengeId,
+      status: "not_found",
+      cleared: false,
+      summary: "Complete Form handoff manager is unavailable on this runtime.",
+    };
+  }
+  const result = host.formHandoffs.clearChallenge({
+    authChallenges: host.authChallenges,
+    challengeId,
+    clientId,
+  });
+  if (result.cleared) host.onPendingRequestCreated?.();
+  return result;
 }
 
 export async function runtimeRespondAuthChallenge(

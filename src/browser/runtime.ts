@@ -141,6 +141,7 @@ import type {
 import { isUnownedPageHumanActive } from "./runtime/unowned-tabs";
 import { CompleteFormHandoffManager } from "./runtime/form-handoff";
 import {
+  runtimeClearFormInput,
   runtimeFillPaymentMethod,
   runtimeInsertVaultSecret,
   runtimeListAuthChallenges,
@@ -551,7 +552,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return [...runtimeListAuthChallenges(this.vaultChallengesHost()), ...listTakeoverHandoffs(this.ctx)];
   }
   public requestVerification(clientId: string, profileId: string, input: Omit<RequestVerificationInput, "profileId">, options?: { dashboardBaseUrl?: string }) { return runtimeRequestVerification(this.vaultChallengesHost(), clientId, profileId, input, options); }
-  public requestFormInput(clientId: string, profileId: string, input: { tabId?: string; fields: ReadonlyArray<RequestFormInputField>; title?: string; description?: string; saveToVaultEligible?: boolean; dashboardBaseUrl?: string }) { return runtimeRequestFormInput(this.vaultChallengesHost(), clientId, profileId, input); }
+  public requestFormInput(clientId: string, profileId: string, input: { tabId?: string; fields: ReadonlyArray<RequestFormInputField>; title?: string; description?: string; saveToVaultEligible?: boolean; replaceChallengeId?: string; dashboardBaseUrl?: string }) { return runtimeRequestFormInput(this.vaultChallengesHost(), clientId, profileId, input); }
+  public clearFormInput(clientId: string, challengeId: string) { return runtimeClearFormInput(this.vaultChallengesHost(), clientId, challengeId); }
   public respondAuthChallenge(challengeId: string, payload: ExtendedChallengeResponsePayload) { return runtimeRespondAuthChallenge(this.vaultChallengesHost(), challengeId, payload); }
   public cancelAuthChallenge(challengeId: string): boolean { this.formHandoffs.cleanup(challengeId); return this.authChallenges.cancel(challengeId) || this.clearTakeoverHandoff(challengeId); }
   public clearTakeoverHandoff(handoffId: string, scope?: { clientId: string; profileId: string }): boolean {

@@ -298,6 +298,8 @@ export function CompleteFormCard({
   };
 
   const targetOrigin = challenge.origin || challenge.domain;
+  const hasSensitiveField = fields.some(isMaskedField);
+  const useCompactGrid = !hasSensitiveField && fields.length >= 2 && fields.length <= 6;
 
   return (
     <section
@@ -308,15 +310,15 @@ export function CompleteFormCard({
       <div className="needs-you-head">
         <div className="needs-you-title-row">
           <span className="needs-you-icon is-accent" aria-hidden="true">
-            <PortalIcon name="lock" size={14} />
+            <PortalIcon name={hasSensitiveField ? "lock" : "clipboard"} size={14} />
           </span>
-          <strong>{completeForm.title || "Complete form"}</strong>
+          <strong>{completeForm.title || (hasSensitiveField ? "Complete form" : "Agent needs details")}</strong>
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
         <div className="needs-you-head-meta">
           <NotificationAge timestamp={challenge.createdAt} nowMs={nowMs} />
-          <span className="badge is-good">Encrypted</span>
+          <span className="badge is-good">{hasSensitiveField ? "Encrypted" : "Form input"}</span>
         </div>
       </div>
 
@@ -328,12 +330,17 @@ export function CompleteFormCard({
           className="site-favicon-inline"
         />
         <span className="mono">{formatHost(targetOrigin)}</span>
-        {completeForm.description && (
+        {completeForm.description ? (
           <>
             <span className="needs-you-vdivider" aria-hidden="true" />
             <span>{completeForm.description}</span>
           </>
-        )}
+        ) : !hasSensitiveField ? (
+          <>
+            <span className="needs-you-vdivider" aria-hidden="true" />
+            <span>Fill here or reply in chat</span>
+          </>
+        ) : null}
       </div>
 
       <form
@@ -344,6 +351,7 @@ export function CompleteFormCard({
           void handleSubmit();
         }}
       >
+        <div className={useCompactGrid ? "complete-form-fields-grid" : "complete-form-fields"}>
         {fields.map((field) => {
           const masked = isMaskedField(field);
           const revealed = Boolean(revealedFields[field.fieldId]);
@@ -422,6 +430,7 @@ export function CompleteFormCard({
             </div>
           );
         })}
+        </div>
 
 
         {completeForm.saveProvider && (
@@ -446,7 +455,7 @@ export function CompleteFormCard({
         <div className="needs-you-footer is-end">
           <button
             type="button"
-            className="btn-secondary btn-sm"
+            className="btn-secondary btn-sm approval-btn-deny"
             disabled={busy}
             onClick={() => void handleCancelOrDeny("deny")}
           >
@@ -457,7 +466,7 @@ export function CompleteFormCard({
             className="btn-primary btn-sm"
             disabled={busy || !hasPublicKey || !adapter.respondChallenge}
           >
-            {busy ? "Encrypting…" : "Submit securely"}
+            {busy ? "Encrypting…" : hasSensitiveField ? "Submit securely" : "Send"}
           </button>
         </div>
       </form>

@@ -291,6 +291,9 @@ export function ProfilePolicies({
                 >
                   <div className="notif-card-top">
                     <div className="needs-you-title-row">
+                      <span className="needs-you-icon is-warn" aria-hidden="true">
+                        <PortalIcon name="zap" size={14} />
+                      </span>
                       <strong>Approval</strong>
                       <span className="needs-you-sep" aria-hidden="true">·</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
@@ -305,13 +308,19 @@ export function ProfilePolicies({
                   </div>
                   <div className="notif-divider" aria-hidden="true" />
                   <div className="notif-card-body is-stacked">
-                    <div className="pending-row-info">
-                      <div className="site-origin-line">
-                        <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
-                        <strong className="mono">{formatHost(item.origin)}</strong>
+                    <div className="needs-you-inner-box">
+                      <div className="needs-you-chip-row">
+                        <span className="needs-you-chip">
+                          <SiteFavicon originOrHost={item.origin} mode={mode} size={13} className="site-favicon-inline" />
+                          <span className="mono">{formatHost(item.origin)}</span>
+                        </span>
+                        <span className="needs-you-chip is-muted">
+                          <PortalIcon name="layers" size={12} />
+                          <span>{profile.name}</span>
+                        </span>
                       </div>
                       {item.targetSummary && (
-                        <p className="pending-reason">{item.targetSummary}</p>
+                        <p className="needs-you-prompt-note">{item.targetSummary}</p>
                       )}
                     </div>
 
@@ -350,6 +359,9 @@ export function ProfilePolicies({
                 >
                   <div className="notif-card-top">
                     <div className="needs-you-title-row">
+                      <span className="needs-you-icon" aria-hidden="true">
+                        <PortalIcon name="shield" size={14} />
+                      </span>
                       <strong>Policy</strong>
                       <span className="needs-you-sep" aria-hidden="true">·</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
@@ -362,20 +374,28 @@ export function ProfilePolicies({
                           {formatActionCategoryLabel(item.actionCategory)}
                         </span>
                       )}
-                      <span className="badge is-muted">{formatTierLabel(item.requestedTier)}</span>
+                      <span className={item.requestedTier === "auto" ? "badge is-good" : item.requestedTier === "block" ? "badge is-danger" : "badge is-warn"}>
+                        {formatTierLabel(item.requestedTier)}
+                      </span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                   </div>
                   <div className="notif-divider" aria-hidden="true" />
                   <div className="notif-card-body is-stacked">
-                    <div className="pending-row-info" title={item.reason || undefined}>
-                      <div className="site-origin-line">
-                        <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
-                        <strong className="mono">
-                          {useWildcard && wildcardOrigin
-                            ? formatSiteDisplayHost(wildcardOrigin)
-                            : formatHost(item.origin)}
-                        </strong>
+                    <div className="needs-you-inner-box" title={item.reason || undefined}>
+                      <div className="needs-you-chip-row">
+                        <span className="needs-you-chip">
+                          <SiteFavicon originOrHost={item.origin} mode={mode} size={13} className="site-favicon-inline" />
+                          <span className="mono">
+                            {useWildcard && wildcardOrigin
+                              ? formatSiteDisplayHost(wildcardOrigin)
+                              : formatHost(item.origin)}
+                          </span>
+                        </span>
+                        <span className="needs-you-chip is-muted">
+                          <PortalIcon name="layers" size={12} />
+                          <span>{profile.name}</span>
+                        </span>
                       </div>
                       {wildcardOrigin && (
                         <label className="wildcard-optin-chip">

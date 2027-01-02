@@ -697,6 +697,15 @@ function buildCustomAppPages() {
     <label>Deploy API Secret
       <input id="api-secret" name="api_token" type="password" placeholder="Paste API token" />
     </label>
+    <label>Confirmation Code
+      <input id="conf-code" name="confirmation_code" type="text" aria-label="Confirmation Code" placeholder="ABC123" />
+    </label>
+    <label>Last Name
+      <input id="last-name" name="last_name" type="text" aria-label="Last Name" placeholder="Hanson" />
+    </label>
+    <label>Postal Code
+      <input id="postal-code" name="postal_code" type="text" aria-label="Postal Code" placeholder="80202" />
+    </label>
   </div>
   <form class="panel" id="custom-pay">
     <h2>Billing Card ($24.00)</h2>
@@ -1104,6 +1113,60 @@ exit 1
         expect(payState.pan.replace(/\s+/g, "")).toBe(CUSTOM_CARD_PAN);
         expect(payState.csc).toBe(CUSTOM_CARD_CVC);
         expect(payState.paid).toBe(false);
+
+        // 11. Dynamic custom agent form input: 3-field prompt -> partial chat answer replaces with 1 remaining field -> full answer clears card
+        const readSnap = await hub.runtime.browser.readPage(clientId, profile.id, { includeSnapshot: true });
+        const refFor = (labelNeedle: string) => {
+          const match = (readSnap.refs ?? []).find((el) =>
+            `${el.name} ${el.context ?? ""}`.toLowerCase().includes(labelNeedle.toLowerCase()),
+          );
+          expect(match?.ref).toBeTruthy();
+          return match!.ref;
+        };
+        const confRef = refFor("confirmation code");
+        const lnameRef = refFor("last name");
+        const zipRef = refFor("postal code");
+
+        const form1 = await hub.runtime.browser.requestFormInput(clientId, profile.id, {
+          title: "Flight check-in details",
+          fields: [
+            { ref: confRef, label: "Confirmation code", inputType: "text", required: true },
+            { ref: lnameRef, label: "Last name", inputType: "text", required: true },
+            { ref: zipRef, label: "Postal code", inputType: "text", required: true },
+          ],
+        });
+        expect(form1.deliverySurface).toBe("dual");
+        expect(form1.fieldCount).toBe(3);
+
+        await viewer.locator(".page-refresh-btn").click();
+        const formCard1 = viewer.locator('section[aria-label="Flight check-in details"]');
+        await formCard1.waitFor({ timeout: 6000 });
+        expect(await formCard1.locator("input").count()).toBe(3);
+
+        // User answers Confirmation code + Last name in chat -> agent updates notification to ONLY Postal code!
+        const form2 = await hub.runtime.browser.requestFormInput(clientId, profile.id, {
+          title: "Flight check-in details",
+          replaceChallengeId: form1.challengeId,
+          fields: [{ ref: zipRef, label: "Postal code", inputType: "text", required: true }],
+        });
+        expect(form2.replacedChallengeIds).toContain(form1.challengeId);
+        expect(form2.fieldCount).toBe(1);
+
+        await viewer.locator(".page-refresh-btn").click();
+        await viewer.waitForFunction(() => {
+          const cards = document.querySelectorAll('section[aria-label="Flight check-in details"]');
+          return cards.length === 1 && cards[0]!.querySelectorAll("input").length === 1;
+        });
+
+        // Unrelated client cannot clear another client's form notification
+        const wrongClear = hub.runtime.browser.clearFormInput("other-client", form2.challengeId);
+        expect(wrongClear.cleared).toBe(false);
+
+        // User answers final field in chat -> agent clears notification completely!
+        const cleared = hub.runtime.browser.clearFormInput(clientId, form2.challengeId);
+        expect(cleared.cleared).toBe(true);
+        await viewer.locator(".page-refresh-btn").click();
+        await formCard1.waitFor({ state: "hidden", timeout: 6000 });
       } finally {
         await viewerBrowser.close().catch(() => {});
         await cdpConn.close().catch(() => {});

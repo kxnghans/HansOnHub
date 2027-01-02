@@ -62,14 +62,22 @@ export interface BoundFormRecord {
 export interface CompleteFormCreateResult {
   challengeId: string;
   status: "form_input_required";
-  deliverySurface: "portal_only";
+  deliverySurface: "portal_only" | "dual";
   origin: string;
   fieldCount: number;
   expiresAt: string;
   portalUrl: string;
   tabId?: string;
+  replacedChallengeIds?: string[];
   summary: string;
   next_action: string;
+}
+
+export interface CompleteFormClearResult {
+  challengeId: string;
+  status: "cleared" | "not_found";
+  cleared: boolean;
+  summary: string;
 }
 
 export interface CompleteFormFulfillResult {
@@ -317,6 +325,7 @@ export class CompleteFormHandoffManager {
     description?: string;
     saveToVaultEligible?: boolean;
     saveProvider?: LoginProvider;
+    replaceChallengeId?: string;
     portalUrl: string;
     ttlMs?: number;
     resolveFieldRef?: (page: Page, ref: string) => Promise<{ handle: ElementHandle<HTMLElement | SVGElement>; targetUrl: string }>;
@@ -386,6 +395,25 @@ export class CompleteFormHandoffManager {
         ? params.saveProvider : undefined;
       const saveToVaultEligible = !!saveProvider;
 
+      const hasSensitiveField = specs.some((field) => field.sensitive === true);
+      const deliverySurface: "portal_only" | "dual" = hasSensitiveField ? "portal_only" : "dual";
+
+      // Supersede any prior pending form card owned by this client on the same tab/page
+      // (plus an explicit replaceChallengeId owned by this client) so Portal never stacks stale cards.
+      const replacedChallengeIds: string[] = [];
+      for (const [priorId, prior] of [...this.records.entries()]) {
+        if (prior.clientId !== params.clientId) continue;
+        const explicitMatch = Boolean(params.replaceChallengeId && priorId === params.replaceChallengeId);
+        const sameTabMatch =
+          prior.profileId === params.profileId &&
+          (params.tabId ? prior.tabId === params.tabId : prior.pageId === pageId);
+        if (explicitMatch || sameTabMatch) {
+          params.authChallenges.cancel(priorId);
+          this.cleanup(priorId);
+          replacedChallengeIds.push(priorId);
+        }
+      }
+
       const completeForm: CompleteFormPayload = {
         ...(params.title ? { title: params.title } : {}),
         ...(params.description ? { description: params.description } : {}),
@@ -393,7 +421,7 @@ export class CompleteFormHandoffManager {
       };
       const challenge = params.authChallenges.create({
         clientId: params.clientId, profileId: params.profileId, origin, pageId, pageUrl,
-        kind: "complete_form", portalKind: "complete_form", deliverySurface: "portal_only",
+        kind: "complete_form", portalKind: "complete_form", deliverySurface,
         completeForm, nonce, ttlMs,
       });
 
@@ -414,19 +442,47 @@ export class CompleteFormHandoffManager {
       return {
         challengeId: challenge.challengeId,
         status: "form_input_required",
-        deliverySurface: "portal_only",
+        deliverySurface,
         origin,
         fieldCount: specs.length,
         expiresAt,
         portalUrl: params.portalUrl,
         ...(params.tabId ? { tabId: params.tabId } : {}),
+        ...(replacedChallengeIds.length > 0 ? { replacedChallengeIds } : {}),
         summary: `Created encrypted Complete Form request (${specs.length} field${specs.length === 1 ? "" : "s"}) on ${origin}.`,
-        next_action: "Ask the operator to fill the Complete Form card in Control Portal. Values are E2EE blind-filled and never submitted.",
+        next_action: hasSensitiveField
+          ? "Ask the operator to fill the Complete Form card in Control Portal. Values are E2EE blind-filled and never submitted."
+          : "The operator can fill the form card in Control Portal or reply in chat. If they answer some fields in chat, fill them and call request_form_input again with only the remaining fields (replacing this notification), or call request_form_input with clearChallengeId once all fields are answered.",
       };
     } catch (error) {
       disposeBindings(bindings.values());
       throw error;
     }
+  }
+
+  public clearChallenge(params: {
+    authChallenges: SignInChallengeRegistry;
+    challengeId: string;
+    clientId: string;
+  }): CompleteFormClearResult {
+    this.pruneExpired();
+    const rec = this.records.get(params.challengeId);
+    if (!rec || rec.clientId !== params.clientId) {
+      return {
+        challengeId: params.challengeId,
+        status: "not_found",
+        cleared: false,
+        summary: "No matching pending form notification was found for this client.",
+      };
+    }
+    params.authChallenges.cancel(params.challengeId);
+    this.cleanup(params.challengeId);
+    return {
+      challengeId: params.challengeId,
+      status: "cleared",
+      cleared: true,
+      summary: "Cleared pending form notification.",
+    };
   }
 
   public getBinding(challengeId: string): BoundFormRecord | undefined {

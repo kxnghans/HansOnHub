@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { PortalLiveChallenge } from "../../types";
 import { formatHost } from "../../utils/workspace";
 import { ClientBadge } from "../ClientBadge";
-import { PortalIcon } from "../Icons";
+import { BrowserIdentityIcon, PortalIcon } from "../Icons";
 import { PortalModal } from "../Modals";
 import { NotificationAge } from "../NotificationAge";
 import { SiteFavicon } from "../SiteFavicon";
@@ -348,7 +348,7 @@ export function PaymentFillChallengeCard({
       <div className="needs-you-footer is-end">
         <button
           type="button"
-          className="btn-secondary btn-sm"
+          className="btn-secondary btn-sm approval-btn-deny"
           disabled={busy}
           onClick={() => void respond({ decision: "deny" })}
         >
@@ -416,39 +416,50 @@ export function SystemActionChallengeCard({
         </div>
       </div>
 
-      {(challenge.nodeName || challenge.browserName) && (
-        <div className="needs-you-meta-line">
-          {challenge.nodeName && <span className="mono">{challenge.nodeName}</span>}
-          {challenge.nodeName && challenge.browserName && (
-            <span className="needs-you-vdivider" aria-hidden="true" />
-          )}
-          {challenge.browserName && <span>{challenge.browserName}</span>}
-        </div>
-      )}
+      <div className="needs-you-chip-row">
+        {challenge.nodeName && (
+          <span className="needs-you-chip">
+            <PortalIcon name="laptop" size={12} />
+            <span>{challenge.nodeName}</span>
+          </span>
+        )}
+        {challenge.browserName && (
+          <span className="needs-you-chip">
+            <BrowserIdentityIcon browserKind={challenge.browserName} size={13} decorative />
+            <span>{challenge.browserName}</span>
+          </span>
+        )}
+        {challenge.profileName && (
+          <span className="needs-you-chip is-muted">
+            <PortalIcon name="layers" size={12} />
+            <span>{challenge.profileName}</span>
+          </span>
+        )}
+      </div>
+
       {challenge.promptText && (
-        <p className="needs-you-detail">{challenge.promptText}</p>
+        <div className="needs-you-inner-box">
+          <p className="needs-you-prompt-note">{challenge.promptText}</p>
+        </div>
       )}
 
-      <div className="needs-you-footer">
-        <span className="needs-you-profile-label mono">{challenge.profileName}</span>
-        <div className="needs-you-actions">
-          <button
-            type="button"
-            className="btn-secondary btn-sm"
-            disabled={busy}
-            onClick={() => void respond({ decision: "deny" })}
-          >
-            Deny
-          </button>
-          <button
-            type="button"
-            className="btn-primary btn-sm"
-            disabled={busy}
-            onClick={() => void respond({ decision: "approve" })}
-          >
-            Approve
-          </button>
-        </div>
+      <div className="needs-you-footer is-end">
+        <button
+          type="button"
+          className="btn-secondary btn-sm approval-btn-deny"
+          disabled={busy}
+          onClick={() => void respond({ decision: "deny" })}
+        >
+          Deny
+        </button>
+        <button
+          type="button"
+          className="btn-primary btn-sm"
+          disabled={busy}
+          onClick={() => void respond({ decision: "approve" })}
+        >
+          Approve
+        </button>
       </div>
       {error && <p className="needs-you-error" role="alert">{error}</p>}
     </section>

@@ -56,7 +56,6 @@ import {
 } from "../../utils/workspace";
 import {
   formatVersionDelta,
-  PENDING_SETTING_OPTIONS,
   renderInlineStatus,
   SETTING_DECISION_OPTIONS,
   TIER_OPTIONS,
@@ -476,7 +475,7 @@ export function WorkspaceNotifications({
     }
   }, [highlightId]);
 
-  /* Render a compact setting-proposal row inside Device requests or Other requests disclosures. */
+  /* Render a structured setting-proposal card inside Notifications. */
   const renderSettingProposalRow = (item: PortalSettingProposal) => {
     const focusId = `setting:${item.id}`;
     const resolved = resolvedSettings[item.id];
@@ -489,21 +488,43 @@ export function WorkspaceNotifications({
         data-focus-id={focusId}
         role="listitem"
         className={[
-          "pending-row",
+          "panel-card needs-you-strip",
           resolved ? "is-resolved" : "",
           highlightId === focusId ? "is-search-highlight" : "",
         ]
           .filter(Boolean)
           .join(" ")}
       >
-        <div className="pending-row-info" title={item.reason || undefined}>
-          <div className="site-origin-line">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="sliders" size={14} />
+            </span>
             <strong>{settingLabel}</strong>
+            {item.clientId && (
+              <>
+                <span className="needs-you-sep" aria-hidden="true">·</span>
+                <ClientBadge client={formatClientName(item.clientId)} size="xs" />
+              </>
+            )}
+          </div>
+          <div className="needs-you-head-meta">
             {renderInlineStatus(resolved?.state)}
-            <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
             <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
             {expiry && <span className="muted-tag">{expiry}</span>}
           </div>
+        </div>
+
+        <div className="needs-you-inner-box needs-you-secret-row">
+          <div className="needs-you-choice-copy">
+            <span className="needs-you-setting-delta">
+              <span>{item.requestedValue ? "Off → On" : "On → Off"}</span>
+            </span>
+            {item.reason && <small>{item.reason}</small>}
+          </div>
+          <span className={item.requestedValue ? "badge is-good" : "badge is-muted"}>
+            Turn {item.requestedValue ? "On" : "Off"}
+          </span>
         </div>
 
         {resolved ? (
@@ -519,21 +540,22 @@ export function WorkspaceNotifications({
             options={SETTING_DECISION_OPTIONS}
           />
         ) : (
-          <SegmentedControl
-            className="decision-control is-pending-decision"
-            ariaLabel={`Allow or decline ${settingLabel}`}
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            value="pending"
-            onChange={(decision) => {
-              if (decision !== "pending") {
-                onDecideSettingProposal(item, decision);
-              }
-            }}
-            options={PENDING_SETTING_OPTIONS}
-          />
+          <div className="needs-you-footer is-end">
+            <button
+              type="button"
+              className="btn-secondary btn-sm approval-btn-deny"
+              onClick={() => onDecideSettingProposal(item, "denied")}
+            >
+              Decline
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => onDecideSettingProposal(item, "approved")}
+            >
+              Allow
+            </button>
+          </div>
         )}
       </div>
     );
@@ -628,6 +650,20 @@ export function WorkspaceNotifications({
 
   const renderAdvisoryRow = (advisory: PortalSystemAdvisory) => {
     const isSyncNotice = advisory.kind === "sync_warning" || advisory.kind === "runtime_warning";
+    const isDangerAdvisory =
+      advisory.kind === "billing_past_due" ||
+      advisory.kind === "relay_cap_reached" ||
+      (advisory.kind === "pairing_token_expiring" && !advisory.dismissible);
+    const isWarnAdvisory =
+      isSyncNotice ||
+      advisory.kind === "relay_cap_warning" ||
+      (advisory.kind === "pairing_token_expiring" && advisory.dismissible);
+    const glassTone = isDangerAdvisory
+      ? "is-glass-danger"
+      : isWarnAdvisory
+        ? "is-glass-warn"
+        : "is-glass-info";
+    const iconName = isDangerAdvisory || isWarnAdvisory ? "alert" : "monitor";
     return (
       <div
         key={advisory.id}
@@ -635,17 +671,16 @@ export function WorkspaceNotifications({
         className={
           [
             "line-row notif-advisory-row",
+            glassTone,
             isSyncNotice ? "is-sync-notice" : "",
             highlightId === advisory.id ? "is-search-highlight" : "",
           ].filter(Boolean).join(" ")
         }
       >
         <div className="person notif-advisory-body">
-          {isSyncNotice && (
-            <span className="notif-advisory-icon" aria-hidden="true">
-              <PortalIcon name="alert" size={14} />
-            </span>
-          )}
+          <span className="notif-advisory-icon" aria-hidden="true">
+            <PortalIcon name={iconName} size={14} />
+          </span>
           <div className="notif-advisory-copy">
             <strong>{advisory.title}</strong>
             <small>{advisory.message}</small>
@@ -854,33 +889,52 @@ export function WorkspaceNotifications({
                 data-focus-id={`device-pair:${item.id}`}
                 className={
                   highlightId === `device-pair:${item.id}`
-                    ? "pending-row is-search-highlight"
-                    : "pending-row"
+                    ? "panel-card needs-you-strip is-search-highlight"
+                    : "panel-card needs-you-strip"
                 }
               >
-                <div className="pending-row-info">
-                  <div className="site-origin-line">
-                    <OsIdentityIcon platform={item.platform} size={14} decorative />
+                <div className="needs-you-head">
+                  <div className="needs-you-title-row">
+                    <span className="needs-you-icon is-accent" aria-hidden="true">
+                      <PortalIcon name="shield" size={14} />
+                    </span>
                     <strong>Re-pair request · {item.nodeName}</strong>
+                  </div>
+                  <div className="needs-you-head-meta">
                     <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
-                    {item.codeHint && <span className="badge is-muted mono">{item.codeHint}</span>}
                     {expiry && <span className="muted-tag">{expiry}</span>}
                   </div>
-                  <div className="muted-tag">
-                    {[
-                      item.clientGeo || item.clientIp,
-                      `v${item.daemonVersion}`,
-                      "Confirm terminal code",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </div>
                 </div>
-                <div className="row-actions notif-row-actions-end">
+                <div className="needs-you-inner-box needs-you-secret-row">
+                  <div className="needs-you-chip-row">
+                    <span className="needs-you-chip">
+                      <OsIdentityIcon platform={item.platform} size={13} decorative />
+                      <span>
+                        {item.platform === "darwin" ? "macOS" : item.platform === "win32" ? "Windows" : item.platform === "linux" ? "Linux" : item.platform}
+                      </span>
+                    </span>
+                    {(item.clientGeo || item.clientIp) && (
+                      <span className="needs-you-chip is-muted">
+                        <span>{item.clientGeo || item.clientIp}</span>
+                      </span>
+                    )}
+                    {item.daemonVersion && (
+                      <span className="needs-you-chip is-muted">
+                        <span className="mono">v{item.daemonVersion}</span>
+                      </span>
+                    )}
+                  </div>
+                  {item.codeHint && (
+                    <code className="needs-you-secret-mask mono" aria-label="Terminal pairing code hint">
+                      {item.codeHint}
+                    </code>
+                  )}
+                </div>
+                <div className="needs-you-footer is-end">
                   {adapter.denyOwnedDevicePairing && (
                     <button
                       type="button"
-                      className="btn-secondary btn-sm"
+                      className="btn-secondary btn-sm approval-btn-deny"
                       disabled={isDenying}
                       onClick={() => void denyOwnedPairing(item)}
                     >
@@ -1056,31 +1110,58 @@ export function WorkspaceNotifications({
               </div>
             );
           })}
-          {pendingVaultPlugins.map((item) => (
-            <div key={item.id} className="pending-row">
-              <div className="pending-row-info">
-                <div className="site-origin-line">
-                  <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
-                  <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
+          {pendingVaultPlugins.map((item) => {
+            const pluginNode = item.nodeId ? nodeById.get(item.nodeId) : undefined;
+            const pluginProfile = resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId;
+            return (
+            <div key={item.id} className="panel-card needs-you-strip pending-row">
+              <div className="needs-you-head">
+                <div className="needs-you-title-row">
+                  <span className="needs-you-icon" aria-hidden="true">
+                    <PortalIcon name="key" size={14} />
+                  </span>
+                  <strong>Local vault adapter</strong>
+                  <span className="needs-you-sep" aria-hidden="true">·</span>
+                  <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                 </div>
-                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · <span className="mono">{formatHost(item.origin)}</span></div>
-                <div className="muted-tag">{item.nodeId ? nodeById.get(item.nodeId)?.name ?? item.nodeId : "This device"} only · governed by Secrets &amp; sign-in</div>
+                <div className="needs-you-head-meta">
+                  <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
+                  <span className="badge is-muted mono">{item.adapterId.slice(0, 8)}</span>
+                </div>
               </div>
-              <div className="row-actions notif-row-actions-end">
-                <button type="button" className="btn-secondary btn-sm" disabled={vaultPluginDecision !== null}
+              <div className="needs-you-chip-row">
+                <span className="needs-you-chip">
+                  <SiteFavicon originOrHost={item.origin} mode={mode} size={13} className="site-favicon-inline" />
+                  <span className="mono">{formatHost(item.origin)}</span>
+                </span>
+                <span className="needs-you-chip is-muted">
+                  <PortalIcon name="layers" size={12} />
+                  <span>{pluginProfile}</span>
+                </span>
+                <span className="needs-you-chip is-muted">
+                  {pluginNode?.platform ? (
+                    <OsIdentityIcon platform={pluginNode.platform} size={12} decorative />
+                  ) : (
+                    <PortalIcon name="laptop" size={12} />
+                  )}
+                  <span>{pluginNode?.name ?? (item.nodeId || "This device")}</span>
+                </span>
+              </div>
+              <div className="needs-you-footer is-end">
+                <button type="button" className="btn-secondary btn-sm approval-btn-deny" disabled={vaultPluginDecision !== null}
                   onClick={() => void decideVaultPlugin(item, "deny")}>Deny</button>
                 <button type="button" className="btn-primary btn-sm" disabled={vaultPluginDecision !== null}
                   onClick={() => void decideVaultPlugin(item, "approve")}>Approve</button>
               </div>
             </div>
-          ))}
+            );
+          })}
           {profiles.map((profile) => {
             const pKey = makeProfileKey(profile.nodeId, profile.id);
             const pendingApprovals = ownershipBuckets.approvalsByProfile.get(pKey) ?? [];
             const visibleProposals = profile.isProtected ? [] : (ownershipBuckets.proposalsByProfile.get(pKey) ?? []);
             return pendingApprovals.length || visibleProposals.length ? (
               <section key={pKey} aria-label={profile.name}>
-                <h3 className="hub-section-kicker">{profile.name}</h3>
                 <ProfilePolicies
                   {...{
                     adapter,
@@ -1133,6 +1214,9 @@ export function WorkspaceNotifications({
                 >
                   <div className="notif-card-top">
                     <div className="needs-you-title-row">
+                      <span className="needs-you-icon" aria-hidden="true">
+                        <PortalIcon name="shield" size={14} />
+                      </span>
                       <strong>Policy</strong>
                       <span className="needs-you-sep" aria-hidden="true">·</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
@@ -1140,13 +1224,15 @@ export function WorkspaceNotifications({
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
                       <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
-                      <span className="badge is-muted">{formatTierLabel(item.requestedTier)}</span>
+                      <span className={item.requestedTier === "auto" ? "badge is-good" : item.requestedTier === "block" ? "badge is-danger" : "badge is-warn"}>
+                        {formatTierLabel(item.requestedTier)}
+                      </span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                   </div>
                   <div className="notif-divider" aria-hidden="true" />
                   <div className="notif-card-body is-stacked">
-                    <div className="pending-row-info">
+                    <div className="needs-you-inner-box">
                       <div className="site-origin-line">
                         <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
                         <strong className="mono">{formatHost(item.origin)}</strong>
@@ -1189,6 +1275,9 @@ export function WorkspaceNotifications({
                 >
                   <div className="notif-card-top">
                     <div className="needs-you-title-row">
+                      <span className="needs-you-icon is-warn" aria-hidden="true">
+                        <PortalIcon name="zap" size={14} />
+                      </span>
                       <strong>Approval</strong>
                       <span className="needs-you-sep" aria-hidden="true">·</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
@@ -1202,7 +1291,7 @@ export function WorkspaceNotifications({
                   </div>
                   <div className="notif-divider" aria-hidden="true" />
                   <div className="notif-card-body is-stacked">
-                    <div className="pending-row-info">
+                    <div className="needs-you-inner-box">
                       <div className="site-origin-line">
                         <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
                         <strong className="mono">{formatHost(item.origin)}</strong>

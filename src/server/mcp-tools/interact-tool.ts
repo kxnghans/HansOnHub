@@ -1,5 +1,8 @@
 import type { RequestFormInputField } from "@hansonhub/contracts/agent-secrets";
-import type { CompleteFormCreateResult } from "../../browser/runtime/form-handoff";
+import type {
+  CompleteFormClearResult,
+  CompleteFormCreateResult,
+} from "../../browser/runtime/form-handoff";
 import { classifyEscalationTier } from "../../browser/runtime/auth-challenges";
 import { mcpRequestSignal } from "../../core/recovery";
 
@@ -13,9 +16,11 @@ interface FormInputCapableRuntime {
       title?: string;
       description?: string;
       saveToVaultEligible?: boolean;
+      replaceChallengeId?: string;
       dashboardBaseUrl?: string;
     },
   ): Promise<CompleteFormCreateResult>;
+  clearFormInput?(clientId: string, challengeId: string): CompleteFormClearResult;
 }
 import { logDaemonEvent } from "../daemon-log";
 import { fileTransferSteps, frictionSteps } from "../mcp-recovery-guidance";
@@ -99,6 +104,15 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
         const hasCoords = args.x !== undefined && args.y !== undefined;
         const hasText = Boolean(args.text && args.text.trim().length > 0);
         if (normalizedType === "request_form_input") {
+          const formRuntime = browser as FormInputCapableRuntime;
+          if (args.clearChallengeId && (!Array.isArray(args.formFields) || args.formFields.length === 0)) {
+            if (typeof formRuntime.clearFormInput !== "function") {
+              throw new HansonError("INTERNAL_ERROR", "Complete Form handoff is unavailable on this runtime");
+            }
+            const cleared = formRuntime.clearFormInput(clientId, args.clearChallengeId);
+            if (cleared.cleared) onPendingRequestCreated?.();
+            return jsonTextResult(cleared);
+          }
           const pausedRecovery = store.recovery?.state(args.profileId);
           if (pausedRecovery?.paused) {
             throw new HansonError(
@@ -110,10 +124,9 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
           if (!Array.isArray(args.formFields) || args.formFields.length === 0) {
             throw new HansonError(
               "VALIDATION_ERROR",
-              'Action "request_form_input" requires a non-empty formFields array (1..20 items with @e... refs).',
+              'Action "request_form_input" requires a non-empty formFields array (1..20 items with @e... refs), or clearChallengeId to clear an existing card.',
             );
           }
-          const formRuntime = browser as FormInputCapableRuntime;
           if (typeof formRuntime.requestFormInput !== "function") {
             throw new HansonError("INTERNAL_ERROR", "Complete Form handoff is unavailable on this runtime");
           }
@@ -123,6 +136,7 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
             title: args.title,
             description: args.description,
             saveToVaultEligible: args.saveToVaultEligible,
+            ...(args.replaceChallengeId ? { replaceChallengeId: args.replaceChallengeId } : {}),
             dashboardBaseUrl,
           });
           store.appendAudit({
