@@ -26,6 +26,8 @@ export interface PortalOutdatedNode {
   deviceKey: string;
   eligibility: UpdateEligibility;
   reason?: string;
+  /** Secondary recovery: the command to run on that device, only shown when Update is not available. */
+  command: string;
   activeTabs: number;
   busy: boolean;
 }
@@ -43,12 +45,14 @@ export const defaultSelected = (item: Pick<PortalOutdatedNode, "eligibility">) =
 export const installKey = (item: Pick<PortalOutdatedNode, "lane" | "nodeId">) => `${item.lane}:${item.nodeId}`;
 
 const ALL_LANES: readonly UpdateLane[] = ["stable", "beta", "development"];
+const SERVICE_COMMAND = "hansonhub service install";
+const UPDATE_COMMAND = "hansonhub update";
 const IN_FLIGHT = new Set(["pending", "downloading", "waiting", "restarting"]);
 
 type Update = NonNullable<PortalNode["serviceUpdate"]>;
 type PlanNode = Pick<PortalNode, "id" | "status"> & Partial<Pick<PortalNode, "name" | "platform" | "daemonVersion" | "serviceUpdate" | "loginService" | "isPeer">>;
 
-function classify(node: PlanNode, su: Update | undefined, lane: UpdateLane, authorized: readonly UpdateLane[]): [UpdateEligibility, string?] {
+function classify(node: PlanNode, su: Update | undefined, lane: UpdateLane, authorized: readonly UpdateLane[]): [UpdateEligibility, string?, string?] {
   if (!authorized.includes(lane)) return ["unauthorized", `Sign in to ${LANE_LABEL[lane]} to update this install.`];
   if (node.status !== "online") return ["offline", "Offline. Update once it reconnects."];
   if (node.isPeer) return ["manual", "Managed from its own dashboard."];
@@ -58,12 +62,12 @@ function classify(node: PlanNode, su: Update | undefined, lane: UpdateLane, auth
     return ["mismatch", `${LANE_LABEL[lane]} install is on the ${su.channel} channel. Migrating needs its own review.`];
   }
   const service = su.serviceState ?? (node.loginService === "opted_out" ? "opted_out" : node.loginService === "missing" ? "missing" : undefined);
-  if (service === "opted_out") return ["opted_out", "Startup at login is turned off on this device."];
+  if (service === "opted_out") return ["opted_out", "Startup at login is turned off on this device.", SERVICE_COMMAND];
   if (service === "unsupported") return ["unsupported", "This install type updates from the command line."];
   if (service === "missing") {
     return su.canEnableManaged
       ? ["enable_managed", "Turns on startup at login for this install, then updates it."]
-      : ["manual", "Startup service is missing. Run the setup command on the device."];
+      : ["manual", "Startup service is missing. Run the setup command on the device.", SERVICE_COMMAND];
   }
   if (!su.canRemoteUpdate) return ["manual", "Updates from the command line."];
   return ["ready"];
@@ -104,10 +108,10 @@ export function deriveOutdatedNodes(nodes: readonly PlanNode[] = [], ctx: Update
     const channel = su?.channel ?? LANE_CHANNEL[lane];
     const targetVersion = channel && catalog.get(`${lane}:${channel}`);
     if (!targetVersion || compareDaemonSemver(currentVersion, targetVersion) >= 0) return [];
-    const [eligibility, reason] = classify(node, su, lane, authorized);
+    const [eligibility, reason, command] = classify(node, su, lane, authorized);
     return [{ nodeId: node.id, nodeName: node.name?.trim() || node.id, platform: node.platform || "unknown", status: node.status,
       currentVersion, targetVersion, lane, channel: su?.channel, channelVerified: Boolean(su?.channel),
-      deviceKey: su?.deviceId ?? `node:${node.id}`, eligibility, reason, activeTabs: su?.activeTabs ?? 0,
+      deviceKey: su?.deviceId ?? `node:${node.id}`, eligibility, reason, command: command ?? UPDATE_COMMAND, activeTabs: su?.activeTabs ?? 0,
       busy: Boolean(su && IN_FLIGHT.has(su.updateState)) }];
   }).sort((a, b) => {
     if (a.status === "online" && b.status !== "online") return -1;
