@@ -51,7 +51,7 @@ export async function runtimeEmitAgentVisualAction(
       toY: overlay.toY,
       tabUrl: typeof page.url === "function" ? page.url() : undefined,
     });
-  if (streamActive) {
+  if (watchActive) {
     ctx.takeoverSessions.recordAgentAction(profileId, event);
   }
   const handle = ctx.launcher.getAttachedHandle(profileId);
@@ -226,7 +226,9 @@ export async function runtimeInteract(
       onVisualAction: (page, overlay, telemetry) =>
         runtimeEmitAgentVisualAction(ctx, safeId, page, overlay, telemetry),
       isWatched: () => {
-        if (ctx.takeoverSessions.isActive(safeId)) return true;
+        if (ctx.takeoverSessions.isActive(safeId) && ctx.takeoverSessions.getMode(safeId) !== "control") {
+          return true;
+        }
         const attached = ctx.launcher.getAttachedHandle(safeId);
         return Boolean(attached && !attached.state.headless);
       },

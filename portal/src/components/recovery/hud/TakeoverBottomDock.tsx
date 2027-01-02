@@ -80,7 +80,7 @@ export function TakeoverBottomDock({
 
   return (
     <div className="takeover-floating-bottom" onFocusCapture={onShowHud} onPointerDownCapture={onShowHud}>
-      {takeover && activeAgentAction && (
+      {takeover && isWatchMode && activeAgentAction && (
         <div className="takeover-action-ticker" role="status" aria-live="polite">
           <span className="takeover-ticker-pulse" aria-hidden="true" />
           <span className="takeover-ticker-label">{activeAgentAction.label}</span>

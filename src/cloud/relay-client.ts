@@ -340,6 +340,7 @@ export class NodeRelayClient {
   private readonly onTakeoverWsInput?: NodeRelayClientOptions["onTakeoverWsInput"];
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly takeoverStreamUnsubs = new Map<string, () => void>();
+  private readonly takeoverRelayViewerCounts = new Map<string, number>();
   private readonly pingIntervalMs: number;
   private readonly connectTimeoutMs: number;
   private readonly reconnectBaseMs: number;
@@ -829,28 +830,31 @@ export class NodeRelayClient {
         }
       }
       if (!frame.active) {
-        try {
-          this.onTakeoverViewerCount?.(frame.profileId, 0);
-        } catch {
-          // Isolate viewer count callback errors.
-        }
+        // Detach subscription FIRST so teardown never pushes a bogus frame to the closing viewer socket.
         const unsub = this.takeoverStreamUnsubs.get(frame.profileId);
         if (unsub) {
           this.takeoverStreamUnsubs.delete(frame.profileId);
           try { unsub(); } catch { /* ignore */ }
         }
+        this.takeoverRelayViewerCounts.delete(frame.profileId);
+        try {
+          this.onTakeoverViewerCount?.(frame.profileId, 0);
+        } catch {
+          // Isolate viewer count callback errors.
+        }
         return;
       }
       // ACK telemetry or additional viewer join/leave on an already-subscribed stream:
-      // update viewer count in place without tearing down the live subscription (no pause/hiccup)
-      // while letting setRelayViewerCount immediately push the latest frame + count to new joiners.
+      // update viewer count in place without tearing down the live subscription (no pause/hiccup).
+      // Only request an immediate full-image push when a new viewer actually joined (count strictly increased).
       if (frame.active && (frame.rttMs !== undefined || this.takeoverStreamUnsubs.has(frame.profileId))) {
-        const isFreshJoin = frame.rttMs === undefined;
-        const reportedCount = frame.viewerCount ?? (isFreshJoin ? 1 : undefined);
-        if (reportedCount !== undefined) {
+        if (frame.viewerCount !== undefined) {
+          const prevCount = this.takeoverRelayViewerCounts.get(frame.profileId) ?? 1;
+          const isNewJoiner = frame.rttMs === undefined && frame.viewerCount > prevCount;
+          this.takeoverRelayViewerCounts.set(frame.profileId, frame.viewerCount);
           try {
-            this.onTakeoverViewerCount?.(frame.profileId, reportedCount, {
-              pushIfUnchanged: isFreshJoin,
+            this.onTakeoverViewerCount?.(frame.profileId, frame.viewerCount, {
+              pushIfUnchanged: isNewJoiner,
             });
           } catch {
             // Isolate viewer count callback errors.
@@ -875,6 +879,7 @@ export class NodeRelayClient {
         if (this.takeoverStreamUnsubs.get(frame.profileId) === unsub) {
           this.takeoverStreamUnsubs.delete(frame.profileId);
         }
+        this.takeoverRelayViewerCounts.delete(frame.profileId);
         detach?.();
       };
       const flush = () => {
@@ -912,6 +917,7 @@ export class NodeRelayClient {
         if (disposed) {
           detach();
         } else if (frame.viewerCount !== undefined) {
+          this.takeoverRelayViewerCounts.set(frame.profileId, frame.viewerCount);
           try {
             this.onTakeoverViewerCount?.(frame.profileId, frame.viewerCount);
           } catch {

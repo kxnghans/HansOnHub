@@ -317,8 +317,8 @@ async function captureSnapshotUncached(
 /**
  * Headless Chromium's `Page.startScreencast` can skip quiet single-frame DOM repaints.
  * While at least one binary WS stream viewer is attached, probe only when screencast has
- * been silent for >= 850ms and emit ONLY when the JPEG hash actually changed (0 WS traffic
- * on static pages, guaranteed repaint delivery on headless DOM mutations).
+ * been silent for >= 500ms and emit ONLY when the image hash actually changed (0 WS traffic
+ * on static pages, crisp repaint delivery on headless DOM mutations).
  */
 export function ensureStreamQuietWatchdog(
   ctx: TakeoverRuntimeContext,
@@ -344,7 +344,7 @@ export function ensureStreamQuietWatchdog(
       }
       return;
     }
-    if (Date.now() - session.lastFanoutAt < 380 || session.captureInFlight) {
+    if (Date.now() - session.lastFanoutAt < 500 || session.captureInFlight) {
       return;
     }
     const prevHash = session.frameHash;
@@ -369,7 +369,7 @@ export function ensureStreamQuietWatchdog(
         }
       })
       .catch(() => {});
-  }, 400);
+  }, 550);
   session.streamQuietTimer.unref?.();
 }
 

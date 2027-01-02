@@ -286,30 +286,40 @@ export class TakeoverSessionManager {
   /** Record live agent visual action telemetry so Watch HUD frames show real-time agent activity. */
   public recordAgentAction(profileId: string, action: TakeoverAgentAction): void {
     const session = this.sessions.get(profileId);
-    if (!session || session.page.isClosed()) return;
+    if (!session || session.page.isClosed() || session.mode === "control") return;
     session.lastAgentAction = action;
-    session.lastClientAccessAt = Date.now();
-    void ensureScreencastActive(this.ctx, session).catch(() => {});
+    if (session.streamSubscribers > 0) {
+      session.lastClientAccessAt = Date.now();
+      void ensureScreencastActive(this.ctx, session).catch(() => {});
+    }
     if (session.latestFrame) {
+      const viewerCount = computeViewerCount(session);
       const updated: TakeoverFrameSnapshot = {
         ...session.latestFrame,
         agentAction: action,
-        viewerCount: computeViewerCount(session),
+        viewerCount,
         timestamp: new Date().toISOString(),
       };
       session.latestFrame = updated;
-      for (const listener of session.listeners) {
-        try {
-          listener(updated);
-        } catch {
-          // Isolate observer callback errors across independent viewers.
+      if (session.listeners.size > 0) {
+        // Metadata-only push (~350B header, 0 image bytes) avoids re-sending unchanged JPEGs over Relay.
+        const metaOnly: TakeoverFrameSnapshot = { ...updated, base64: "" };
+        for (const listener of session.listeners) {
+          try {
+            listener(metaOnly);
+          } catch {
+            // Isolate observer callback errors across independent viewers.
+          }
         }
       }
     }
   }
 
   /** Broadcast live viewer-count changes immediately and enforce 60 FPS when 2+ devices watch. */
-  private notifyViewerCountChange(session: ActiveTakeoverSession): void {
+  private notifyViewerCountChange(
+    session: ActiveTakeoverSession,
+    options?: { includeImage?: boolean },
+  ): void {
     const viewerCount = computeViewerCount(session);
     if (viewerCount > 1) {
       enforceMultiViewer60Fps(this.ctx, session);
@@ -321,9 +331,12 @@ export class TakeoverSessionManager {
       timestamp: new Date().toISOString(),
     };
     session.latestFrame = updated;
+    if (session.streamSubscribers <= 0 || session.listeners.size === 0) return;
+    const payload: TakeoverFrameSnapshot =
+      options?.includeImage === true ? updated : { ...updated, base64: "" };
     for (const listener of session.listeners) {
       try {
-        listener(updated);
+        listener(payload);
       } catch {
         // Isolate observer callback errors across independent viewers.
       }
@@ -336,17 +349,21 @@ export class TakeoverSessionManager {
     count: number,
     options?: { pushIfUnchanged?: boolean },
   ): void {
+    if (!Number.isFinite(count)) return;
     const session = this.sessions.get(profileId);
     if (!session || session.page.isClosed()) return;
     const next = Math.max(0, Math.min(64, Math.floor(count)));
+    const increased = next > session.relayViewerCount;
     const changed = session.relayViewerCount !== next;
     session.relayViewerCount = next;
-    if (next > 0) {
+    if (next > 0 && session.streamSubscribers > 0) {
       session.lastClientAccessAt = Date.now();
       void ensureScreencastActive(this.ctx, session).catch(() => {});
     }
     if (changed || (next > 0 && options?.pushIfUnchanged === true)) {
-      this.notifyViewerCountChange(session);
+      this.notifyViewerCountChange(session, {
+        includeImage: increased || options?.pushIfUnchanged === true,
+      });
     }
   }
 
@@ -485,19 +502,21 @@ export class TakeoverSessionManager {
         };
         const countChanged = session.latestFrame.viewerCount !== viewerCount;
         session.latestFrame = updated;
+        // New subscriber receives the full image immediately; existing subscribers only need a lightweight metadata update.
+        try {
+          deliver(updated);
+        } catch {
+          // Isolate observer callback errors.
+        }
         if (countChanged) {
+          const metaOnly: TakeoverFrameSnapshot = { ...updated, base64: "" };
           for (const existing of session.listeners) {
+            if (existing === deliver) continue;
             try {
-              existing(updated);
+              existing(metaOnly);
             } catch {
               // Isolate observer callback errors.
             }
-          }
-        } else {
-          try {
-            deliver(updated);
-          } catch {
-            // Isolate observer callback errors.
           }
         }
       }

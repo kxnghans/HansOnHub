@@ -234,7 +234,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
       { count: 1 },
       { count: 2, pushIfUnchanged: true },
       { count: 2, pushIfUnchanged: false },
-      { count: 1, pushIfUnchanged: true },
+      { count: 1, pushIfUnchanged: false },
       { count: 0 },
     ]);
   });

@@ -244,11 +244,22 @@ export function enforceMultiViewer60Fps(
   if (session.minFrameIntervalMs > 16) session.minFrameIntervalMs = 16;
   if (needsRestart && !session.screencastPaused) {
     const cdp = session.cdp;
+    const boundPageSwitchVersion = session.pageSwitchVersion;
+    const boundViewportVersion = session.viewportVersion;
+    const boundMode = session.mode;
     void cdp
       .send("Page.stopScreencast")
       .catch(() => {})
       .then(async () => {
-        if (ctx.sessions.get(session.profileId) !== session || session.cdp !== cdp || session.page.isClosed()) {
+        if (
+          ctx.sessions.get(session.profileId) !== session ||
+          session.cdp !== cdp ||
+          session.pageSwitchVersion !== boundPageSwitchVersion ||
+          session.viewportVersion !== boundViewportVersion ||
+          session.mode !== boundMode ||
+          session.screencastPaused ||
+          session.page.isClosed()
+        ) {
           return;
         }
         await startCdpScreencast(cdp, session);

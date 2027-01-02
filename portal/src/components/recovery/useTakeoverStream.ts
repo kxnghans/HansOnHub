@@ -477,7 +477,10 @@ export function useTakeoverStream({
         ...(typeof hdr.lockId === "string" ? { lockId: hdr.lockId } : {}),
         ...(typeof hdr.lockExpiresAt === "string" ? { lockExpiresAt: hdr.lockExpiresAt } : {}),
         ...(hdr.agentAction !== undefined ? { agentAction: hdr.agentAction as TakeoverAgentAction | null } : {}),
-        ...(typeof hdr.viewerCount === "number" && Number.isInteger(hdr.viewerCount) && hdr.viewerCount >= 0
+        ...(typeof hdr.viewerCount === "number" &&
+        Number.isInteger(hdr.viewerCount) &&
+        hdr.viewerCount >= 0 &&
+        hdr.viewerCount <= 64
           ? { viewerCount: hdr.viewerCount }
           : {}),
         ...(hdr.barrier !== undefined ? { barrier: hdr.barrier as TakeoverBarrierClassification | null } : {}),

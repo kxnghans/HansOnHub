@@ -25,6 +25,7 @@ import {
   samePreviewMetadata,
 } from "../../../portal/src/components/recovery/protocol";
 import { TakeoverTopHud } from "../../../portal/src/components/recovery/hud/TakeoverTopHud";
+import { TakeoverBottomDock } from "../../../portal/src/components/recovery/hud/TakeoverBottomDock";
 import type { PortalAdapter, TakeoverFrameSnapshot as PortalFrameSnapshot } from "../../../portal/src/types";
 
 function createMockTakeoverPage() {
@@ -98,7 +99,8 @@ describe("Watch 60 FPS streaming, multi-viewer enforcement, and live viewerCount
         Buffer.from("frame-2").toString("base64"),
       ]);
 
-      // Recording an agent action pushes updated telemetry to active Watch viewers immediately.
+      // Recording an agent action pushes updated telemetry to active Watch viewers immediately
+      // as a metadata-only frame (0 image bytes so unchanged JPEGs are never re-sent over Relay).
       const beforeActionCount = frames.length;
       manager.recordAgentAction("work", {
         type: "scroll",
@@ -107,6 +109,7 @@ describe("Watch 60 FPS streaming, multi-viewer enforcement, and live viewerCount
       });
       expect(frames.length).toBe(beforeActionCount + 1);
       expect(frames.at(-1)?.agentAction?.label).toBe("Scrolling down");
+      expect(frames.at(-1)?.base64).toBe("");
 
       unsub();
     } finally {
@@ -153,12 +156,18 @@ describe("Watch 60 FPS streaming, multi-viewer enforcement, and live viewerCount
       const decoded = decodeTakeoverStreamPacket(packet);
       expect(decoded?.header.viewerCount).toBe(3);
 
-      // Relay viewer leaves and local viewer 2 leaves -> drops back to 1.
+      // NaN relay viewer counts are ignored safely.
+      manager.setRelayViewerCount("work", Number.NaN);
+      expect(manager.getViewerCount("work")).toBe(3);
+
+      // Relay viewer leaves and local viewer 2 leaves -> drops back to 1 with metadata-only push.
       manager.setRelayViewerCount("work", 0);
       expect(manager.getViewerCount("work")).toBe(2);
+      expect(viewer1Frames.at(-1)?.base64).toBe("");
       unsub2();
       expect(manager.getViewerCount("work")).toBe(1);
       expect(viewer1Frames.at(-1)?.viewerCount).toBe(1);
+      expect(viewer1Frames.at(-1)?.base64).toBe("");
 
       unsub1();
     } finally {
@@ -338,5 +347,41 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
     expect(multiHtml).toContain("takeover-viewer-badge is-multi");
     expect(multiHtml).toContain('aria-label="2 devices watching live · 60 FPS"');
     expect(multiHtml).toContain(">2</span>");
+
+    // TakeoverBottomDock hides agent action ticker during Control mode (no overlap with In control toast).
+    const dockBase = {
+      pasteFallbackRef: noopRef,
+      takeover: true,
+      activeAgentAction: { type: "read_page", label: "Reading page", ts: Date.now(), tabUrl: "https://example.com" },
+      error: "",
+      statusNote: "In control",
+      pasteFallbackOpen: false,
+      pasteFallbackText: "",
+      busy: false,
+      switchingMode: false,
+      canTakeover: true,
+      touchKeyboardOpen: false,
+      trackpadMode: false,
+      vaultKey: "",
+      studioOnly: true,
+      profilePaused: false,
+      pending: null,
+      onShowHud: () => {},
+      onDismissToast: () => {},
+      onPasteFallbackTextChange: () => {},
+      onSubmitPasteFallback: () => {},
+      onClosePasteFallback: () => {},
+      onSwitchMode: () => {},
+      onQuickCopy: () => {},
+      onQuickPaste: () => {},
+      onToggleKeyboard: () => {},
+      onSetTrackpadEnabled: () => {},
+      onShowVault: () => {},
+      onResume: () => {},
+    };
+    const watchDock = renderToStaticMarkup(createElement(TakeoverBottomDock, { ...dockBase, isWatchMode: true }));
+    expect(watchDock).toContain("Reading page");
+    const controlDock = renderToStaticMarkup(createElement(TakeoverBottomDock, { ...dockBase, isWatchMode: false }));
+    expect(controlDock).not.toContain("Reading page");
   });
 });

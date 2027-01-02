@@ -1,4 +1,5 @@
 import type { Page } from "playwright-core";
+import { assertRequestNotAborted } from "../../../core/recovery";
 import type { TargetHandle } from "../common";
 
 export type ScrollVisualDirection = "up" | "down" | "left" | "right" | "top" | "bottom";
@@ -32,8 +33,9 @@ export function inferScrollDirection(input: {
 
 /**
  * Smoothly scroll either `window` or a scrollable element container when an operator is actively
- * watching (60 FPS cubic ease-out over ~260ms, guaranteed exact final scroll position).
- * When no viewer is watching, scrolls instantaneously with zero added latency.
+ * watching (60 FPS cubic ease-out over ~260ms, bounded by a strict `setTimeout` deadline so a
+ * backgrounded/occluded window whose `rAF` pauses can NEVER hang).
+ * When no viewer is watching (or document is hidden / reduced-motion), scrolls instantaneously.
  */
 export async function scrollWindowOrContainer(
   page: Page,
@@ -59,14 +61,34 @@ export async function scrollWindowOrContainer(
           targetTop = Math.max(0, Math.min(Math.max(0, el.scrollHeight - el.clientHeight), startTop + dy));
           targetLeft = Math.max(0, Math.min(Math.max(0, el.scrollWidth - el.clientWidth), startLeft + opts.deltaX));
         }
-        if (!opts.smooth || (Math.abs(targetTop - startTop) < 4 && Math.abs(targetLeft - startLeft) < 4)) {
+        const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+        if (
+          !opts.smooth ||
+          document.hidden ||
+          reduced ||
+          (Math.abs(targetTop - startTop) < 4 && Math.abs(targetLeft - startLeft) < 4)
+        ) {
           el.scrollTo({ top: targetTop, left: targetLeft, behavior: "instant" });
           return;
         }
         const durationMs = Math.min(300, Math.max(180, Math.round(160 + Math.hypot(targetLeft - startLeft, targetTop - startTop) * 0.14)));
         const started = performance.now();
         await new Promise<void>((resolve) => {
+          let settled = false;
+          let rafId = 0;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.cancelAnimationFrame(rafId);
+            window.clearTimeout(deadline);
+            if (el.isConnected) {
+              el.scrollTo({ top: targetTop, left: targetLeft, behavior: "instant" });
+            }
+            resolve();
+          };
+          const deadline = window.setTimeout(finish, durationMs + 80);
           const stepFrame = () => {
+            if (settled) return;
             const elapsed = performance.now() - started;
             const t = Math.min(1, elapsed / durationMs);
             const eased = 1 - Math.pow(1 - t, 3);
@@ -75,16 +97,13 @@ export async function scrollWindowOrContainer(
               left: startLeft + (targetLeft - startLeft) * eased,
               behavior: "instant",
             });
-            if (t < 1 && el.isConnected) {
-              window.requestAnimationFrame(stepFrame);
+            if (t < 1 && el.isConnected && !document.hidden) {
+              rafId = window.requestAnimationFrame(stepFrame);
             } else {
-              if (el.isConnected) {
-                el.scrollTo({ top: targetTop, left: targetLeft, behavior: "instant" });
-              }
-              resolve();
+              finish();
             }
           };
-          window.requestAnimationFrame(stepFrame);
+          rafId = window.requestAnimationFrame(stepFrame);
         });
       },
       { ...input, smooth },
@@ -111,14 +130,32 @@ export async function scrollWindowOrContainer(
         targetTop = Math.max(0, Math.min(maxTop, startTop + dy));
         targetLeft = Math.max(0, Math.min(maxLeft, startLeft + opts.deltaX));
       }
-      if (!opts.smooth || (Math.abs(targetTop - startTop) < 4 && Math.abs(targetLeft - startLeft) < 4)) {
+      const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+      if (
+        !opts.smooth ||
+        document.hidden ||
+        reduced ||
+        (Math.abs(targetTop - startTop) < 4 && Math.abs(targetLeft - startLeft) < 4)
+      ) {
         window.scrollTo({ top: targetTop, left: targetLeft, behavior: "instant" });
         return;
       }
       const durationMs = Math.min(300, Math.max(180, Math.round(160 + Math.hypot(targetLeft - startLeft, targetTop - startTop) * 0.14)));
       const started = performance.now();
       await new Promise<void>((resolve) => {
+        let settled = false;
+        let rafId = 0;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.cancelAnimationFrame(rafId);
+          window.clearTimeout(deadline);
+          window.scrollTo({ top: targetTop, left: targetLeft, behavior: "instant" });
+          resolve();
+        };
+        const deadline = window.setTimeout(finish, durationMs + 80);
         const stepFrame = () => {
+          if (settled) return;
           const elapsed = performance.now() - started;
           const t = Math.min(1, elapsed / durationMs);
           const eased = 1 - Math.pow(1 - t, 3);
@@ -127,14 +164,13 @@ export async function scrollWindowOrContainer(
             left: startLeft + (targetLeft - startLeft) * eased,
             behavior: "instant",
           });
-          if (t < 1) {
-            window.requestAnimationFrame(stepFrame);
+          if (t < 1 && !document.hidden) {
+            rafId = window.requestAnimationFrame(stepFrame);
           } else {
-            window.scrollTo({ top: targetTop, left: targetLeft, behavior: "instant" });
-            resolve();
+            finish();
           }
         };
-        window.requestAnimationFrame(stepFrame);
+        rafId = window.requestAnimationFrame(stepFrame);
       });
     },
     { ...input, smooth },
@@ -145,6 +181,7 @@ export async function scrollWindowOrContainer(
  * Bring an off-screen (or viewport-edge) target smoothly into the comfortable center of the
  * viewport when an operator is watching so off-screen agent interactions tell a continuous
  * visual story instead of silently acting off-screen or snapping in 1 frame.
+ * Always bounded by a strict `setTimeout` deadline (never hangs on paused `rAF`).
  */
 export async function revealTargetForViewer(
   handle: TargetHandle,
@@ -152,8 +189,9 @@ export async function revealTargetForViewer(
   smooth: boolean,
 ): Promise<{ scrolled: boolean; direction?: ScrollVisualDirection }> {
   if (smooth && typeof handle.evaluate === "function") {
+    const maxBudgetMs = Math.max(80, Math.min(260, timeoutMs));
     const outcome = await handle
-      .evaluate(async (el) => {
+      .evaluate(async (el, budgetMs) => {
         if (!el || !el.isConnected || typeof el.getBoundingClientRect !== "function") {
           return { scrolled: false as const };
         }
@@ -174,9 +212,12 @@ export async function revealTargetForViewer(
           return { scrolled: false as const };
         }
 
-        // Check nearest scrollable ancestor first so modal/drawer/panel elements scroll cleanly too.
+        // Traverse across ShadowRoot boundaries to locate the nearest scrollable ancestor.
         let scrollContainer: Element | null = null;
-        for (let node: Element | null = el.parentElement; node && node !== document.scrollingElement; node = node.parentElement) {
+        for (let node: Element | null = el; node; ) {
+          const rootNode = node.getRootNode();
+          node = node.parentElement ?? (rootNode instanceof ShadowRoot ? rootNode.host : null);
+          if (!node || node === document.scrollingElement) break;
           const style = window.getComputedStyle(node);
           const canScrollY = node.scrollHeight > node.clientHeight + 4 && /^(auto|scroll|overlay)$/.test(style.overflowY);
           const canScrollX = node.scrollWidth > node.clientWidth + 4 && /^(auto|scroll|overlay)$/.test(style.overflowX);
@@ -220,40 +261,54 @@ export async function revealTargetForViewer(
             : moveX > 0
               ? "right"
               : "left";
-        const durationMs = Math.min(260, Math.max(150, Math.round(140 + Math.hypot(moveX, moveY) * 0.12)));
+
+        const applyScroll = (x: number, y: number) => {
+          if (scrollContainer) {
+            scrollContainer.scrollTo({ left: x, top: y, behavior: "instant" });
+          } else {
+            window.scrollTo({ left: x, top: y, behavior: "instant" });
+          }
+        };
+
+        const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+        if (document.hidden || reduced) {
+          applyScroll(targetX, targetY);
+          return { scrolled: true as const, direction };
+        }
+
+        const durationMs = Math.min(budgetMs, Math.max(120, Math.round(130 + Math.hypot(moveX, moveY) * 0.12)));
         const started = performance.now();
         await new Promise<void>((resolve) => {
+          let settled = false;
+          let rafId = 0;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.cancelAnimationFrame(rafId);
+            window.clearTimeout(deadline);
+            if (el.isConnected) applyScroll(targetX, targetY);
+            resolve();
+          };
+          const deadline = window.setTimeout(finish, durationMs + 80);
           const tick = () => {
+            if (settled) return;
             const t = Math.min(1, (performance.now() - started) / durationMs);
             const eased = 1 - Math.pow(1 - t, 3);
-            const nextX = startX + moveX * eased;
-            const nextY = startY + moveY * eased;
-            if (scrollContainer) {
-              scrollContainer.scrollTo({ left: nextX, top: nextY, behavior: "instant" });
+            applyScroll(startX + moveX * eased, startY + moveY * eased);
+            if (t < 1 && el.isConnected && !document.hidden) {
+              rafId = window.requestAnimationFrame(tick);
             } else {
-              window.scrollTo({ left: nextX, top: nextY, behavior: "instant" });
-            }
-            if (t < 1 && el.isConnected) {
-              window.requestAnimationFrame(tick);
-            } else {
-              if (el.isConnected) {
-                if (scrollContainer) {
-                  scrollContainer.scrollTo({ left: targetX, top: targetY, behavior: "instant" });
-                } else {
-                  window.scrollTo({ left: targetX, top: targetY, behavior: "instant" });
-                }
-              }
-              resolve();
+              finish();
             }
           };
-          window.requestAnimationFrame(tick);
+          rafId = window.requestAnimationFrame(tick);
         });
         return { scrolled: true as const, direction };
-      })
+      }, maxBudgetMs)
       .catch(() => null);
 
-    // Safety fallback for cross-frame or nested scrollable ancestors.
-    if (typeof handle.scrollIntoViewIfNeeded === "function") {
+    // Only run Playwright's fallback scrollIntoViewIfNeeded when the DOM reveal failed or cross-frame.
+    if (outcome === null && typeof handle.scrollIntoViewIfNeeded === "function") {
       await handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeoutMs, 2000) }).catch(() => {});
     }
     return outcome ?? { scrolled: false };
@@ -267,7 +322,7 @@ export async function revealTargetForViewer(
 
 /**
  * Dispatch `page.mouse.wheel` smoothly in eased micro-steps when watched (preserving exact total delta),
- * or single-shot when running headless in the background.
+ * checking abort status between steps, or single-shot when running headless in the background.
  */
 export async function dispatchWheelWithSmoothing(
   page: Page,
@@ -283,6 +338,7 @@ export async function dispatchWheelWithSmoothing(
   let sentX = 0;
   let sentY = 0;
   for (let i = 0; i < weights.length; i += 1) {
+    assertRequestNotAborted("wheel");
     const isLast = i === weights.length - 1;
     const stepX = isLast ? deltaX - sentX : Math.round(deltaX * weights[i]!);
     const stepY = isLast ? deltaY - sentY : Math.round(deltaY * weights[i]!);

@@ -871,6 +871,7 @@
 
 @media (prefers-reduced-transparency: reduce) {
   .takeover-glass-circle,
+  .takeover-glass-circle.takeover-viewer-badge.is-multi,
   .takeover-glass-pill,
   .takeover-glass-badge,
   .takeover-pages-popover,
@@ -880,6 +881,14 @@
     background: var(--surface-elevated);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
+  }
+
+  .takeover-viewer-count {
+    background: var(--surface-elevated);
+  }
+
+  .takeover-glass-circle.takeover-viewer-badge.is-multi {
+    border-color: var(--accent);
   }
 
   .takeover-glass-circle::before,
@@ -1493,6 +1502,22 @@
    + 62px toggle (2x28 + 4 + 2) + <=96px Hand back (14 pad + 13 icon + 3 gap + 2 border + <=64 text)
    = <=306px <= 320px (no overflow, no wrap, full hit-testing). */
 @media (max-width: 360px) {
+  .takeover-floating-top {
+    padding-inline: 8px;
+    gap: 5px;
+  }
+
+  .takeover-top-actions {
+    gap: 4px;
+  }
+
+  .takeover-floating-top .takeover-glass-circle {
+    min-width: 40px;
+    min-height: 40px;
+    width: 40px;
+    height: 40px;
+  }
+
   .takeover-floating-bottom:has(.is-control-dock) {
     padding-inline: 4px;
   }

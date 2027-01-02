@@ -223,7 +223,10 @@ export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | n
   const topBw = isBandwidthProfile(top.bandwidthProfile) ? top.bandwidthProfile : rawFrame.bandwidthProfile;
   const topAction = parseAgentAction(top.agentAction);
   const topViewerCount =
-    typeof top.viewerCount === "number" && Number.isInteger(top.viewerCount) && top.viewerCount >= 0
+    typeof top.viewerCount === "number" &&
+    Number.isInteger(top.viewerCount) &&
+    top.viewerCount >= 0 &&
+    top.viewerCount <= 64
       ? top.viewerCount
       : rawFrame.viewerCount;
   const topPages = parseOpenPages(top.openPages);
@@ -413,7 +416,8 @@ export function extractUnchangedMetadata(res: TakeoverCallResult): UnchangedFram
   if (
     typeof candidate.viewerCount === "number" &&
     Number.isInteger(candidate.viewerCount) &&
-    candidate.viewerCount >= 0
+    candidate.viewerCount >= 0 &&
+    candidate.viewerCount <= 64
   ) {
     meta.viewerCount = candidate.viewerCount;
   }

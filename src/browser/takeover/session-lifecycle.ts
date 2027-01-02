@@ -268,6 +268,7 @@ export function switchSessionMode(
   }
   if (changed || transfer) clearPermissionsForPage(session.page);
   if (mode === "control") {
+    session.lastAgentAction = null;
     void hideAgentVisualOverlay(session.page).catch(() => {});
   }
   session.mode = mode;
@@ -305,14 +306,16 @@ export function switchSessionMode(
       controlGeneration: session.controlGeneration,
       mode,
       suspendedAgents: mode === "control",
+      ...(mode === "control" ? { agentAction: null } : {}),
       viewerCount: computeViewerCount(session),
       lockExpiresAt,
     };
   }
-  if (transfer && session.latestFrame) {
+  if ((transfer || changed) && session.latestFrame) {
+    const payload = transfer ? session.latestFrame : { ...session.latestFrame, base64: "" };
     for (const listener of session.listeners) {
       try {
-        listener(session.latestFrame);
+        listener(payload);
       } catch {
         // Isolate observer callback errors across independent viewers.
       }

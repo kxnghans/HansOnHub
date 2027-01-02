@@ -559,6 +559,7 @@ export class NodeRelayDO {
     this.currentGeneration = nextGeneration;
 
     this.viewerHub.clearAllTickets();
+    this.viewerHub.closeViewers(undefined, 1012, "Node reconnected");
     // Close any superseded daemon connection cleanly before registering the new tunnel.
     for (const existing of existingSockets) {
       this.closingSockets.add(existing);

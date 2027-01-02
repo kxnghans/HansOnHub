@@ -1,4 +1,5 @@
 import type { Page } from "playwright-core";
+import { mcpRequestSignal } from "../../core/recovery";
 import { diagnosticPath, redactSensitiveValue } from "../../core/redaction";
 
 export interface AgentVisualActionEvent {
@@ -29,6 +30,8 @@ export interface ShowOverlayActionInput {
   box?: OverlayBoundingBox | null;
   blind?: boolean;
   scrollDirection?: "up" | "down" | "left" | "right" | "top" | "bottom";
+  /** When true (e.g., rapid multi-field `fill_form` batch), glide cursor without blocking dispatch. */
+  skipArrivalWait?: boolean;
 }
 
 export interface ShowOverlayOptions {
@@ -542,11 +545,13 @@ export async function showAgentVisualAction(
         const dy = dir === "up" ? -14 : dir === "down" ? 14 : 0;
         const cue = document.createElement("div");
         cue.className = "hh-scroll-cue";
+        const cueLeft = clamp(actionX + 18, 12, Math.max(12, vw - 36));
+        const cueTop = clamp(actionY + 14, 12, Math.max(12, vh - 36));
         Object.assign(cue.style, {
           position: "fixed",
           pointerEvents: "none",
-          left: `${actionX + 18}px`,
-          top: `${actionY + 14}px`,
+          left: `${cueLeft}px`,
+          top: `${cueTop}px`,
           width: "22px",
           height: "22px",
           borderRadius: "999px",
@@ -781,15 +786,30 @@ export async function showAgentVisualAction(
   }
 
   // When an operator is actively watching, pause briefly so the cursor completes its visible
-  // glide to the target before Playwright clicks or navigates away.
+  // glide to the target before Playwright clicks or navigates away (abort-aware).
   if (
     options?.waitForArrival === true &&
+    action.skipArrivalWait !== true &&
     POINTER_ARRIVAL_ACTIONS.has(action.type) &&
     result &&
     typeof result.travelMs === "number" &&
     result.travelMs > 0
   ) {
-    await new Promise((resolve) => setTimeout(resolve, Math.min(result.travelMs, 240)));
+    const waitMs = Math.min(result.travelMs, 240);
+    const signal = mcpRequestSignal.getStore();
+    if (!signal?.aborted) {
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, waitMs);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
   }
 }
 

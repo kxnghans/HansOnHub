@@ -181,12 +181,13 @@ export async function executeFillFormInteraction(ctx: PageActionContext): Promis
       if (dispatch) store?.recovery?.finish(profileId, dispatch);
     };
     let mutatedCount = 0;
+    const smoothPerField = isWatched && resolvedFields.length <= 6;
     const runBatch = async () => {
       for (let i = 0; i < resolvedFields.length; i += 1) {
         const item = resolvedFields[i]!;
         assertRequestNotAborted("fill_form");
         if (isWatched && i > 0) {
-          await revealTargetForViewer(item.handle, timeoutMs, true);
+          await revealTargetForViewer(item.handle, timeoutMs, smoothPerField);
           const itemBox =
             typeof item.handle.boundingBox === "function"
               ? await item.handle.boundingBox().catch(() => null)
@@ -197,6 +198,7 @@ export async function executeFillFormInteraction(ctx: PageActionContext): Promis
               label: buildSafeAgentActionLabel({ type: "fill_form", fieldCount: resolvedFields.length }),
               x: Math.round(itemBox.x + itemBox.width / 2),
               y: Math.round(itemBox.y + itemBox.height / 2),
+              skipArrivalWait: true,
             });
           }
         }
