@@ -17,7 +17,11 @@ import {
   snapshotToStreamPacket,
   type TakeoverFrameSnapshot,
 } from "../../../src/browser/takeover-session";
-import { decodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
+import {
+  TakeoverFrameWindow,
+  decodeTakeoverStreamPacket,
+  encodeTakeoverStreamPacket,
+} from "@hansonhub/contracts/relay-protocol";
 import {
   extractFrame,
   extractUnchangedMetadata,
@@ -173,6 +177,42 @@ describe("Watch 60 FPS streaming, multi-viewer enforcement, and live viewerCount
     } finally {
       await manager.stopAll();
     }
+  });
+
+  test("TakeoverFrameWindow preserves pending image bytes when a metadata-only packet arrives under backpressure", () => {
+    const win = new TakeoverFrameWindow();
+    const sent: ArrayBuffer[] = [];
+    const emit = (packet: ArrayBuffer) => {
+      sent.push(packet);
+    };
+    const p1 = encodeTakeoverStreamPacket(
+      { type: "takeover_frame_push", profileId: "work", viewerCount: 1, mimeType: "image/webp" },
+      new Uint8Array([1, 2, 3]),
+    );
+    const p2Image = encodeTakeoverStreamPacket(
+      { type: "takeover_frame_push", profileId: "work", viewerCount: 1, mimeType: "image/webp" },
+      new Uint8Array([9, 8, 7, 6]),
+    );
+    const p3MetaOnly = encodeTakeoverStreamPacket(
+      {
+        type: "takeover_frame_push",
+        profileId: "work",
+        viewerCount: 2,
+        agentAction: { type: "click", label: "Clicking element", ts: 123 },
+        mimeType: "image/webp",
+      },
+      new Uint8Array(0),
+    );
+    win.push(p1.buffer as ArrayBuffer, 100, emit);
+    win.push(p2Image.buffer as ArrayBuffer, 110, emit);
+    win.push(p3MetaOnly.buffer as ArrayBuffer, 115, emit);
+    expect(sent).toHaveLength(1);
+    win.ack(140, emit);
+    expect(sent).toHaveLength(2);
+    const flushed = decodeTakeoverStreamPacket(sent[1]!);
+    expect(flushed?.header.viewerCount).toBe(2);
+    expect((flushed?.header.agentAction as { label?: string })?.label).toBe("Clicking element");
+    expect(Array.from(flushed?.imageBytes ?? [])).toEqual([9, 8, 7, 6]);
   });
 });
 

@@ -362,7 +362,7 @@ export class TakeoverSessionManager {
     }
     if (changed || (next > 0 && options?.pushIfUnchanged === true)) {
       this.notifyViewerCountChange(session, {
-        includeImage: increased || options?.pushIfUnchanged === true,
+        includeImage: options?.pushIfUnchanged !== false && (increased || options?.pushIfUnchanged === true),
       });
     }
   }

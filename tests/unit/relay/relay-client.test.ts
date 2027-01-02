@@ -231,7 +231,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(subscriptions).toBe(1);
     expect(stops).toBe(1);
     expect(viewerUpdates).toEqual([
-      { count: 1 },
+      { count: 1, pushIfUnchanged: false },
       { count: 2, pushIfUnchanged: true },
       { count: 2, pushIfUnchanged: false },
       { count: 1, pushIfUnchanged: false },

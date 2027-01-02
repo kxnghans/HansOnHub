@@ -545,8 +545,8 @@ export async function showAgentVisualAction(
         const dy = dir === "up" ? -14 : dir === "down" ? 14 : 0;
         const cue = document.createElement("div");
         cue.className = "hh-scroll-cue";
-        const cueLeft = clamp(actionX + 18, 12, Math.max(12, vw - 36));
-        const cueTop = clamp(actionY + 14, 12, Math.max(12, vh - 36));
+        const cueLeft = clamp(actionX + 18, 12, Math.max(12, vw - 44));
+        const cueTop = clamp(actionY + 14, 12, Math.max(12, vh - 44));
         Object.assign(cue.style, {
           position: "fixed",
           pointerEvents: "none",

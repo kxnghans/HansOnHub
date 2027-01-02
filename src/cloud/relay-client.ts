@@ -17,6 +17,7 @@ import {
   RelayFrameSchema,
   buildRelayWebSocketUrl,
   buildRemoteMcpUrl,
+  coalesceTakeoverStreamPackets,
   decodeBinaryRelayFrame,
   encodeBinaryRelayFrame,
   isAllowedMcpMethod,
@@ -900,7 +901,13 @@ export class NodeRelayClient {
           frame.profileId,
           packet => {
             if (disposed) return;
-            latest = packet;
+            if (latest) {
+              const prevBuf = latest.buffer.slice(latest.byteOffset, latest.byteOffset + latest.byteLength) as ArrayBuffer;
+              const nextBuf = packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength) as ArrayBuffer;
+              latest = new Uint8Array(coalesceTakeoverStreamPackets(prevBuf, nextBuf));
+            } else {
+              latest = packet;
+            }
             if (!drain) flush();
           },
           () => {
@@ -919,7 +926,10 @@ export class NodeRelayClient {
         } else if (frame.viewerCount !== undefined) {
           this.takeoverRelayViewerCounts.set(frame.profileId, frame.viewerCount);
           try {
-            this.onTakeoverViewerCount?.(frame.profileId, frame.viewerCount);
+            // subscribeTakeoverStream already emitted the full image; avoid double full-image push.
+            this.onTakeoverViewerCount?.(frame.profileId, frame.viewerCount, {
+              pushIfUnchanged: false,
+            });
           } catch {
             // Isolate viewer count callback errors.
           }

@@ -307,7 +307,7 @@ export function TakeoverTopHud({
               <span className="takeover-viewer-count mono" aria-hidden="true">
                 {viewerCount}
               </span>
-              <span className="sr-only">
+              <span className="takeover-sr-only">
                 {viewerCount === 1
                   ? "1 device watching live"
                   : `${viewerCount} devices watching live`}

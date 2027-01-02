@@ -186,8 +186,8 @@ export async function executeFillFormInteraction(ctx: PageActionContext): Promis
       for (let i = 0; i < resolvedFields.length; i += 1) {
         const item = resolvedFields[i]!;
         assertRequestNotAborted("fill_form");
-        if (isWatched && i > 0) {
-          await revealTargetForViewer(item.handle, timeoutMs, smoothPerField);
+        if (smoothPerField && i > 0) {
+          await revealTargetForViewer(item.handle, timeoutMs, true);
           const itemBox =
             typeof item.handle.boundingBox === "function"
               ? await item.handle.boundingBox().catch(() => null)

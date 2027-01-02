@@ -1192,13 +1192,24 @@ export class TakeoverFrameWindow {
     return bdp;
   }
 
+  /**
+   * Coalesce two queued binary takeover stream packets cleanly: when a metadata-only packet
+   * (0 image bytes) arrives while a full-image packet is still queued under backpressure,
+   * keep the newest JSON header alongside the queued image bytes so neither pixels nor
+   * metadata (`viewerCount`, `agentAction`) are ever dropped.
+   */
+  private coalescePending(next: ArrayBuffer): ArrayBuffer {
+    if (!this.pending) return next;
+    return coalesceTakeoverStreamPackets(this.pending, next);
+  }
+
   push(packet: ArrayBuffer, now: number, send: (packet: ArrayBuffer) => void): void {
     if (!this.sent.length) {
       this.burst = now - this.lastAck >= this.rtt;
     } else {
       const limit = this.maxSlots(now);
       if (this.sent.length >= limit) {
-        this.pending = packet;
+        this.pending = this.coalescePending(packet);
         return;
       }
       if (this.burst && this.sent.length >= 1 && (!Number.isFinite(this.rtt) || this.rtt > 500)) {
@@ -1258,6 +1269,43 @@ export function encodeTakeoverStreamPacket(
   packet.set(headerBytes, 8);
   packet.set(imageBytes, 8 + headerBytes.byteLength);
   return packet;
+}
+
+/**
+ * Merge a queued binary takeover packet (`prev`) with a newer packet (`next`).
+ * If `next` is metadata-only (`imageBytes === 0`) and `prev` holds real image bytes,
+ * preserve `prev`'s image bytes under `next`'s fresher header so backpressure never drops pixels.
+ */
+export function coalesceTakeoverStreamPackets(
+  prev: ArrayBuffer,
+  next: ArrayBuffer,
+): ArrayBuffer {
+  const prevBytes = new Uint8Array(prev);
+  const nextBytes = new Uint8Array(next);
+  if (
+    !isBinaryRelayFrame(prevBytes) ||
+    !isBinaryRelayFrame(nextBytes) ||
+    (prevBytes[3] ?? 0) !== 0 ||
+    (nextBytes[3] ?? 0) !== 0
+  ) {
+    return next;
+  }
+  const prevHeaderLen = new DataView(prevBytes.buffer, prevBytes.byteOffset, 8).getUint32(4, false);
+  const nextHeaderLen = new DataView(nextBytes.buffer, nextBytes.byteOffset, 8).getUint32(4, false);
+  const prevImageOffset = 8 + prevHeaderLen;
+  const nextImageOffset = 8 + nextHeaderLen;
+  if (prevImageOffset > prevBytes.byteLength || nextImageOffset > nextBytes.byteLength) {
+    return next;
+  }
+  const prevImageLen = prevBytes.byteLength - prevImageOffset;
+  const nextImageLen = nextBytes.byteLength - nextImageOffset;
+  if (nextImageLen > 0 || prevImageLen === 0) {
+    return next;
+  }
+  const merged = new Uint8Array(nextImageOffset + prevImageLen);
+  merged.set(nextBytes.subarray(0, nextImageOffset), 0);
+  merged.set(prevBytes.subarray(prevImageOffset), nextImageOffset);
+  return merged.buffer;
 }
 
 /**
