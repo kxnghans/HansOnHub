@@ -115,6 +115,7 @@ export function runNoninteractiveCli(
     child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
       if (stdout.length > limits.maxBuffer) finish(new Error("Vault CLI output too large."));
+      else if (watchForLogin && LOGIN_PROMPT.test(stdout.slice(-2_048))) finish(new PassiveVaultUnavailableError("locked"));
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString("utf8")).slice(-2_048);
@@ -123,7 +124,7 @@ export function runNoninteractiveCli(
     child.once("error", () => finish(new Error("Vault CLI could not start.")));
     child.once("close", (code) => {
       if (code === 0) finish();
-      else finish(watchForLogin && LOGIN_PROMPT.test(stderr)
+      else finish(watchForLogin && (LOGIN_PROMPT.test(stderr) || LOGIN_PROMPT.test(stdout.slice(-2_048)))
         ? new PassiveVaultUnavailableError("locked")
         : new Error("Vault CLI failed."));
     });
@@ -205,13 +206,13 @@ export async function infisicalCliSessionState(
   source: CliSource,
   probe: InfisicalSessionProbe = defaultProbe,
 ): Promise<VaultProbeResult> {
-  if (buildVaultSubprocessEnv(source).INFISICAL_TOKEN) return "verified";
   const key = healthKey(source);
   const cached = healthCache.get(key);
   if (cached) {
     const ttl = cached.status === "verified" ? PASSIVE_HEALTH_TTL_MS : PASSIVE_COOLDOWN_MS;
     if (now() - cached.at < ttl) return cached.status;
   }
+  if (buildVaultSubprocessEnv(source).INFISICAL_TOKEN) return "verified";
   const pending = inFlight.get(key);
   if (pending) return pending;
   const task = (async (): Promise<VaultProbeResult> => {

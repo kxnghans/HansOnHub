@@ -198,7 +198,7 @@ async function probeInfisicalApiHealth(
   source: Extract<CredentialProvider, { kind: "infisical-api" }>,
   fetchImpl: typeof fetch,
 ): Promise<VaultProbeResult> {
-  const auth = await resolveInfisicalApiToken(home, source, fetchImpl);
+  const auth = await resolveInfisicalApiToken(home, source, fetchImpl, { forceRefresh: true });
   if (!auth.token) return auth.locked ? "locked" : "disconnected";
   try {
     const url = new URL("/api/v3/secrets/raw", source.apiUrl);
@@ -347,11 +347,11 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
-      if (isBitwarden || isOnePassword) notePassiveCliHealth(source, verification);
+      if (!isInfisicalCli) notePassiveCliHealth(source, verification);
     } catch (error) {
       if (isCliRuntimeFailure(error)) diagnostic = "runtime_error";
       verification = isOnePassword && !diagnostic ? "locked" : "disconnected";
-      if (isBitwarden || isOnePassword) notePassiveCliHealth(source, verification);
+      if (!isInfisicalCli) notePassiveCliHealth(source, verification);
     }
     if ((isBitwarden || isOnePassword) && verification === "verified") {
       const { setupHint: _ignoredHint, ...rest } = summary;

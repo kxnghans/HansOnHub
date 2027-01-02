@@ -10,6 +10,7 @@ import {
 import {
   PASSIVE_COOLDOWN_MS,
   infisicalCliSessionState,
+  noteInfisicalCliHealth,
   notePassiveCliHealth,
   parseInfisicalProfileListStatus,
   processTreeKillCommand,
@@ -17,6 +18,8 @@ import {
   runInfisicalCliPassive,
   runPassiveCliWithCooldown,
 } from "../../../src/browser/vault/passive-guard";
+import { clearInfisicalApiTokenCache, resolveInfisicalApiToken } from "../../../src/browser/vault/readers";
+import { resolveKeychainBackend } from "../../../src/core/config-store";
 import type { DetectedVaultSummary } from "../../../src/contracts";
 
 const posix = process.platform !== "win32";
@@ -222,5 +225,100 @@ printf '[]'
     notePassiveCliHealth(opSource, "verified");
     await expect(runPassiveCliWithCooldown(opSource, ["item", "list", "--format=json"], { timeout: 2_000, maxBuffer: 1_024 })).resolves.toBe("[]");
     expect(opCalls()).toHaveLength(3);
+  });
+
+  test("explicit Verify on Infisical Direct API bypasses the 60s negative cache", async () => {
+    clearInfisicalApiTokenCache();
+    const keychain = resolveKeychainBackend(home);
+    keychain.setSecret("infisicalClientId", "client-id");
+    keychain.setSecret("infisicalClientSecret", "client-secret");
+    const apiSource = {
+      kind: "infisical-api" as const,
+      apiUrl: "https://infisical.example.test",
+      authMode: "universal_auth" as const,
+      projectId: PROJECT,
+      environment: "dev",
+      folder: "/browser",
+    };
+    writeFileSync(
+      path.join(home, "credential-providers.json"),
+      JSON.stringify({ providers: { infisical: apiSource }, providerOrder: ["infisical"], logins: [] }),
+      { mode: 0o600 },
+    );
+
+    const originalFetch = globalThis.fetch;
+    let shouldFail = true;
+    let loginCalls = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/v1/auth/universal-auth/login")) {
+        loginCalls += 1;
+        return shouldFail
+          ? new Response("unauthorized", { status: 401 })
+          : new Response(JSON.stringify({ accessToken: "tok_ok", expiresIn: 300 }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+      }
+      return new Response(JSON.stringify({ secrets: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      // Seed the 60s negative cache via passive lookup.
+      expect(await resolveInfisicalApiToken(home, apiSource)).toEqual({ locked: true });
+      expect(loginCalls).toBe(1);
+      expect(await resolveInfisicalApiToken(home, apiSource)).toEqual({ locked: true });
+      expect(loginCalls).toBe(1);
+
+      // Owner rotates/fixes credentials and clicks Verify -> must bypass negative cache immediately.
+      shouldFail = false;
+      const summary: DetectedVaultSummary = {
+        id: "infisical", label: "Infisical", installed: true, state: "locked", configured: true, mappedCount: 0,
+      };
+      const [verified] = await verifyVaultHealth(home, [summary]);
+      expect(verified?.verification).toBe("verified");
+      expect(loginCalls).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearInfisicalApiTokenCache();
+    }
+  });
+
+  test.skipIf(!posix)("INFISICAL_TOKEN respects negative cache cooldown after failure and stdout login prompt is killed", async () => {
+    const infBin = path.join(home, "infisical");
+    writeFileSync(
+      infBin,
+      `#!/bin/sh
+echo "Your session has expired. Opening the browser to log in"
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    const prevToken = process.env.INFISICAL_TOKEN;
+    process.env.INFISICAL_TOKEN = "expired_tok_value";
+    const source = {
+      kind: "cli" as const,
+      executable: infBin,
+      args: ["secrets", "get", "$key", "--plain"],
+      checks: [],
+      valuePath: [],
+      envAllowlist: ["INFISICAL_TOKEN"],
+    };
+    try {
+      await expect(
+        runInfisicalCliPassive(source, ["secrets"], { timeout: 2_000, maxBuffer: 1_024 }),
+      ).rejects.toMatchObject({ category: "locked" });
+      // Negative cache MUST beat the INFISICAL_TOKEN short-circuit during cooldown.
+      expect(await infisicalCliSessionState(source)).toBe("locked");
+      // Explicit verify/unlock clears cooldown and allows token mode again.
+      noteInfisicalCliHealth(source, "verified");
+      expect(await infisicalCliSessionState(source)).toBe("verified");
+    } finally {
+      if (prevToken === undefined) delete process.env.INFISICAL_TOKEN;
+      else process.env.INFISICAL_TOKEN = prevToken;
+    }
   });
 });
