@@ -140,6 +140,7 @@ Use `providerOrder` or per-binding `providers: ["infisical", "local-mcp-vault"]`
 
 - **Exact-origin bindings (`logins` and `secrets`):** Bound to one `(profile, origin)` pair (plus trusted first-party Google IdP reuse where configured).
 - **Scoped folder keys (`vault_folder`):** Flat keys listed from `infisicalScope` are never treated as implicit sign-in accounts and always require 1-tap operator destination confirmation before `insert_secret` fills a field.
+- **No passive Infisical logins:** Account listing, folder discovery and bound reads never start `infisical login`. Each passive call first checks a cached, single-flight `infisical profile list --silent` state (20 s when active, 60 s cooldown when expired or disconnected), or uses `INFISICAL_TOKEN` when set. The CLI runs without stdin, and it is killed with its process tree if it prints a login prompt. An expired Infisical session is reported as locked while other vaults (e.g. Bitwarden) keep working. Only the owner's explicit **Sign in** in the Portal opens one browser flow, and its completion refreshes health. The cache stores a category and timestamp, never credentials.
 - **Blind injection and redaction:** Filled fields are tagged with `data-hansonhub-secret-field="1"` so `read_page` and `screenshot` redact them until cleared, and raw secret values never enter audit rows, diagnostics, or MCP responses.
 
 ## Blind Payment Bridges

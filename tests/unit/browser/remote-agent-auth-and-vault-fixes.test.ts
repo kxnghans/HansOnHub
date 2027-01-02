@@ -793,6 +793,10 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
       fs.writeFileSync(
         fakeInfisical,
         `#!/bin/sh
+if [ "$1" = "profile" ]; then
+  printf 'CURRENT NAME SESSION DOMAIN\\n* default active https://app.infisical.com\\n'
+  exit 0
+fi
 if [ "$1" = "secrets" ] && [ "$2" = "get" ]; then
   if [ "$3" = "MY_RANDOM_CUSTOM_VAR" ]; then
     printf 'super-secret-value-123'

@@ -24,6 +24,7 @@ import { clearInfisicalApiTokenCache, listScopedInfisicalApiKeys } from "./reade
 import {
   listScopedInfisicalFolderKeys,
 } from "./folder-discovery";
+import { infisicalCliSessionState, invalidateInfisicalCliHealth } from "./passive-guard";
 
 export function configureInfisicalApiProvider(
   home: string,
@@ -333,6 +334,11 @@ export async function startInfisicalCliBrowserLogin(
     };
     child.once("close", code => {
       if (logins.get(origin) === login) logins.delete(origin);
+      // Recovery: drop the cooldown and refresh passive health so the Portal card clears.
+      if (code === 0 && detected?.provider.kind === "cli") {
+        invalidateInfisicalCliHealth(executable);
+        void infisicalCliSessionState(detected.provider).catch(() => {});
+      }
       if (!settled && code !== 0) {
         settled = true;
         clearTimeout(timer);

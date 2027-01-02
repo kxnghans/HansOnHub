@@ -19,6 +19,7 @@ import {
   type infisicalScopeSchema,
   type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
+import { isInfisicalCliSource, PASSIVE_COOLDOWN_MS, PassiveVaultUnavailableError, runInfisicalCliPassive } from "./passive-guard";
 
 async function callProviderWithStatus(
   source: Extract<CredentialProvider, { kind: "mcp" }>,
@@ -74,7 +75,7 @@ async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>
   return outcome.value;
 }
 
-const universalAuthTokenCache = new Map<string, { token: string; expiresAt: number }>();
+const universalAuthTokenCache = new Map<string, { token?: string; locked?: true; expiresAt: number }>();
 
 function universalAuthCacheKey(homeDir: string, apiUrl: string, clientId: string): string {
   return createHash("sha256").update(`${homeDir}\0${apiUrl}\0${clientId}`).digest("hex").slice(0, 24);
@@ -106,7 +107,8 @@ export async function resolveInfisicalApiToken(
   if (!options?.forceRefresh && fetchImpl === globalThis.fetch) {
     const cached = universalAuthTokenCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
-      return { token: cached.token, locked: false };
+      if (cached.token) return { token: cached.token, locked: false };
+      if (cached.locked) return { locked: true };
     }
   } else {
     universalAuthTokenCache.delete(cacheKey);
@@ -121,7 +123,15 @@ export async function resolveInfisicalApiToken(
       signal: AbortSignal.timeout(8_000),
     });
     if (res.status === 401 || res.status === 403) {
-      universalAuthTokenCache.delete(cacheKey);
+      if (fetchImpl === globalThis.fetch) {
+        if (!universalAuthTokenCache.has(cacheKey) && universalAuthTokenCache.size >= 32) {
+          const oldest = universalAuthTokenCache.keys().next().value;
+          if (oldest) universalAuthTokenCache.delete(oldest);
+        }
+        universalAuthTokenCache.set(cacheKey, { locked: true, expiresAt: now + PASSIVE_COOLDOWN_MS });
+      } else {
+        universalAuthTokenCache.delete(cacheKey);
+      }
       return { locked: true };
     }
     if (!res.ok) return { locked: false };
@@ -446,6 +456,16 @@ export async function keepassSearchUsername(source: CredentialProvider, key: str
   return username?.trim().slice(0, 160) || null;
 }
 
+/** Infisical CLI reads are gated so an expired session reports locked instead of opening a login. */
+async function runCliRead(source: Extract<RuntimeCredentialProvider, { kind: "cli" }>, args: readonly string[]): Promise<string> {
+  const limits = { timeout: 10_000, maxBuffer: 262_144 };
+  if (isInfisicalCliSource(source)) return runInfisicalCliPassive(source, args, limits);
+  const { stdout } = await promisify(execFile)(source.executable, [...args], {
+    env: buildVaultSubprocessEnv(source), ...limits, windowsHide: true, shell: false,
+  });
+  return stdout;
+}
+
 export async function readCredential(source: RuntimeCredentialProvider, key: string, operatorSecret = false): Promise<string | undefined> {
   if (process.env.DEBUG || process.env.PWDEBUG) return;
   try {
@@ -454,9 +474,7 @@ export async function readCredential(source: RuntimeCredentialProvider, key: str
     }
     if (source.kind === "mcp") return await callProvider(source, key);
     const args = buildCliReadArgs(source, key);
-    const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 262_144, shell: false,
-    });
+    const stdout = await runCliRead(source, args);
     if (isOnePasswordItemJsonSource(source)) {
       return extractOnePasswordItemJsonCredential(stdout);
     }
@@ -590,13 +608,7 @@ export async function readCredentialWithStatus(
       return await callProviderWithStatus(source, key);
     }
     const args = buildCliReadArgs(source, key);
-    const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(source),
-      timeout: 10000,
-      windowsHide: true,
-      maxBuffer: 262_144,
-      shell: false,
-    });
+    const stdout = await runCliRead(source, args);
     const decoded = isOnePasswordItemJsonSource(source)
       ? extractOnePasswordItemJsonCredential(stdout)
       : decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
@@ -604,6 +616,7 @@ export async function readCredentialWithStatus(
       ? { value: decoded, locked: false }
       : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
   } catch (err) {
+    if (err instanceof PassiveVaultUnavailableError) return { locked: true };
     const errObj = err as {
       stderr?: unknown;
       stdout?: unknown;

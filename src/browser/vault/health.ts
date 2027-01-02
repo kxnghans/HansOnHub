@@ -19,6 +19,7 @@ import {
   type VaultPresetId,
 } from "./schemas-and-presets";
 import { resolveInfisicalApiToken } from "./readers";
+import { noteInfisicalCliHealth, notePassiveCliHealth, parseInfisicalProfileListStatus } from "./passive-guard";
 
 /**
  * Inspect honest local readiness of built-in and custom vaults without blocking on network calls.
@@ -191,30 +192,13 @@ const runVaultHealthCommand: VaultCliProbe = async (src, args) => {
   return stdout;
 };
 
-/** Parse categorical session state from `infisical profile list --silent` without leaking profile details. */
-function parseInfisicalProfileListStatus(stdout: string): VaultProbeResult {
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !/^CURRENT\b/i.test(line));
-  if (lines.length === 0) return "disconnected";
-  const currentLine = lines.find((line) => line.startsWith("*")) ?? (lines.length === 1 ? lines[0] : undefined);
-  if (!currentLine) return "disconnected";
-  // Session precedes the domain column, which newer CLIs may follow with trailing columns (e.g. "-").
-  // Names and emails can contain "active" or "expired", so require whitespace boundaries before the URL or end-of-line.
-  const status = currentLine.match(/(?:^|\s)(active|expired)(?=\s+https?:\/\/\S+(?:\s|$)|\s*$)/i)?.[1]?.toLowerCase();
-  if (status === "active") return "verified";
-  if (status === "expired") return "locked";
-  return "disconnected";
-}
-
 /** Probe Infisical Direct API credentials without retaining or returning secret values. */
 async function probeInfisicalApiHealth(
   home: string,
   source: Extract<CredentialProvider, { kind: "infisical-api" }>,
   fetchImpl: typeof fetch,
 ): Promise<VaultProbeResult> {
-  const auth = await resolveInfisicalApiToken(home, source, fetchImpl);
+  const auth = await resolveInfisicalApiToken(home, source, fetchImpl, { forceRefresh: true });
   if (!auth.token) return auth.locked ? "locked" : "disconnected";
   try {
     const url = new URL("/api/v3/secrets/raw", source.apiUrl);
@@ -334,6 +318,7 @@ export async function verifyVaultHealth(
       else if (isInfisicalCli) {
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
+        noteInfisicalCliHealth(source, verification);
         if (verification === "verified" && !summary.configured) {
           return { ...summary, state: "needs_setup" as const, verification,
             setupHint: "Signed in to Infisical. Choose a project, environment and folder." };
@@ -362,9 +347,11 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
+      if (!isInfisicalCli) notePassiveCliHealth(source, verification);
     } catch (error) {
       if (isCliRuntimeFailure(error)) diagnostic = "runtime_error";
       verification = isOnePassword && !diagnostic ? "locked" : "disconnected";
+      if (!isInfisicalCli) notePassiveCliHealth(source, verification);
     }
     if ((isBitwarden || isOnePassword) && verification === "verified") {
       const { setupHint: _ignoredHint, ...rest } = summary;
