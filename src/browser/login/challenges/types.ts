@@ -128,6 +128,7 @@ export interface ChallengeResolutionMeta {
   state: TerminalChallengeState | "approved";
   deliverySurface: ChallengeDeliverySurface;
   kind: AuthChallengeKind;
+  clientId?: string;
   resolvedBySurface?: ChallengeResolvedSurface;
   resolvedAt: number;
 }

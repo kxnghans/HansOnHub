@@ -119,4 +119,36 @@ describe("request_verification dual surface: first answer wins", () => {
       action: "approve", resolvedBySurface: "chat", expectedClientId: scope.clientId,
     })).toMatchObject({ ok: false, status: "not_found" });
   });
+
+  it("hides already_resolved metadata on client mismatch and keeps Portal live if chat submission throws", async () => {
+    const t = setup();
+    await t.browser.respondAuthChallenge(t.challenge.challengeId, {
+      action: "approve", resolvedBySurface: "portal", expectedClientId: scope.clientId,
+    });
+    expect(await t.browser.respondAuthChallenge(t.challenge.challengeId, {
+      action: "approve", resolvedBySurface: "chat", expectedClientId: "other-client",
+    })).toEqual({ ok: false, status: "not_found", challengeId: t.challenge.challengeId });
+
+    const failing = setup();
+    const pending = awaitDualSurfaceAnswer({
+      session: {
+        getClientCapabilities: () => ({ elicitation: {} }),
+        elicitInput: async () => ({ action: "accept", content: { decision: "Confirm" } }),
+      } as never,
+      browser: {
+        respondAuthChallenge: async () => { throw new Error("transient failure"); },
+        getAuthChallengeResolution: (id: string) => failing.registry.getResolution(id),
+      } as never,
+      clientId: scope.clientId,
+      profileId: scope.profileId,
+      challengeId: failing.challenge.challengeId,
+      kind: "phone_push",
+      origin: scope.origin,
+      signal: new AbortController().signal,
+      waitMs: 500,
+      pollMs: 10,
+    });
+    expect(await pending).toEqual({ resolution: "pending" });
+    expect(failing.registry.get(failing.challenge.challengeId)?.status).toBe("pending");
+  });
 });

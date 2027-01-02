@@ -223,6 +223,10 @@ export async function runtimeRespondAuthChallenge(
   const existing = host.authChallenges.get(challengeId);
   if (!existing || existing.status !== "pending") {
     const prior = host.authChallenges.getResolution(challengeId);
+    const ownerClientId = existing?.clientId ?? prior?.clientId;
+    if (payload.expectedClientId && ownerClientId !== payload.expectedClientId) {
+      return { ok: false, status: "not_found", challengeId };
+    }
     if (prior?.state === "expired") {
       return { ok: false, status: "expired", challengeId };
     }

@@ -66,11 +66,16 @@ export async function awaitDualSurfaceAnswer(params: {
     waitMs,
   ).then(async (choice): Promise<DualSurfaceOutcome> => {
     if (!choice || !browser.respondAuthChallenge) return { resolution: "pending" };
-    await browser.respondAuthChallenge(challengeId, {
-      action: choice,
-      resolvedBySurface: "chat",
-      expectedClientId: params.clientId,
-    });
+    try {
+      await browser.respondAuthChallenge(challengeId, {
+        action: choice,
+        resolvedBySurface: "chat",
+        expectedClientId: params.clientId,
+      });
+    } catch {
+      // Transient chat submission failure leaves the Portal card live.
+      return { resolution: "pending" };
+    }
     // Re-read so a Portal answer that won the race is reported, not overwritten.
     return settled() ?? { resolution: "pending" };
   });

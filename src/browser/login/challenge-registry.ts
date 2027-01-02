@@ -97,6 +97,7 @@ export class SignInChallengeRegistry {
         state,
         deliverySurface: existing.deliverySurface,
         kind: existing.kind,
+        clientId: existing.clientId,
         resolvedBySurface: resolvedBySurface ?? existing.resolvedBySurface,
         resolvedAt: Date.now(),
       });
@@ -122,6 +123,7 @@ export class SignInChallengeRegistry {
         state: "approved",
         deliverySurface: live.deliverySurface,
         kind: live.kind,
+        clientId: live.clientId,
         resolvedBySurface: live.resolvedBySurface,
         resolvedAt: live.resolvedAt ?? live.createdAt,
       };
