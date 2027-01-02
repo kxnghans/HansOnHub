@@ -48,6 +48,8 @@ Canonical gap analysis lives in [project review and open gaps](review.md); curre
 - **Beta.3** Headless startup, scoped vault discovery, encrypted forms, Take Over dialogs, skills and hosted checks.
 
 - **Beta.4** [macOS tray](../apps/tray/README.md), Chrome location, camera, microphone and notification prompts in Control, optional Bitwarden or 1Password login saves, and direct WebRTC video with `?transport=webrtc`. Relay keeps WebSocket frames.
+- **Beta.5 candidate** (open PRs [#153](https://github.com/kxnghans/HansOnHub/pull/153)–[#157](https://github.com/kxnghans/HansOnHub/pull/157), Cloud [#139](https://github.com/kxnghans/hansonhub-cloud/pull/139)): passive Infisical lookups never start a browser login; `request_verification` answers from chat or Portal, first wins; same-site remembered accounts under Allow; Save to vault for KeePassXC, Infisical and reviewed custom CLI/MCP vaults; shared `visibilityRecovery` result with Auto headed promotion; reviewed Update dialog with lane-explicit, idempotent node updates; Cloud billing lane gate (`livemode`, account, price) and migration `0042`.
+  - Open after merge: Portal toast for visible-browser switches; intended-account confirmation outside `sign_in`; extend approved custom-vault adapters past the 10-minute proposal window; Cloud-signed channel catalog and beta Portal artifact refresh; live checks on real Mac, Windows and Linux, real KeePassXC/Infisical writes, live Stripe preflight and applying `0042` to QA.
 
 ---
 
