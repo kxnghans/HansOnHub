@@ -138,6 +138,20 @@ export function useTakeoverViewport({
     return () => ro.disconnect();
   }, [open, takeover, trackpadMode, touchKeyboardOpen, fullscreen]);
 
+  // Prevent browser rubber-band overscroll / page bounce when scrolling the live remote stage in Control mode.
+  useEffect(() => {
+    if (!open || !takeover || streamMode !== "control") return;
+    const el = stageRef.current;
+    if (!el) return;
+    const preventBounce = (event: WheelEvent) => {
+      if (event.target === el || event.target instanceof HTMLCanvasElement) {
+        event.preventDefault();
+      }
+    };
+    el.addEventListener("wheel", preventBounce, { passive: false });
+    return () => el.removeEventListener("wheel", preventBounce);
+  }, [open, takeover, streamMode, stageRef]);
+
   // Pin takeover overlay cleanly to visualViewport height, trap focus, and restore trigger focus on close (HH-66).
   useEffect(() => {
     if (!open || typeof window === "undefined") {

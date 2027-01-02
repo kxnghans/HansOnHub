@@ -504,6 +504,13 @@ export async function executeCoordinateAction(ctx: PageActionContext): Promise<I
         origin: finalOrigin,
       });
     }
+    if (params.isWatched?.() === true && finalUrl !== pageUrl && !targetPage.isClosed()) {
+      await emitVisual({
+        type: "navigate",
+        label: buildSafeAgentActionLabel({ type: "navigate" }),
+        skipArrivalWait: true,
+      }).catch(() => {});
+    }
     const openPopups = await summarizeOpenPopups(tab);
     return {
       executed: true,

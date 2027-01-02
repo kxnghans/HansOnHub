@@ -56,6 +56,10 @@ export interface TakeoverStageProps {
   onStart: (opts?: { force?: boolean; mode?: TakeoverMode }) => void;
   onTuckHud: () => void;
   onViewportClick: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportMouseDown?: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportMouseMove?: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportMouseUp?: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportContextMenu?: (e: MouseEvent<HTMLDivElement>) => void;
   onViewportTouchStart: (e: TouchEvent<HTMLDivElement>) => void;
   onViewportTouchMove: (e: TouchEvent<HTMLDivElement>) => void;
   onViewportTouchEnd: (e: TouchEvent<HTMLDivElement>) => void;
@@ -108,6 +112,10 @@ export function TakeoverStage({
   onStart,
   onTuckHud,
   onViewportClick,
+  onViewportMouseDown,
+  onViewportMouseMove,
+  onViewportMouseUp,
+  onViewportContextMenu,
   onViewportTouchStart,
   onViewportTouchMove,
   onViewportTouchEnd,
@@ -190,6 +198,10 @@ export function TakeoverStage({
             : "Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
       }
       onClick={onViewportClick}
+      onMouseDown={onViewportMouseDown}
+      onMouseMove={onViewportMouseMove}
+      onMouseUp={onViewportMouseUp}
+      onContextMenu={onViewportContextMenu}
       onScroll={isWatchMode && magnified ? onTuckHud : undefined}
       onTouchStart={onViewportTouchStart}
       onTouchMove={onViewportTouchMove}

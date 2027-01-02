@@ -571,7 +571,7 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     expect(mouseCalls).toEqual([
       { type: "mouseMoved", x: 120, y: 240 },
       { type: "mousePressed", x: 120, y: 240, button: "left", buttons: 1, clickCount: 1 },
-      { type: "mouseMoved", x: 260, y: 240, buttons: 1 },
+      { type: "mouseMoved", x: 260, y: 240, buttons: 1, button: "left" },
       { type: "mouseReleased", x: 260, y: 240, button: "left", buttons: 0, clickCount: 1 },
       { type: "mouseMoved", x: 260, y: 240 },
       { type: "mousePressed", x: 260, y: 240, button: "right", buttons: 2, clickCount: 1 },

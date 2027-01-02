@@ -194,6 +194,7 @@ export function Recovery({
     manualBandwidthRef: s.manualBandwidthRef,
     autoStartKeyRef: s.autoStartKeyRef,
     trackpadRef: s.trackpadRef,
+    desktopMouseRef: s.desktopMouseRef,
     cursorPosRef: s.cursorPosRef,
     touchDragRef: s.touchDragRef,
     clearTrackpadHoldTimer,
@@ -395,6 +396,7 @@ export function Recovery({
     viewportRevRef: s.viewportRevRef,
     frameGateRef: s.frameGateRef,
     viewerLinkRef: s.viewerLinkRef,
+    desktopMouseRef: s.desktopMouseRef,
     inputQueueRef: s.inputQueueRef,
     inputInFlightCountRef: s.inputInFlightCountRef,
     streamWsActiveRef: s.streamWsActiveRef,
@@ -435,12 +437,14 @@ export function Recovery({
     deviceName: device?.name,
     switchingRef: s.switchingRef,
     trackpadRef: s.trackpadRef,
+    desktopMouseRef: s.desktopMouseRef,
     cursorPosRef: s.cursorPosRef,
     cursorRef: s.cursorRef,
     stageRef: s.stageRef,
     touchDragRef: s.touchDragRef,
     directTapRef: s.directTapRef,
     suppressClickUntilRef: s.suppressClickUntilRef,
+    suppressTouchMouseUntilRef: s.suppressTouchMouseUntilRef,
     tapRippleTimerRef: s.tapRippleTimerRef,
     kbdProxyRef: s.kbdProxyRef,
     probingKeyboard: s.probingKeyboard,
@@ -628,6 +632,10 @@ export function Recovery({
       onResume={(opts) => void runAction("resume", undefined, opts)}
       onSwitchMode={(mode) => void switchStreamMode(mode)}
       onViewportClick={pointerHandlers.handleViewportClick}
+      onViewportMouseDown={pointerHandlers.handleViewportMouseDown}
+      onViewportMouseMove={pointerHandlers.handleViewportMouseMove}
+      onViewportMouseUp={pointerHandlers.handleViewportMouseUp}
+      onViewportContextMenu={pointerHandlers.handleViewportContextMenu}
       onViewportTouchStart={pointerHandlers.handleViewportTouchStart}
       onViewportTouchMove={pointerHandlers.handleViewportTouchMove}
       onViewportTouchEnd={pointerHandlers.handleViewportTouchEnd}

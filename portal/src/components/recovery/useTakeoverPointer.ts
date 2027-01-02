@@ -6,7 +6,7 @@ import {
   mapRemoteToStagePx,
   previewRect,
 } from "./geometry";
-import type { TouchDragState, TrackpadState } from "./useTakeoverState";
+import type { DesktopMouseState, TouchDragState, TrackpadState } from "./useTakeoverState";
 
 export type { TouchDragState };
 
@@ -22,12 +22,14 @@ export interface CreateTakeoverPointerOptions {
   deviceName: string | undefined;
   switchingRef: MutableRefObject<boolean>;
   trackpadRef: MutableRefObject<TrackpadState>;
+  desktopMouseRef?: MutableRefObject<DesktopMouseState>;
   cursorPosRef: MutableRefObject<{ x: number; y: number } | null>;
   cursorRef: MutableRefObject<HTMLDivElement | null>;
   stageRef: MutableRefObject<HTMLDivElement | null>;
   touchDragRef: MutableRefObject<TouchDragState | null>;
   directTapRef: MutableRefObject<{ lastTs: number; lastPos: { x: number; y: number } | null }>;
   suppressClickUntilRef: MutableRefObject<number>;
+  suppressTouchMouseUntilRef?: MutableRefObject<number>;
   tapRippleTimerRef: MutableRefObject<number | null>;
   kbdProxyRef: MutableRefObject<HTMLInputElement | null>;
   probingKeyboard: MutableRefObject<boolean>;
@@ -61,12 +63,14 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
     deviceName,
     switchingRef,
     trackpadRef,
+    desktopMouseRef,
     cursorPosRef,
     cursorRef,
     stageRef,
     touchDragRef,
     directTapRef,
     suppressClickUntilRef,
+    suppressTouchMouseUntilRef,
     tapRippleTimerRef,
     kbdProxyRef,
     probingKeyboard,
@@ -167,6 +171,168 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
       return true;
     });
     keyboardTarget.current = target;
+  };
+
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" &&
+    (window.matchMedia?.("(pointer: coarse)").matches || isNarrowViewport());
+
+  const releaseDesktopDrag = (sendRelease = true) => {
+    const dm = desktopMouseRef?.current;
+    if (!dm) return;
+    if (dm.dragCleanup) {
+      dm.dragCleanup();
+      dm.dragCleanup = null;
+    }
+    if (dm.wheelRaf !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(dm.wheelRaf);
+      dm.wheelRaf = null;
+    }
+    dm.wheelAccX = 0;
+    dm.wheelAccY = 0;
+    const btn = dm.pressedButton;
+    const pos = dm.lastPos;
+    const clickCount = dm.pressedClickCount;
+    dm.pressedButton = null;
+    dm.pressedClickCount = 1;
+    if (sendRelease && btn && pos) {
+      void sendInput({ type: "mouse_up", x: pos.x, y: pos.y, button: btn, clickCount });
+    }
+  };
+
+  const mapDesktopEvent = (stageEl: HTMLDivElement, clientX: number, clientY: number) =>
+    mapPointerToRemoteCoords(
+      previewRect(stageEl),
+      frame?.width ?? 1280,
+      frame?.height ?? 800,
+      clientX,
+      clientY,
+    );
+
+  const handleViewportMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+    if (!takeover || switchingRef.current || isWatchMode || trackpadMode || isCoarsePointer()) return;
+    if (pagesExpanded || moreMenuOpen) return;
+    const dm = desktopMouseRef?.current;
+    // Active drags are tracked on `window` so pointer travel past the canvas edge stays smooth.
+    if (dm?.pressedButton) return;
+    if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
+    const now = Date.now();
+    const buttons = e.buttons & 7;
+    const minIntervalMs = buttons > 0 ? 16 : 32;
+    if (dm && now - dm.lastMoveSentAt < minIntervalMs) return;
+    const { x, y } = mapDesktopEvent(e.currentTarget, e.clientX, e.clientY);
+    if (dm) {
+      if (dm.lastPos && dm.lastPos.x === x && dm.lastPos.y === y && buttons === 0) return;
+      dm.lastMoveSentAt = now;
+      dm.lastPos = { x, y };
+    }
+    void sendInput({ type: "move", x, y, buttons });
+  };
+
+  const handleViewportMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
+    if (pagesExpanded || moreMenuOpen) return;
+    if (!takeover || switchingRef.current || isWatchMode || trackpadMode) return;
+    if (isCoarsePointer() || Date.now() < (suppressTouchMouseUntilRef?.current ?? 0)) return;
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+
+    const button: "left" | "middle" | "right" =
+      e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+    const activeMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
+    const clickCount = Math.min(3, Math.max(1, e.detail || 1));
+    const stageEl = e.currentTarget;
+    const { x, y } = mapDesktopEvent(stageEl, e.clientX, e.clientY);
+
+    e.preventDefault();
+    stageEl.focus({ preventScroll: true });
+    // Suppress ONLY the browser's trailing synthetic `click` (never subsequent desktop mousedown/double-click).
+    suppressClickUntilRef.current = Date.now() + 500;
+
+    if (frame?.barrier && frame.barrier.remoteCompletable === false) {
+      setStatusNote(
+        `Prompt may open on ${deviceName || "host"} · Approve there or pick another option`,
+      );
+    }
+
+    const dm = desktopMouseRef?.current;
+    if (dm) {
+      if (dm.dragCleanup) {
+        dm.dragCleanup();
+        dm.dragCleanup = null;
+      }
+      dm.pressedButton = button;
+      dm.pressedClickCount = clickCount;
+      dm.lastPos = { x, y };
+      dm.lastMoveSentAt = Date.now();
+    }
+
+    void sendInput({ type: "mouse_down", x, y, button, clickCount });
+
+    if (dm && typeof window !== "undefined") {
+      let lastSentDragPos = { x, y };
+      const onWinMove = (me: globalThis.MouseEvent) => {
+        if (!dm.pressedButton) return;
+        const now = Date.now();
+        if (now - dm.lastMoveSentAt < 16) return;
+        const coords = mapDesktopEvent(stageEl, me.clientX, me.clientY);
+        dm.lastMoveSentAt = now;
+        dm.lastPos = coords;
+        lastSentDragPos = coords;
+        const mask = me.buttons & 7;
+        void sendInput({ type: "move", x: coords.x, y: coords.y, buttons: mask || activeMask });
+      };
+      const finishDesktopPress = (coords: { x: number; y: number }) => {
+        if (dm.dragCleanup) {
+          dm.dragCleanup();
+          dm.dragCleanup = null;
+        }
+        const activeBtn = dm.pressedButton;
+        const activeCount = dm.pressedClickCount;
+        dm.pressedButton = null;
+        dm.pressedClickCount = 1;
+        suppressClickUntilRef.current = Date.now() + 250;
+        if (!activeBtn) return;
+        // Flush any un-sent final drag displacement before mouse_up so fast flick drags land exactly.
+        if (coords.x !== lastSentDragPos.x || coords.y !== lastSentDragPos.y) {
+          lastSentDragPos = coords;
+          void sendInput({ type: "move", x: coords.x, y: coords.y, buttons: activeMask });
+        }
+        dm.lastPos = coords;
+        void sendInput({ type: "mouse_up", x: coords.x, y: coords.y, button: activeBtn, clickCount: activeCount });
+      };
+      const onWinUp = (ue: globalThis.MouseEvent) => {
+        finishDesktopPress(mapDesktopEvent(stageEl, ue.clientX, ue.clientY));
+      };
+      const onWinBlur = () => {
+        finishDesktopPress(dm.lastPos ?? { x, y });
+      };
+      window.addEventListener("mousemove", onWinMove);
+      window.addEventListener("mouseup", onWinUp, { once: true });
+      window.addEventListener("blur", onWinBlur, { once: true });
+      dm.dragCleanup = () => {
+        window.removeEventListener("mousemove", onWinMove);
+        window.removeEventListener("mouseup", onWinUp);
+        window.removeEventListener("blur", onWinBlur);
+      };
+    }
+  };
+
+  const handleViewportMouseUp = (e: MouseEvent<HTMLDivElement>) => {
+    const dm = desktopMouseRef?.current;
+    if (!dm?.pressedButton || dm.dragCleanup) return;
+    const activeBtn = dm.pressedButton;
+    const activeCount = dm.pressedClickCount;
+    dm.pressedButton = null;
+    dm.pressedClickCount = 1;
+    const { x, y } = mapDesktopEvent(e.currentTarget, e.clientX, e.clientY);
+    dm.lastPos = { x, y };
+    void sendInput({ type: "mouse_up", x, y, button: activeBtn, clickCount: activeCount });
+  };
+
+  const handleViewportContextMenu = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
+    if (!takeover || switchingRef.current || isWatchMode || trackpadMode) return;
+    e.preventDefault();
   };
 
   const handleViewportClick = (e: MouseEvent<HTMLDivElement>) => {
@@ -387,7 +553,9 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
     if (trackpadMode) {
       if (e.touches.length > 0) return;
       e.preventDefault();
-      suppressClickUntilRef.current = Date.now() + 450;
+      const until = Date.now() + 450;
+      suppressClickUntilRef.current = until;
+      if (suppressTouchMouseUntilRef) suppressTouchMouseUntilRef.current = until;
       const tp = trackpadRef.current;
       const cur = cursorPosRef.current;
       clearTrackpadHoldTimer();
@@ -435,7 +603,9 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
     const drag = touchDragRef.current;
     touchDragRef.current = null;
     if (!drag) return;
-    suppressClickUntilRef.current = Date.now() + 450;
+    const until = Date.now() + 450;
+    suppressClickUntilRef.current = until;
+    if (suppressTouchMouseUntilRef) suppressTouchMouseUntilRef.current = until;
     e.preventDefault();
     const stageEl = e.currentTarget;
     const rect = previewRect(stageEl);
@@ -492,7 +662,12 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
 
   return {
     setTrackpadEnabled,
+    releaseDesktopDrag,
     handleViewportClick,
+    handleViewportMouseDown,
+    handleViewportMouseMove,
+    handleViewportMouseUp,
+    handleViewportContextMenu,
     handleViewportTouchStart,
     handleViewportTouchMove,
     handleViewportTouchEnd,

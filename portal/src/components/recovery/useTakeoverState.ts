@@ -42,6 +42,32 @@ export interface TouchDragState {
   moved: boolean;
 }
 
+export interface DesktopMouseState {
+  pressedButton: "left" | "middle" | "right" | null;
+  pressedClickCount: number;
+  lastMoveSentAt: number;
+  lastPos: { x: number; y: number } | null;
+  dragCleanup: (() => void) | null;
+  wheelAccX: number;
+  wheelAccY: number;
+  wheelPos: { x: number; y: number } | null;
+  wheelRaf: number | null;
+}
+
+export function createInitialDesktopMouseState(): DesktopMouseState {
+  return {
+    pressedButton: null,
+    pressedClickCount: 1,
+    lastMoveSentAt: 0,
+    lastPos: null,
+    dragCleanup: null,
+    wheelAccX: 0,
+    wheelAccY: 0,
+    wheelPos: null,
+    wheelRaf: null,
+  };
+}
+
 export function createInitialTrackpadState(): TrackpadState {
   return {
     mode: "idle",
@@ -168,9 +194,11 @@ export function useTakeoverState(
   const touchDragRef = useRef<TouchDragState | null>(null);
   const cursorPosRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickUntilRef = useRef(0);
+  const suppressTouchMouseUntilRef = useRef(0);
   const chipHoldTimerRef = useRef<number | null>(null);
   const chipLongPressedRef = useRef(false);
   const trackpadRef = useRef(createInitialTrackpadState());
+  const desktopMouseRef = useRef<DesktopMouseState>(createInitialDesktopMouseState());
 
   return {
     open, setOpen,
@@ -252,9 +280,11 @@ export function useTakeoverState(
     touchDragRef,
     cursorPosRef,
     suppressClickUntilRef,
+    suppressTouchMouseUntilRef,
     chipHoldTimerRef,
     chipLongPressedRef,
     trackpadRef,
+    desktopMouseRef,
   };
 }
 

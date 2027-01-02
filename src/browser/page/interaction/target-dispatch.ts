@@ -281,7 +281,20 @@ export async function authorizeAndDispatch(params: {
   // Smoothly scroll off-screen targets into the viewport center BEFORE measuring boundingBox
   // so viewers follow off-screen agent interactions cleanly and the cursor lands on exact post-scroll coordinates.
   const watched = isWatched?.() === true;
-  await revealTargetForViewer(handle, timeoutMs, watched);
+  await revealTargetForViewer(
+    handle,
+    timeoutMs,
+    watched,
+    watched
+      ? (dir) =>
+          emitVisual({
+            type: "scroll",
+            label: buildSafeAgentActionLabel({ type: "scroll", direction: dir }),
+            scrollDirection: dir,
+            skipArrivalWait: true,
+          })
+      : undefined,
+  );
   const targetBox =
     typeof handle.boundingBox === "function"
       ? await handle.boundingBox().catch(() => null)
@@ -570,6 +583,16 @@ export async function authorizeAndDispatch(params: {
       reasonCode: postNav.reasonCode,
     });
     throw await attachOpenPopupsToError({ error: navError, tab, policy, targetPage, previousPopups });
+  }
+
+  // If clicking a link or submitting navigated to a new document while an operator is watching,
+  // re-plant the persistent cursor immediately on the new page so it never disappears across navigations.
+  if (watched && finalUrl !== currentUrl && !targetPage.isClosed()) {
+    await emitVisual({
+      type: "navigate",
+      label: buildSafeAgentActionLabel({ type: "navigate" }),
+      skipArrivalWait: true,
+    }).catch(() => {});
   }
 
   const openedPendingDialog = openedPendingDialogRef.current;

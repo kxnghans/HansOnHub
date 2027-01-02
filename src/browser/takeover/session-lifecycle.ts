@@ -188,7 +188,7 @@ export function switchSessionMode(
   ctx: TakeoverRuntimeContext,
   profileId: string,
   mode: TakeoverMode,
-  options?: TakeoverOwnershipOptions,
+  options?: TakeoverOwnershipOptions & { skipScreencastRestart?: boolean },
 ): TakeoverModeSwitchResult {
   if (expireIfIdle(ctx, profileId)) {
     throw new HansonError(
@@ -273,7 +273,7 @@ export function switchSessionMode(
   }
   session.mode = mode;
   void attachPermissionBridge(ctx, session);
-  if (changed && !restoringViewport) {
+  if (changed && !restoringViewport && !options?.skipScreencastRestart) {
     const cdp = session.cdp;
     void cdp
       .send("Page.stopScreencast")

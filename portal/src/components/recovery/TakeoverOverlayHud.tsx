@@ -123,6 +123,10 @@ export interface TakeoverOverlayHudProps {
   onResume: (opts?: { force?: boolean }) => void;
   onSwitchMode: (mode: TakeoverMode) => void;
   onViewportClick: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportMouseDown?: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportMouseMove?: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportMouseUp?: (e: MouseEvent<HTMLDivElement>) => void;
+  onViewportContextMenu?: (e: MouseEvent<HTMLDivElement>) => void;
   onViewportTouchStart: (e: TouchEvent<HTMLDivElement>) => void;
   onViewportTouchMove: (e: TouchEvent<HTMLDivElement>) => void;
   onViewportTouchEnd: (e: TouchEvent<HTMLDivElement>) => void;
@@ -244,6 +248,10 @@ export function TakeoverOverlayHud({
   onResume,
   onSwitchMode,
   onViewportClick,
+  onViewportMouseDown,
+  onViewportMouseMove,
+  onViewportMouseUp,
+  onViewportContextMenu,
   onViewportTouchStart,
   onViewportTouchMove,
   onViewportTouchEnd,
@@ -369,6 +377,10 @@ export function TakeoverOverlayHud({
           onStart={onStart}
           onTuckHud={onTuckHud}
           onViewportClick={onViewportClick}
+          onViewportMouseDown={onViewportMouseDown}
+          onViewportMouseMove={onViewportMouseMove}
+          onViewportMouseUp={onViewportMouseUp}
+          onViewportContextMenu={onViewportContextMenu}
           onViewportTouchStart={onViewportTouchStart}
           onViewportTouchMove={onViewportTouchMove}
           onViewportTouchEnd={onViewportTouchEnd}

@@ -579,10 +579,12 @@ export function createSerialInputQueue(beforeCommand?: () => Promise<void> | und
   let tail: Promise<unknown> = Promise.resolve();
   let generation = 0;
   let motion: Motion | null = null;
+  let pendingText: { text: string } | null = null;
   return {
     // Merge only adjacent, unsent motion. Click, drag, resize, typing and
     // clipboard operations are ordering barriers, including atomic batches.
     enqueueMotion(event: Motion, dispatch: (event: Motion) => Promise<unknown>, isActive: () => boolean) {
+      pendingText = null;
       if (motion?.type === "move" && event.type === "move" && motion.buttons === event.buttons) {
         Object.assign(motion, event);
         return;
@@ -602,8 +604,28 @@ export function createSerialInputQueue(beforeCommand?: () => Promise<void> | und
       }, undefined, true);
       motion = queued;
     },
+    // Coalesce consecutive unsent character keystrokes behind an in-flight HTTP/Relay POST
+    // so rapid typing over WAN never backs up behind per-character round-trips while keeping strict FIFO order.
+    enqueueText<T>(
+      text: string,
+      dispatch: (combined: string) => Promise<T>,
+      isActive?: () => boolean,
+    ): Promise<T | null> {
+      if (pendingText && pendingText.text.length + text.length <= 1_024) {
+        pendingText.text += text;
+        return Promise.resolve(null);
+      }
+      const bucket = { text };
+      const promise = this.enqueue(async () => {
+        if (pendingText === bucket) pendingText = null;
+        return dispatch(bucket.text);
+      }, isActive);
+      pendingText = bucket;
+      return promise;
+    },
     enqueue<T>(fn: () => Promise<T>, isActive?: () => boolean, isMotion = false): Promise<T | null> {
       motion = null;
+      pendingText = null;
       const gen = generation;
       const run = tail
         .catch(() => {})
@@ -620,6 +642,7 @@ export function createSerialInputQueue(beforeCommand?: () => Promise<void> | und
     },
     reset(): void {
       motion = null;
+      pendingText = null;
       generation += 1;
       tail = Promise.resolve();
     },

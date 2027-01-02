@@ -23,11 +23,13 @@ import {
   encodeTakeoverStreamPacket,
 } from "@hansonhub/contracts/relay-protocol";
 import {
+  createSerialInputQueue,
   extractFrame,
   extractUnchangedMetadata,
   mergeUnchangedFrameMetadata,
   samePreviewMetadata,
 } from "../../../portal/src/components/recovery/protocol";
+import { createViewerLink } from "../../../portal/src/components/recovery/viewer-link";
 import { TakeoverTopHud } from "../../../portal/src/components/recovery/hud/TakeoverTopHud";
 import { TakeoverBottomDock } from "../../../portal/src/components/recovery/hud/TakeoverBottomDock";
 import type { PortalAdapter, TakeoverFrameSnapshot as PortalFrameSnapshot } from "../../../portal/src/types";
@@ -457,5 +459,78 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
     expect(controlDock).not.toContain("Clicking element");
     expect(controlDock).toContain("Hand back");
     expect(controlDock).not.toContain(">Done</span>");
+  });
+
+  test("serial input queue coalesces rapid typing behind in-flight requests and hover moves skip ping barrier", async () => {
+    const dispatched: string[] = [];
+    let releaseFirst!: () => void;
+    const queue = createSerialInputQueue();
+    const first = queue.enqueueText("h", async (t) => {
+      dispatched.push(`type:${t}`);
+      await new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      return t;
+    });
+    // Let the first request enter flight before rapid subsequent characters arrive.
+    await Bun.sleep(0);
+    expect(dispatched).toEqual(["type:h"]);
+    // Rapid keys typed while first HTTP POST is in flight coalesce into a single ordered batch.
+    void queue.enqueueText("e", async (t) => {
+      dispatched.push(`type:${t}`);
+      return t;
+    });
+    void queue.enqueueText("l", async (t) => {
+      dispatched.push(`type:${t}`);
+      return t;
+    });
+    void queue.enqueueText("lo", async (t) => {
+      dispatched.push(`type:${t}`);
+      return t;
+    });
+    const enter = queue.enqueue(async () => {
+      dispatched.push("key:Enter");
+      return "Enter";
+    });
+    await Bun.sleep(0);
+    expect(dispatched).toEqual(["type:h"]);
+    releaseFirst();
+    await Promise.all([first, enter]);
+    expect(dispatched).toEqual(["type:h", "type:ello", "key:Enter"]);
+
+    // Hover-only WS move (buttons: 0) must not force a ping/pong stall before the next click,
+    // whereas active drag moves (buttons: 1) and scrolls keep ordered echo protection.
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevWs = (globalThis as { WebSocket?: unknown }).WebSocket;
+    (globalThis as { window?: unknown }).window = { setTimeout, clearTimeout };
+    (globalThis as { WebSocket?: unknown }).WebSocket = { OPEN: 1 };
+    try {
+      const sent: string[] = [];
+      const ws = {
+        readyState: 1,
+        bufferedAmount: 0,
+        send: (s: string) => sent.push(s === "ping" ? s : JSON.parse(s).event.type),
+      };
+      const link = createViewerLink(
+        ws as never,
+        { seq: 1, ticket: "t", path: "/", input: true, probe: true },
+        () => {},
+      );
+      link.sendMotion({ type: "move", x: 50, y: 60, buttons: 0 }, "sess", "lock");
+      await link.beforeCommand();
+      expect(sent).toEqual(["move"]);
+
+      link.sendMotion({ type: "scroll", x: 50, y: 60, deltaX: 0, deltaY: 120 }, "sess", "lock");
+      const barrier = link.beforeCommand();
+      expect(sent).toEqual(["move", "scroll", "ping"]);
+      link.pong();
+      await barrier;
+      link.dispose();
+    } finally {
+      if (prevWindow === undefined) Reflect.deleteProperty(globalThis, "window");
+      else (globalThis as { window?: unknown }).window = prevWindow;
+      if (prevWs === undefined) Reflect.deleteProperty(globalThis, "WebSocket");
+      else (globalThis as { WebSocket?: unknown }).WebSocket = prevWs;
+    }
   });
 });

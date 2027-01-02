@@ -278,7 +278,7 @@ export class TakeoverSessionManager {
   public setMode(
     profileId: string,
     mode: TakeoverMode,
-    options?: TakeoverOwnershipOptions,
+    options?: TakeoverOwnershipOptions & { skipScreencastRestart?: boolean },
   ): TakeoverModeSwitchResult {
     return switchSessionMode(this.ctx, profileId, mode, options);
   }

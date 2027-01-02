@@ -28,6 +28,7 @@ import {
   type createFrameRevisionGate,
   type createSerialInputQueue,
 } from "./protocol";
+import type { DesktopMouseState } from "./useTakeoverState";
 import type { ViewerLink } from "./viewer-link";
 
 export interface UseTakeoverInputOptions {
@@ -46,6 +47,7 @@ export interface UseTakeoverInputOptions {
   viewportRevRef: MutableRefObject<number>;
   frameGateRef: MutableRefObject<ReturnType<typeof createFrameRevisionGate>>;
   viewerLinkRef: MutableRefObject<ViewerLink | null>;
+  desktopMouseRef?: MutableRefObject<DesktopMouseState>;
   inputQueueRef: MutableRefObject<ReturnType<typeof createSerialInputQueue>>;
   inputInFlightCountRef: MutableRefObject<number>;
   streamWsActiveRef: MutableRefObject<boolean>;
@@ -97,6 +99,7 @@ export function createTakeoverInputHandlers(opts: UseTakeoverInputOptions) {
     viewportRevRef,
     frameGateRef,
     viewerLinkRef,
+    desktopMouseRef,
     inputQueueRef,
     inputInFlightCountRef,
     streamWsActiveRef,
@@ -258,6 +261,15 @@ export function createTakeoverInputHandlers(opts: UseTakeoverInputOptions) {
         () => takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control",
       );
       return Promise.resolve(null);
+    }
+    if (event.type === "type" && event.text.length > 0) {
+      return inputQueueRef.current
+        .enqueueText(
+          event.text,
+          (combined) => dispatchSingleInput({ type: "type", text: combined }, sessionSeq),
+          () => takeoverSessionSeqRef.current === sessionSeq && streamModeRef.current === "control",
+        )
+        .then((res) => (res ? res.frame : null));
     }
     return inputQueueRef.current
       .enqueue(
@@ -447,6 +459,11 @@ export function createTakeoverInputHandlers(opts: UseTakeoverInputOptions) {
   const handleViewportWheel = (e: WheelEvent<HTMLDivElement>) => {
     if (isWatchMode) tuckHud();
     if (!takeover || switchingRef.current || isWatchMode) return;
+    // Normalize line/page wheel modes (Firefox/mouse wheels) into pixel deltas.
+    const modeScale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 480 : 1;
+    const dx = Math.round(e.deltaX * modeScale);
+    const dy = Math.round(e.deltaY * modeScale);
+    if (dx === 0 && dy === 0) return;
     const { x, y } = mapPointerToRemoteCoords(
       previewRect(e.currentTarget),
       frame?.width ?? 1280,
@@ -454,12 +471,33 @@ export function createTakeoverInputHandlers(opts: UseTakeoverInputOptions) {
       e.clientX,
       e.clientY,
     );
+    const dm = desktopMouseRef?.current;
+    if (dm && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      // Coalesce high-frequency 120 Hz trackpad wheel ticks into one smooth 60 Hz packet per frame.
+      dm.wheelAccX = Math.max(-10_000, Math.min(10_000, dm.wheelAccX + dx));
+      dm.wheelAccY = Math.max(-10_000, Math.min(10_000, dm.wheelAccY + dy));
+      dm.wheelPos = { x, y };
+      if (dm.wheelRaf === null) {
+        dm.wheelRaf = window.requestAnimationFrame(() => {
+          dm.wheelRaf = null;
+          const deltaX = dm.wheelAccX;
+          const deltaY = dm.wheelAccY;
+          const pos = dm.wheelPos ?? { x, y };
+          dm.wheelAccX = 0;
+          dm.wheelAccY = 0;
+          if (deltaX !== 0 || deltaY !== 0) {
+            void sendInput({ type: "scroll", x: pos.x, y: pos.y, deltaX, deltaY });
+          }
+        });
+      }
+      return;
+    }
     void sendInput({
       type: "scroll",
       x,
       y,
-      deltaX: Math.round(e.deltaX),
-      deltaY: Math.round(e.deltaY),
+      deltaX: dx,
+      deltaY: dy,
     });
   };
 

@@ -415,7 +415,10 @@ export async function runtimeSetTakeoverMode(
   } else if (mode === "watch" && ctx.takeoverSessions.getMode(id) === "control") {
     if (before?.paused) recovery?.releasePause(id);
   }
-  const switched = ctx.takeoverSessions.setMode(id, mode, options);
+  const switched = ctx.takeoverSessions.setMode(id, mode, {
+    ...options,
+    skipScreencastRestart: Boolean(mode === "control" && options?.viewport),
+  });
   if (mode === "watch") dismissTakeoverTargets(ctx, ctx.getDedicatedTakeoverPage(id));
   if (options?.bandwidthProfile) {
     await ctx.takeoverSessions.setBandwidthProfile(id, options.bandwidthProfile, {

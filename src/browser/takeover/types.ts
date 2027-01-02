@@ -29,6 +29,7 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
       x: z.number().finite().min(0).max(16_384),
       y: z.number().finite().min(0).max(16_384),
       button: z.enum(["left", "right", "middle"]).optional().default("left"),
+      clickCount: z.number().int().min(1).max(3).optional(),
     })
     .strict(),
   z
@@ -37,6 +38,7 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
       x: z.number().finite().min(0).max(16_384),
       y: z.number().finite().min(0).max(16_384),
       button: z.enum(["left", "right", "middle"]).optional().default("left"),
+      clickCount: z.number().int().min(1).max(3).optional(),
     })
     .strict(),
   z

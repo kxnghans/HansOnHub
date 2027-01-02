@@ -19,7 +19,7 @@ import {
   type TakeoverConnectionState,
 } from "./protocol";
 import { readStreamTicket, type StreamTicket } from "./viewer-link";
-import type { TakeoverState, TrackpadState } from "./useTakeoverState";
+import type { DesktopMouseState, TakeoverState, TrackpadState } from "./useTakeoverState";
 
 export function readRemoteRecovery(res: TakeoverCallResult) {
   return res && "pending" in res && res.pending !== undefined
@@ -64,6 +64,7 @@ export interface TakeoverActionContext {
   kbdProxyRef: MutableRefObject<HTMLInputElement | null>;
   manualBandwidthRef: MutableRefObject<TakeoverBandwidthProfile | null>;
   trackpadRef: MutableRefObject<TrackpadState>;
+  desktopMouseRef?: MutableRefObject<DesktopMouseState>;
   cursorPosRef: MutableRefObject<{ x: number; y: number } | null>;
   touchDragRef: MutableRefObject<unknown>;
   clearTrackpadHoldTimer: () => void;
@@ -280,15 +281,47 @@ export async function switchTakeoverStreamMode(
   ctx.switchingFrame.current = null;
   ctx.viewportRevRef.current += 1;
   ctx.setSwitchingMode(true);
-  ctx.setStageTransitioning(true);
   ctx.setMagnified(false);
   ctx.showHud();
   ctx.touchDragRef.current = null;
+  // Clean up any held desktop mouse button or queued wheel rAF before releasing Control.
+  const dm = ctx.desktopMouseRef?.current;
+  if (dm) {
+    if (dm.dragCleanup) {
+      dm.dragCleanup();
+      dm.dragCleanup = null;
+    }
+    if (dm.wheelRaf !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(dm.wheelRaf);
+      dm.wheelRaf = null;
+    }
+    dm.wheelAccX = 0;
+    dm.wheelAccY = 0;
+    if (nextMode === "watch" && dm.pressedButton && dm.lastPos) {
+      const btn = dm.pressedButton;
+      const pos = dm.lastPos;
+      const clickCount = dm.pressedClickCount;
+      dm.pressedButton = null;
+      dm.pressedClickCount = 1;
+      await adapter
+        .takeover(p.id, "input", {
+          nodeId: p.nodeId,
+          ...(ctx.lockIdRef.current ? { lockId: ctx.lockIdRef.current } : {}),
+          sessionId: ctx.viewerSessionId,
+          event: { type: "mouse_up", x: pos.x, y: pos.y, button: btn, clickCount },
+        })
+        .catch(() => {});
+      if (ctx.takeoverSessionSeqRef.current !== sessionSeq) return;
+    } else {
+      dm.pressedButton = null;
+      dm.pressedClickCount = 1;
+    }
+  }
   // Finish in-flight input before releasing the lock. New gestures are blocked.
   await ctx.inputQueueRef.current.enqueue(async () => true);
   if (ctx.takeoverSessionSeqRef.current !== sessionSeq) return;
   ctx.setError("");
-  ctx.setStatusNote(nextMode === "control" ? "Taking control…" : "Handing back…");
+  ctx.setStatusNote("");
   if (nextMode === "watch") {
     ctx.clearTrackpadHoldTimer();
     const shouldReleaseDrag = ctx.trackpadRef.current.dragActive && ctx.cursorPosRef.current;
@@ -440,6 +473,22 @@ export function closeTakeoverOverlay({
   clearChipHoldTimer();
   const hadActiveDrag = s.trackpadRef.current.dragActive;
   const dragPos = s.cursorPosRef.current;
+  const dm = s.desktopMouseRef.current;
+  if (dm.dragCleanup) {
+    dm.dragCleanup();
+    dm.dragCleanup = null;
+  }
+  if (dm.wheelRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(dm.wheelRaf);
+    dm.wheelRaf = null;
+  }
+  dm.wheelAccX = 0;
+  dm.wheelAccY = 0;
+  const desktopDragBtn = dm.pressedButton;
+  const desktopDragPos = dm.lastPos;
+  const desktopDragCount = dm.pressedClickCount;
+  dm.pressedButton = null;
+  dm.pressedClickCount = 1;
   s.trackpadRef.current.mode = "idle";
   s.trackpadRef.current.dragActive = false;
   s.setCursorDragging(false);
@@ -447,19 +496,30 @@ export function closeTakeoverOverlay({
   s.setPagesExpanded(false);
   s.setMoreMenuOpen(false);
   s.cursorPosRef.current = null;
-  if (hadActiveDrag && dragPos && s.profileRef.current && adapter.takeover) {
-    const target = s.profileRef.current;
-    const activeLockId = s.lockIdRef.current;
-    s.cleanupRef.current = s.cleanupRef.current
-      .then(() =>
-        adapter.takeover?.(target.id, "input", {
-          nodeId: target.nodeId,
-          ...(activeLockId ? { lockId: activeLockId } : {}),
-          sessionId: s.viewerSessionId,
-          event: { type: "mouse_up", x: dragPos.x, y: dragPos.y, button: "left" },
-        }),
-      )
-      .then(() => {}, () => {});
+  if ((hadActiveDrag && dragPos) || (desktopDragBtn && desktopDragPos)) {
+    if (s.profileRef.current && adapter.takeover) {
+      const target = s.profileRef.current;
+      const activeLockId = s.lockIdRef.current;
+      const releasePos = hadActiveDrag && dragPos ? dragPos : desktopDragPos!;
+      const releaseBtn = hadActiveDrag && dragPos ? "left" : desktopDragBtn!;
+      const releaseCount = hadActiveDrag && dragPos ? 1 : desktopDragCount;
+      s.cleanupRef.current = s.cleanupRef.current
+        .then(() =>
+          adapter.takeover?.(target.id, "input", {
+            nodeId: target.nodeId,
+            ...(activeLockId ? { lockId: activeLockId } : {}),
+            sessionId: s.viewerSessionId,
+            event: {
+              type: "mouse_up",
+              x: releasePos.x,
+              y: releasePos.y,
+              button: releaseBtn,
+              clickCount: releaseCount,
+            },
+          }),
+        )
+        .then(() => {}, () => {});
+    }
   }
   dispatchStop();
   s.setRemoteRecovery(null);

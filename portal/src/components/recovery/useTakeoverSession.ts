@@ -19,7 +19,7 @@ import {
   type TakeoverActionContext,
 } from "./takeover-actions";
 import type { StreamTicket, ViewerLink } from "./viewer-link";
-import { createInitialTrackpadState, type TrackpadState } from "./useTakeoverState";
+import { createInitialTrackpadState, type DesktopMouseState, type TrackpadState } from "./useTakeoverState";
 
 export { createInitialTrackpadState, type TrackpadState };
 
@@ -73,6 +73,7 @@ export interface UseTakeoverSessionOptions {
   manualBandwidthRef: MutableRefObject<TakeoverBandwidthProfile | null>;
   autoStartKeyRef: MutableRefObject<string | null>;
   trackpadRef: MutableRefObject<TrackpadState>;
+  desktopMouseRef?: MutableRefObject<DesktopMouseState>;
   cursorPosRef: MutableRefObject<{ x: number; y: number } | null>;
   touchDragRef: MutableRefObject<unknown>;
   clearTrackpadHoldTimer: () => void;
@@ -140,6 +141,7 @@ export function useTakeoverSession(opts: UseTakeoverSessionOptions) {
     lastAckFitViewportRef,
     profileRef,
     autoStartKeyRef,
+    desktopMouseRef,
     setOpen,
     setFullscreen,
     setFitViewport,
@@ -257,6 +259,21 @@ export function useTakeoverSession(opts: UseTakeoverSessionOptions) {
       if (tapRippleTimerRef.current !== null) {
         window.clearTimeout(tapRippleTimerRef.current);
         tapRippleTimerRef.current = null;
+      }
+      const dm = desktopMouseRef?.current;
+      if (dm) {
+        if (dm.dragCleanup) {
+          dm.dragCleanup();
+          dm.dragCleanup = null;
+        }
+        if (dm.wheelRaf !== null && typeof window !== "undefined") {
+          window.cancelAnimationFrame(dm.wheelRaf);
+          dm.wheelRaf = null;
+        }
+        dm.wheelAccX = 0;
+        dm.wheelAccY = 0;
+        dm.pressedButton = null;
+        dm.pressedClickCount = 1;
       }
       setTapRipple(null);
       takeoverSessionSeqRef.current += 1;

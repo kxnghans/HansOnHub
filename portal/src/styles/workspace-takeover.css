@@ -603,27 +603,9 @@
   outline: none;
 }
 
+/* Hide the Escape hint during active mouse control clicks; keep it purely for keyboard navigation. */
 .takeover-stage-hint {
-  position: absolute;
-  top: 58px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 4;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
-  color: var(--ink);
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease-silk);
-}
-
-.takeover-canvas-stage:focus-visible .takeover-stage-hint {
-  opacity: 1;
+  display: none;
 }
 
 @media (max-width: 768px) {
@@ -835,17 +817,12 @@
   display: block;
   user-select: none;
   -webkit-user-select: none;
-  transition:
-    filter 260ms var(--ease-silk),
-    transform 260ms var(--ease-silk),
-    opacity 220ms var(--ease-silk);
+  transition: opacity 120ms var(--ease-silk);
 }
 
-/* Soft frosted veil during Watch -> Control / viewport transitions so resizes glide instead of snapping. */
+/* Crisp micro-crossfade during viewport resizes without heavy blur fog or scale jump. */
 .takeover-canvas-stage.is-transitioning canvas {
-  filter: blur(7px) brightness(0.95);
-  transform: scale(0.985);
-  opacity: 0.78;
+  opacity: 0.92;
 }
 
 /* Keep full-bleed edge-to-edge overlay HUD in both Watch and Control modes so switching never shifts or shrinks the preview. */

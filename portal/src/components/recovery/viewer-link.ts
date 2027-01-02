@@ -69,7 +69,12 @@ export function createViewerLink(ws: WebSocket, ticket: StreamTicket, drop: (rea
       }
       try {
         ws.send(JSON.stringify({ type: "input", lockId, sessionId, event }));
-        motionSent = true;
+        // Hover-only pointer moves (buttons === 0) never need a ping/pong ordering barrier
+        // before clicks because mouse_down/click always emits mouseMoved(x, y) first on the host.
+        // Scrolls and active drags (buttons > 0) keep strict ordered echo protection.
+        if (event.type === "scroll" || (event.buttons ?? 0) > 0) {
+          motionSent = true;
+        }
         activity();
         return true;
       } catch {

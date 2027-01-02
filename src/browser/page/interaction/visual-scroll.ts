@@ -187,9 +187,35 @@ export async function revealTargetForViewer(
   handle: TargetHandle,
   timeoutMs: number,
   smooth: boolean,
+  onWillScroll?: (direction: ScrollVisualDirection) => Promise<void> | void,
 ): Promise<{ scrolled: boolean; direction?: ScrollVisualDirection }> {
   if (smooth && typeof handle.evaluate === "function") {
     const maxBudgetMs = Math.max(80, Math.min(260, timeoutMs));
+    if (onWillScroll) {
+      const predictedDir = await handle
+        .evaluate((el) => {
+          if (!el || !el.isConnected || typeof el.getBoundingClientRect !== "function") return null;
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) return null;
+          const vw = window.innerWidth || 1280;
+          const vh = window.innerHeight || 800;
+          const padX = Math.min(48, Math.round(vw * 0.06));
+          const padY = Math.min(72, Math.round(vh * 0.1));
+          if (rect.top >= padY && rect.bottom <= vh - padY && rect.left >= padX && rect.right <= vw - padX) {
+            return null;
+          }
+          const dy = rect.top + rect.height / 2 - vh / 2;
+          const dx = rect.left + rect.width / 2 - vw / 2;
+          if (Math.abs(dy) < 6 && Math.abs(dx) < 6) return null;
+          return Math.abs(dy) >= Math.abs(dx)
+            ? (dy > 0 ? "down" : "up")
+            : (dx > 0 ? "right" : "left");
+        })
+        .catch(() => null);
+      if (predictedDir) {
+        await Promise.resolve(onWillScroll(predictedDir)).catch(() => {});
+      }
+    }
     const outcome = await handle
       .evaluate(async (el, budgetMs) => {
         if (!el || !el.isConnected || typeof el.getBoundingClientRect !== "function") {

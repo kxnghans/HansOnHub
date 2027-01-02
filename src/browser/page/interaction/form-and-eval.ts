@@ -198,7 +198,7 @@ export async function executeFillFormInteraction(ctx: PageActionContext): Promis
               label: buildSafeAgentActionLabel({ type: "fill_form", fieldCount: resolvedFields.length }),
               x: Math.round(itemBox.x + itemBox.width / 2),
               y: Math.round(itemBox.y + itemBox.height / 2),
-              skipArrivalWait: true,
+              maxArrivalWaitMs: 145,
             });
           }
         }

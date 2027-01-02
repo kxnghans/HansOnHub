@@ -30,8 +30,10 @@ export interface ShowOverlayActionInput {
   box?: OverlayBoundingBox | null;
   blind?: boolean;
   scrollDirection?: "up" | "down" | "left" | "right" | "top" | "bottom";
-  /** When true (e.g., rapid multi-field `fill_form` batch), glide cursor without blocking dispatch. */
+  /** When true (e.g., quiet cursor re-plant after navigation), glide cursor without blocking dispatch. */
   skipArrivalWait?: boolean;
+  /** Optional upper bound on arrival wait (e.g., brisk per-field gliding in multi-field `fill_form`). */
+  maxArrivalWaitMs?: number;
 }
 
 export interface ShowOverlayOptions {
@@ -254,8 +256,35 @@ export function createAgentVisualActionEvent(params: {
   };
 }
 
-/** Node-side per-page cursor memory so ZERO overlay references are ever exposed on `window`/`globalThis`. */
-const lastCursorByPage = new WeakMap<Page, { x: number; y: number }>();
+/**
+ * Node-side per-page cursor trajectory memory so ZERO overlay references are ever exposed
+ * on `window`/`globalThis`, while rapid consecutive actions smoothly pick up from the cursor's
+ * live interpolated position instead of teleporting.
+ */
+interface CursorMotionState {
+  fromX: number;
+  fromY: number;
+  x: number;
+  y: number;
+  startedAt: number;
+  travelMs: number;
+}
+const lastCursorByPage = new WeakMap<Page, CursorMotionState>();
+
+/** Estimate the cursor's live position mid-glide using an ease-out curve matching cubic-bezier(0.22, 1, 0.36, 1). */
+function resolveLiveCursorOrigin(state: CursorMotionState | undefined, now: number): { x: number; y: number } | null {
+  if (!state) return null;
+  if (state.travelMs <= 0) return { x: state.x, y: state.y };
+  const elapsed = now - state.startedAt;
+  if (elapsed <= 0) return { x: state.fromX, y: state.fromY };
+  if (elapsed >= state.travelMs) return { x: state.x, y: state.y };
+  const t = elapsed / state.travelMs;
+  const eased = 1 - Math.pow(1 - t, 3);
+  return {
+    x: Math.round(state.fromX + (state.x - state.fromX) * eased),
+    y: Math.round(state.fromY + (state.y - state.fromY) * eased),
+  };
+}
 
 /**
  * Cleanly remove the live agent overlay (for example when a human takes Control or ends Watch).
@@ -268,6 +297,9 @@ export async function hideAgentVisualOverlay(page: Page): Promise<void> {
     .evaluate((hostId: string) => {
       const existing = document.getElementById(hostId);
       if (existing) existing.remove();
+      for (const el of Array.from(document.querySelectorAll('[data-hansonhub-overlay="1"]'))) {
+        el.remove();
+      }
     }, AGENT_OVERLAY_HOST_ID)
     .catch(() => {});
 }
@@ -322,7 +354,8 @@ export async function showAgentVisualAction(
   const toX = typeof action.toX === "number" && Number.isFinite(action.toX) ? Math.round(action.toX) : null;
   const toY = typeof action.toY === "number" && Number.isFinite(action.toY) ? Math.round(action.toY) : null;
 
-  const prevCursor = lastCursorByPage.get(page) ?? null;
+  const now = Date.now();
+  const prevCursor = resolveLiveCursorOrigin(lastCursorByPage.get(page), now);
   const scrollDirection =
     action.scrollDirection && ALLOWED_SCROLL_DIRECTIONS.has(action.scrollDirection)
       ? action.scrollDirection
@@ -348,6 +381,8 @@ export async function showAgentVisualAction(
       const rootTarget = document.documentElement || document.body;
       if (!rootTarget) return null;
 
+      // Replace only the persistent cursor host; ephemeral click pulses & scroll cues live in
+      // self-removing sibling hosts so earlier ripples finish smoothly instead of snapping off.
       const stale = document.getElementById(p.hostId);
       if (stale) stale.remove();
 
@@ -400,23 +435,26 @@ export async function showAgentVisualAction(
 
       // Use CSSOM properties + Web Animations API (zero <style> tags or cssText)
       // so pages enforcing strict `style-src 'self'` CSP log zero console violations.
-      const host = document.createElement("div");
-      host.id = p.hostId;
-      host.setAttribute(p.attr, "1");
-      host.setAttribute("aria-hidden", "true");
-      Object.assign(host.style, {
-        position: "fixed",
-        inset: "0",
-        width: "100vw",
-        height: "100vh",
-        pointerEvents: "none",
-        zIndex: "2147483647",
-        userSelect: "none",
-        contain: "layout style",
-        overflow: "hidden",
-      });
+      const createLayer = (id?: string) => {
+        const el = document.createElement("div");
+        if (id) el.id = id;
+        el.setAttribute(p.attr, "1");
+        el.setAttribute("aria-hidden", "true");
+        Object.assign(el.style, {
+          position: "fixed",
+          inset: "0",
+          width: "100vw",
+          height: "100vh",
+          pointerEvents: "none",
+          zIndex: id ? "2147483647" : "2147483646",
+          userSelect: "none",
+          contain: "layout style",
+          overflow: "hidden",
+        });
+        return { el, shadow: el.attachShadow({ mode: "closed" }) };
+      };
 
-      const shadow = host.attachShadow({ mode: "closed" });
+      const { el: host, shadow } = createLayer(p.hostId);
       const svgNS = "http://www.w3.org/2000/svg";
 
       const animateSafe = (
@@ -425,15 +463,54 @@ export async function showAgentVisualAction(
         opts: KeyframeAnimationOptions,
       ) => {
         if (typeof el.animate === "function") {
-          el.animate(keyframes, opts);
+          return el.animate(keyframes, opts);
         }
+        return null;
       };
 
       const dist = Math.hypot(actionX - startX, actionY - startY);
       const hasTravel = dist > 6;
-      const travelMs = hasTravel ? Math.min(340, Math.max(150, Math.round(130 + dist * 0.28))) : 0;
-      const dragMs = isDrag ? Math.min(380, Math.max(200, Math.round(180 + Math.hypot(endX - actionX, endY - actionY) * 0.3))) : 0;
+      const travelMs = hasTravel ? Math.min(240, Math.max(110, Math.round(95 + dist * 0.22))) : 0;
+      const dragMs = isDrag ? Math.min(360, Math.max(180, Math.round(160 + Math.hypot(endX - actionX, endY - actionY) * 0.28))) : 0;
       const arrivalDelayMs = travelMs;
+
+      // Clean mouse-tip pulse animation (zero bounding boxes around elements).
+      const isClickPulse =
+        p.type === "click" ||
+        p.type === "double_click" ||
+        p.type === "right_click" ||
+        p.type === "check" ||
+        p.type === "uncheck" ||
+        p.type === "submit";
+      const isSoftTouchPulse =
+        p.type === "fill" ||
+        p.type === "fill_form" ||
+        p.type === "select" ||
+        p.type === "blind_fill" ||
+        p.type === "secret_fill" ||
+        p.type === "payment_fill";
+      const isScrollAction = p.type === "scroll" || p.type === "wheel";
+      const isReadAction = p.type === "read_page" || p.type === "evaluate";
+
+      const hasFx =
+        isDrag ||
+        isClickPulse ||
+        isSoftTouchPulse ||
+        isReadAction ||
+        (isScrollAction && Boolean(p.scrollDirection)) ||
+        p.blind;
+      let fxLayer: { el: HTMLDivElement; shadow: ShadowRoot } | null = null;
+      let fxLifetimeMs = 0;
+      if (hasFx) {
+        // Cap simultaneous ephemeral FX layers so rapid bursts never accumulate stale nodes.
+        const existingFx = document.querySelectorAll('[data-hansonhub-fx="1"]');
+        if (existingFx.length >= 6) {
+          existingFx[0]?.remove();
+        }
+        fxLayer = createLayer();
+        fxLayer.el.setAttribute("data-hansonhub-fx", "1");
+      }
+      const fxShadow = fxLayer ? fxLayer.shadow : shadow;
 
       if (isDrag) {
         const beamSvg = document.createElementNS(svgNS, "svg");
@@ -467,35 +544,19 @@ export async function showAgentVisualAction(
         beamEnd.setAttribute("cx", String(endX));
         beamEnd.setAttribute("cy", String(endY));
         beamSvg.append(beamLine, beamStart, beamEnd);
+        const beamDur = arrivalDelayMs + dragMs + 480;
+        fxLifetimeMs = Math.max(fxLifetimeMs, beamDur + 80);
         animateSafe(
           beamSvg,
           [{ opacity: 0 }, { opacity: 0.9, offset: 0.14 }, { opacity: 0.9, offset: 0.78 }, { opacity: 0 }],
-          { duration: arrivalDelayMs + dragMs + 480, easing: "ease", fill: "forwards" },
+          { duration: beamDur, easing: "ease", fill: "forwards" },
         );
-        shadow.appendChild(beamSvg);
+        fxShadow.appendChild(beamSvg);
       }
-
-      // Clean mouse-tip pulse animation (zero bounding boxes around elements).
-      const isClickPulse =
-        p.type === "click" ||
-        p.type === "double_click" ||
-        p.type === "right_click" ||
-        p.type === "check" ||
-        p.type === "uncheck" ||
-        p.type === "submit";
-      const isSoftTouchPulse =
-        p.type === "fill" ||
-        p.type === "fill_form" ||
-        p.type === "select" ||
-        p.type === "blind_fill" ||
-        p.type === "secret_fill" ||
-        p.type === "payment_fill";
-      const isScrollAction = p.type === "scroll" || p.type === "wheel";
-      const isReadAction = p.type === "read_page" || p.type === "evaluate";
 
       const isAmber = p.type === "right_click" || p.blind;
       const accentHex = isAmber ? "#f59e0b" : "#10b981";
-      const accentWash = isAmber ? "rgba(245, 158, 11, 0.22)" : "rgba(16, 185, 129, 0.22)";
+      const accentWash = isAmber ? "rgba(245, 158, 11, 0.28)" : "rgba(16, 185, 129, 0.28)";
 
       const addTipPulse = (px: number, py: number, delayMs: number, scaleTo: number, durationMs: number, extraClass = "") => {
         const ring = document.createElement("div");
@@ -506,35 +567,39 @@ export async function showAgentVisualAction(
           pointerEvents: "none",
           left: `${px}px`,
           top: `${py}px`,
-          width: "12px",
-          height: "12px",
-          margin: "-6px 0 0 -6px",
+          width: "14px",
+          height: "14px",
+          margin: "-7px 0 0 -7px",
           borderRadius: "999px",
-          border: `1.8px solid ${accentHex}`,
+          border: `2px solid ${accentHex}`,
           background: accentWash,
+          boxShadow: `0 0 12px ${accentWash}`,
           opacity: "0",
         });
+        fxLifetimeMs = Math.max(fxLifetimeMs, delayMs + durationMs + 80);
         animateSafe(
           ring,
           [
-            { opacity: 0.92, transform: "scale(0.35)" },
-            { opacity: 0.55, transform: `scale(${(scaleTo * 0.58).toFixed(2)})`, offset: 0.35 },
+            { opacity: 0.96, transform: "scale(0.32)" },
+            { opacity: 0.65, transform: `scale(${(scaleTo * 0.56).toFixed(2)})`, offset: 0.34 },
             { opacity: 0, transform: `scale(${scaleTo.toFixed(2)})` },
           ],
           { duration: durationMs, delay: delayMs, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
         );
-        shadow.appendChild(ring);
+        fxShadow.appendChild(ring);
       };
 
       if (isClickPulse) {
-        addTipPulse(actionX, actionY, arrivalDelayMs, 2.5, 460);
+        addTipPulse(actionX, actionY, arrivalDelayMs, 2.55, 440);
+        // Subtle second concentric wave so click impact reads cleanly at both desktop and 320px mobile.
+        addTipPulse(actionX, actionY, arrivalDelayMs + 75, 3.05, 500, "ring-halo");
         if (p.type === "double_click") {
-          addTipPulse(actionX, actionY, arrivalDelayMs + 115, 2.75, 480, "ring-2");
+          addTipPulse(actionX, actionY, arrivalDelayMs + 140, 2.8, 460, "ring-2");
         }
       } else if (isSoftTouchPulse) {
-        addTipPulse(actionX, actionY, arrivalDelayMs, 2.0, 400);
+        addTipPulse(actionX, actionY, arrivalDelayMs, 2.05, 380);
       } else if (isReadAction) {
-        addTipPulse(actionX, actionY, 0, 1.85, 520);
+        addTipPulse(actionX, actionY, 0, 1.8, 480);
       }
 
       // Directional chevron cue right beside the cursor tip when scrolling so viewers
@@ -584,6 +649,7 @@ export async function showAgentVisualAction(
         path.setAttribute("stroke-linejoin", "round");
         chevron.appendChild(path);
         cue.appendChild(chevron);
+        fxLifetimeMs = Math.max(fxLifetimeMs, 640);
         animateSafe(
           cue,
           [
@@ -594,7 +660,7 @@ export async function showAgentVisualAction(
           ],
           { duration: 560, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
         );
-        shadow.appendChild(cue);
+        fxShadow.appendChild(cue);
       }
 
       // Persistent, smoothly gliding agent cursor (never vanishes right after a click).
@@ -688,10 +754,10 @@ export async function showAgentVisualAction(
           cursorSvg,
           [
             { transform: "scale(1)" },
-            { transform: "scale(0.84)", offset: 0.45 },
+            { transform: "scale(0.82)", offset: 0.45 },
             { transform: "scale(1)" },
           ],
-          { duration: 180, delay: arrivalDelayMs, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          { duration: 170, delay: arrivalDelayMs, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
         );
       }
 
@@ -759,6 +825,7 @@ export async function showAgentVisualAction(
         });
         pillText.textContent = p.label;
         pill.append(pillDot, pillText);
+        fxLifetimeMs = Math.max(fxLifetimeMs, 2480);
         animateSafe(
           pill,
           [
@@ -769,39 +836,70 @@ export async function showAgentVisualAction(
           ],
           { duration: 2400, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
         );
-        shadow.appendChild(pill);
+        fxShadow.appendChild(pill);
       }
 
+      if (fxLayer) {
+        const fxHost = fxLayer.el;
+        rootTarget.appendChild(fxHost);
+        window.setTimeout(() => {
+          if (fxHost.isConnected) fxHost.remove();
+        }, Math.max(400, fxLifetimeMs));
+      }
       rootTarget.appendChild(host);
       window.setTimeout(() => {
         if (host.isConnected) host.remove();
       }, 45_500);
 
-      return { endX, endY, travelMs };
+      return { startX, startY, endX, endY, travelMs, isClickPulse, isSoftTouchPulse };
     }, safePayload)
     .catch(() => null);
 
+  const startedAt = Date.now();
   if (result && typeof result.endX === "number" && typeof result.endY === "number") {
-    lastCursorByPage.set(page, { x: result.endX, y: result.endY });
+    lastCursorByPage.set(page, {
+      fromX: typeof result.startX === "number" ? result.startX : result.endX,
+      fromY: typeof result.startY === "number" ? result.startY : result.endY,
+      x: result.endX,
+      y: result.endY,
+      startedAt,
+      travelMs: typeof result.travelMs === "number" ? result.travelMs : 0,
+    });
   } else if (action.type === "drag" && toX !== null && toY !== null) {
-    lastCursorByPage.set(page, { x: toX, y: toY });
+    lastCursorByPage.set(page, {
+      fromX: prevCursor?.x ?? toX,
+      fromY: prevCursor?.y ?? toY,
+      x: toX,
+      y: toY,
+      startedAt,
+      travelMs: 0,
+    });
   } else if (targetX !== null && targetY !== null) {
-    lastCursorByPage.set(page, { x: targetX, y: targetY });
+    lastCursorByPage.set(page, {
+      fromX: prevCursor?.x ?? targetX,
+      fromY: prevCursor?.y ?? targetY,
+      x: targetX,
+      y: targetY,
+      startedAt,
+      travelMs: 0,
+    });
   }
 
   // When an operator is actively watching, pause briefly so the cursor completes its visible
-  // glide to the target before Playwright clicks or navigates away (abort-aware).
+  // glide AND paints the initial tip-pulse frames before Playwright clicks or navigates away.
   if (
     options?.waitForArrival === true &&
     action.skipArrivalWait !== true &&
     POINTER_ARRIVAL_ACTIONS.has(action.type) &&
     result &&
-    typeof result.travelMs === "number" &&
-    result.travelMs > 0
+    typeof result.travelMs === "number"
   ) {
-    const waitMs = Math.min(result.travelMs, 240);
+    const pulseBeatMs = result.isClickPulse ? 85 : result.isSoftTouchPulse ? 40 : 0;
+    const rawWait = result.travelMs + pulseBeatMs;
+    const capMs = typeof action.maxArrivalWaitMs === "number" ? Math.max(0, action.maxArrivalWaitMs) : 340;
+    const waitMs = Math.min(rawWait, capMs);
     const signal = mcpRequestSignal.getStore();
-    if (!signal?.aborted) {
+    if (waitMs > 0 && !signal?.aborted) {
       await new Promise<void>((resolve) => {
         const onAbort = () => {
           clearTimeout(timer);
@@ -830,11 +928,18 @@ export async function withOverlayHiddenForScreenshot<T>(
   }
   const hidOverlay = await page
     .evaluate((hostId: string) => {
-      const el = document.getElementById(hostId);
-      if (!el || !(el instanceof HTMLElement)) return false;
-      const prev = el.style.display;
-      el.setAttribute("data-hh-prev-display", prev);
-      el.style.display = "none";
+      const nodes = new Set<HTMLElement>();
+      const primary = document.getElementById(hostId);
+      if (primary instanceof HTMLElement) nodes.add(primary);
+      for (const node of Array.from(document.querySelectorAll('[data-hansonhub-overlay="1"]'))) {
+        if (node instanceof HTMLElement) nodes.add(node);
+      }
+      if (nodes.size === 0) return false;
+      for (const el of nodes) {
+        const prev = el.style.display;
+        el.setAttribute("data-hh-prev-display", prev);
+        el.style.display = "none";
+      }
       return true;
     }, AGENT_OVERLAY_HOST_ID)
     .catch(() => false);
@@ -845,11 +950,17 @@ export async function withOverlayHiddenForScreenshot<T>(
     if (hidOverlay && !page.isClosed()) {
       await page
         .evaluate((hostId: string) => {
-          const el = document.getElementById(hostId);
-          if (!el || !(el instanceof HTMLElement)) return;
-          const prev = el.getAttribute("data-hh-prev-display") ?? "";
-          el.style.display = prev;
-          el.removeAttribute("data-hh-prev-display");
+          const nodes = new Set<HTMLElement>();
+          const primary = document.getElementById(hostId);
+          if (primary instanceof HTMLElement) nodes.add(primary);
+          for (const node of Array.from(document.querySelectorAll('[data-hansonhub-overlay="1"]'))) {
+            if (node instanceof HTMLElement) nodes.add(node);
+          }
+          for (const el of nodes) {
+            const prev = el.getAttribute("data-hh-prev-display") ?? "";
+            el.style.display = prev;
+            el.removeAttribute("data-hh-prev-display");
+          }
         }, AGENT_OVERLAY_HOST_ID)
         .catch(() => {});
     }

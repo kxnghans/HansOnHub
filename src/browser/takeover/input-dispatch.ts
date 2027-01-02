@@ -332,8 +332,17 @@ export async function dispatchTakeoverInput(
   const preInputUrl = session.page.url();
 
   switch (event.type) {
-    case "move":
-      if (session.pressedMouseButton && event.buttons) {
+    case "move": {
+      const heldButtons = event.buttons ?? 0;
+      const activeButton: "left" | "right" | "middle" | undefined =
+        heldButtons & 1
+          ? "left"
+          : heldButtons & 2
+            ? "right"
+            : heldButtons & 4
+              ? "middle"
+              : session.pressedMouseButton?.button;
+      if (session.pressedMouseButton && heldButtons) {
         session.pressedMouseButton = {
           ...session.pressedMouseButton,
           x: event.x,
@@ -344,9 +353,10 @@ export async function dispatchTakeoverInput(
         type: "mouseMoved",
         x: event.x,
         y: event.y,
-        ...(event.buttons ? { buttons: event.buttons } : {}),
+        ...(heldButtons ? { buttons: heldButtons, ...(activeButton ? { button: activeButton } : {}) } : {}),
       });
       break;
+    }
 
     case "mouse_down":
       await cdp.send("Input.dispatchMouseEvent", {
@@ -360,7 +370,7 @@ export async function dispatchTakeoverInput(
         y: event.y,
         button: event.button,
         buttons: event.button === "right" ? 2 : event.button === "middle" ? 4 : 1,
-        clickCount: 1,
+        clickCount: event.clickCount ?? 1,
       });
       session.pressedMouseButton = { button: event.button, x: event.x, y: event.y };
       break;
@@ -373,7 +383,7 @@ export async function dispatchTakeoverInput(
         y: event.y,
         button: event.button,
         buttons: 0,
-        clickCount: 1,
+        clickCount: event.clickCount ?? 1,
       });
       break;
 
@@ -405,12 +415,13 @@ export async function dispatchTakeoverInput(
     }
 
     case "scroll": {
-      // Subdivide larger single-packet scroll jumps into 3–4 eased micro-steps at ~60–80 Hz
-      // inside one request so remote scrolling glides smoothly without increasing HTTP/Relay calls.
+      // Continuous trackpad ticks (<= 80px) dispatch immediately with zero artificial sleep
+      // so 60 Hz client-coalesced wheel streams stay locked in phase without overlapping timers.
+      // Discrete mouse-wheel notches (> 80px) subdivide into 3–4 crisp 10–12ms eased micro-steps.
       const dist = Math.hypot(event.deltaX, event.deltaY);
-      if (dist > 48) {
+      if (dist > 80) {
         const weights = dist > 180 ? ([0.2, 0.3, 0.3, 0.2] as const) : ([0.28, 0.44, 0.28] as const);
-        const stepDelayMs = dist > 180 ? 12 : 14;
+        const stepDelayMs = dist > 180 ? 10 : 12;
         let sentX = 0;
         let sentY = 0;
         for (let i = 0; i < weights.length; i += 1) {
