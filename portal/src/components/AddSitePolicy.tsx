@@ -224,6 +224,9 @@ export function AddSitePolicy({
             <span>{error}</span>
           </div>
         )}
+        {targets.length === 0 && !readOnly && (
+          <p className="muted-tag">Connect a client first to save a site policy.</p>
+        )}
       </div>
 
       <div className="modal-footer-actions site-actions">

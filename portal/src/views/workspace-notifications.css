@@ -348,6 +348,12 @@
   background: var(--surface-alt);
 }
 
+.workspace-notifications .pending-row:not(.notif-card) .row-actions {
+  justify-content: flex-end;
+  align-self: flex-end;
+  flex-wrap: wrap;
+}
+
 .notif-card-top {
   display: flex;
   align-items: center;

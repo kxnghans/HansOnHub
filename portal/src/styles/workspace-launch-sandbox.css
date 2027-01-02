@@ -274,16 +274,17 @@
 
 @media (prefers-reduced-motion: reduce) {
   .mcp-clients-marquee {
-    overflow-x: auto;
+    overflow: visible;
     -webkit-mask-image: none;
     mask-image: none;
-    scrollbar-width: none;
-  }
-  .mcp-clients-marquee::-webkit-scrollbar {
-    display: none;
   }
   .mcp-clients-track {
+    width: auto;
     animation: none;
+  }
+  .mcp-clients-group {
+    flex-wrap: wrap;
+    padding-right: 0;
   }
   .mcp-clients-group[aria-hidden="true"] {
     display: none;

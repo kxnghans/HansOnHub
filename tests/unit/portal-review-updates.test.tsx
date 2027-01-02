@@ -32,8 +32,10 @@ const plan = () => deriveOutdatedNodes(fleet, { env: "qa", authorizedLanes: ["be
 test("plan marks only verified, authorized, registered installs ready", () => {
   const byId = Object.fromEntries(plan().map((item) => [item.nodeId, item.eligibility]));
   expect(byId).toMatchObject({ "mac-stable": "ready", "mac-beta": "ready", "win-beta": "ready", off: "offline", manual: "manual", optout: "opted_out", unknown: "unknown" });
-  // A separately authenticated lane is shown unavailable, never dispatched from this session.
-  expect(byId["other-lane"]).toBe("unauthorized");
+  // Development installs always report Unsupported (never Sign-in needed), even when not in authorizedLanes.
+  expect(byId["other-lane"]).toBe("unsupported");
+  const unauthStable = deriveOutdatedNodes(fleet, { env: "qa", authorizedLanes: ["beta"] }).outdatedNodes;
+  expect(unauthStable.find((item) => item.nodeId === "mac-stable")?.eligibility).toBe("unauthorized");
   // The Stable install targets its own Stable release, not the Beta one on the same Mac.
   expect(plan().find((item) => item.nodeId === "mac-stable")).toMatchObject({ lane: "stable", targetVersion: "0.1.2" });
 });
@@ -64,7 +66,7 @@ test("dialog groups by physical device then lane, preselects ready installs and 
   expect(html).toMatch(/Mac Studio — Stable — Ready/);
   expect(html).toMatch(/Mac Studio — Beta — Ready/);
   expect(html).toContain("Restarts when idle · 2 active tabs");
-  expect(html).toContain("Sign-in needed");
+  expect(html).toContain("Unsupported");
   expect(html).toContain("Startup off");
   expect(html).toContain("impact-modal-actions"); // same footer and delta ribbon classes as ControlImpact
   expect(html).toContain("impact-delta-ribbon");

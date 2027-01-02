@@ -1002,7 +1002,7 @@ export function WorkspaceNotifications({
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
                 <div className="site-origin-line">
-                  <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
+                  <strong>Use local vault adapter {item.adapterId.length > 28 ? `${item.adapterId.slice(0, 27)}…` : item.adapterId}</strong>
                   <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
                 <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · {item.origin}</div>

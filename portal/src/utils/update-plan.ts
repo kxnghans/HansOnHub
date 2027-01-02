@@ -55,11 +55,11 @@ type Update = NonNullable<PortalNode["serviceUpdate"]>;
 type PlanNode = Pick<PortalNode, "id" | "status"> & Partial<Pick<PortalNode, "name" | "platform" | "daemonVersion" | "serviceUpdate" | "loginService" | "isPeer">>;
 
 function classify(node: PlanNode, su: Update | undefined, lane: UpdateLane, authorized: readonly UpdateLane[]): [UpdateEligibility, string?, string?] {
+  if (lane === "development" || su?.environment === "development") return ["unsupported", "Development installs update from source."];
   if (!authorized.includes(lane)) return ["unauthorized", `Sign in to ${LANE_LABEL[lane]} to update this install.`];
   if (node.status !== "online") return ["offline", "Offline. Update once it reconnects."];
   if (node.isPeer) return ["manual", "Managed from its own dashboard."];
   if (!su) return ["unknown", "Older version can't confirm update support."];
-  if (lane === "development" || su.environment === "development") return ["unsupported", "Development installs update from source."];
   if (su.channel && LANE_CHANNEL[lane] !== su.channel) {
     return ["mismatch", `${LANE_LABEL[lane]} install is on the ${su.channel} channel. Migrating needs its own review.`];
   }

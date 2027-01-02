@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { KeepAwakeMode, PermissionsPreset, RunInBackgroundMode, TriStateControlMode } from "../../../src/contracts/controls";
+import type { KeepAwakeMode, PermissionsPreset, PopupDecision, RunInBackgroundMode, TriStateControlMode } from "../../../src/contracts/controls";
 import { PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import type { PortalSnapshot, ControlState } from "../types";
 import { OsIdentityIcon, PortalIcon, type IconName } from "./Icons";
@@ -18,6 +18,7 @@ type CanonicalControlKey =
   | "securityConfig"
   | "agentPayments"
   | "internalPages"
+  | "popups"
   | "runInBackground";
 
 export const labels: Record<CanonicalControlKey, string> = {
@@ -33,6 +34,7 @@ export const labels: Record<CanonicalControlKey, string> = {
   securityConfig: "Security config",
   agentPayments: "Payments",
   internalPages: "Internal browser pages",
+  popups: "Pop-ups",
   runInBackground: "Run in background",
 };
 
@@ -49,6 +51,7 @@ export const activeControlKeys: ReadonlyArray<CanonicalControlKey> = [
   "securityConfig",
   "agentPayments",
   "internalPages",
+  "popups",
   "runInBackground",
 ];
 
@@ -127,8 +130,16 @@ function isTriStateControlKey(key: CanonicalControlKey): key is TriStateControlK
 
 function formatControlValue(key: CanonicalControlKey, resolved: ResolvedControls): string {
   if (key === "runInBackground") return formatRunInBackgroundLabel(resolved.runInBackground);
+  if (key === "popups") return formatPopupLabel(resolved.popups);
   if (isTriStateControlKey(key)) return formatTriStateLabel(resolved[key]);
   return resolved[key] ? "On" : "Off";
+}
+
+function formatPopupLabel(value: PopupDecision) {
+  if (value === "auto") return "Auto";
+  if (value === "allow") return "Allow";
+  if (value === "ask") return "Ask";
+  return "Block";
 }
 
 function formatAwakeLabel(value: KeepAwakeMode) {
@@ -168,6 +179,8 @@ function iconForControlKey(key: CanonicalControlKey): IconName {
     case "systemManagement":
     case "internalPages":
       return "sliders";
+    case "popups":
+      return "externalLink";
     case "allowAgentsToAddSites":
       return "globe";
     case "read":
@@ -192,6 +205,17 @@ function deltaForControlKey(
       fromValue,
       value: formatRunInBackgroundLabel(val),
       tone: val === "on" ? "allow" : val === "off" ? "deny" : "neutral",
+    };
+  }
+  if (key === "popups") {
+    const val = resolved.popups;
+    return {
+      id: `${key}:${fromValue ?? ""}:${val}`,
+      icon: iconForControlKey(key),
+      label: labels[key],
+      fromValue,
+      value: formatPopupLabel(val),
+      tone: val === "allow" ? "allow" : val === "ask" ? "warn" : val === "block" ? "deny" : "neutral",
     };
   }
   if (isTriStateControlKey(key)) {
@@ -240,6 +264,8 @@ function writeLayerKeyFromResolved(
 ): void {
   if (key === "runInBackground") {
     layer.runInBackground = resolved.runInBackground;
+  } else if (key === "popups") {
+    layer.popups = resolved.popups;
   } else if (key === "agentSecretsSignIn") {
     layer.agentSecretsSignIn = resolved.agentSecretsSignIn;
   } else if (key === "systemManagement") {
@@ -529,28 +555,34 @@ export function ControlImpactBody({
       }
       const beforeNode = resolveControls(before);
       const afterNode = resolveControls(state.controls);
-      if (beforeNode.keepAwake !== afterNode.keepAwake) {
-        const fromVal = formatAwakeLabel(beforeNode.keepAwake);
-        const val = formatAwakeLabel(afterNode.keepAwake);
+      const beforeScope = scope !== "profile" ? resolveTargetParent(before, scope) : beforeNode;
+      const afterScope = scope !== "profile" ? resolveTargetParent(state.controls, scope) : afterNode;
+      if (beforeScope.keepAwake !== afterScope.keepAwake || beforeNode.keepAwake !== afterNode.keepAwake) {
+        const fromRaw = beforeScope.keepAwake !== afterScope.keepAwake ? beforeScope.keepAwake : beforeNode.keepAwake;
+        const toRaw = beforeScope.keepAwake !== afterScope.keepAwake ? afterScope.keepAwake : afterNode.keepAwake;
+        const fromVal = formatAwakeLabel(fromRaw);
+        const val = formatAwakeLabel(toRaw);
         seen.set(`keepAwake:${fromVal}:${val}`, {
           id: `keepAwake:${fromVal}:${val}`,
           icon: "clock",
           label: "Keep awake",
           fromValue: fromVal,
           value: val,
-          tone: afterNode.keepAwake === "off" ? "deny" : "allow",
+          tone: toRaw === "off" ? "deny" : "allow",
         });
       }
-      if (beforeNode.autoUpdate !== afterNode.autoUpdate) {
-        const fromVal = beforeNode.autoUpdate ? "On" : "Off";
-        const val = afterNode.autoUpdate ? "On" : "Off";
+      if (beforeScope.autoUpdate !== afterScope.autoUpdate || beforeNode.autoUpdate !== afterNode.autoUpdate) {
+        const fromRaw = beforeScope.autoUpdate !== afterScope.autoUpdate ? beforeScope.autoUpdate : beforeNode.autoUpdate;
+        const toRaw = beforeScope.autoUpdate !== afterScope.autoUpdate ? afterScope.autoUpdate : afterNode.autoUpdate;
+        const fromVal = fromRaw ? "On" : "Off";
+        const val = toRaw ? "On" : "Off";
         seen.set(`autoUpdate:${fromVal}:${val}`, {
           id: `autoUpdate:${fromVal}:${val}`,
           icon: "refresh",
           label: "Update notifications",
           fromValue: fromVal,
           value: val,
-          tone: afterNode.autoUpdate ? "allow" : "deny",
+          tone: toRaw ? "allow" : "deny",
         });
       }
       if (JSON.stringify(before.grants) !== JSON.stringify(state.controls.grants)) {
@@ -593,6 +625,34 @@ export function ControlImpactBody({
       const targetParent = resolveTargetParent(previewBaseControls, scope);
 
       const deviceChanges: ChangeDelta[] = [];
+      if (before) {
+        const beforeNode = resolveControls(before);
+        const afterNode = resolveControls(resolvedControlsState);
+        if (beforeNode.keepAwake !== afterNode.keepAwake) {
+          const fromVal = formatAwakeLabel(beforeNode.keepAwake);
+          const val = formatAwakeLabel(afterNode.keepAwake);
+          deviceChanges.push({
+            id: `keepAwake-${machine}`,
+            icon: "clock",
+            label: "Keep awake",
+            fromValue: fromVal,
+            value: val,
+            tone: afterNode.keepAwake === "off" ? "deny" : "allow",
+          });
+        }
+        if (beforeNode.autoUpdate !== afterNode.autoUpdate) {
+          const fromVal = beforeNode.autoUpdate ? "On" : "Off";
+          const val = afterNode.autoUpdate ? "On" : "Off";
+          deviceChanges.push({
+            id: `autoUpdate-${machine}`,
+            icon: "refresh",
+            label: "Update notifications",
+            fromValue: fromVal,
+            value: val,
+            tone: afterNode.autoUpdate ? "allow" : "deny",
+          });
+        }
+      }
       for (const c of clients.filter(
         (c) =>
           c.nodeId === machine &&
@@ -785,8 +845,10 @@ export function ControlImpactBody({
           const countLabel =
             eligibleCount > 0
               ? `${selectedCount} of ${eligibleCount} ${eligibleCount === 1 ? "profile" : "profiles"}`
-              : `0 of ${totalProfiles} ${totalProfiles === 1 ? "profile" : "profiles"}`;
-          const nodeFlowActive = selectedCount > 0 || nodeOverrideCleared;
+              : deviceChanges.length > 0
+                ? `${deviceChanges.length} device ${deviceChanges.length === 1 ? "change" : "changes"}`
+                : `0 of ${totalProfiles} ${totalProfiles === 1 ? "profile" : "profiles"}`;
+          const nodeFlowActive = selectedCount > 0 || nodeOverrideCleared || deviceChanges.length > 0;
 
           const renderProfileBranch = (entry: (typeof visibleEntries)[number]) => {
             const {
@@ -898,7 +960,11 @@ export function ControlImpactBody({
                     <span key={chip.id} className={`impact-delta-pill is-compact is-${chip.tone}`}>
                       <PortalIcon name={chip.icon} size={12} />
                       <span className="impact-delta-label">{chip.label}</span>
-                      <strong className="impact-delta-transition">{chip.value}</strong>
+                      <strong className="impact-delta-transition">
+                        {chip.fromValue && chip.fromValue !== chip.value
+                          ? `${chip.fromValue} → ${chip.value}`
+                          : chip.value}
+                      </strong>
                     </span>
                   ))}
                 </div>

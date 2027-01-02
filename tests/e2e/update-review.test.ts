@@ -48,7 +48,7 @@ test("Review updates: grouping, selection, responsive layout, keyboard and a sin
     const boxes = dialog.getByRole("checkbox");
     expect(await boxes.count()).toBe(3);
     expect(await dialog.locator(".impact-topo-node").count()).toBeGreaterThanOrEqual(2);
-    for (const state of ["Offline", "Manual", "Startup off", "Can't confirm", "Sign-in needed"]) {
+    for (const state of ["Offline", "Manual", "Startup off", "Can't confirm", "Unsupported"]) {
       expect(await dialog.getByText(state, { exact: true }).count()).toBeGreaterThan(0);
     }
     await dialog.getByRole("group", { name: "Mac Studio installs" }).waitFor();
