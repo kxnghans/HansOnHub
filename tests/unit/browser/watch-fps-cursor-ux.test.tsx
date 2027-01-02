@@ -380,6 +380,9 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
     const singleHtml = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(1)));
     expect(singleHtml).toContain("takeover-viewer-badge");
     expect(singleHtml).not.toContain("is-multi");
+    expect(singleHtml).not.toContain("Stream quality:");
+    expect(singleHtml).not.toContain(">Watching</span>");
+    expect(singleHtml).not.toContain(">In control</span>");
     expect(singleHtml).toContain('aria-label="1 device watching live"');
     expect(singleHtml).toContain(">1</span>");
 
@@ -388,13 +391,14 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
     expect(multiHtml).toContain('aria-label="2 devices watching live · 60 FPS"');
     expect(multiHtml).toContain(">2</span>");
 
-    // TakeoverBottomDock hides agent action ticker during Control mode (no overlap with In control toast).
+    // TakeoverBottomDock omits routine click/scroll/read text tickers (cursor shows actions visually),
+    // shows only blind secret fill indicator, and uses Hand back as primary Control CTA even when paused.
     const dockBase = {
       pasteFallbackRef: noopRef,
       takeover: true,
-      activeAgentAction: { type: "read_page", label: "Reading page", ts: Date.now(), tabUrl: "https://example.com" },
+      activeAgentAction: { type: "click", label: "Clicking element", ts: Date.now(), tabUrl: "https://example.com" },
       error: "",
-      statusNote: "In control",
+      statusNote: "",
       pasteFallbackOpen: false,
       pasteFallbackText: "",
       busy: false,
@@ -404,7 +408,7 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
       trackpadMode: false,
       vaultKey: "",
       studioOnly: true,
-      profilePaused: false,
+      profilePaused: true,
       pending: null,
       onShowHud: () => {},
       onDismissToast: () => {},
@@ -420,8 +424,21 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
       onResume: () => {},
     };
     const watchDock = renderToStaticMarkup(createElement(TakeoverBottomDock, { ...dockBase, isWatchMode: true }));
-    expect(watchDock).toContain("Reading page");
+    expect(watchDock).not.toContain("Clicking element");
+    expect(watchDock).toContain("Take over");
+
+    const blindWatchDock = renderToStaticMarkup(
+      createElement(TakeoverBottomDock, {
+        ...dockBase,
+        isWatchMode: true,
+        activeAgentAction: { type: "blind_fill", label: "Filling securely (blind)", ts: Date.now() },
+      }),
+    );
+    expect(blindWatchDock).toContain("Filling securely (blind)");
+
     const controlDock = renderToStaticMarkup(createElement(TakeoverBottomDock, { ...dockBase, isWatchMode: false }));
-    expect(controlDock).not.toContain("Reading page");
+    expect(controlDock).not.toContain("Clicking element");
+    expect(controlDock).toContain("Hand back");
+    expect(controlDock).not.toContain(">Done</span>");
   });
 });

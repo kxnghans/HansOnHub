@@ -51,7 +51,6 @@ export function TakeoverBottomDock({
   trackpadMode,
   vaultKey,
   studioOnly,
-  profilePaused,
   pending,
   onShowHud,
   onDismissToast,
@@ -78,9 +77,20 @@ export function TakeoverBottomDock({
       ? "takeover-toast is-success"
       : "takeover-toast";
 
+  const showBlindActionTicker =
+    takeover &&
+    isWatchMode &&
+    Boolean(
+      activeAgentAction &&
+        (activeAgentAction.type === "blind_fill" ||
+          activeAgentAction.type === "secret_fill" ||
+          activeAgentAction.type === "payment_fill" ||
+          /blind/i.test(activeAgentAction.label)),
+    );
+
   return (
     <div className="takeover-floating-bottom" onFocusCapture={onShowHud} onPointerDownCapture={onShowHud}>
-      {takeover && isWatchMode && activeAgentAction && (
+      {showBlindActionTicker && activeAgentAction && (
         <div className="takeover-action-ticker" role="status" aria-live="polite">
           <span className="takeover-ticker-pulse" aria-hidden="true" />
           <span className="takeover-ticker-label">{activeAgentAction.label}</span>
@@ -248,7 +258,7 @@ export function TakeoverBottomDock({
             <PortalIcon name="key" size={15} />
           </button>
           <span className="takeover-dock-divider" aria-hidden="true" />
-          {studioOnly && !profilePaused && !pending ? (
+          {studioOnly && !pending ? (
             <button
               type="button"
               className="takeover-dock-primary"

@@ -367,11 +367,9 @@ export async function switchTakeoverStreamMode(
       ctx.frameKickRef.current?.();
     }
     ctx.setStatusNote(
-      confirmedMode === "watch"
-        ? "Watching live"
-        : recovery?.pending
-          ? "Check the interrupted action before tapping Resume."
-          : "In control",
+      confirmedMode === "control" && recovery?.pending
+        ? "Check the interrupted action before tapping Resume."
+        : "",
     );
     ctx.refreshRef.current();
   } catch (err) {

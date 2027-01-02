@@ -710,63 +710,67 @@ export async function showAgentVisualAction(
       );
       shadow.appendChild(cursor);
 
-      const pill = document.createElement("div");
-      pill.className = "hh-pill";
-      Object.assign(pill.style, {
-        boxSizing: "border-box",
-        position: "fixed",
-        pointerEvents: "none",
-        left: "50%",
-        bottom: "18px",
-        display: "inline-flex",
-        alignItems: "center",
-        gap: "8px",
-        maxWidth: "min(86vw, 360px)",
-        padding: "7px 13px",
-        borderRadius: "999px",
-        background: "rgba(14, 16, 20, 0.88)",
-        color: "#f4f5f7",
-        border: "1px solid rgba(255, 255, 255, 0.14)",
-        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
-        backdropFilter: "blur(10px)",
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif',
-        fontSize: "12px",
-        fontWeight: "500",
-        lineHeight: "1.2",
-        letterSpacing: "-0.01em",
-        whiteSpace: "nowrap",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-      });
-      const pillDot = document.createElement("span");
-      pillDot.className = p.blind ? "hh-dot blind" : "hh-dot";
-      Object.assign(pillDot.style, {
-        width: "7px",
-        height: "7px",
-        borderRadius: "999px",
-        flex: "0 0 auto",
-        background: accentHex,
-        boxShadow: isAmber ? "0 0 8px rgba(245, 158, 11, 0.8)" : "0 0 8px rgba(16, 185, 129, 0.8)",
-      });
-      const pillText = document.createElement("span");
-      pillText.className = "hh-text";
-      Object.assign(pillText.style, {
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-      });
-      pillText.textContent = p.label;
-      pill.append(pillDot, pillText);
-      animateSafe(
-        pill,
-        [
-          { opacity: 0, transform: "translate3d(-50%, 8px, 0)" },
-          { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.1 },
-          { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.86 },
-          { opacity: 0, transform: "translate3d(-50%, 4px, 0)" },
-        ],
-        { duration: 2400, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
-      );
-      shadow.appendChild(pill);
+      // Only show an in-page status pill during blind secret/payment fills where typing is intentionally hidden;
+      // for routine clicks/scrolls/fills, the persistent cursor, tip pulse, and smooth scroll tell the story visually.
+      if (p.blind) {
+        const pill = document.createElement("div");
+        pill.className = "hh-pill";
+        Object.assign(pill.style, {
+          boxSizing: "border-box",
+          position: "fixed",
+          pointerEvents: "none",
+          left: "50%",
+          bottom: "18px",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "8px",
+          maxWidth: "min(86vw, 360px)",
+          padding: "7px 13px",
+          borderRadius: "999px",
+          background: "rgba(14, 16, 20, 0.88)",
+          color: "#f4f5f7",
+          border: "1px solid rgba(255, 255, 255, 0.14)",
+          boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08)",
+          backdropFilter: "blur(10px)",
+          fontFamily: '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif',
+          fontSize: "12px",
+          fontWeight: "500",
+          lineHeight: "1.2",
+          letterSpacing: "-0.01em",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+        });
+        const pillDot = document.createElement("span");
+        pillDot.className = "hh-dot blind";
+        Object.assign(pillDot.style, {
+          width: "7px",
+          height: "7px",
+          borderRadius: "999px",
+          flex: "0 0 auto",
+          background: accentHex,
+          boxShadow: "0 0 8px rgba(245, 158, 11, 0.8)",
+        });
+        const pillText = document.createElement("span");
+        pillText.className = "hh-text";
+        Object.assign(pillText.style, {
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+        });
+        pillText.textContent = p.label;
+        pill.append(pillDot, pillText);
+        animateSafe(
+          pill,
+          [
+            { opacity: 0, transform: "translate3d(-50%, 8px, 0)" },
+            { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.1 },
+            { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.86 },
+            { opacity: 0, transform: "translate3d(-50%, 4px, 0)" },
+          ],
+          { duration: 2400, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+        );
+        shadow.appendChild(pill);
+      }
 
       rootTarget.appendChild(host);
       window.setTimeout(() => {

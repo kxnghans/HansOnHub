@@ -68,7 +68,7 @@ export interface TakeoverOverlayHudProps {
   origin?: string;
   displayHost: string;
   statusDotClass: string;
-  currentBwLabel: string;
+  currentBwLabel?: string;
   connState: TakeoverConnectionState;
   error: string;
   statusNote: string;
@@ -111,7 +111,7 @@ export interface TakeoverOverlayHudProps {
   onEndTabChipHold: () => void;
   onTabChipClick: (pg: TakeoverOpenPageSummary) => void;
   onSwitchPage: (pageIndex: number) => void;
-  onCycleBandwidth: () => void;
+  onCycleBandwidth?: () => void;
   onToggleMagnified: () => void;
   onToggleFitViewport: () => void;
   onToggleFullscreen: () => void;

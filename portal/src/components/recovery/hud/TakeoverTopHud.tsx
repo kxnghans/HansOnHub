@@ -30,7 +30,7 @@ export interface TakeoverTopHudProps {
   displayHost: string;
   statusDotClass: string;
   statusNote: string;
-  currentBwLabel: string;
+  currentBwLabel?: string;
   magnified: boolean;
   fitViewport: boolean;
   onClose: () => void;
@@ -45,7 +45,7 @@ export interface TakeoverTopHudProps {
   onEndTabChipHold: () => void;
   onTabChipClick: (pg: TakeoverOpenPageSummary) => void;
   onSwitchPage: (pageIndex: number) => void;
-  onCycleBandwidth: () => void;
+  onCycleBandwidth?: () => void;
   onToggleMagnified: () => void;
   onToggleFitViewport: () => void;
   onToggleFullscreen: () => void;
@@ -73,7 +73,6 @@ export function TakeoverTopHud({
   displayHost,
   statusDotClass,
   statusNote,
-  currentBwLabel,
   magnified,
   fitViewport,
   onClose,
@@ -88,7 +87,6 @@ export function TakeoverTopHud({
   onEndTabChipHold,
   onTabChipClick,
   onSwitchPage,
-  onCycleBandwidth,
   onToggleMagnified,
   onToggleFitViewport,
   onToggleFullscreen,
@@ -139,10 +137,8 @@ export function TakeoverTopHud({
                 className="site-favicon-inline takeover-pill-favicon"
               />
               <span className="takeover-pill-host mono">{displayHost}</span>
-              {takeover && (
-                <span className="takeover-pill-state">
-                  {statusNote === "Reconnecting…" ? "Reconnecting…" : isWatchMode ? "Watching" : "In control"}
-                </span>
+              {takeover && statusNote === "Reconnecting…" && (
+                <span className="takeover-pill-state">Reconnecting…</span>
               )}
               {deviceName && (
                 <span className="takeover-pill-sub">{deviceName}</span>
@@ -327,16 +323,6 @@ export function TakeoverTopHud({
           )}
           {takeover && (
             <>
-              <button
-                type="button"
-                className="takeover-glass-badge takeover-desktop-only"
-                aria-label={`Stream quality: ${currentBwLabel}. Click to change.`}
-                title={`Stream quality: ${currentBwLabel}`}
-                onClick={onCycleBandwidth}
-              >
-                <PortalIcon name="signal" size={13} />
-                <span>{currentBwLabel}</span>
-              </button>
               {isWatchMode ? (
                 <button
                   type="button"
@@ -355,7 +341,7 @@ export function TakeoverTopHud({
                   className={!fitViewport ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
                   aria-label={fitViewport ? "Restore original browser size" : "Fit browser to this screen"}
                   aria-pressed={!fitViewport}
-                  title={fitViewport ? "Original size" : "Fit to screen"}
+                  title={fitViewport ? "Original desktop size" : "Fit to screen"}
                   onClick={onToggleFitViewport}
                 >
                   <PortalIcon name={fitViewport ? "monitor" : "smartphone"} size={15} />
