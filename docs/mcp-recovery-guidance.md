@@ -22,6 +22,12 @@ While a person controls the browser, wait for handback. For a stale pause use `r
 
 The profile badge shows the live process mode when the device reports it. Each browser profile runs in one mode. To keep a window visible alongside background work, use two profiles with separate browser data. In each profile’s controls, set **Run in background** to **Off** for headed or **On** for headless. **Auto** allows a visible fallback. A preference change does not restart an open browser.
 
+### Visibility recovery
+
+`navigate`, `read_page`, `interact` with `returnSnapshot`, `sign_in` and `session_status` return a bounded `visibilityRecovery` when the destination shows a browser rejection, human verification, rate limit (429), OTP, native passkey stage or account mismatch. It is separate from dispatch status (`executed` / `ALLOWED`) and lists the current mode, the resolved Run in background setting, the exact tab, whether a single visible switch is eligible or used, and one next action or typed blocker. Guidance leads with it.
+
+Under **Auto**, a browser-compatibility rejection or human-verification page promotes only the affected managed profile once per site (5 minute cooldown), honoring On/Off, Ask/Block, Protected profiles, no display, other clients and tabs, live popups, pending writes, downloads and Control. Otherwise the result names the blocker and hands off to the operator. After a switch, element refs are invalid, `tabIdMap` maps old to new tab ids, and a single-use IdP or OAuth URL is never replayed: reopen the site's own Sign in entry. Hub never retries credentials after a rejection, solves CAPTCHAs, or changes browser fingerprints. Rate limits point to waiting or the official API. A visible profile stays visible during a passkey, OTP or unresolved handoff and steps down once idle.
+
 If another session prevents a restart, review `details.blockingTabs` and share `portalUrl` with the operator. The link selects the matching profile without taking control. An approval links to its own card. Never close another session to change modes.
 
 For a timeout or missing feature, inspect `connection` in `list_profiles` or `read_daemon_logs`. Compare `daemonVersion`, `relayHost`, and `negotiatedRelayCapabilities`. Use the paired `portalOrigin` (`hansonhub.dev` for production or `beta.hansonhub.dev` for Beta). A legacy relay can use JSON when it does not confirm binary support. A healthy endpoint confirms reachability only. Reproduce on a matched lane before attributing a regression.
