@@ -34,8 +34,18 @@ bun run test:e2e
 bun run smoke:hosted -- --mode local
 ```
 
-- `bun run test:e2e` runs the full local daemon, MCP SDK, policy/SSRF isolation, Relay contract, and live Portal Watch/Control E2E suite in real Chromium.
+- `bun run test:e2e` runs the full local daemon, MCP SDK, policy/SSRF isolation, Relay contract, and live Portal Watch/Control/Vault/Wallet E2E suites in real Chromium.
+- `tests/e2e/watch-control-vault-live.test.ts` exercises the full operator & agent loop in real Chromium against HTTPS origins: Take Over Vault listing, typo-tolerant fuzzy search, E2EE password reveal, one-tap login + TOTP 2FA autofill, custom local CLI vault creation via `hansonhub vault bind` & `hansonhub vault status --json`, `sign_in`, `insert_secret`, `propose_vault_plugin`, custom local payment bridge discovery + 1-tap Portal `Fill card` blind fill (verifying zero PAN/CVV leakage and zero auto-submit), plus live desktop Control hover/drag/right-click/typing and Watch hand-back. Set `HH_TEST_CAPTURES=<dir>` to emit visual evidence PNGs during the run.
 - `bun run smoke:hosted -- --mode local` (or `--self-test`) boots an isolated local daemon with Strict Mode, connects a real `@modelcontextprotocol/sdk` Streamable HTTP client, verifies `list_profiles`, `navigate`, `read_page`, `session_status`, unauthorized origin denial (0 hits), and SSRF metadata blocking, then opens the built Portal UI at `1280x800` desktop and `390x844` dark mobile and asserts Watch Live canvas repaints with zero console or page errors.
+
+## Real-Behavior Verification Standard
+
+Follow [Principle 12](PRINCIPLES.md#12-verify-through-real-user-and-agent-behavior) when adding or reviewing tests:
+
+- **Avoid mock-only "green theater":** Do not mock CDP input dispatch, real Chromium layout, CSS rendering, or CLI vault subprocesses when verifying an interactive feature. Real bugs (e.g., CDP drag `button` flags, custom CLI TOTP dispatch gaps, duplicate Portal vault rows, or CSS specificity overrides) only surface when the real stack executes end to end.
+- **Keep unit tests focused on invariants:** Put pure parsers, permission-matrix contracts (`tests/unit/permissions-contract-audit.test.ts`), E2EE crypto/JWE, backoff curves, and wire-protocol state machines in `tests/unit/`.
+- **Prove visual & streaming craft with measurements:** For Portal UI, notification, or Watch/Control changes, inspect real-Chromium screenshots across desktop and mobile viewports (and confirm zero console errors, page errors, and CSP violations). For streaming or transport changes, record actual frame rate (FPS), frame payload size, idle probe count, and daemon CPU/RSS before sign-off.
+- **Graduate manual discoveries into `tests/e2e/`:** Whenever live exploratory testing uncovers a real defect, add the failing reproduction to `tests/e2e/` so it stays fixed permanently.
 
 ### Layer 3: Pre-Launch Live Hosted Smoke Gate
 
