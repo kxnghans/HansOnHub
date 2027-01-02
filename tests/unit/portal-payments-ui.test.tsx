@@ -141,6 +141,63 @@ describe("AccountView unified Vaults section", () => {
     expect(html).not.toContain("<strong>Custom vault</strong>");
     expect(html).not.toContain(">Not checked</span>");
     expect(html).toContain("Ready (2 cards)");
+    expect(html).not.toContain("Add vaults");
+  });
+
+  test("collapses unconfigured vaults behind Add vaults once at least one vault is configured", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      location: { protocol: "http:", hostname: "127.0.0.1", search: "", href: "http://127.0.0.1:43120/" },
+      history: { replaceState: () => {} },
+    };
+    let html = "";
+    try {
+      html = renderToStaticMarkup(
+        createElement(AccountView, {
+          refresh: async () => {},
+          adapter: { mode: "local" } as PortalAdapter,
+          profiles: [],
+          navigate: () => {},
+          mode: "local",
+          account: {
+            id: "local-guest",
+            email: null,
+            displayName: "Local Operator",
+            username: "operator",
+            providers: [],
+            hasPassword: false,
+            createdAt: null,
+          },
+          status: {
+            connected: true,
+            mode: "local",
+            version: "0.1.0-beta.5",
+            endpoint: "http://127.0.0.1:43120/mcp",
+            paused: false,
+            telemetryEnabled: false,
+            detectedVaults: [
+              { id: "bitwarden", label: "Bitwarden", installed: true, state: "ready", configured: true, verification: "verified" },
+              { id: "1password", label: "1Password", installed: false, state: "not_installed", configured: false },
+            ],
+            detectedPayments: [],
+          },
+          nodes: [{ id: "local-node", name: "Local", platform: "darwin", daemonVersion: "0.1.0-beta.5", status: "online", transport: "local", lastSeenAt: null }],
+          clients: [],
+          busy: false,
+          onRevokeClient: async () => {},
+          onOpenConnectClient: () => {},
+          onCopy: () => {},
+        }),
+      );
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+
+    expect(html).toContain("Bitwarden");
+    expect(html).toContain("Add vaults");
+    expect(html).not.toContain("1Password");
+    expect(html).not.toContain("KeePassXC");
+    expect(html).not.toContain("Add custom vault");
   });
 });
 

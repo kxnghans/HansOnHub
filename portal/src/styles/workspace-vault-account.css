@@ -44,6 +44,66 @@
   border-top: 1px solid var(--line);
 }
 
+.vault-add-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px dashed var(--line-strong);
+  background: var(--portal-well-bg);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.vault-add-row:hover {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line-strong));
+  background: var(--portal-card-bg);
+}
+
+.vault-add-row[aria-expanded="true"] {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+.vault-add-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vault-add-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.vault-add-row .disclosure-caret {
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.vault-add-row[aria-expanded="true"] .disclosure-caret {
+  transform: rotate(180deg);
+}
+
+.vault-add-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
 .vault-custom-head {
   display: flex;
   align-items: center;

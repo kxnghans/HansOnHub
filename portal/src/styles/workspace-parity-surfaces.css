@@ -208,14 +208,13 @@
   -webkit-backdrop-filter: blur(18px) saturate(1.4);
   backdrop-filter: blur(18px) saturate(1.4);
   border: 1px solid var(--portal-card-border);
-  box-shadow: var(--shadow-sm), var(--specular-inset);
+  box-shadow: var(--shadow-sm), var(--portal-card-highlight);
 }
 
 .needs-you-strip.is-warn-edge {
-  border-color: color-mix(in srgb, var(--warm) 30%, transparent);
-  background:
-    linear-gradient(112deg, color-mix(in srgb, var(--warm) 10%, transparent) 0%, color-mix(in srgb, var(--warm) 2.8%, transparent) 44%, transparent 78%),
-    var(--portal-card-bg);
+  border-color: color-mix(in srgb, var(--warm) 36%, transparent);
+  background: var(--portal-tint-warn-bg);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 18%, transparent);
 }
 
 .needs-you-divider {
