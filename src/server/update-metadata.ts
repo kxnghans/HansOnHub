@@ -46,7 +46,7 @@ export function commitChannelMetadata(home: string, sums: Buffer | Uint8Array) {
   const meta = parseChannelMetadata(Buffer.from(sums).toString("utf8"));
   if (!meta || meta.seq < lastSeq(home)) return;
   fs.mkdirSync(path.dirname(stateFile(home)), { recursive: true, mode: 0o700 });
-  const tmp = stateFile(home) + "." + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify({ seq: meta.seq, version: meta.version, channel: meta.channel }), { mode: 0o600 });
+  const tmp = stateFile(home) + "." + crypto.randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify({ seq: meta.seq, version: meta.version, channel: meta.channel }), { mode: 0o600, flag: "wx" });
   fs.renameSync(tmp, stateFile(home));
 }

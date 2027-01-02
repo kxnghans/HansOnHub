@@ -42,6 +42,21 @@ function writeJson(file: string, value: unknown) {
   fs.renameSync(tmp, file);
 }
 
+function staleResult(check: UpdateCheckResult, message: string, status = "stale") {
+  return {ok:false, status, currentVersion:check.currentVersion, latestVersion:check.latestVersion, installSource:"managed",
+    updateCommand:"", restarting:false, message};
+}
+
+/** Revalidate explicit lane and installation identity before touching startup services or staging an update. */
+export function validateUpdateIdentity(check: UpdateCheckResult, id: ServiceUpdateIdentity, req: DaemonUpdateRequest) {
+  // Explicit lane facts, revalidated now: a snapshot the owner reviewed may be minutes old.
+  if (req.installationId && req.installationId !== id.installationId) return staleResult(check, "That installation changed. Review updates again.");
+  if (req.environment && req.environment !== id.environment) return staleResult(check, "That lane changed. Review updates again.");
+  if (!id.channel || (req.channel && req.channel !== id.channel)) return staleResult(check, "Release channel could not be verified for this installation.", "unsupported");
+  if (req.expectedVersion && req.expectedVersion !== check.currentVersion) return staleResult(check, "This installation was already updated. Review updates again.");
+  return undefined;
+}
+
 export class ServiceUpdate {
   private state: ServiceUpdateSnapshot["updateState"] = "current";
   private target?: string;
@@ -152,20 +167,12 @@ export class ServiceUpdate {
     this.clearRelayWatchdog();
   }
 
-  private stale(check: UpdateCheckResult, message: string, status = "stale") {
-    return {ok:false, status, currentVersion:check.currentVersion, latestVersion:check.latestVersion, installSource:"managed",
-      updateCommand:"", restarting:false, message};
-  }
-
   request(check: UpdateCheckResult, req: DaemonUpdateRequest = {}) {
     const {currentVersion,latestVersion} = check;
     const id = this.options.identity?.();
     if (id) {
-      // Explicit lane facts, revalidated now: a snapshot the owner reviewed may be minutes old.
-      if (req.installationId && req.installationId !== id.installationId) return this.stale(check, "That installation changed. Review updates again.");
-      if (req.environment && req.environment !== id.environment) return this.stale(check, "That lane changed. Review updates again.");
-      if (!id.channel || (req.channel && req.channel !== id.channel)) return this.stale(check, "Release channel could not be verified for this installation.", "unsupported");
-      if (req.expectedVersion && req.expectedVersion !== currentVersion) return this.stale(check, "This installation was already updated. Review updates again.");
+      const invalid = validateUpdateIdentity(check, id, req);
+      if (invalid) return invalid;
     }
     const previous = readJson<Dispatch>(dispatchFile(this.home));
     if (req.updateId && previous?.updateId === req.updateId) {
@@ -177,7 +184,7 @@ export class ServiceUpdate {
     if (this.stopped || !this.enabled() || !latestVersion || !check.updateAvailable ||
         !/^\d+\.\d+\.\d+(?:-beta\.\d+)?$/.test(latestVersion) || !sameFamily ||
         compareSemver(latestVersion,currentVersion) <= 0) return;
-    if (req.targetVersion && req.targetVersion !== latestVersion) return this.stale(check, "A newer release is available. Review updates again.");
+    if (req.targetVersion && req.targetVersion !== latestVersion) return staleResult(check, "A newer release is available. Review updates again.");
     if (this.state === "current" || this.state === "failed") {
       this.target = latestVersion;
       this.state = "pending";

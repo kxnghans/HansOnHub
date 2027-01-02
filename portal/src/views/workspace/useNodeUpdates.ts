@@ -51,13 +51,40 @@ export function useNodeUpdates(input: {
     const restarted = tracked.filter((item) => !item.sawRestart && progress.get(item.key)?.phase === "restarting");
     if (restarted.length) setTracked((prev) => prev.map((item) => (restarted.some((r) => r.key === item.key) ? { ...item, sawRestart: true } : item)));
   }, [tracked, progress]);
-  // A finished row lingers briefly, then clears; failures stay until retried or dismissed.
+  const completedAt = useRef(new Map<string, number>());
+  const doneSignature = tracked
+    .filter((item) => progress.get(item.key)?.phase === "updated")
+    .map((item) => `${item.key}:${item.updateId}`)
+    .join("|");
+  // A finished row lingers briefly per row, then clears; polls or other rows never reset its clock.
   useEffect(() => {
-    const done = tracked.filter((item) => progress.get(item.key)?.phase === "updated");
-    if (!done.length) return;
-    const timer = window.setTimeout(() => setTracked((prev) => prev.filter((item) => !done.some((d) => d.key === item.key))), DONE_LINGER_MS);
+    const nowMs = Date.now();
+    const liveIds = new Set(doneSignature ? doneSignature.split("|") : []);
+    for (const id of completedAt.current.keys()) {
+      if (!liveIds.has(id)) completedAt.current.delete(id);
+    }
+    if (!liveIds.size) return;
+    let targetAt = Infinity;
+    for (const id of liveIds) {
+      let at = completedAt.current.get(id);
+      if (at === undefined) {
+        at = nowMs;
+        completedAt.current.set(id, at);
+      }
+      if (at < targetAt) targetAt = at;
+    }
+    const delay = Math.max(0, DONE_LINGER_MS - (nowMs - targetAt));
+    const timer = window.setTimeout(() => {
+      const expired = new Set(
+        [...completedAt.current.entries()]
+          .filter(([, at]) => at <= targetAt)
+          .map(([id]) => id),
+      );
+      for (const id of expired) completedAt.current.delete(id);
+      setTracked((prev) => prev.filter((item) => !expired.has(`${item.key}:${item.updateId}`)));
+    }, delay);
     return () => window.clearTimeout(timer);
-  }, [tracked, progress]);
+  }, [doneSignature]);
 
   const openReview = useCallback((items: readonly PortalOutdatedNode[], only?: string) => {
     if (readOnly) return;

@@ -9,6 +9,8 @@ import {environmentForRelay, resolveUpdateLane, deviceId} from "../../../src/ser
 import {backupDatabase, updatePreflight} from "../../../src/server/update-preflight";
 import {enableManagedStartup, readEnableIntent, startupFacts} from "../../../src/server/managed-startup";
 import {setManagedNpmServiceOptOut} from "../../../src/cli/managed-npm";
+import {DaemonServer} from "../../../src/server/daemon";
+import {FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore} from "./fakes";
 import type {spawnSync as SpawnSyncFn} from "node:child_process";
 import type {PerformUpdateResult, UpdateCheckResult} from "../../../src/cli/update";
 
@@ -244,4 +246,189 @@ test("paired lane-explicit trial holds receipt until relay reconnect and replays
     expect(installs.n).toBe(1);
     badTrial.stop();
   } finally {rmSync(home,{recursive:true,force:true});}
+});
+
+function setupManagedRuntime(home: string, version: string) {
+  const pkg = join(home, "npm-runtime", version, "node_modules", "@hansonhub", "cli");
+  mkdirSync(join(pkg, "dist"), {recursive: true});
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({name: "@hansonhub/cli", version}));
+  const scriptPath = join(pkg, "dist", "cli.js");
+  writeFileSync(scriptPath, "//");
+  return scriptPath;
+}
+
+test("Relay-dispatched daemon_update forwards request identity, blocks mismatched enableManaged, and writes dispatch/receipt", async () => {
+  const home = temp("relay-p0"), scriptPath = setupManagedRuntime(home, check.currentVersion);
+  mkdirSync(join(home, "service"), {recursive: true});
+  writeFileSync(join(home, "service", "lane.json"), JSON.stringify({channel: "beta"}));
+  const oldSvc = process.env.HANSONHUB_SERVICE;
+  const oldMgr = process.env.HANSONHUB_MANAGED_RUNTIME;
+  const oldArgv1 = process.argv[1];
+  process.env.HANSONHUB_SERVICE = "1";
+  process.env.HANSONHUB_MANAGED_RUNTIME = "1";
+  process.argv[1] = scriptPath;
+
+  const responses = new Map<string, (data: Record<string, unknown>) => void>();
+  let nodeSocket: {send: (data: string) => void} | undefined;
+  let connectedResolve: (() => void) | undefined;
+  const connected = new Promise<void>((resolve) => {connectedResolve = resolve;});
+  const relayServer = Bun.serve({
+    port: 0,
+    fetch(req, server) {
+      if (server.upgrade(req)) return undefined;
+      return new Response("upgrade required", {status: 426});
+    },
+    websocket: {
+      open(ws) {nodeSocket = ws; connectedResolve?.();},
+      message(_ws, raw) {
+        const msg = JSON.parse(String(raw)) as {type?: string; id?: string};
+        if (msg.type === "takeover_response" && msg.id) {
+          responses.get(msg.id)?.(msg as Record<string, unknown>);
+          responses.delete(msg.id);
+        }
+      },
+    },
+  });
+  const sendUpdate = (id: string, payload: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timeout waiting for ${id}`)), 4000);
+      responses.set(id, (msg) => {clearTimeout(timer); resolve(msg);});
+      nodeSocket!.send(JSON.stringify({
+        type: "takeover_request",
+        id,
+        profileId: "daemon-update",
+        action: "daemon_update",
+        payload,
+        ttlMs: 5000,
+      }));
+    });
+
+  const store = new FakeStateStore();
+  const policy = new FakePolicyEvaluator(store);
+  const daemon = new DaemonServer({
+    homeDir: home,
+    host: "127.0.0.1",
+    port: 0,
+    version: check.currentVersion,
+    store,
+    policy,
+    browser: new FakeBrowserRuntime(store, policy),
+    env: {HANSONHUB_KEYCHAIN_MODE: "file"},
+    enableAutoUpdater: false,
+    checkForUpdatesImpl: async () => check,
+    onRequestStop: async () => {},
+    relayConfig: {
+      relayUrl: `http://127.0.0.1:${relayServer.port}`,
+      nodeId: "mac-beta",
+      relaySecret: "s".repeat(32),
+    },
+  });
+
+  try {
+    await daemon.start();
+    await connected;
+
+    // P0: mismatched installationId must reach ServiceUpdate.request and return stale.
+    const wrongInstall = await sendUpdate("req-wrong-node", {
+      targetVersion: check.latestVersion,
+      updateId: "upd-wrong001",
+      installationId: "other-node",
+      environment: "development",
+      channel: "beta",
+      expectedVersion: check.currentVersion,
+    });
+    expect(wrongInstall.data).toMatchObject({ok: false, status: "stale"});
+    expect(existsSync(join(home, "service", "dispatch.json"))).toBe(false);
+
+    // P1: enableManaged with mismatched installationId, environment, or channel fails closed BEFORE enableManagedStartup.
+    for (const [id, patch, status] of [
+      ["req-en-install", {installationId: "other-node"}, "stale"],
+      ["req-en-env", {environment: "stable"}, "stale"],
+      ["req-en-chan", {channel: "stable"}, "unsupported"],
+    ] as const) {
+      const base = {
+        targetVersion: check.latestVersion,
+        updateId: `upd-${id}`,
+        installationId: "mac-beta",
+        environment: "development",
+        channel: "beta",
+        expectedVersion: check.currentVersion,
+        enableManaged: true,
+      };
+      const resp = await sendUpdate(id, {...base, ...patch});
+      expect(resp.data).toMatchObject({ok: false, status});
+      expect(existsSync(join(home, "service", "enable-intent.json"))).toBe(false);
+    }
+
+    // P0: valid Relay daemon_update forwards updateId and persists dispatch.json.
+    const okResp = await sendUpdate("req-ok", {
+      targetVersion: check.latestVersion,
+      updateId: "upd-relayok1",
+      installationId: "mac-beta",
+      environment: "development",
+      channel: "beta",
+      expectedVersion: check.currentVersion,
+    });
+    expect(okResp.data).toMatchObject({ok: true, status: "pending"});
+    expect(JSON.parse(readFileSync(join(home, "service", "dispatch.json"), "utf8"))).toEqual({
+      updateId: "upd-relayok1",
+      target: check.latestVersion,
+      expected: check.currentVersion,
+    });
+    await daemon.stop();
+
+    // P0: on next boot at the target version, receipt.json is written once Relay connects.
+    const targetScript = setupManagedRuntime(home, check.latestVersion!);
+    process.argv[1] = targetScript;
+    let reconnectedResolve: (() => void) | undefined;
+    const reconnected = new Promise<void>((resolve) => {reconnectedResolve = resolve;});
+    connectedResolve = reconnectedResolve;
+    const store2 = new FakeStateStore();
+    const policy2 = new FakePolicyEvaluator(store2);
+    const daemon2 = new DaemonServer({
+      homeDir: home,
+      host: "127.0.0.1",
+      port: 0,
+      version: check.latestVersion!,
+      store: store2,
+      policy: policy2,
+      browser: new FakeBrowserRuntime(store2, policy2),
+      env: {HANSONHUB_KEYCHAIN_MODE: "file"},
+      enableAutoUpdater: false,
+      checkForUpdatesImpl: async () => check,
+      onRequestStop: async () => {},
+      relayConfig: {
+        relayUrl: `http://127.0.0.1:${relayServer.port}`,
+        nodeId: "mac-beta",
+        relaySecret: "s".repeat(32),
+      },
+    });
+    try {
+      await daemon2.start();
+      await reconnected;
+      await Bun.sleep(50);
+      expect(JSON.parse(readFileSync(join(home, "service", "receipt.json"), "utf8"))).toEqual({
+        updateId: "upd-relayok1",
+        version: check.latestVersion,
+      });
+    } finally {await daemon2.stop();}
+  } finally {
+    await daemon.stop();
+    relayServer.stop(true);
+    if (oldSvc === undefined) delete process.env.HANSONHUB_SERVICE; else process.env.HANSONHUB_SERVICE = oldSvc;
+    if (oldMgr === undefined) delete process.env.HANSONHUB_MANAGED_RUNTIME; else process.env.HANSONHUB_MANAGED_RUNTIME = oldMgr;
+    if (oldArgv1 === undefined) process.argv.splice(1, 1); else process.argv[1] = oldArgv1;
+    rmSync(home, {recursive: true, force: true});
+  }
+}, 15_000);
+
+test("commitChannelMetadata uses an atomic UUID temp file and leaves no pid temp artifact", () => {
+  const home = temp("meta-tmp");
+  try {
+    commitChannelMetadata(home, meta({seq: 7}));
+    expect(existsSync(join(home, "service", `channel-metadata.json.${process.pid}`))).toBe(false);
+    expect(JSON.parse(readFileSync(join(home, "service", "channel-metadata.json"), "utf8"))).toEqual({
+      seq: 7, version: "0.1.2-beta.4", channel: "beta",
+    });
+  } finally {rmSync(home, {recursive: true, force: true});}
 });

@@ -176,3 +176,30 @@ test("progress clears a row only for the same install, at the expected version, 
   expect(progressOf(tracked(), undefined, 1_000 + 16 * 60_000)).toMatchObject({ phase: "failed" });
   expect(progressOf(tracked({ rejected: "Device unreachable." }), done, at)).toMatchObject({ phase: "failed", reason: "Device unreachable." });
 });
+
+test("completed row clears after DONE_LINGER_MS even while another row keeps polling", () => withDom(async (_win, root) => {
+  const adapter = { triggerNodeUpdate: async () => ({ ok: true, status: "pending", message: "Queued" }) } as never;
+  const outdated = plan().filter((item) => item.eligibility === "ready" && item.lane === "beta");
+  const mac = outdated.find((item) => item.nodeId === "mac-beta")!;
+  const winItem = outdated.find((item) => item.nodeId === "win-beta")!;
+  let api!: ReturnType<typeof useNodeUpdates>;
+  const renderWith = (nodes: PortalNode[]) =>
+    act(async () => root.render(h(Harness, { adapter, nodes, outdated, expose: (value: typeof api) => { api = value; } })));
+  await renderWith(fleet);
+  await act(async () => { await api.confirm([mac, winItem]); });
+  const macUpdateId = (JSON.parse(_win.sessionStorage.getItem("hansonhub.portal.updates.v1") ?? "[]") as TrackedUpdate[])
+    .find((item) => item.key === "beta:mac-beta")!.updateId;
+  // Mark mac-beta completed with its receipt while win-beta stays in flight (polling every 3s).
+  const updatedFleet = fleet.map((n) =>
+    n.id === "mac-beta"
+      ? { ...n, daemonVersion: "0.1.2-beta.4", serviceUpdate: su({ ...beta, receipt: { updateId: macUpdateId, version: "0.1.2-beta.4" } }) }
+      : n,
+  );
+  await renderWith(updatedFleet);
+  expect(api.stateOf(mac)?.phase).toBe("updated");
+  expect(api.stateOf(winItem)?.terminal).toBe(false);
+  // Wait past DONE_LINGER_MS (4s) — which crosses the 3s setNow poll — mac-beta must still clear on time.
+  await act(async () => { await Bun.sleep(4300); });
+  expect(api.stateOf(mac)).toBeUndefined();
+  expect(api.stateOf(winItem)?.terminal).toBe(false);
+}), 10_000);

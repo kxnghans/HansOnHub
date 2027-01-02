@@ -4,7 +4,7 @@ import packageJson from "../../package.json";
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
 import { managedService } from "../cli/service-release";
 import type { DaemonUpdateRequest } from "@hansonhub/contracts/relay-protocol";
-import { ServiceUpdate } from "./service-update";
+import { ServiceUpdate, validateUpdateIdentity } from "./service-update";
 import { clearEnableIntent, enableManagedStartup, readEnableIntent, startupFacts, type StartupFacts } from "./managed-startup";
 import { deviceId, resolveUpdateLane } from "./update-lane";
 import { checkForUpdates, type UpdateCheckResult } from "../cli/update.ts";
@@ -356,7 +356,7 @@ export class DaemonServer implements IDaemonServer {
         connectBitwarden: (input, current) => this.connectBitwarden(input, current),
         getServiceUpdate,
         onRelayConnected: () => this.serviceUpdate?.confirmRelayConnected(),
-        triggerDaemonUpdate: (source, target, current) => this.triggerDaemonUpdate(source, target, current),
+        triggerDaemonUpdate: (source, target, current, request) => this.triggerDaemonUpdate(source, target, current, request),
         nudgeCloudSync: (delayMs) => this.cloudSyncCoordinator?.nudgeSync(delayMs),
         trackInFlight: (fn, opts) => this.trackInFlight(fn, opts),
       });
@@ -728,10 +728,11 @@ export class DaemonServer implements IDaemonServer {
     const check = await (this.checkForUpdatesImpl?.() ??
       checkForUpdates({ currentVersion: this.version, channel: lane.channel }));
     const enabling = request?.enableManaged && target && target === check.latestVersion && current?.() !== false && this.onRequestStopHook
-      ? enableManagedStartup({home: this.homeDir, port: this.boundPort, version: this.version, request: {...request, targetVersion: target},
+      ? validateUpdateIdentity(check, this.updateIdentity(), request)
+        ?? enableManagedStartup({home: this.homeDir, port: this.boundPort, version: this.version, request: {...request, targetVersion: target},
           restart: () => this.onRequestStopHook!({stopBrowsers:false, reason:"update"}), whenIdle: () => this.whenIdle()})
       : undefined;
-    const result = (enabling ? {...enabling, currentVersion: check.currentVersion, latestVersion: check.latestVersion, installSource:"managed", updateCommand:"", restarting:false}
+    const result = (enabling ? {currentVersion: check.currentVersion, latestVersion: check.latestVersion, installSource:"managed", updateCommand:"", restarting:false, ...enabling}
       : target && target === check.latestVersion && current?.() !== false ? this.serviceUpdate?.request(check, request) : undefined)
       ?? daemonUpdateGuidance(check);
     this.store.appendAudit({
