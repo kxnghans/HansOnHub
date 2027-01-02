@@ -17,7 +17,7 @@ test.skipIf(process.platform === "win32")("vault CLIs receive login values only 
       const writer = loginWriter(home)!;
       const origin = "https://login.example.org";
       const result = await writer.writeEntry({origin, username:"sample-user", secretValue:"sample-value", accountLabel:"test"});
-      expect(result).toEqual({saved:true});
+      expect(result).toEqual({saved:true, status:"saved"});
       expect(readFileSync(executable + ".args","utf8")).not.toContain("sample-");
       const raw = readFileSync(executable + ".item","utf8");
       const item = JSON.parse(name === "bw" ? Buffer.from(raw,"base64").toString() : raw);

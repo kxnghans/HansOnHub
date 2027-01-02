@@ -721,6 +721,8 @@ export interface PortalVaultPluginProposal {
   profileId: string;
   origin: string;
   adapterId: string;
+  /** Reviewed save contract, e.g. `helper --store` or `tool save_login`. Absent when read-only. */
+  save?: string;
   createdAt?: string | null;
   expiresAt: string;
 }
@@ -785,7 +787,7 @@ export interface PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void | "stale" | "saved" | "unsaved">;
+  ): Promise<void | "stale" | "saved" | "unsaved" | "unknown">;
   verifyVaultHealth?(): Promise<void>;
   connectBitwarden?(input: { prepare: true } | { email?: string; password: string }): Promise<void>;
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;

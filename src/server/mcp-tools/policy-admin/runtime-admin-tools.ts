@@ -4,6 +4,7 @@ import {
   allowedVaultPluginScope,
   listReviewedVaultAdapters,
   proposeVaultPlugin,
+  VaultPluginWriteSchema,
   VaultPluginIdSchema,
 } from "../../../browser/vault-plugin-proposals";
 import { resolveViewportSpec } from "../../../browser/page-ops";
@@ -273,11 +274,12 @@ export function registerRuntimeAdminTools(ctx: McpToolRegistrationContext): void
     "propose_vault_plugin",
     {
       title: "Propose Local Vault Adapter",
-      description: "List or request an operator-reviewed, device-local adapter for this exact client, profile and HTTPS origin. Review in the local or paired hosted Portal. This never installs software or permits arbitrary configuration.",
+      description: "List or request an operator-reviewed, device-local adapter for this exact client, profile and HTTPS origin. Optionally add a save contract (CLI writeArgs/writeStdinMode or MCP writeTool/writeInput with $origin, $username, $secret, $label) so Save to vault can use it after approval. Review in the local or paired hosted Portal. This never installs software or permits arbitrary configuration.",
       inputSchema: z.object({
         profileId: SafeIdentifierSchema,
         origin: z.string().trim().min(1).max(320),
         adapterId: VaultPluginIdSchema.optional(),
+        write: VaultPluginWriteSchema.optional(),
       }).strict(),
     },
     async (args) => {
@@ -294,7 +296,7 @@ export function registerRuntimeAdminTools(ctx: McpToolRegistrationContext): void
           throw new HansonError("FORBIDDEN", "Local adapter proposals are not permitted for this scope.");
         }
         if (!args.adapterId) return jsonTextResult({ adapters: listReviewedVaultAdapters(homeDir, scope) });
-        const proposal = proposeVaultPlugin(homeDir, scope, args.adapterId);
+        const proposal = proposeVaultPlugin(homeDir, scope, args.adapterId, args.write);
         onPendingRequestCreated?.();
         store.appendAudit({ clientId, profileId: profile.id, origin, action: "mcp.propose_vault_plugin",
           decision: "pending_approval", reasonCode: "LOCAL_VAULT_ADAPTER_REVIEW_REQUIRED" });

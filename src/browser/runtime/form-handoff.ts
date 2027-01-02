@@ -1,4 +1,4 @@
-import { executeSaveToVaultHandoff, type SaveToVaultAdapter } from "../browser-permissions";
+import { executeSaveToVaultHandoff, type SaveToVaultAdapter, type SaveToVaultStatus } from "../browser-permissions";
 import type { LoginProvider } from "../vault/save-login";
 import crypto from "node:crypto";
 import { CompactEncrypt, compactDecrypt, importJWK } from "jose";
@@ -52,6 +52,9 @@ export interface BoundFormRecord {
   expiresAt: number;
   saveToVaultEligible: boolean;
   saveProvider?: LoginProvider;
+  saveTargetId?: string;
+  saveDestinationLabel?: string;
+  saveConfigDigest?: string;
   publicJwk: ChallengePublicJwk;
   privateKey: CryptoKey;
   keyId: string;
@@ -91,6 +94,9 @@ export interface CompleteFormFulfillResult {
   filledFieldIds?: string[];
   saveToVaultAvailable?: boolean;
   saved?: boolean;
+  saveStatus?: SaveToVaultStatus;
+  saveReceipt?: string;
+  saveErrorCode?: string;
   errorCode?: "STALE_FORM_TARGET";
   fallbackTier?: 3;
   message?: string;
@@ -152,6 +158,8 @@ export async function encryptCompleteFormValues(params: {
   expiresAtMs: number;
   values: Record<string, string>;
   saveProvider?: LoginProvider;
+  saveTargetId?: string;
+  saveConfigDigest?: string;
 }): Promise<string> {
   const key = await importJWK(params.publicKeyJwk, "RSA-OAEP-256");
   const kid = params.publicKeyJwk.kid ?? computeKeyId(params.publicKeyJwk);
@@ -164,6 +172,8 @@ export async function encryptCompleteFormValues(params: {
       exp: params.expiresAtMs,
       values: params.values,
       saveProvider: params.saveProvider,
+      ...(params.saveTargetId ? { saveTargetId: params.saveTargetId } : {}),
+      ...(params.saveConfigDigest ? { saveConfigDigest: params.saveConfigDigest } : {}),
     }),
   );
   try {
@@ -206,7 +216,12 @@ async function decryptAndVerifyCompleteFormJwe(
       if (typeof v !== "string") { zeroizeStringMap(values); return { ok: false, status: "invalid_e2ee_payload" }; }
       values[k] = v;
     }
-    return { ok: true, values, save: !!bound.saveProvider && decoded.saveProvider === bound.saveProvider };
+    const saveMatch =
+      !!bound.saveProvider &&
+      decoded.saveProvider === bound.saveProvider &&
+      (!bound.saveTargetId || decoded.saveTargetId === bound.saveTargetId) &&
+      (!bound.saveConfigDigest || decoded.saveConfigDigest === bound.saveConfigDigest);
+    return { ok: true, values, save: saveMatch };
   } catch {
     return { ok: false, status: "invalid_e2ee_payload" };
   } finally {
@@ -317,6 +332,9 @@ export class CompleteFormHandoffManager {
     description?: string;
     saveToVaultEligible?: boolean;
     saveProvider?: LoginProvider;
+    saveTargetId?: string;
+    saveDestinationLabel?: string;
+    saveConfigDigest?: string;
     portalUrl: string;
     ttlMs?: number;
     resolveFieldRef?: (page: Page, ref: string) => Promise<{ handle: ElementHandle<HTMLElement | SVGElement>; targetUrl: string }>;
@@ -380,16 +398,27 @@ export class CompleteFormHandoffManager {
       const expiresAt = new Date(expiresAtMs).toISOString();
       const pageId = getPageId(params.page);
       const pageUrl = params.page.url();
-      const saveProvider = params.saveToVaultEligible && specs.length === 2 &&
+      const saveEligibleForm = params.saveToVaultEligible && specs.length === 2 &&
         specs.some(f => f.inputType === "text" && f.saveToVaultKey === "username") &&
-        specs.some(f => f.inputType === "password" && f.saveToVaultKey === "password")
-        ? params.saveProvider : undefined;
+        specs.some(f => f.inputType === "password" && f.saveToVaultKey === "password");
+      const saveProvider = saveEligibleForm ? params.saveProvider : undefined;
+      const saveTargetId = saveProvider ? params.saveTargetId : undefined;
+      const saveDestinationLabel = saveProvider ? params.saveDestinationLabel : undefined;
+      const saveConfigDigest = saveProvider ? params.saveConfigDigest : undefined;
       const saveToVaultEligible = !!saveProvider;
 
       const completeForm: CompleteFormPayload = {
         ...(params.title ? { title: params.title } : {}),
         ...(params.description ? { description: params.description } : {}),
-        fields: specs, saveToVaultEligible, saveProvider, e2eePublicKey: publicJwk, nonce, expiresAt,
+        fields: specs,
+        saveToVaultEligible,
+        saveProvider,
+        ...(saveTargetId ? { saveTargetId } : {}),
+        ...(saveDestinationLabel ? { saveDestinationLabel } : {}),
+        ...(saveConfigDigest ? { saveConfigDigest } : {}),
+        e2eePublicKey: publicJwk,
+        nonce,
+        expiresAt,
       };
       const challenge = params.authChallenges.create({
         clientId: params.clientId, profileId: params.profileId, origin, pageId, pageUrl,
@@ -407,7 +436,12 @@ export class CompleteFormHandoffManager {
         challengeId: challenge.challengeId, clientId: params.clientId, profileId: params.profileId,
         ...(params.tabId ? { tabId: params.tabId } : {}),
         page: params.page, pageId, origin, pageUrl, nonce, expiresAt: expiresAtMs,
-        saveToVaultEligible, saveProvider, publicJwk, privateKey, keyId, bindings,
+        saveToVaultEligible,
+        saveProvider,
+        ...(saveTargetId ? { saveTargetId } : {}),
+        ...(saveDestinationLabel ? { saveDestinationLabel } : {}),
+        ...(saveConfigDigest ? { saveConfigDigest } : {}),
+        publicJwk, privateKey, keyId, bindings,
         hasPaymentField: specs.some(field => field.inputType === "cvv"),
       });
 
@@ -456,7 +490,7 @@ export class CompleteFormHandoffManager {
     formValues?: Record<string, string>;
     authorize?: (bound: BoundFormRecord) => boolean;
     saveToVault?: boolean;
-    writer?: () => SaveToVaultAdapter | undefined;
+    writer?: (scope: { clientId: string; profileId: string; origin: string; targetId?: string; configDigest?: string }) => SaveToVaultAdapter | undefined;
     resolvedBySurface?: ChallengeResolvedSurface;
     expectedClientId?: string;
     nowMs?: number;
@@ -603,21 +637,56 @@ export class CompleteFormHandoffManager {
       }
 
       let saved: boolean | undefined;
+      let saveStatus: SaveToVaultStatus | undefined;
+      let saveReceipt: string | undefined;
+      let saveErrorCode: string | undefined;
       if (decrypted.save) {
         saved = false;
-        const writer = params.writer?.();
-        if (writer && writer.provider === bound.saveProvider && (!params.authorize || params.authorize(bound))) {
+        saveStatus = "failed";
+        const writer = params.writer?.({
+          clientId: bound.clientId,
+          profileId: bound.profileId,
+          origin: bound.origin,
+          ...(bound.saveTargetId ? { targetId: bound.saveTargetId } : {}),
+          ...(bound.saveConfigDigest ? { configDigest: bound.saveConfigDigest } : {}),
+        });
+        const targetMatches =
+          !!writer &&
+          writer.provider === bound.saveProvider &&
+          (!bound.saveTargetId || writer.targetId === bound.saveTargetId) &&
+          (!bound.saveConfigDigest || writer.configDigest === bound.saveConfigDigest);
+        if (!targetMatches) {
+          saveErrorCode = "SAVE_TARGET_MISMATCH";
+        } else if (params.authorize && !params.authorize(bound)) {
+          saveErrorCode = "SAVE_AUTHORIZATION_REVOKED";
+        } else {
           const value = (key: string) => values[boundEntries.find(([, b]) => b.spec.saveToVaultKey === key)![0]] ?? "";
-          saved = await executeSaveToVaultHandoff({
-            adapter: writer, operatorApproved: true, origin: bound.origin,
-            username: value("username"), secretValue: value("password"),
-          }).then(result => result.saved, () => false);
+          try {
+            const outcome = await executeSaveToVaultHandoff({
+              adapter: writer,
+              operatorApproved: true,
+              origin: bound.origin,
+              username: value("username"),
+              secretValue: value("password"),
+            });
+            saved = outcome.saved;
+            saveStatus = outcome.status;
+            saveReceipt = outcome.receipt;
+            saveErrorCode = outcome.errorCode;
+          } catch {
+            saved = false;
+            saveStatus = "failed";
+            saveErrorCode = "SAVE_HANDOFF_FAILED";
+          }
         }
       }
       return {
         ok: true,
         status: "filled",
-        saved,
+        ...(saved !== undefined ? { saved } : {}),
+        ...(saveStatus ? { saveStatus } : {}),
+        ...(saveReceipt ? { saveReceipt } : {}),
+        ...(saveErrorCode ? { saveErrorCode } : {}),
         challengeId,
         filledFieldIds,
         saveToVaultAvailable: bound.saveToVaultEligible,

@@ -298,7 +298,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string
-  ): Promise<void | "stale" | "saved" | "unsaved"> {
+  ): Promise<void | "stale" | "saved" | "unsaved" | "unknown"> {
     return postChallengeResponse(this.relayContext(), challengeId, payload, nodeId);
   }
 

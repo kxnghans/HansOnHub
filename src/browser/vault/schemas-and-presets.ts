@@ -56,11 +56,26 @@ export const infisicalApiProvider = z.object({
   environment: z.string().regex(/^[a-z0-9-]+$/),
   folder: z.string().startsWith("/").default("/browser"),
 }).strict();
+/** Optional "Save to vault" write contract. The secret only ever travels on stdin (CLI) or in the MCP
+ * tool input after host-side substitution; literal args may not reference it. */
+const writeArg = z.string().max(512).refine(value => !/[\0\r\n]|\$secret/.test(value));
+export const cliWriteContract = z.object({
+  writeArgs: z.array(writeArg).max(32),
+  writeStdinMode: z.enum(["json", "password_line"]).optional(),
+}).strict();
+export const mcpWriteContract = z.object({
+  writeTool: z.string().min(1).max(128),
+  writeInput: z.record(z.string(), z.unknown()).refine(value => JSON.stringify(value).includes('"$secret"')),
+}).strict();
 export const provider = z.discriminatedUnion("kind", [
-  transport.extend({ kind: z.literal("cli") }).strict(),
+  transport.extend({
+    kind: z.literal("cli"), writeArgs: cliWriteContract.shape.writeArgs.optional(),
+    writeStdinMode: cliWriteContract.shape.writeStdinMode,
+  }).strict(),
   transport.extend({
     kind: z.literal("mcp"), tool: z.string().min(1), input: z.record(z.string(), z.unknown()),
-    valuePath: lookup.min(1),
+    valuePath: lookup.min(1), writeTool: mcpWriteContract.shape.writeTool.optional(),
+    writeInput: mcpWriteContract.shape.writeInput.optional(),
   }).strict(),
   infisicalApiProvider,
 ]);

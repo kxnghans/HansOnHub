@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { CompactEncrypt, importJWK } from "jose";
-import type { CompleteFormFieldSpec } from "@hansonhub/contracts/agent-secrets";
+import type { CompleteFormFieldSpec, SaveToVaultProviderId } from "@hansonhub/contracts/agent-secrets";
 import type {
   ChallengeResponsePayload,
   PortalAdapter,
@@ -54,13 +54,24 @@ function isStaleOrNotFoundError(err: unknown): boolean {
   return /\b404\b|not found|expired|already resolved|stale|no longer pending/i.test(msg);
 }
 
+const SAVE_TARGET_LABEL: Record<SaveToVaultProviderId, string> = {
+  bitwarden: "Bitwarden",
+  "1password": "1Password",
+  infisical: "Infisical",
+  keepassxc: "KeePassXC",
+  cli: "your local vault",
+  mcp: "your local vault",
+};
+
 export interface CompleteFormEncryptionBinding {
   challengeId: string;
   profileId: string;
   origin: string;
   nonce: string;
   expiresAtMs: number;
-  saveProvider?: "bitwarden" | "1password";
+  saveProvider?: SaveToVaultProviderId;
+  saveTargetId?: string;
+  saveConfigDigest?: string;
 }
 
 /**
@@ -87,6 +98,8 @@ export async function encryptCompleteFormValues(
         nonce: binding.nonce,
         exp: binding.expiresAtMs,
         saveProvider: binding.saveProvider,
+        ...(binding.saveTargetId ? { saveTargetId: binding.saveTargetId } : {}),
+        ...(binding.saveConfigDigest ? { saveConfigDigest: binding.saveConfigDigest } : {}),
         values,
       }
     : values;
@@ -143,6 +156,9 @@ export function CompleteFormCard({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveFor, setSaveFor] = useState("");
   const save = saveFor === challenge.id && !!completeForm.saveProvider;
+  const saveDestinationLabel =
+    completeForm.saveDestinationLabel ||
+    (completeForm.saveProvider ? SAVE_TARGET_LABEL[completeForm.saveProvider] : "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -188,7 +204,13 @@ export function CompleteFormCard({
     const tone = payload.decision === "submit" && (!save || result === "saved") ? "good" : "info";
     const msg =
       payload.decision === "submit"
-        ? result === "saved" ? "Filled and saved to vault" : save ? "Filled. Check your vault before retrying." : "Form filled"
+        ? result === "saved"
+          ? "Filled and saved to vault"
+          : save
+            ? result === "unknown"
+              ? "Form filled. Vault save status is unknown — check your vault before retrying."
+              : "Filled. Check your vault before retrying."
+            : "Form filled"
         : payload.decision === "deny"
           ? "Request denied"
           : "Request canceled";
@@ -262,6 +284,8 @@ export function CompleteFormCard({
               nonce: completeForm.nonce,
               expiresAtMs,
               saveProvider: save ? completeForm.saveProvider : undefined,
+              ...(save && completeForm.saveTargetId ? { saveTargetId: completeForm.saveTargetId } : {}),
+              ...(save && completeForm.saveConfigDigest ? { saveConfigDigest: completeForm.saveConfigDigest } : {}),
             }
           : undefined;
       const sealedFormValues = await encryptCompleteFormValues(
@@ -359,7 +383,7 @@ export function CompleteFormCard({
               {field.inputType === "select" ? (
                 <select
                   id={inputId}
-                  className="select-input"
+                  className="select-input complete-form-select"
                   value={value}
                   required={field.required}
                   disabled={busy}
@@ -423,8 +447,18 @@ export function CompleteFormCard({
 
 
         {completeForm.saveProvider && (
-          <label><input type="checkbox" checked={save} disabled={busy}
-            onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} /> Save login for {challenge.origin} to {completeForm.saveProvider === "bitwarden" ? "Bitwarden" : "1Password (Private)"}</label>
+          <label className="complete-form-save-row">
+            <input
+              type="checkbox"
+              className="complete-form-save-checkbox"
+              checked={save}
+              disabled={busy}
+              onChange={(e) => setSaveFor(e.target.checked ? challenge.id : "")}
+            />
+            <span className="complete-form-save-copy">
+              Save login for <span className="mono">{challenge.origin}</span> to {saveDestinationLabel}
+            </span>
+          </label>
         )}
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">

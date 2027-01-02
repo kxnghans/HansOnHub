@@ -192,20 +192,33 @@ reference (not the actual credential), and visible field selector.
 
 With Advanced tools enabled, an agent can call `propose_vault_plugin` with the
 exact profile and origin to list opaque adapter IDs, then specify an ID to
-draft an approval. Review it in **Notifications** in the local or hosted Control Portal. Check the device, client, profile and exact origin. Approval makes one **secret descriptor**
-available to that client at that origin until the proposal's ten-minute
-expiry; it does not authorize use, unlock a provider, or create a login
-binding. Use `insert_secret` under the effective Secrets & sign-in setting. Ask requires a separate decision for each fill. Protected profiles, paused or revoked
-clients, navigation denies, and a Block sign-in policy stay blocked.
+draft an approval. Review it in **Notifications** in the local or hosted Control Portal. Check the device, client, profile and exact origin. Pending proposals expire after ten minutes. Approval persists durably on the device (`approved-vault-adapters.json`, mode `0600`) and makes one **secret descriptor** available to that client at that origin until revoked or until the catalog entry, executable, write contract, or policy changes; it does not authorize use, unlock a provider, or create a login binding. Use `insert_secret` under the effective Secrets & sign-in setting. Ask requires a separate decision for each fill. Protected profiles, paused or revoked clients, navigation denies, and a Block sign-in policy stay blocked.
 
 The approval matches the exact local configuration and reviewed executable
-content; mismatches are rejected at review and again before and after any
-credential fetch. Expiry, daemon exit, and local data reset invalidate
-approvals. Approved executables must be regular files at most 16 MiB; put a
+content; mismatches are rejected at review and re-verified on every lookup and
+before and after any credential fetch. Explicit revocation and local data reset
+invalidate approvals. Approved executables must be regular files at most 16 MiB; put a
 small operator-owned wrapper in front of a larger implementation (inspect
 and manage its dependencies locally). The executable and its dependencies
 remain trusted local software; this does not make running unknown plugins
 safe. Agents cannot provide commands, environments, paths, credentials,
-or endpoint URLs.
+or endpoint URLs; the only agent-supplied part is the save contract above, which the operator reviews.
+
+### Save to vault
+
+A Complete form card can offer "Save login … to `<destination>`" as a separate, per-save checkbox bound to the exact configured target (`saveTargetId`, `saveDestinationLabel`, `saveConfigDigest`). Fulfillment re-verifies the exact target and config digest so multiple same-provider instances cannot cross-write and config drift fails closed while preserving the form fill outcome (`saved`, `saveStatus`, optional scrubbed opaque `saveReceipt`, and `saveErrorCode`). The daemon sends the login only to the local vault that will store it, never to the agent, logs, diagnostics or Cloud, and discards raw vault output (timeouts report `status: "unknown"` with `SAVE_TIMEOUT_UNKNOWN` and are never retried silently).
+
+| Vault | Write path (secret never in argv) |
+| --- | --- |
+| Bitwarden, 1Password | Official CLI, item JSON on stdin (1Password honors configured `--vault`/`--account` flags; only a validated opaque JSON `id` is kept as receipt) |
+| KeePassXC | `keepassxc-cli add -p`, entry password on stdin (same database and key file as the read preset; label shows database basename only) |
+| Infisical CLI | `infisical secrets set KEY=@/dev/stdin` into the configured `--projectId` / `--env` / `--path` (POSIX only) |
+| Infisical API | HTTPS `POST` into the configured `projectId` / `environment` / `folder` (`409` fails closed with `SECRET_ALREADY_EXISTS`; `400` fails closed without `PATCH` overwrite) |
+| Custom CLI | `writeArgs` (literal, no `$secret`) and `writeStdinMode` `json` (`{origin, username, secretValue, accountLabel}`) or `password_line` |
+| Custom MCP | `writeTool` with `writeInput`; the host substitutes whole-value `$origin`, `$username`, `$secret`, `$label` (must include `$secret`) |
+
+Custom vaults spawn with `shell: false`, the strict `envAllowlist` and a 15 s timeout, and zero their stdin buffers. Adding `writeArgs` or `writeTool` to a `credential-providers.json` provider enables saving to it. Approved adapters only save when the catalog entry or the proposal declares a write contract.
+
+An Advanced agent can add a `write` object to `propose_vault_plugin` (`{writeArgs, writeStdinMode}` for a CLI adapter or `{writeTool, writeInput}` for MCP). The Portal shows the reviewed save command, and approval pins it durably with the executable digest, so any change to the contract or executable fails closed and needs a new review. While the approval remains valid and unrevoked, Save to vault for that exact client, profile and origin uses that adapter ahead of the configured vaults unless the custom vault is turned off.
 
 For a reviewed HTTP adapter, set the catalog provider to `{"kind":"http","port":8765,"version":"v1","publicKey":"<Ed25519 SPKI PEM>"}`. The device sends only `adapterId`, `version` and a fresh `nonce` to `POST http://127.0.0.1:8765/v1/secret`. Map the adapter ID to the local key. Return JSON with `value` and a base64url Ed25519 `signature` over the UTF-8 bytes of `JSON.stringify(["hansonhub-vault-v1", adapterId, version, nonce, value])`. No redirects or proxy transport are used. Responses must fit 16 KiB and arrive within five seconds. Changing the reviewed configuration requires new approval.

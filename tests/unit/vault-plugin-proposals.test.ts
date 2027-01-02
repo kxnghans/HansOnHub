@@ -4,19 +4,21 @@ import { SqliteStateStore } from "../../src/core/store";
 import { DaemonServer } from "../../src/server";
 import { FakeBrowserRuntime } from "./server/fakes";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PolicyEvaluator } from "../../src/core/policy";
 import type { IStateStore } from "../../src/contracts";
 import {
   allowedVaultPluginScope,
+  approvedVaultPluginWriteSource,
   clearVaultPluginRequests,
   decideVaultPluginProposal,
   listReviewedVaultAdapters,
   listVaultPluginBindings,
   listVaultPluginProposals,
   proposeVaultPlugin,
+  revokeVaultPluginApproval,
 } from "../../src/browser/vault-plugin-proposals";
 
 const scope = { clientId: "client-a", profileId: "profile-a", origin: "https://example.com" };
@@ -84,6 +86,64 @@ describe("device-local reviewed vault adapter proposals", () => {
     expect(listVaultPluginBindings(home, scope)).toEqual([]);
   });
 
+  test("approved adapters persist durably past 10 minutes and across module re-import, fail closed on drift, and can be revoked", async () => {
+    const proposal = proposeVaultPlugin(home, scope, adapterId, { writeArgs: ["--save"] });
+    decideVaultPluginProposal(home, proposal.id, true, () => true);
+
+    const approvedPath = join(home, "approved-vault-adapters.json");
+    expect(statSync(approvedPath).mode & 0o777).toBe(0o600);
+
+    // Simulate > 10 minutes passing (pending expiry must NOT expire approved records).
+    const realNow = Date.now;
+    Date.now = () => realNow() + 60 * 60_000;
+    try {
+      expect(listVaultPluginBindings(home, scope)).toHaveLength(1);
+      expect(approvedVaultPluginWriteSource(home, scope)).toBeDefined();
+    } finally {
+      Date.now = realNow;
+    }
+
+    // Simulate daemon restart by dynamically re-importing the module with a fresh cache-busting query.
+    const reloaded = await import(`../../src/browser/vault-plugin-proposals.ts?restart=${Date.now()}`);
+    expect(reloaded.listVaultPluginBindings(home, scope)).toHaveLength(1);
+    expect(reloaded.approvedVaultPluginWriteSource(home, scope)).toBeDefined();
+
+    // Policy revocation fails closed immediately on lookup.
+    expect(reloaded.listVaultPluginBindings(home, scope, undefined, () => false)).toEqual([]);
+    expect(reloaded.approvedVaultPluginWriteSource(home, scope, () => false)).toBeUndefined();
+
+    // Changing the executable invalidates the stored approval immediately.
+    writeFileSync(executable, "tampered helper");
+    expect(reloaded.listVaultPluginBindings(home, scope)).toEqual([]);
+    expect(reloaded.approvedVaultPluginWriteSource(home, scope)).toBeUndefined();
+
+    // Stale approval does not block submitting a fresh proposal for review.
+    const fresh = proposeVaultPlugin(home, scope, adapterId, { writeArgs: ["--save"] });
+    expect(fresh.id).not.toBe(proposal.id);
+    decideVaultPluginProposal(home, fresh.id, true, () => true);
+    expect(listVaultPluginBindings(home, scope)).toHaveLength(1);
+
+    // Explicit revocation removes the durable approval cleanly.
+    expect(revokeVaultPluginApproval(home, fresh.id)).toBe(true);
+    expect(revokeVaultPluginApproval(home, fresh.id)).toBe(false);
+    expect(listVaultPluginBindings(home, scope)).toEqual([]);
+  });
+
+  test("stale lockfile (>10s) is cleared automatically and active lockfile is removed after write", () => {
+    const lockPath = join(home, "approved-vault-adapters.lock");
+    writeFileSync(lockPath, "", { mode: 0o600 });
+    const past = new Date(Date.now() - 15_000);
+    utimesSync(lockPath, past, past);
+
+    const proposal = proposeVaultPlugin(home, scope, adapterId, { writeArgs: ["--save"] });
+    decideVaultPluginProposal(home, proposal.id, true, () => true);
+    expect(listVaultPluginBindings(home, scope)).toHaveLength(1);
+    expect(() => statSync(lockPath)).toThrow();
+
+    expect(revokeVaultPluginApproval(home, proposal.id)).toBe(true);
+    expect(() => statSync(lockPath)).toThrow();
+  });
+
   test("native policy gates also require enrolled Advanced client, active profile and HTTPS origin", () => {
     let paused = false;
     const store = {
@@ -131,7 +191,7 @@ describe("device-local reviewed vault adapter proposals", () => {
       const tool = (name: string, input: Record<string, unknown>) => chat.callTool({ name, arguments: input });
       const forged = await tool("propose_vault_plugin", { ...args, adapterId, executable: "/unreviewed" });
       expect(forged.isError).toBe(true);
-      const proposal = payload(await tool("propose_vault_plugin", { ...args, adapterId }));
+      const proposal = payload(await tool("propose_vault_plugin", { ...args, adapterId, write: { writeArgs: ["--save"] } }));
       expect(proposal.status).toBe("pending");
       const accountsBefore = payload(await tool("list_vault_accounts", args));
       expect(accountsBefore.accounts).toEqual([]);
@@ -143,6 +203,7 @@ describe("device-local reviewed vault adapter proposals", () => {
       const content = await list.text();
       expect(content).toContain(String(proposal.proposalId));
       expect(content).not.toContain(executable);
+      expect(content).toContain("reviewed-helper --save");
       expect(content).not.toContain("test-key-reference");
       const decision = route + "/" + proposal.proposalId + "/approve";
       expect((await fetch(decision, { method: "POST", headers: { ...auth, Origin: "https://evil.example" } })).status).toBe(403);

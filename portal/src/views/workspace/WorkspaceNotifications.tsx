@@ -1065,6 +1065,7 @@ export function WorkspaceNotifications({
                   <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
                 <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
+                {item.save && <div>Also saves logins you choose to keep: <code>{item.save}</code></div>}
                 <div className="muted-tag">{item.nodeId ? nodeById.get(item.nodeId)?.name ?? item.nodeId : "This device"} only. Expires shortly. Your Secrets & sign-in setting governs each fill.</div>
               </div>
               <div className="row-actions">

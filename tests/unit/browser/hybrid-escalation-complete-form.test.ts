@@ -706,3 +706,54 @@ test("only a sealed choice for the displayed provider writes a login after fill"
     if (writes.length) expect(writes[0]).toMatchObject({username:"synthetic", secretValue:"sample-value", origin});
   }
 });
+
+test("exact targetId + configDigest mismatch fails closed on save while keeping form fill succeeded", async () => {
+  const origin = "https://app.synthetic.test";
+  const mock = createSyntheticPage(origin);
+  const { authChallenges, formHandoffs, clientId, profileId } = createTestHost({ origin, page: mock.page });
+  const digest = "a".repeat(64);
+  const otherDigest = "b".repeat(64);
+  const { challengeId } = await formHandoffs.createChallenge({
+    authChallenges, profileId, clientId, origin, page: mock.page, tabId: "tab_1",
+    portalUrl: "https://portal.synthetic.test", resolveFieldRef: mock.resolveRef,
+    saveToVaultEligible: true,
+    saveProvider: "1password",
+    saveTargetId: "1password:work1234",
+    saveDestinationLabel: "1Password (Work)",
+    saveConfigDigest: digest,
+    fields: [
+      { ref: "@e1", fieldId: "login", label: "Login", inputType: "text", saveToVaultKey: "username" },
+      { ref: "@e3", fieldId: "pass", label: "Password", inputType: "password", saveToVaultKey: "password" },
+    ],
+  });
+  const bound = formHandoffs.getBinding(challengeId)!;
+  const sealedFormValues = await encryptCompleteFormValues({
+    challengeId, profileId, origin, publicKeyJwk: bound.publicJwk, nonce: bound.nonce,
+    expiresAtMs: bound.expiresAt,
+    saveProvider: "1password",
+    saveTargetId: "1password:work1234",
+    saveConfigDigest: digest,
+    values: { login: "synthetic", pass: "sample-value" },
+  });
+  let writeCalled = false;
+  const result = await formHandoffs.fulfillChallenge({
+    authChallenges, challengeId, sealedFormValues, resolvedBySurface: "portal", saveToVault: true,
+    writer: () => ({
+      provider: "1password",
+      targetId: "1password:work1234",
+      destinationLabel: "1Password (Work)",
+      configDigest: otherDigest,
+      writeEntry: async () => { writeCalled = true; return { saved: true, status: "saved" }; },
+    }),
+  });
+  expect(writeCalled).toBe(false);
+  expect(result).toMatchObject({
+    ok: true,
+    status: "filled",
+    saved: false,
+    saveStatus: "failed",
+    saveErrorCode: "SAVE_TARGET_MISMATCH",
+    filledFieldIds: ["login", "pass"],
+  });
+  expect(JSON.stringify(result)).not.toContain("sample-value");
+});
