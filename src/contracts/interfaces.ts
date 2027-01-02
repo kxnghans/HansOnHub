@@ -1,5 +1,6 @@
 import type { PopupPolicyDecision } from "@hansonhub/policy";
 import type { ProfileRuntimeState } from "../../packages/contracts/src/profile-runtime-state";
+import type { VisibilityNotice } from "../../packages/contracts/src/visibility-recovery";
 import type { TakeoverVaultRequest, TakeoverVaultResult } from "../browser/takeover-vault";
 import type { ResolvedVaultBinding } from "../browser/vault/bindings";
 import type { ControlStore } from "../core/controls";
@@ -388,6 +389,8 @@ export interface IPolicyEvaluator {
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   setPendingRequestHandler?(handler: (() => void) | undefined): void;
+  setVisibilityNoticeHandler?(handler: ((notice: VisibilityNotice) => void) | undefined): void;
+  getVisibilityNotices?(): VisibilityNotice[];
   takeoverVault?(id: string, request: TakeoverVaultRequest): Promise<TakeoverVaultResult>;
   autofill?(id:string,origin:string):Promise<void>;
   takeOver?(
@@ -500,7 +503,7 @@ export interface IBrowserRuntime {
     clientId: string,
     profileId: string,
     targetOrigin?: string,
-    target?: Pick<ReadPageOptions, "tabId" | "popupIndex">
+    target?: Pick<ReadPageOptions, "tabId" | "popupIndex" | "expectedAccount">
   ): Promise<SessionStatusResult>;
   interact(
     clientId: string,

@@ -163,4 +163,5 @@ export const SessionStatusInputSchema = z.object({
   origin: OriginInputSchema.optional(),
   tabId: SafeIdentifierSchema.optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  expectedAccount: z.string().trim().min(1).max(160).optional(),
 });

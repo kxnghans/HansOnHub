@@ -12,6 +12,7 @@ import type {
   PortalSettingProposal,
   PortalStatusSummary,
   PortalVaultPluginProposal,
+  PortalVisibilityNotice,
 } from "../types";
 import {
   buildProfileLookupIndex,
@@ -783,4 +784,31 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
     counts,
     describeNewItems,
   };
+}
+
+/** Return the newest unseen non-secret visibility switch notice for the Portal monochrome toast. */
+export function pickLatestVisibilityNotice(
+  notices: readonly PortalVisibilityNotice[] | undefined,
+  seenIds: ReadonlySet<string>,
+): { id: string; message: string; stage: PortalVisibilityNotice["stage"] } | null {
+  if (!notices || notices.length === 0) return null;
+  let newest: PortalVisibilityNotice | null = null;
+  let newestTs = -1;
+  for (const item of notices) {
+    if (!item || typeof item.id !== "string" || seenIds.has(item.id)) continue;
+    const ts = Date.parse(item.createdAt);
+    const rank = Number.isFinite(ts) ? ts : 0;
+    if (newest === null || rank >= newestTs) {
+      newest = item;
+      newestTs = rank;
+    }
+  }
+  if (!newest) return null;
+  const safeMessage = newest.message
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 96);
+  if (!safeMessage) return null;
+  return { id: newest.id, message: safeMessage, stage: newest.stage };
 }

@@ -384,6 +384,9 @@ export class DaemonServer implements IDaemonServer {
       this.eventBus.publish("challenge");
       this.cloudSyncCoordinator?.nudgeSync();
     });
+    this.browser.setVisibilityNoticeHandler?.(() => {
+      this.eventBus.publish("visibility");
+    });
 
     if (this.loginLifetime.signal.aborted) this.loginLifetime = new AbortController();
     this.adminHandler = createDaemonAdminHandler({
@@ -500,6 +503,7 @@ export class DaemonServer implements IDaemonServer {
           this.idleUpdater = null;
         }
         this.browser.setPendingRequestHandler?.(undefined);
+        this.browser.setVisibilityNoticeHandler?.(undefined);
         this.eventBus.closeAll();
         if (this.cloudSyncCoordinator) {
           this.cloudSyncCoordinator.stop();

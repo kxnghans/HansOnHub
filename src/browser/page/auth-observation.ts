@@ -695,3 +695,108 @@ export async function observeAuthFacts(
   const obs = await observePageAuth(page, lastHttpStatus, blockedRecords, softRedirectLanding);
   return toAuthObservationFacts(obs);
 }
+
+/**
+ * Non-secret check comparing an optional intended account hint (email/handle/merchant) against
+ * explicit signed-in identity markers inside account-chrome containers on the same origin.
+ * Never scans arbitrary body lists or tables, and returns only an enum so page text,
+ * credentials, and raw emails are never surfaced or logged.
+ */
+export async function observeAccountIdentity(
+  page: Page,
+  expectedOrigin: string,
+  expectedAccount: string,
+): Promise<"match" | "mismatch" | "unknown"> {
+  const trimmed = expectedAccount.trim();
+  if (trimmed.length < 2 || page.isClosed()) return "unknown";
+  return page.evaluate(({ origin, account }) => {
+    if (location.origin !== origin) return "unknown" as const;
+    const normalize = (value: string) => value.trim().toLowerCase();
+    const visible = (element: Element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+    };
+    const ACCOUNT_CHROME_SELECTOR =
+      'header, nav, [role="banner"], [role="navigation"], [role="menu"], [aria-label*="account" i], [aria-label*="profile" i], [data-testid*="account" i], [data-testid*="user" i]';
+    const DATA_TABLE_SELECTOR = 'table, tbody, [role="grid"], [role="table"]';
+    const isAccountChrome = (element: Element) =>
+      element.closest(ACCOUNT_CHROME_SELECTOR) !== null &&
+      element.closest(DATA_TABLE_SELECTOR) === null;
+
+    const target = normalize(account);
+    const targetIsEmail = target.includes("@");
+    const emailPattern = /^[^\s@]+@[^\s@]+$/;
+    let hasIdentity = false;
+    let otherIdentity = false;
+    let hasSignedInMarker = false;
+
+    const userMeta = document.querySelector('meta[name="user-login"][content]');
+    const metaLogin = userMeta ? normalize(userMeta.getAttribute("content") ?? "") : "";
+    if (metaLogin) {
+      hasSignedInMarker = true;
+      if (metaLogin === target) {
+        hasIdentity = true;
+      } else if (!targetIsEmail) {
+        otherIdentity = true;
+      }
+    }
+
+    const signOutCandidates = Array.from(document.querySelectorAll("a,button,[role=button]")).slice(0, 1000);
+    for (const element of signOutCandidates) {
+      if (!visible(element)) continue;
+      const label = normalize(element.getAttribute("aria-label") ?? element.textContent ?? "");
+      if (/^(sign out|log out|logout)$/.test(label)) {
+        if (!(element instanceof HTMLAnchorElement)) {
+          hasSignedInMarker = true;
+        } else {
+          try {
+            if (new URL(element.href).origin === origin) hasSignedInMarker = true;
+          } catch {
+            // Ignore malformed hrefs.
+          }
+        }
+        if (hasSignedInMarker) break;
+      }
+    }
+    if (!hasSignedInMarker) return "unknown" as const;
+
+    const chromeRoots = Array.from(document.querySelectorAll(ACCOUNT_CHROME_SELECTOR)).slice(0, 100);
+    const seen = new Set<Element>();
+    for (const root of chromeRoots) {
+      if (root.closest(DATA_TABLE_SELECTOR) !== null) continue;
+      const scoped = [
+        root,
+        ...Array.from(
+          root.querySelectorAll("a,button,[role=button],[aria-label],span,[data-account-email],[data-email],[data-account-handle]"),
+        ).slice(0, 400),
+      ];
+      for (const element of scoped) {
+        if (seen.has(element) || !isAccountChrome(element) || !visible(element)) continue;
+        seen.add(element);
+        const label = normalize(element.getAttribute("aria-label") ?? element.textContent ?? "");
+        if (label === target) hasIdentity = true;
+
+        const emailAttr = element.getAttribute("data-account-email") ?? element.getAttribute("data-email");
+        if (emailAttr) {
+          const normalizedEmail = normalize(emailAttr);
+          if (normalizedEmail === target) {
+            hasIdentity = true;
+          } else if (targetIsEmail && emailPattern.test(normalizedEmail)) {
+            otherIdentity = true;
+          }
+        }
+
+        const handleAttr = element.getAttribute("data-account-handle");
+        if (handleAttr) {
+          const normalizedHandle = normalize(handleAttr);
+          if (normalizedHandle === target) {
+            hasIdentity = true;
+          } else if (!targetIsEmail && normalizedHandle) {
+            otherIdentity = true;
+          }
+        }
+      }
+    }
+    return hasIdentity && !otherIdentity ? ("match" as const) : otherIdentity && !hasIdentity ? ("mismatch" as const) : ("unknown" as const);
+  }, { origin: expectedOrigin, account: trimmed }).catch(() => "unknown" as const);
+}

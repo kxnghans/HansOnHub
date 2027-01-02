@@ -15,7 +15,8 @@ export type LocalNotificationEventKind =
   | "pause"
   | "recovery"
   | "decision"
-  | "status";
+  | "status"
+  | "visibility";
 
 interface SseSubscriber {
   send: (chunk: string) => void;

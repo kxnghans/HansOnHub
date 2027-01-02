@@ -2,6 +2,7 @@ import path from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
 import {
   assertSafeProfileId,
+  formatVisibilityNoticeMessage,
   HansonError,
   type AgentAuthBlockerPayload,
   type ApprovalReviewScreenshotResult,
@@ -25,6 +26,8 @@ import {
   type SessionStatusResult,
   type SetViewportOptions,
   type SetViewportResult,
+  type VisibilityNotice,
+  type VisibilityNoticeStage,
 } from "../contracts";
 import { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 import { assertRequestNotAborted } from "../core/recovery";
@@ -65,11 +68,12 @@ import {
 } from "./runtime/host-adapters";
 import {
   prepareSystemManagementApproval,
-  runtimeIsHeadlessBlock,
-  runtimeIsHeadlessNavBlock,
+  runtimeAutoPromoteVisible,
   runtimeRestartProfileForClient,
   runtimeTryAutoHeadedFallback,
 } from "./runtime/headless-fallback";
+import { classifyVisibilityEvidence } from "./runtime/headless-fallback/detection";
+import { buildVisibilityRecovery } from "./runtime/headless-fallback/recovery";
 import {
   runtimeAcknowledgeInterruption,
   runtimeRecoverProfileForClient,
@@ -193,6 +197,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly autoEscalatedProfiles = new Map<string, AutoEscalatedProfileEntry>();
   private autoStepDownTimer: ReturnType<typeof setInterval> | null = null;
   private onPendingRequestCreated?: () => void;
+  private onVisibilityNotice?: (notice: VisibilityNotice) => void;
+  private readonly visibilityNotices: Array<{ notice: VisibilityNotice; ts: number }> = [];
   private get takeoverPages() { return this.takeoverSessions.profiles.pages; }
   // Cached local loopback CDP `/json/list` metadata for running detached profiles so active-session
   // favicons and tab counts appear immediately on daemon boot without waiting for a first tap or attach.
@@ -215,6 +221,40 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public setPendingRequestHandler(handler: (() => void) | undefined): void {
     this.onPendingRequestCreated = handler;
+  }
+
+  public setVisibilityNoticeHandler(handler: ((notice: VisibilityNotice) => void) | undefined): void {
+    this.onVisibilityNotice = handler;
+  }
+
+  public getVisibilityNotices(): VisibilityNotice[] {
+    const cutoff = Date.now() - 2 * 60_000;
+    while (this.visibilityNotices.length > 0 && this.visibilityNotices[0]!.ts < cutoff) {
+      this.visibilityNotices.shift();
+    }
+    return this.visibilityNotices.map((entry) => entry.notice);
+  }
+
+  private emitVisibilityNotice(profileId: string, stage: VisibilityNoticeStage): void {
+    const profileLabel = this.store?.getProfile(profileId)?.name ?? profileId;
+    const now = Date.now();
+    const notice: VisibilityNotice = {
+      id: `${profileId}:${stage}:${now}`,
+      profileId,
+      profileLabel,
+      stage,
+      message: formatVisibilityNoticeMessage(profileLabel, stage),
+      createdAt: new Date(now).toISOString(),
+    };
+    const cutoff = now - 2 * 60_000;
+    while (this.visibilityNotices.length > 0 && this.visibilityNotices[0]!.ts < cutoff) {
+      this.visibilityNotices.shift();
+    }
+    this.visibilityNotices.push({ notice, ts: now });
+    while (this.visibilityNotices.length > 5) {
+      this.visibilityNotices.shift();
+    }
+    this.onVisibilityNotice?.(notice);
   }
 
   constructor(options: PlaywrightBrowserRuntimeOptions) {
@@ -320,6 +360,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       pageAuthFacts: this.pageAuthFacts,
       sessionPageIds: this.sessionPageIds,
       onPendingRequestCreated: () => this.onPendingRequestCreated?.(),
+      emitVisibilityNotice: (profileId, stage) => this.emitVisibilityNotice(profileId, stage),
       canonicalTabProfileId: (id) => this.canonicalTabProfileId(id),
       getDedicatedTakeoverPage: (id) => this.getDedicatedTakeoverPage(id),
       isProfileIdle: (id) => this.isProfileIdle(id),
@@ -336,8 +377,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       requireExistingClientTab: (clientId, profileId, tabId) => this.requireExistingClientTab(clientId, profileId, tabId),
       clearTakeoverHandoff: (id, scope) => this.clearTakeoverHandoff(id, scope),
       tryZeroTapLocalLogin: (clientId, safeId, tab, origin, url) => this.tryZeroTapLocalLogin(clientId, safeId, tab, origin, url),
-      isHeadlessBlock: (tab, blocked) => runtimeIsHeadlessBlock(this.headlessFallbackHost(), tab, blocked),
-      isHeadlessNavBlock: (res) => runtimeIsHeadlessNavBlock(res),
+      classifyVisibility: (page, hints) => classifyVisibilityEvidence(page, hints),
+      autoPromoteVisible: (clientId, profileId, c) => runtimeAutoPromoteVisible(this.headlessFallbackHost(), clientId, profileId, c),
+      visibilityRecovery: (clientId, profileId, input) => buildVisibilityRecovery(this.headlessFallbackHost(), clientId, profileId, input),
       tryAutoHeadedFallback: (clientId, profileId, c) => this.tryAutoHeadedFallback(clientId, profileId, c),
       assertTakeoverAllowed: (id) => runtimeAssertTakeoverAllowed(this.ctx, id),
       recordPageAuth: (page, res, matched) => runtimeRecordPageAuth(this.ctx, page, res, matched),
@@ -490,7 +532,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public inspectPage(clientId: string, profileId: string, options?: InspectPageOptions): Promise<InspectPageResult> { return runtimeInspectPage(this.ctx, clientId, profileId, options); }
   public setViewport(clientId: string, profileId: string, options: SetViewportOptions): Promise<SetViewportResult> { return runtimeSetViewport(this.ctx, clientId, profileId, options); }
   public captureApprovalReviewScreenshot(clientId: string, profileId: string, expectedOrigin: string, approvalId: string): Promise<ApprovalReviewScreenshotResult> { return runtimeCaptureApprovalReviewScreenshot(this.ctx, clientId, profileId, expectedOrigin, approvalId); }
-  public sessionStatus(clientId: string, profileId: string, targetOrigin?: string, target?: Pick<ReadPageOptions, "tabId" | "popupIndex">): Promise<SessionStatusResult> { return runtimeSessionStatus(this.ctx, clientId, profileId, targetOrigin, target); }
+  public sessionStatus(clientId: string, profileId: string, targetOrigin?: string, target?: Pick<ReadPageOptions, "tabId" | "popupIndex" | "expectedAccount">): Promise<SessionStatusResult> { return runtimeSessionStatus(this.ctx, clientId, profileId, targetOrigin, target); }
   public interact(clientId: string, profileId: string, action: InteractAction, dashboardBaseUrl?: string): Promise<InteractResult> { return runtimeInteract(this.ctx, clientId, profileId, action, dashboardBaseUrl); }
 
   // --- Vault sign-in & auth challenges ---

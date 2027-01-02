@@ -263,7 +263,7 @@ export async function loadCloudSnapshot(
     nodeVersions: host.nodeVersions,
   });
 
-  const { liveChallenges, vaultPluginProposals, watchHosts } = await fetchNodeLiveChallenges({
+  const { liveChallenges, visibilityNotices, vaultPluginProposals, watchHosts } = await fetchNodeLiveChallenges({
     onlineNodes: portalNodes.filter((node) => node.status === "online"),
     relayUrl: host.cfg.relayUrl,
     freshToken,
@@ -312,6 +312,7 @@ export async function loadCloudSnapshot(
     auditTotal,
     ownedPairingsRaw,
     liveChallenges,
+    visibilityNotices,
     vaultPluginProposals,
     watchHosts,
     notificationSyncWarning,

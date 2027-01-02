@@ -84,6 +84,21 @@ export async function runtimeRestoreOwnedTabsAfterModeSwitch(
  * background headless mode once completely idle, preserving caller-owned tabs and never
  * disturbing profiles pinned to headed (`runInBackground: "off"`).
  */
+const HOLD_VISIBLE_CATEGORIES = new Set(["passkey_required", "otp_required", "human_verification"]);
+
+async function isVisibleSessionStillNeeded(ctx: RuntimeContext, ownTabs: readonly OwnedClientTab[]): Promise<boolean> {
+  const targets = ctx.takeoverSessions.profiles?.targets;
+  if (targets && Array.from(targets.entries()).some(([, ref]) => !ref.target.dismissed && ownTabs.includes(ref.target.tab))) {
+    return true;
+  }
+  for (const tab of ownTabs) {
+    if (tab.page.isClosed()) continue;
+    const category = await ctx.classifyVisibility?.(tab.page);
+    if (category && HOLD_VISIBLE_CATEGORIES.has(category)) return true;
+  }
+  return false;
+}
+
 export async function runtimeSweepAutoStepDown(
   ctx: RuntimeContext,
   nowMs = Date.now(),
@@ -163,6 +178,12 @@ export async function runtimeSweepAutoStepDown(
       (t.interceptor?.getAllowedPopups?.() ?? []).some((p) => !p.isClosed()),
     );
     if (hasLiveOwnPopup) continue;
+    // Unresolved handoffs and native passkey / OTP / human-verification stages count as active use
+    // even when challengeDetected is false: keep the window visible and restart the idle clock.
+    if (await isVisibleSessionStillNeeded(ctx, ownTabs)) {
+      entry.lastActivityAt = nowMs;
+      continue;
+    }
     const ownPagesSet = new Set<Page>(ownTabs.map((t) => t.page));
     const livePages = handle.reattachedOrphanPages
       ? handle.context

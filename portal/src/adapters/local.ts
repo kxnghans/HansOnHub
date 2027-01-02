@@ -460,6 +460,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       policies: PortalOriginPolicy[];
       approvals: PortalApproval[];
       challenges?: PortalLiveChallenge[];
+      visibilityNotices?: import("../types").PortalVisibilityNotice[];
       proposals?: PortalPolicyProposal[];
       settingProposals?: PortalSettingProposal[];
       blockedOrigins?: PortalBlockedOrigin[];
@@ -475,6 +476,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
     let policiesRes!: { policies: PortalOriginPolicy[] };
     let approvalsRes!: { approvals: PortalApproval[] };
     let challengesRes!: { challenges: PortalLiveChallenge[] };
+    let visibilityNoticesRes: import("../types").PortalVisibilityNotice[] = [];
     let proposalsRes!: { proposals: PortalPolicyProposal[] };
     let settingProposalsRes!: { proposals: PortalSettingProposal[] };
     let blockedRes!: { blockedOrigins: PortalBlockedOrigin[] };
@@ -506,6 +508,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
             policiesRes = { policies: bundle.policies ?? [] };
             approvalsRes = { approvals: bundle.approvals ?? [] };
             challengesRes = { challenges: bundle.challenges ?? [] };
+            visibilityNoticesRes = Array.isArray(bundle.visibilityNotices) ? bundle.visibilityNotices : [];
             proposalsRes = { proposals: bundle.proposals ?? [] };
             settingProposalsRes = { proposals: bundle.settingProposals ?? [] };
             blockedRes = { blockedOrigins: bundle.blockedOrigins ?? [] };
@@ -716,6 +719,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       policies,
       approvals: (approvalsRes.approvals ?? []).map((a) => ({ ...a, nodeId: a.nodeId ?? "local-node" })),
       challenges: (challengesRes.challenges ?? []).map((ch) => ({ ...ch, nodeId: ch.nodeId ?? "local-node" })),
+      visibilityNotices: visibilityNoticesRes,
       vaultPluginProposals: vaultPluginProposalsRes.proposals ?? [],
       proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: "local-node" })),
       settingProposals: (settingProposalsRes.proposals ?? []).map((sp) => ({

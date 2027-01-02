@@ -570,3 +570,70 @@ describe("Beta.3 Item 7: human-paced SPA sign-in, and auth cooldown", () => {
     expect(vaultReads).toBe(0);
   });
 });
+
+describe("Visibility recovery: idle step-down waits for handoffs and native passkey stages", () => {
+  const sweepWith = async (opts: { category?: string | null; handoff?: boolean }) => {
+    const fakePage = { isClosed: () => false, url: () => "https://accounts.example.com/v3/signin/challenge/pk" };
+    const tab = { tabId: "tab_1", page: fakePage };
+    const escalated = new Map([["main", { escalatedAt: 0, lastActivityAt: 0, clientId: "client-1" }]]);
+    let headless = false;
+    const ctx = {
+      autoEscalatedProfiles: escalated,
+      autoStepDownIdleMs: 5_000,
+      profileRestarts: new Map(),
+      reconciledCompleteContexts: new WeakSet(),
+      unownedActivityTrackers: new WeakMap(),
+      isProfileIdle: () => true,
+      hasActiveBackgroundWork: () => false,
+      takeoverSessions: {
+        isActive: () => false,
+        profiles: { targets: { entries: () => (opts.handoff ? [["h1", { target: { tab, dismissed: false } }]] : []) } },
+      },
+      getDedicatedTakeoverPage: () => undefined,
+      classifyVisibility: async () => opts.category ?? null,
+      store: {
+        getPaused: () => false,
+        recovery: { state: () => ({ paused: false, pending: null }) },
+        getProfile: () => ({ id: "main", isProtected: false, unmanaged: false }),
+        controls: { read: () => ({ controls: { global: { ...defaultResolvedControls, systemManagement: "allow" as const, internalPages: "allow" as const }, profiles: {}, clients: {}, sites: {} } }) },
+        appendAudit: () => {},
+      },
+      authChallenges: { listPending: () => [] },
+      launcher: { getAttachedHandle: () => ({ state: { headless }, context: { pages: () => [fakePage] }, startupPage: undefined }) },
+      ensureContextReconciled: async () => true,
+      tabs: {
+        hasOtherActiveClients: () => false,
+        isAnyHumanActiveOnProfile: () => false,
+        ownedTabs: () => [tab],
+        getExistingTab: () => tab,
+        getPageOwner: () => ({ clientId: "client-1" }),
+      },
+      policy: { normalizeOrigin: () => null, evaluateNavigation: () => ({ allowed: true }) },
+      stopProfileBrowserDetailed: async () => ({ exited: true, method: "cdp", flushCompleted: true }),
+      launchProfile: async () => { headless = true; return { headless: true }; },
+    } as unknown as RuntimeContext;
+    ctx.reconciledCompleteContexts.add(ctx.launcher.getAttachedHandle("main")!.context);
+    const now = 100_000;
+    const stepped = await runtimeSweepAutoStepDown(ctx, now);
+    return { stepped, escalated, now, headless: () => headless, tab };
+  };
+
+  it("keeps a visible profile while a native passkey, OTP, or human-verification stage is active, restarting the idle clock", async () => {
+    for (const category of ["passkey_required", "otp_required", "human_verification"]) {
+      const out = await sweepWith({ category });
+      expect(out.stepped).toEqual([]);
+      expect(out.escalated.get("main")?.lastActivityAt).toBe(out.now);
+      expect(out.headless()).toBe(false);
+    }
+  });
+  it("keeps a visible profile while its handoff is unresolved even when no challenge was detected", async () => {
+    const out = await sweepWith({ category: null, handoff: true });
+    expect(out.stepped).toEqual([]);
+    expect(out.headless()).toBe(false);
+  });
+  it("steps down once the stage is handed back and the idle period has elapsed", async () => {
+    const out = await sweepWith({ category: null });
+    expect(out.stepped).toEqual(["main"]);
+    expect(out.headless()).toBe(true);
+  });
+});

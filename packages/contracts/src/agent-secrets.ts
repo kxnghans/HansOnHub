@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { TriStateControlMode } from "./controls";
+import type { VisibilityRecovery } from "./visibility-recovery";
 import {
   COMPLETE_FORM_FIELD_INPUT_TYPES,
   CompleteFormFieldInputTypeSchema,
@@ -255,6 +256,9 @@ export interface AgentAuthBlockerPayload {
   available_auth_options?: VisibleAuthOption[];
   /** True when the IdP rejected automated sign-in due to headless browser detection. */
   headless_rejected?: boolean;
+  /** True when credentials were already submitted before the provider rejected the browser; never replay. */
+  credentials_submitted?: boolean;
+  visibilityRecovery?: VisibilityRecovery;
   /** Number-matching prompt code when push approval requires tapping a number on a trusted device. */
   challenge_number?: string | null;
 }

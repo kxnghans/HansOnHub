@@ -4,6 +4,7 @@ import type { ProviderIssue } from "./provider-issues";
 import type { InteractMode } from "./presets";
 import type { ObservedViewport, RequestFormInputField } from "./agent-secrets";
 import type { RelayStatusSummary } from "./relay";
+import type { VisibilityRecovery } from "./visibility-recovery";
 
 /**
  * Shared domain contracts for HansOnHub Phase 1 local MVP.
@@ -266,6 +267,7 @@ export interface NavigateOptions {
   destinationRef?: string;
   tabId?: string;
   action?: NavigateAction;
+  expectedAccount?: string;
 }
 
 export interface OpenTabOptions {
@@ -291,6 +293,7 @@ export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
   untrustedContentNotice?: string;
+  visibilityRecovery?: VisibilityRecovery;
   url: string;
   origin: string;
   title: string;
@@ -342,6 +345,7 @@ export interface ReadPageOptions {
   popupIndex?: number;
   query?: string;
   selector?: string;
+  expectedAccount?: string;
 }
 
 export interface ReadPageQueryMatch {
@@ -461,6 +465,7 @@ export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
   refs?: ElementRefSummary[];
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
+  visibilityRecovery?: VisibilityRecovery;
   url: string;
   origin: string;
   title: string;
@@ -532,6 +537,7 @@ export interface SessionStatusResult extends Partial<ReadPageAuthAdvisory> {
   activeChallenge?: ActiveChallengeHint;
   humanActive?: boolean;
   humanIdleInMs?: number;
+  visibilityRecovery?: VisibilityRecovery;
 }
 
 export interface ScrollReceipt {
@@ -636,6 +642,7 @@ export interface InteractSnapshotSummary {
   recentConsoleErrors?: number;
   challengeDetected?: boolean;
   untrustedContentNotice?: string;
+  visibilityRecovery?: VisibilityRecovery;
 }
 
 export interface InteractResult {
@@ -668,6 +675,8 @@ export interface InteractResult {
   navigationReceipt?: ActionNavigationReceipt;
   /** Compact post-action page snapshot when `returnSnapshot: true` was requested. */
   snapshot?: InteractSnapshotSummary;
+  /** Mirrors `snapshot.visibilityRecovery`; dispatch `executed` never implies the destination accepted the browser. */
+  visibilityRecovery?: VisibilityRecovery;
 }
 
 export interface ProfileVisibilitySummary {

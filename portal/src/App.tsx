@@ -51,6 +51,7 @@ import {
   getBrowserNotificationPermission,
   loadDismissedAdvisoryIds,
   loadDismissedNotificationSignatures,
+  pickLatestVisibilityNotice,
   playNotificationChime,
   readBrowserAlertsEnabled,
   writeBrowserAlertsEnabled,
@@ -751,6 +752,19 @@ function PortalAppContent({
   }, [selectPage, snapshot.nodes]);
 
   const prevNotificationIdsRef = useRef<Set<string> | null>(null);
+  const seenVisibilityNoticeIdsRef = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (loading || snapshot.auth.requiresSignIn) return;
+    const notices = snapshot.visibilityNotices ?? [];
+    const prev = seenVisibilityNoticeIdsRef.current;
+    const nextIds = new Set(notices.map((n) => n.id));
+    seenVisibilityNoticeIdsRef.current = nextIds;
+    if (prev === null) return;
+    const latest = pickLatestVisibilityNotice(notices, prev);
+    if (latest) {
+      showToast({ message: latest.message, tone: "info" });
+    }
+  }, [loading, snapshot.auth.requiresSignIn, snapshot.visibilityNotices, showToast]);
   useEffect(() => {
     if (loading || snapshot.auth.requiresSignIn) return;
     const prev = prevNotificationIdsRef.current;

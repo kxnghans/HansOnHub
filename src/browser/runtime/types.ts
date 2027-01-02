@@ -6,6 +6,9 @@ import type {
   LaunchProfileOptions,
   NavigateResult,
   ReadPageResult,
+  VisibilityEvidenceCategory,
+  VisibilityNoticeStage,
+  VisibilityRecovery,
 } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
 import type { TabHumanActivityTracker } from "../human-activity";
@@ -17,6 +20,7 @@ import type { GracefulShutdownResult } from "../profile-supervisor";
 import type { SessionKeepAlive } from "../session-keepalive";
 import type { ClientTabManager, OwnedClientTab } from "../tab-manager";
 import type { TakeoverSessionManager } from "../takeover-session";
+import type { PromotionOutcome } from "./headless-fallback/recovery";
 
 export interface PlaywrightBrowserRuntimeOptions {
   homeDir: string;
@@ -102,6 +106,7 @@ export interface RuntimeContext {
   readonly pageAuthFacts: WeakMap<Page, ObservedPageAuthFacts>;
   readonly sessionPageIds: WeakMap<Page, string>;
   onPendingRequestCreated(): void;
+  emitVisibilityNotice?(profileId: string, stage: VisibilityNoticeStage): void;
   canonicalTabProfileId(profileId: string): string;
   getDedicatedTakeoverPage(id: string): Page | undefined;
   isProfileIdle(profileId: string): boolean;
@@ -138,8 +143,26 @@ export interface RuntimeContext {
     origin: string,
     targetUrl: string,
   ): Promise<boolean>;
-  isHeadlessBlock(tab: OwnedClientTab, blocked: boolean): Promise<boolean>;
-  isHeadlessNavBlock(result: NavigateResult): boolean;
+  classifyVisibility(
+    page: Page,
+    hints?: { httpStatus?: number | null; title?: string; url?: string },
+  ): Promise<VisibilityEvidenceCategory | null>;
+  autoPromoteVisible(
+    clientId: string,
+    profileId: string,
+    context: { origin: string; blocked: boolean; tabId?: string },
+  ): Promise<PromotionOutcome>;
+  visibilityRecovery(
+    clientId: string,
+    profileId: string,
+    input: {
+      category: VisibilityEvidenceCategory;
+      origin: string;
+      tab?: { tabId?: string; popupIndex?: number };
+      promotion?: PromotionOutcome;
+      resume?: "same_url" | "restart_from_entry";
+    },
+  ): Promise<VisibilityRecovery>;
   tryAutoHeadedFallback(
     clientId: string,
     profileId: string,

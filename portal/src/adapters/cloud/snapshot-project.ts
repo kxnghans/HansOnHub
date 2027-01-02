@@ -15,6 +15,7 @@ import type {
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
   PortalVaultPluginProposal,
+  PortalVisibilityNotice,
 } from "../../types";
 import {
   buildAnalyticsFromAudit,
@@ -156,6 +157,7 @@ export function projectCloudSnapshot(params: {
   auditTotal: number | null | undefined;
   ownedPairingsRaw: Array<Record<string, unknown>>;
   liveChallenges: PortalLiveChallenge[];
+  visibilityNotices?: PortalVisibilityNotice[];
   vaultPluginProposals: PortalVaultPluginProposal[];
   watchHosts: Map<string, Map<string, WatchStatus>>;
   notificationSyncWarning: string | null;
@@ -456,6 +458,7 @@ export function projectCloudSnapshot(params: {
         expiresAt: String(a.expires_at),
       })),
     challenges: params.liveChallenges,
+    visibilityNotices: params.visibilityNotices ?? [],
     vaultPluginProposals: params.vaultPluginProposals,
     proposals: params.proposals
       .filter((pr) => keepForActiveNode(pr.node_id))

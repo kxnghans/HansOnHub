@@ -1,6 +1,7 @@
 import { vaultState } from "@hansonhub/contracts/provider-issues";
 import type { AgentAuthBlockerPayload, VisibleAuthOption } from "../contracts/agent-secrets";
 import type { DetectedVaultSummary } from "../contracts/types";
+import type { VisibilityBlocker, VisibilityRecovery } from "../contracts";
 
 export type VaultHint = {
   connected: boolean;
@@ -412,5 +413,80 @@ export function agentAuthResponse(
       return { ...entry };
     });
   }
-  return { ...response, ...authOutcomeGuidance(outcome, canSubmitOtp, context) };
+  return leadWithVisibilityRecovery({ ...response, ...authOutcomeGuidance(outcome, canSubmitOtp, context) });
+}
+
+const BLOCKER_TEXT: Record<VisibilityBlocker, string> = {
+  run_in_background_on: "Run in background is On (headless-only)",
+  run_in_background_off: "Run in background is Off (already headed-only)",
+  not_auto: "Run in background is not Auto",
+  no_display: "this host has no display",
+  protected_profile: "the profile is Protected/attach-only",
+  unmanaged_profile: "the browser is not managed by Hub",
+  system_management_blocked: "System management is blocked",
+  approval_required: "operator approval is pending in the Portal",
+  human_control: "the operator is in Control",
+  other_clients: "another client is using this profile",
+  other_tabs_or_popup: "another tab or a live popup would be lost",
+  pending_write: "a write needs review first",
+  queued_operations: "other operations are queued",
+  paused: "the profile or node is paused",
+  restart_in_progress: "a restart is already running",
+  reconcile_incomplete: "tab ownership is not reconciled yet",
+  cooldown: "one visible switch was already used for this site",
+  transition_used: "the one visible switch was already used",
+  already_visible: "the browser is already visible",
+  restart_failed: "the visible restart failed",
+  ephemeral_auth_flow: "the sign-in URL is single-use and must not be replayed",
+};
+
+/** Mode-aware steps for a `visibilityRecovery` result. Never asks for credentials or retries. */
+export function visibilityRecoverySteps(vr: VisibilityRecovery): string[] {
+  const dont = "Do not resubmit credentials or loop restart_profile.";
+  if (vr.category === "rate_limited") {
+    return [`The site is rate-limiting this browser. Wait before one retry, or use the service's official API. ${dont}`];
+  }
+  if (vr.category === "account_mismatch") {
+    return ["The signed-in account differs from the selected one. Confirm the intended account with the operator before continuing; do not report sign-in success."];
+  }
+  if (vr.category === "otp_required") {
+    return ["A code or approval is needed. Let the operator finish it in the Portal challenge card; never ask for codes in chat."];
+  }
+  if (vr.category === "passkey_required") {
+    return [
+      vr.mode === "headed"
+        ? "A native passkey prompt is waiting in the visible browser. Only the operator can complete it; the window stays visible until they finish. Then read_page the same tab."
+        : "A passkey prompt needs the operator. Hand off via takeoverUrl; agents cannot complete passkeys.",
+    ];
+  }
+  const refs = vr.refsInvalidated
+    ? ` Old element refs are invalid${vr.tabIdMap ? `; use tabIdMap for the new tab id` : ""}.`
+    : "";
+  if (vr.nextAction === "visible_browser_opened") {
+    return [
+      `This profile switched once to a visible browser for ${vr.category === "browser_rejected" ? "a browser-compatibility rejection" : "a human verification"}.${refs} ${
+        vr.resume === "restart_from_entry"
+          ? "The single-use sign-in URL was not replayed: reopen the site's own Sign in entry, then continue. "
+          : "Re-read the page with read_page. "
+      }${dont}`,
+    ];
+  }
+  if (vr.nextAction === "restart_headed") {
+    return [`The site rejected the background browser. If you are the sole holder, call restart_profile(mode: 'headed') once, then reopen the site's own Sign in entry. ${dont}`];
+  }
+  const why = vr.blocker ? BLOCKER_TEXT[vr.blocker] : "it is not permitted here";
+  return [
+    vr.approvalNeeded
+      ? "A visible browser is needed and the operator's approval is pending in the Portal. Share portalUrl, then repeat the same call once it is approved."
+      : `A visible browser may help, but Hub cannot switch automatically: ${why}. Hand off via takeoverUrl so the operator can finish. ${dont}`,
+  ];
+}
+
+/** Lead `recommended_next_steps` with visibility guidance when a payload carries `visibilityRecovery`. */
+export function leadWithVisibilityRecovery<T extends { visibilityRecovery?: VisibilityRecovery; recommended_next_steps?: string[] }>(
+  payload: T,
+): T {
+  const vr = payload.visibilityRecovery;
+  if (!vr) return payload;
+  return { ...payload, recommended_next_steps: [...visibilityRecoverySteps(vr), ...(payload.recommended_next_steps ?? [])].slice(0, 5) };
 }

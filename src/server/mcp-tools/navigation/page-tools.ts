@@ -1,5 +1,5 @@
 import { classifyEscalationTier } from "../../../browser/runtime/auth-challenges";
-import { fileTransferSteps } from "../../mcp-recovery-guidance";
+import { fileTransferSteps, leadWithVisibilityRecovery } from "../../mcp-recovery-guidance";
 import {
   HansonError,
   InspectPageInputSchema,
@@ -77,8 +77,13 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
           clientId,
           args.profileId,
           rawUrl,
-          args.tabId || navAction !== "goto"
-            ? { ...(args.destinationRef ? { destinationRef: args.destinationRef } : {}), ...(args.tabId ? { tabId: args.tabId } : {}), ...(navAction !== "goto" ? { action: navAction } : {}) }
+          args.tabId || navAction !== "goto" || args.expectedAccount
+            ? {
+                ...(args.destinationRef ? { destinationRef: args.destinationRef } : {}),
+                ...(args.tabId ? { tabId: args.tabId } : {}),
+                ...(navAction !== "goto" ? { action: navAction } : {}),
+                ...(args.expectedAccount ? { expectedAccount: args.expectedAccount } : {}),
+              }
             : undefined,
         );
 
@@ -105,13 +110,13 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
         });
 
         const navDiag = await diagnostics(args.profileId, result.authStatus, undefined, result.challengeDetected === true);
-        return jsonTextResult({
+        return jsonTextResult(leadWithVisibilityRecovery({
           ...result,
           ...(args.destinationRef ? { url: result.origin } : {}),
           ...navDiag,
           ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge, result.challengeDetected === true, navDiag.headless, result.signal_reason, { tabId: result.tabId ?? args.tabId }),
           ...(result.signal_reason === "auth_method_selector" ? {} : { takeoverUrl: observedTakeoverUrl(profile.id, result.takeoverHandoffId) }),
-        });
+        }));
       } catch (err) {
         return handleToolError({
           err,
@@ -150,6 +155,7 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
           popupIndex: args.popupIndex,
           ...(args.query ? { query: args.query } : {}),
           ...(args.selector ? { selector: args.selector } : {}),
+          ...(args.expectedAccount ? { expectedAccount: args.expectedAccount } : {}),
         });
 
         const decision = policy.evaluateNavigation(clientId, args.profileId, result.url);
@@ -233,7 +239,7 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
               }
             : {};
 
-        return jsonTextResult({
+        return jsonTextResult(leadWithVisibilityRecovery({
           ...result,
           ...readDiag,
           ...authGuidance,
@@ -248,7 +254,7 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
           text: boundedText.text,
           accessibilitySnapshot: boundedSnapshot,
           truncated: result.truncated || boundedText.truncated || snapshotTruncated,
-        });
+        }));
       } catch (err) {
         return handleToolError({
           err,

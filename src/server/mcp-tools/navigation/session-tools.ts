@@ -1,7 +1,7 @@
 import { getActiveRequestSignal } from "../../../core/recovery";
 import { resolveControls } from "../../../contracts/controls";
 import { summarizeNodeHealth } from "../../node-health";
-import { frictionSteps } from "../../mcp-recovery-guidance";
+import { frictionSteps, leadWithVisibilityRecovery } from "../../mcp-recovery-guidance";
 import { z } from "zod";
 import {
   HansonError,
@@ -250,8 +250,12 @@ export function registerSessionTools(ctx: McpToolRegistrationContext): void {
               : frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
           } : {}),
         });
-        const status = args.tabId !== undefined || args.popupIndex !== undefined
-          ? await browser.sessionStatus(clientId, args.profileId, args.origin, { tabId: args.tabId, popupIndex: args.popupIndex })
+        const status = args.tabId !== undefined || args.popupIndex !== undefined || args.expectedAccount !== undefined
+          ? await browser.sessionStatus(clientId, args.profileId, args.origin, {
+              ...(args.tabId !== undefined ? { tabId: args.tabId } : {}),
+              ...(args.popupIndex !== undefined ? { popupIndex: args.popupIndex } : {}),
+              ...(args.expectedAccount !== undefined ? { expectedAccount: args.expectedAccount } : {}),
+            })
           : await browser.sessionStatus(clientId, args.profileId, args.origin);
         const blockingTabs = await browser.listBlockingTabs?.(clientId, args.profileId).catch(() => []) ?? [];
         const auditedOrigin = status.activeOrigin ?? originHint;
@@ -266,7 +270,7 @@ export function registerSessionTools(ctx: McpToolRegistrationContext): void {
           reasonCode: status.status.toUpperCase(),
         });
 
-        return jsonTextResult({
+        return jsonTextResult(leadWithVisibilityRecovery({
           ...status,
           connection: connection(),
           ...scopedVaultRecovery(args.profileId, originHint ?? auditedOrigin),
@@ -284,7 +288,7 @@ export function registerSessionTools(ctx: McpToolRegistrationContext): void {
           ...(lastInterruptedAction?.clientId === clientId ? { lastInterruptedAction } : {}),
           ...(fencedOps?.length ? { fencedOps, resumeUrl: portalUrl("takeover", args.profileId) } : {}),
           ...(blockingTabs.length > 0 ? { blockingTabs } : {}),
-        });
+        }));
       } catch (err) {
         return handleToolError({
           err,

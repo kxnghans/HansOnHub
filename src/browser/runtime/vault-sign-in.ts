@@ -22,7 +22,9 @@ import {
   selectRememberedVaultAccount,
 } from "../remembered-vault-account";
 import type { OwnedClientTab } from "../tab-manager";
+import type { PromotionOutcome } from "./headless-fallback/recovery";
 import { retrySignInInHeadedMode } from "./vault-sign-in/headed-retry";
+import { finalizeSignInOutcome } from "./vault-sign-in/outcome";
 import { executeMultiAccountFanOut } from "./vault-sign-in/multi-account";
 import {
   canSurfaceOriginForSignIn,
@@ -537,6 +539,7 @@ export async function runtimeSignInWithVault(
     let result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runHeuristic) : runHeuristic());
 
     const ownedCount = typeof host.tabs.ownedTabs === "function" ? host.tabs.ownedTabs(safeId, clientId).length : 1;
+    let promotion: PromotionOutcome | undefined;
     if (result.headless_rejected && ownedCount <= 1) {
       const headedOutcome = await retrySignInInHeadedMode({
         host,
@@ -548,13 +551,20 @@ export async function runtimeSignInWithVault(
         matchedBinding,
         takeoverUrl,
         canSurfaceMfaOrigin,
+        rejected: result,
       });
-      if (headedOutcome) {
+      promotion = headedOutcome.promotion;
+      if (headedOutcome.tab) {
         tab = headedOutcome.tab;
         targetPage = headedOutcome.targetPage;
         result = headedOutcome.result;
       }
     }
+    result = await finalizeSignInOutcome(host, clientId, safeId, result, {
+      page: targetPage.isClosed() ? tab.page : targetPage,
+      tab,
+      ...(promotion ? { promotion } : {}),
+    });
 
     const finalTab = tab;
     const finalPage = targetPage.isClosed() ? finalTab.page : targetPage;
