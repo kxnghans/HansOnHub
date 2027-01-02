@@ -536,7 +536,7 @@ summary:focus-visible {
   gap: 7px;
   height: 36px;
   padding: 0 14px;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.25;
@@ -584,15 +584,17 @@ summary:focus-visible {
 }
 
 .btn-secondary {
-  background: var(--surface);
+  background: color-mix(in srgb, var(--ink) 5.5%, var(--surface-elevated));
   color: var(--ink);
-  border: 1px solid var(--line-strong);
-  box-shadow: var(--btn-press-shadow);
+  border: 1px solid color-mix(in srgb, var(--ink) 11%, transparent);
+  box-shadow:
+    0 1px 2px color-mix(in srgb, var(--bg) 34%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: var(--surface-hover);
-  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--ink) 10%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--ink) 18%, transparent);
 }
 
 .btn-ghost {
