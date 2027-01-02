@@ -87,8 +87,8 @@
 .notif-advisory-row.is-glass-warn,
 .notif-advisory-row.is-sync-notice {
   background:
-    radial-gradient(280px 150% at 0% 50%, color-mix(in srgb, var(--warm) 12%, transparent) 0%, transparent 72%),
-    color-mix(in srgb, var(--strip-bg) 92%, var(--surface));
+    linear-gradient(112deg, color-mix(in srgb, var(--warm) 10.5%, transparent) 0%, color-mix(in srgb, var(--warm) 3%, transparent) 44%, transparent 78%),
+    var(--portal-card-bg);
   box-shadow:
     var(--shadow-sm),
     inset 0 1px 0 color-mix(in srgb, var(--warm) 12%, transparent);
@@ -119,8 +119,8 @@
 
 .notif-advisory-row.is-glass-danger {
   background:
-    radial-gradient(280px 150% at 0% 50%, color-mix(in srgb, var(--danger) 14%, transparent) 0%, transparent 72%),
-    color-mix(in srgb, var(--strip-bg) 92%, var(--surface));
+    linear-gradient(112deg, color-mix(in srgb, var(--danger) 12%, transparent) 0%, color-mix(in srgb, var(--danger) 3.5%, transparent) 44%, transparent 78%),
+    var(--portal-card-bg);
   box-shadow:
     var(--shadow-sm),
     inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
@@ -148,8 +148,8 @@
 
 .notif-advisory-row.is-glass-good {
   background:
-    radial-gradient(280px 150% at 0% 50%, color-mix(in srgb, var(--good) 13%, transparent) 0%, transparent 72%),
-    color-mix(in srgb, var(--strip-bg) 92%, var(--surface));
+    linear-gradient(112deg, color-mix(in srgb, var(--good) 11%, transparent) 0%, color-mix(in srgb, var(--good) 3.2%, transparent) 44%, transparent 78%),
+    var(--portal-card-bg);
   box-shadow:
     var(--shadow-sm),
     inset 0 1px 0 color-mix(in srgb, var(--good) 12%, transparent);
@@ -166,7 +166,7 @@
 }
 
 .notif-advisory-row.is-glass-info {
-  background: color-mix(in srgb, var(--strip-bg) 90%, var(--surface));
+  background: var(--portal-card-bg);
   box-shadow: var(--shadow-sm);
 }
 
@@ -447,19 +447,14 @@
   flex-direction: column;
   min-width: 0;
   border-radius: 14px;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ink) 3.6%, var(--strip-bg)) 0%,
-    color-mix(in srgb, var(--strip-bg) 94%, var(--bg)) 44%,
-    color-mix(in srgb, var(--bg) 42%, var(--strip-bg)) 100%
-  );
-  border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
+  background: var(--portal-card-bg);
+  border: 1px solid var(--portal-card-border);
   box-shadow: var(--shadow-sm), var(--specular-inset);
   overflow: hidden;
 }
 
 .notif-card.is-policy {
-  border-color: color-mix(in srgb, var(--ink) 10%, transparent);
+  border-color: var(--portal-card-border);
 }
 
 .notif-card.pending-row,
@@ -469,14 +464,9 @@
   justify-content: flex-start;
   gap: 0;
   padding: 0;
-  border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
+  border: 1px solid var(--portal-card-border);
   border-radius: 14px;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ink) 3.6%, var(--strip-bg)) 0%,
-    color-mix(in srgb, var(--strip-bg) 94%, var(--bg)) 44%,
-    color-mix(in srgb, var(--bg) 42%, var(--strip-bg)) 100%
-  );
+  background: var(--portal-card-bg);
   box-shadow: var(--shadow-sm), var(--specular-inset);
 }
 
@@ -485,14 +475,9 @@
   align-items: stretch;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
+  border: 1px solid var(--portal-card-border);
   border-radius: 14px;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ink) 3.6%, var(--strip-bg)) 0%,
-    color-mix(in srgb, var(--strip-bg) 94%, var(--bg)) 44%,
-    color-mix(in srgb, var(--bg) 42%, var(--strip-bg)) 100%
-  );
+  background: var(--portal-card-bg);
 }
 
 .notif-card-top {
@@ -816,19 +801,39 @@
 }
 
 .notif-update-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--ink) 3.6%, var(--strip-bg)) 0%,
-    color-mix(in srgb, var(--strip-bg) 94%, var(--bg)) 44%,
-    color-mix(in srgb, var(--bg) 42%, var(--strip-bg)) 100%
-  );
-  box-shadow: var(--shadow-sm), var(--specular-inset);
+  border: 0;
+  background:
+    linear-gradient(112deg, color-mix(in srgb, var(--accent) 9.5%, transparent) 0%, color-mix(in srgb, var(--accent) 2.8%, transparent) 44%, transparent 78%),
+    var(--portal-card-bg);
+  box-shadow:
+    var(--shadow-sm),
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 14%, transparent);
   overflow: hidden;
+}
+
+.notif-update-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--accent) 28%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 9%, transparent) 42%,
+    color-mix(in srgb, var(--line) 78%, transparent) 76%,
+    color-mix(in srgb, var(--accent) 14%, transparent) 100%
+  );
+  -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
 }
 
 .notif-update-row {
@@ -847,6 +852,14 @@
   min-height: 30px;
   width: 30px;
   height: 30px;
+}
+
+.workspace-notifications .notif-provider-row:not(.notif-update-row) {
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--portal-card-border);
+  background: var(--portal-card-bg);
+  box-shadow: var(--shadow-sm), var(--portal-card-highlight);
 }
 
 .notif-update-toggle {
@@ -908,18 +921,19 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px 10px;
-  border-top: 1px solid var(--line);
-  background: var(--well-bg);
+  border-top: 1px solid color-mix(in srgb, var(--ink) 7%, transparent);
+  background: var(--portal-well-bg);
 }
 
 .notif-update-device {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 9px;
+  padding: 8px 10px;
   border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--surface-alt);
+  border: 1px solid var(--portal-card-border);
+  background: var(--portal-card-bg);
+  box-shadow: var(--portal-card-highlight);
 }
 
 .notif-update-device-row {

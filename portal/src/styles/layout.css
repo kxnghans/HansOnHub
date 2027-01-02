@@ -343,7 +343,7 @@
   padding: 10px 14px;
   border-radius: 12px;
   border: 0;
-  background: color-mix(in srgb, var(--strip-bg) 88%, var(--bg));
+  background: var(--portal-card-bg);
   -webkit-backdrop-filter: blur(22px) saturate(1.7);
   backdrop-filter: blur(22px) saturate(1.7);
   color: var(--ink);
@@ -391,9 +391,9 @@
 
 .toast-bar.is-good {
   background:
-    radial-gradient(240px 140% at 0% 50%, color-mix(in srgb, var(--good) 14%, transparent) 0%, transparent 72%),
-    color-mix(in srgb, var(--strip-bg) 90%, var(--bg));
-  color: color-mix(in srgb, var(--good) 32%, var(--ink));
+    linear-gradient(112deg, color-mix(in srgb, var(--good) 12%, transparent) 0%, color-mix(in srgb, var(--good) 3.5%, transparent) 46%, transparent 80%),
+    var(--portal-card-bg);
+  color: color-mix(in srgb, var(--good) 34%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
     inset 0 1px 0 color-mix(in srgb, var(--good) 14%, transparent);
@@ -416,9 +416,9 @@
 
 .toast-bar.is-warn {
   background:
-    radial-gradient(240px 140% at 0% 50%, color-mix(in srgb, var(--warm) 13%, transparent) 0%, transparent 72%),
-    color-mix(in srgb, var(--strip-bg) 90%, var(--bg));
-  color: color-mix(in srgb, var(--warm) 36%, var(--ink));
+    linear-gradient(112deg, color-mix(in srgb, var(--warm) 11%, transparent) 0%, color-mix(in srgb, var(--warm) 3.2%, transparent) 46%, transparent 80%),
+    var(--portal-card-bg);
+  color: color-mix(in srgb, var(--warm) 38%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
     inset 0 1px 0 color-mix(in srgb, var(--warm) 14%, transparent);
@@ -441,8 +441,8 @@
 
 .toast-bar.is-danger {
   background:
-    radial-gradient(240px 140% at 0% 50%, color-mix(in srgb, var(--danger) 15%, transparent) 0%, transparent 72%),
-    color-mix(in srgb, var(--strip-bg) 90%, var(--bg));
+    linear-gradient(112deg, color-mix(in srgb, var(--danger) 13%, transparent) 0%, color-mix(in srgb, var(--danger) 3.8%, transparent) 46%, transparent 80%),
+    var(--portal-card-bg);
   color: color-mix(in srgb, var(--danger) 42%, var(--ink));
   box-shadow:
     0 12px 28px -8px color-mix(in srgb, var(--bg) 56%, transparent),
@@ -678,15 +678,21 @@
   gap: 12px;
   margin-bottom: 16px;
   padding: 11px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid color-mix(in srgb, var(--warm) 30%, var(--line));
-  background: color-mix(in srgb, var(--warm-wash) 48%, var(--surface));
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--warm) 28%, transparent);
+  background:
+    linear-gradient(112deg, color-mix(in srgb, var(--warm) 10.5%, transparent) 0%, color-mix(in srgb, var(--warm) 3%, transparent) 44%, transparent 78%),
+    var(--portal-card-bg);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--warm) 12%, transparent);
   color: var(--ink);
 }
 
 .portal-offline-banner.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 34%, var(--line));
-  background: color-mix(in srgb, var(--danger-wash) 52%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background:
+    linear-gradient(112deg, color-mix(in srgb, var(--danger) 12%, transparent) 0%, color-mix(in srgb, var(--danger) 3.5%, transparent) 44%, transparent 78%),
+    var(--portal-card-bg);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 .portal-offline-banner-icon {

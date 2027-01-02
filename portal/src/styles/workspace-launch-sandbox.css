@@ -375,8 +375,9 @@
 
 /* Grouped Site Row + Expandable Customize Drawer (Stitch self-contained card rhythm) */
 .site-row-card {
-  background: var(--well-bg);
-  border: 1px solid var(--line);
+  background: var(--portal-card-bg);
+  border: 1px solid var(--portal-card-border);
+  box-shadow: var(--portal-card-highlight);
   border-radius: 12px;
   padding: 11px 12px;
   min-width: 0;
