@@ -1,5 +1,9 @@
 import { providerLabels, type ProviderIssue } from "@hansonhub/contracts/provider-issues";
 import { loginCommand } from "../data/catalog";
+import { deriveOutdatedNodes, type PortalOutdatedNode, type UpdateLane } from "./update-plan";
+
+export { compareDaemonSemver } from "./version";
+export { deriveOutdatedNodes, type PortalOutdatedNode } from "./update-plan";
 import type {
   CloudEnvKey,
   PortalApproval,
@@ -180,109 +184,6 @@ const isNotExpiredAt = (iso: string, nowMs: number): boolean => {
 const hasId = (collection: ReadonlySet<string> | Record<string, unknown> | undefined, id: string): boolean =>
   !collection ? false : collection instanceof Set ? collection.has(id) : Object.prototype.hasOwnProperty.call(collection, id);
 
-export interface PortalOutdatedNode {
-  nodeId: string;
-  nodeName: string;
-  platform: string;
-  status: PortalNode["status"];
-  currentVersion: string;
-  targetVersion: string;
-}
-
-interface ParsedSemver {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease: string[];
-}
-
-function parseVersionTuple(raw?: string | null): ParsedSemver | null {
-  if (!raw) return null;
-  const cleaned = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
-  const [core, pre] = cleaned.split("-", 2);
-  const parts = (core ?? "").split(".");
-  if (parts.length !== 3) return null;
-  const major = Number(parts[0]);
-  const minor = Number(parts[1]);
-  const patch = Number(parts[2]);
-  if (![major, minor, patch].every((n) => Number.isInteger(n) && n >= 0)) return null;
-  return {
-    major,
-    minor,
-    patch,
-    prerelease: pre ? pre.split(".").filter(Boolean) : [],
-  };
-}
-
-export function compareDaemonSemver(a: string, b: string): number {
-  const pa = parseVersionTuple(a);
-  const pb = parseVersionTuple(b);
-  if (!pa || !pb) return 0;
-  if (pa.major !== pb.major) return pa.major - pb.major;
-  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
-  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
-  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
-  if (pa.prerelease.length === 0) return 1;
-  if (pb.prerelease.length === 0) return -1;
-  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
-  for (let i = 0; i < len; i += 1) {
-    const x = pa.prerelease[i];
-    const y = pb.prerelease[i];
-    if (x === undefined) return -1;
-    if (y === undefined) return 1;
-    const nx = /^\d+$/.test(x) ? Number(x) : null;
-    const ny = /^\d+$/.test(y) ? Number(y) : null;
-    if (nx !== null && ny !== null) {
-      if (nx !== ny) return nx - ny;
-    } else if (nx !== null) {
-      return -1;
-    } else if (ny !== null) {
-      return 1;
-    } else if (x !== y) {
-      return x < y ? -1 : 1;
-    }
-  }
-  return 0;
-}
-
-export function deriveOutdatedNodes(
-  nodes: readonly (Pick<PortalNode, "id" | "status"> & {
-    name?: string;
-    platform?: string;
-    daemonVersion?: string;
-  })[] = [],
-  update?: PortalStatusSummary["update"],
-  referenceVersion?: string | null,
-): { targetVersion: string | null; outdatedNodes: PortalOutdatedNode[] } {
-  const activeNodes = nodes.filter((node) => node.status !== "revoked");
-  const latest = new Map<boolean, string>();
-  function consider(raw?: string | null) {
-    if (!raw || !parseVersionTuple(raw)) return;
-    const version = raw.trim().replace(/^v/i, "");
-    const beta = version.includes("-beta.");
-    const prev = latest.get(beta);
-    if (!prev || compareDaemonSemver(version, prev) > 0) latest.set(beta, version);
-  }
-  if (update?.updateAvailable) consider(update.latestVersion);
-  consider(referenceVersion);
-  for (const node of activeNodes) consider(node.daemonVersion);
-  const outdatedNodes: PortalOutdatedNode[] = activeNodes
-    .flatMap(node => {
-      const currentVersion = node.daemonVersion?.trim().replace(/^v/i, "");
-      if (!currentVersion || !parseVersionTuple(currentVersion)) return [];
-      const targetVersion = latest.get(currentVersion.includes("-beta."));
-      if (!targetVersion || compareDaemonSemver(currentVersion, targetVersion) >= 0) return [];
-      return [{ nodeId: node.id, nodeName: node.name?.trim() || node.id, platform: node.platform || "unknown",
-        status: node.status, currentVersion, targetVersion }];
-    })
-    .sort((a, b) => {
-      if (a.status === "online" && b.status !== "online") return -1;
-      if (a.status !== "online" && b.status === "online") return 1;
-      return a.nodeName.localeCompare(b.nodeName);
-    });
-  return { targetVersion: outdatedNodes[0]?.targetVersion ?? latest.values().next().value ?? null, outdatedNodes };
-}
-
 export interface DerivePortalNotificationsInput {
   approvals: readonly PortalApproval[];
   proposals: readonly PortalPolicyProposal[];
@@ -292,9 +193,11 @@ export interface DerivePortalNotificationsInput {
   nodes?: readonly (Pick<
     PortalNode,
     "id" | "status" | "issues" | "loginService" | "pairingTokenExpiresAt"
-  > & { name?: string; platform?: string; daemonVersion?: string })[];
-  /** Optional Portal release version used to spot nodes lagging behind the active Portal build. */
+  > & Partial<Pick<PortalNode, "serviceUpdate" | "isPeer">> & { name?: string; platform?: string; daemonVersion?: string })[];
+  /** Release pinned into this Portal build; only a fallback for the session's own lane and default channel. */
   referenceVersion?: string | null;
+  /** Lanes this session holds separate owner auth for (defaults to its own lane). */
+  authorizedLanes?: readonly UpdateLane[];
   status?: Pick<
     PortalStatusSummary,
     | "stripeStatus"
@@ -519,11 +422,8 @@ function buildSystemAdvisories(input: DerivePortalNotificationsInput, nowMs: num
     }
   }
 
-  const { outdatedNodes: detectedOutdated } = deriveOutdatedNodes(
-    input.nodes,
-    status?.update,
-    input.referenceVersion,
-  );
+  const { outdatedNodes: detectedOutdated } = deriveOutdatedNodes(input.nodes, {
+    env: input.env, authorizedLanes: input.authorizedLanes, referenceVersion: input.referenceVersion });
   if (status?.update?.updateAvailable && status.update.latestVersion && detectedOutdated.length === 0) {
     out.push({
       id: `advisory:update:${status.update.latestVersion}`,
@@ -629,15 +529,13 @@ export function derivePortalNotifications(input: DerivePortalNotificationsInput)
   );
 
   const dismissedAdvisories = input.dismissedAdvisoryIds ?? new Set<string>();
-  const { targetVersion: rawUpdateTarget, outdatedNodes: rawOutdatedNodes } = deriveOutdatedNodes(
-    input.nodes,
-    input.status?.update,
-    input.referenceVersion,
-  );
+  const { targetVersion: rawUpdateTarget, outdatedNodes: rawOutdatedNodes } = deriveOutdatedNodes(input.nodes, {
+    env: input.env, authorizedLanes: input.authorizedLanes, referenceVersion: input.referenceVersion });
   const targets = [...new Set(rawOutdatedNodes.map(node => node.targetVersion))].sort();
+  const lanes = [...new Set(rawOutdatedNodes.map(node => node.lane))].sort();
   const rawUpdateGroupId =
     rawOutdatedNodes.length > 0 && rawUpdateTarget
-      ? `advisory:daemon-update:${targets.join(",")}`
+      ? `advisory:daemon-update:${targets.join(",")}${lanes.length > 1 ? `@${lanes.join("+")}` : ""}`
       : null;
   const updateDismissed = Boolean(rawUpdateGroupId && dismissedAdvisories.has(rawUpdateGroupId));
   const outdatedNodes = updateDismissed ? [] : rawOutdatedNodes;

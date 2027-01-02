@@ -3,7 +3,10 @@ import path from "node:path";
 import packageJson from "../../package.json";
 import { unlockBitwarden } from "../browser/vault/bitwarden-unlock";
 import { managedService } from "../cli/service-release";
-import { ServiceUpdate } from "./service-update";
+import type { DaemonUpdateRequest } from "@hansonhub/contracts/relay-protocol";
+import { ServiceUpdate, validateUpdateIdentity } from "./service-update";
+import { clearEnableIntent, enableManagedStartup, readEnableIntent, startupFacts, type StartupFacts } from "./managed-startup";
+import { deviceId, resolveUpdateLane } from "./update-lane";
 import { checkForUpdates, type UpdateCheckResult } from "../cli/update.ts";
 import {
   resolveCloudSyncCredentials,
@@ -324,7 +327,11 @@ export class DaemonServer implements IDaemonServer {
         (!this.store.controls || resolveControls(this.store.controls.read().controls).autoUpdate)),
       () => this.isDaemonIdle() && this.store.listAgentTabs?.().length === 0 &&
         !this.store.listApprovals({status:"pending"}).length && !this.browser.listAuthChallenges?.().length,
-      () => this.onRequestStopHook!({stopBrowsers:false, reason:"update"}));
+      () => this.onRequestStopHook!({stopBrowsers:false, reason:"update"}),
+      undefined, {
+        identity: () => this.updateIdentity(),
+        requiresRelayReconnect: () => Boolean(this.relayConfig || this.relayClient),
+      });
     const getServiceUpdate = () => this.serviceUpdate?.snapshot(this.store.listAgentTabs?.().length ?? 0);
     const vaultSetupEnrollment = this.relayConfig
       ? new VaultSetupEnrollment(this.relayConfig.nodeId)
@@ -348,7 +355,8 @@ export class DaemonServer implements IDaemonServer {
         refreshVaultHealth: () => this.refreshVaultHealth(),
         connectBitwarden: (input, current) => this.connectBitwarden(input, current),
         getServiceUpdate,
-        triggerDaemonUpdate: (source, target, current) => this.triggerDaemonUpdate(source, target, current),
+        onRelayConnected: () => this.serviceUpdate?.confirmRelayConnected(),
+        triggerDaemonUpdate: (source, target, current, request) => this.triggerDaemonUpdate(source, target, current, request),
         nudgeCloudSync: (delayMs) => this.cloudSyncCoordinator?.nudgeSync(delayMs),
         trackInFlight: (fn, opts) => this.trackInFlight(fn, opts),
       });
@@ -410,7 +418,7 @@ export class DaemonServer implements IDaemonServer {
       getServiceUpdate,
       refreshVaultHealth: () => this.refreshVaultHealth(),
       connectBitwarden: (input, current) => this.connectBitwarden(input, current),
-      triggerDaemonUpdate: target => this.triggerDaemonUpdate("local",target),
+      triggerDaemonUpdate: (target, request) => this.triggerDaemonUpdate("local", target, undefined, request),
       issueTakeoverStreamTicket: (profileId) => this.streamTickets.issue(profileId),
       nudgeCloudSync: () => this.cloudSyncCoordinator?.nudgeSync(),
       syncKeepAwake: () => this.syncKeepAwake(),
@@ -472,6 +480,11 @@ export class DaemonServer implements IDaemonServer {
       instanceId: this.instanceId,
     });
     this.serviceUpdate?.ready(this.version);
+    void this.resumeEnableIntent().catch(() => undefined);
+  }
+
+  private async whenIdle() {
+    while (!this.stoppingPromise && !(this.isDaemonIdle() && this.store.listAgentTabs?.().length === 0)) await Bun.sleep(3000);
   }
 
   public async stop(options?: { stopBrowsers?: boolean; reason?: DaemonStopReason }): Promise<void> {
@@ -676,7 +689,32 @@ export class DaemonServer implements IDaemonServer {
     return jsonResponse({ error: { code: "VALIDATION_ERROR", message: "Not found" } }, 404);
   }
 
-  public async triggerDaemonUpdate(source: "local" | "relay" = "local", target?: string, current?: () => boolean): Promise<{
+  private startupCache?: {at: number; facts: StartupFacts};
+  private updateIdentity() {
+    const lane = resolveUpdateLane(this.homeDir, this.relayConfig?.relayUrl, this.version);
+    if (!this.startupCache || Date.now() - this.startupCache.at > 30_000) {
+      this.startupCache = {at: Date.now(), facts: startupFacts(this.homeDir, this.boundPort, this.version)};
+    }
+    const status = this.idleUpdater?.getStatus();
+    const fresh = status?.checkedAt && Date.now() - Date.parse(status.checkedAt) < 48 * 3600_000;
+    return {installationId: this.relayConfig?.nodeId, deviceId: deviceId(), ...lane,
+      serviceState: this.startupCache.facts.state, canEnableManaged: this.startupCache.facts.canEnable,
+      latestVersion: lane.channel && fresh && status?.latestVersion ? status.latestVersion : undefined};
+  }
+
+  /** Continue a reviewed "enable managed startup + update" once the supervised service is up. */
+  private async resumeEnableIntent() {
+    const intent = readEnableIntent(this.homeDir);
+    if (!intent || !this.serviceUpdate) return;
+    clearEnableIntent(this.homeDir);
+    const lane = resolveUpdateLane(this.homeDir, this.relayConfig?.relayUrl, this.version);
+    if (!lane.channel || intent.expected !== this.version || intent.installationId !== this.relayConfig?.nodeId) return;
+    const check = await (this.checkForUpdatesImpl?.() ?? checkForUpdates({ currentVersion: this.version, channel: lane.channel }));
+    this.serviceUpdate.request(check, {targetVersion: intent.target, updateId: intent.updateId, installationId: intent.installationId,
+      environment: lane.environment, channel: lane.channel, expectedVersion: intent.expected});
+  }
+
+  public async triggerDaemonUpdate(source: "local" | "relay" = "local", target?: string, current?: () => boolean, request?: DaemonUpdateRequest): Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;
@@ -686,9 +724,16 @@ export class DaemonServer implements IDaemonServer {
     message: string;
     restarting: boolean;
   }> {
+    const lane = resolveUpdateLane(this.homeDir, this.relayConfig?.relayUrl, this.version);
     const check = await (this.checkForUpdatesImpl?.() ??
-      checkForUpdates({ currentVersion: this.version }));
-    const result = (target && target === check.latestVersion && current?.() !== false ? this.serviceUpdate?.request(check) : undefined)
+      checkForUpdates({ currentVersion: this.version, channel: lane.channel }));
+    const enabling = request?.enableManaged && target && target === check.latestVersion && current?.() !== false && this.onRequestStopHook
+      ? validateUpdateIdentity(check, this.updateIdentity(), request)
+        ?? enableManagedStartup({home: this.homeDir, port: this.boundPort, version: this.version, request: {...request, targetVersion: target},
+          restart: () => this.onRequestStopHook!({stopBrowsers:false, reason:"update"}), whenIdle: () => this.whenIdle()})
+      : undefined;
+    const result = (enabling ? {currentVersion: check.currentVersion, latestVersion: check.latestVersion, installSource:"managed", updateCommand:"", restarting:false, ...enabling}
+      : target && target === check.latestVersion && current?.() !== false ? this.serviceUpdate?.request(check, request) : undefined)
       ?? daemonUpdateGuidance(check);
     this.store.appendAudit({
       action: source === "relay" ? "relay.daemon.update" : "admin.daemon.update",

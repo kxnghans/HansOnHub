@@ -50,6 +50,8 @@ export interface UpdateCheckOptions {
   npmRegistryUrl?: string;
   githubReleasesUrl?: string;
   installSource?: InstallSource;
+  /** Explicit release channel for managed lanes; when unset, the installed version decides (CLI default). */
+  channel?: "stable" | "beta";
 }
 
 export interface UpdateCheckResult {
@@ -140,6 +142,10 @@ export interface StandaloneUpdateOptions {
   checkTimeoutMs?: number;
   downloadTimeoutMs?: number;
   readInstalledVersion?: (file: string) => string;
+  /** Extra policy over the already signature-verified SHA256SUMS.txt; return a reason to reject. */
+  acceptSums?: (sums: Uint8Array) => string | null;
+  /** Runs once after the verified binary is in place. */
+  onReplaced?: (sums: Uint8Array) => void;
 }
 
 export interface PerformUpdateResult {
@@ -685,8 +691,9 @@ export async function checkForUpdates(
   const currentVersion = options.currentVersion ?? CLI_VERSION;
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = Math.min(Math.max(100, options.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS), 4_000);
-  const npmUrl = options.npmRegistryUrl ?? `${NPM_PACKAGE_URL}/${npmChannel(currentVersion)}`;
-  const beta = npmChannel(currentVersion) === "beta";
+  const track = options.channel ? (options.channel === "beta" ? "beta" : "latest") : npmChannel(currentVersion);
+  const npmUrl = options.npmRegistryUrl ?? `${NPM_PACKAGE_URL}/${track}`;
+  const beta = track === "beta";
   const githubUrl = options.githubReleasesUrl ?? (beta ? `${GITHUB_RELEASES_URL}?per_page=100` : `${GITHUB_RELEASES_URL}/latest`);
   const installSource = options.installSource ?? detectInstallSource();
   const updateCommand = getUpgradeCommandForSource(installSource, currentVersion);
@@ -990,6 +997,25 @@ export async function performUpdate(
     };
   }
 
+  const rejected = options.acceptSums?.(sumsRes.bytes) ?? null;
+  if (rejected) {
+    return {
+      status: "verification_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `Update rejected: ${rejected}`,
+      error: rejected,
+    };
+  }
+
   // A long download can outlive the original idle check.
   const beforeSwap = await checkDaemonIdleForUpdate(options);
   if (!beforeSwap.safeToRestart) return busyResult(beforeSwap);
@@ -1022,6 +1048,7 @@ export async function performUpdate(
     };
   }
 
+  options.onReplaced?.(sumsRes.bytes);
   return {
     status: "updated",
     installSource,

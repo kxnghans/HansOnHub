@@ -1,3 +1,4 @@
+import { LOCAL_UPDATE_LANES } from "./utils/update-plan";
 import { portalHome } from "./utils/runtime-config";
 import { providerLabels } from "@hansonhub/contracts/provider-issues";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -645,6 +646,7 @@ function PortalAppContent({
         status: snapshot.status,
         referenceVersion: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : snapshot.status.version,
         env: snapshot.auth.env,
+        authorizedLanes: adapter.mode === "local" ? LOCAL_UPDATE_LANES : undefined,
         ownedDevicePairings: snapshot.ownedDevicePairings ?? [],
         vaultPluginProposals,
         resolvedProposalIds: actions.resolvedProposalIds,

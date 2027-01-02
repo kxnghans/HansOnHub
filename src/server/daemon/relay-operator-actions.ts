@@ -1,4 +1,4 @@
-import type { ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
+import type { DaemonUpdateRequest, ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
 import { z } from "zod";
 import type { ChallengeResolvedSurface } from "@hansonhub/contracts/agent-secrets";
 import { liveVaultStates, providerIssues } from "@hansonhub/contracts/provider-issues";
@@ -57,6 +57,7 @@ import type { KeychainBackend } from "../../core/index.ts";
 import type { LocalNotificationEventBus } from "../event-bus";
 import type { RelayTakeoverDispatcher } from "../../cloud/relay-client.ts";
 import { listSkillPreviews } from "../skills-registry";
+import { parseUpdateRequest } from "../service-update";
 import type { VaultHealthMonitor } from "../vault-health-monitor";
 import type { VaultSetupEnrollment } from "../vault-setup";
 
@@ -88,7 +89,7 @@ export interface RelayOperatorDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean) => Promise<unknown>;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean, request?: DaemonUpdateRequest) => Promise<unknown>;
   loginService: unknown;
 }
 
@@ -502,7 +503,8 @@ export async function dispatchRelayOperatorAction(
       };
     }
     const result = await triggerDaemonUpdate("relay",
-      typeof payload?.targetVersion === "string" ? payload.targetVersion : undefined, () => !checkFresh());
+      typeof payload?.targetVersion === "string" ? payload.targetVersion : undefined, () => !checkFresh(),
+      parseUpdateRequest(payload));
     return { status: 200, ok: true, data: result };
   }
 

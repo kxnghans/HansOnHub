@@ -1,4 +1,4 @@
-import type { ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
+import type { DaemonUpdateRequest, ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -48,7 +48,7 @@ export interface AdminApiOptions {
   getRuntimeWarning?: () => string | undefined;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate?: (target?: string) => Promise<{
+  triggerDaemonUpdate?: (target?: string, request?: DaemonUpdateRequest) => Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;

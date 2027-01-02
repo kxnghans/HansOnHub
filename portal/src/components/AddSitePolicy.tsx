@@ -226,6 +226,12 @@ export function AddSitePolicy({
         )}
       </div>
 
+      {targets.length === 0 && !readOnly && (
+        <p className="muted-tag site-policy-footer-hint">
+          Connect a client first to save a site policy.
+        </p>
+      )}
+
       <div className="modal-footer-actions site-actions">
         <button type="button" disabled={busy} className="btn-secondary" onClick={onClose}>
           Cancel

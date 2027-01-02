@@ -134,12 +134,47 @@ export const RELAY_NEGOTIATED_CAPABILITIES = [
   RELAY_TAKEOVER_WEBCODECS_CAPABILITY,
 ] as const;
 export type RelayNegotiatedCapability = (typeof RELAY_NEGOTIATED_CAPABILITIES)[number];
+/** Explicit connection environment. Never inferred from a semver string or display name. */
+export type UpdateEnvironment = "stable" | "beta" | "development";
+export type UpdateChannel = "stable" | "beta";
+/** Login service registration for this exact home: missing, opted out and unsupported are distinct recoveries. */
+export type UpdateServiceState = "registered" | "missing" | "opted_out" | "unsupported";
+
 export interface ServiceUpdateSnapshot {
   installMode: "managed" | "manual";
   canRemoteUpdate: boolean;
   activeTabs: number;
   updateState: "pending" | "downloading" | "waiting" | "restarting" | "failed" | "current";
   updateVersion?: string;
+  /** Capability handshake: older nodes omit these and stay manual-only. */
+  installationId?: string;
+  /** Opaque owner-scoped id shared by installs of one OS user, only for grouping; not a hardware fingerprint. */
+  deviceId?: string;
+  environment?: UpdateEnvironment;
+  channel?: UpdateChannel;
+  serviceState?: UpdateServiceState;
+  /** True when this host may safely register its own lane-scoped login service on an owner-reviewed request. */
+  canEnableManaged?: boolean;
+  /** Newest verified release on this installation's own signed channel; absent when unchecked or stale. */
+  latestVersion?: string;
+  updateId?: string;
+  /** Written after a managed boot confirms the new version; matched by `updateId` to clear a Portal row. */
+  receipt?: { updateId: string; version: string };
+  /** Why an update cannot start right now (for example a failed preflight). */
+  blocker?: string;
+}
+
+export interface DaemonUpdateRequest {
+  targetVersion?: string;
+  /** Idempotency key. The same id never queues a second attempt. */
+  updateId?: string;
+  installationId?: string;
+  environment?: UpdateEnvironment;
+  channel?: UpdateChannel;
+  /** Installed version the owner reviewed; a different version returns `stale`. */
+  expectedVersion?: string;
+  /** Reviewed one-time consent to register this home's own login service first. */
+  enableManaged?: boolean;
 }
 
 export const WEBRTC_MAX_SDP_BYTES = 64 * 1024;

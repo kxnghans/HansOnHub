@@ -298,6 +298,11 @@ fieldset.workspace-guard:not(.disclosure-body) {
     gap: 10px;
   }
 
+  .notif-advisory-row .notif-advisory-body {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
   .notif-advisory-row .notif-card-actions {
     width: 100%;
     justify-content: flex-end;

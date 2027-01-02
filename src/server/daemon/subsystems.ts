@@ -1,4 +1,4 @@
-import type { ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
+import type { DaemonUpdateRequest, ServiceUpdateSnapshot } from "@hansonhub/contracts/relay-protocol";
 import { sweepAllExpiredStagingProfiles } from "../../browser/staging";
 import { TakeoverFrameWindow } from "@hansonhub/contracts/relay-protocol";
 import {
@@ -142,7 +142,8 @@ export interface DaemonRelayDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean) => Promise<unknown>;
+  onRelayConnected?: () => void;
+  triggerDaemonUpdate: (source: "local" | "relay", target?: string, current?: () => boolean, request?: DaemonUpdateRequest) => Promise<unknown>;
   nudgeCloudSync: (delayMs?: number) => void;
   trackInFlight: <T>(fn: () => Promise<T>, options?: { countsAsActivity?: boolean }) => Promise<T>;
 }
@@ -159,6 +160,10 @@ export async function createDaemonRelayClient(deps: DaemonRelayDeps): Promise<No
   return new NodeRelayClient({
     daemonVersion: deps.version,
     config: deps.relayConfig,
+    onConnected: () => {
+      if (!deps.isRelayActive()) return;
+      deps.onRelayConnected?.();
+    },
     onStatusChange: (relayStatus) => {
       if (!deps.isRelayActive()) return; // Intentional daemon shutdown.
       deps.nudgeCloudSync(0);
@@ -296,7 +301,7 @@ export interface DaemonAdminDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (target?: string) => Promise<{
+  triggerDaemonUpdate: (target?: string, request?: DaemonUpdateRequest) => Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;

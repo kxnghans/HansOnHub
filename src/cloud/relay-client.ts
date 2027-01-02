@@ -158,6 +158,7 @@ export interface NodeRelayClientOptions {
     ownership: { lockId?: string; sessionId?: string },
   ) => void;
   onStatusChange?: (status: RelayStatusSummary) => void;
+  onConnected?: () => void;
   connectTimeoutMs?: number;
   pingIntervalMs?: number;
   reconnectBaseMs?: number;
@@ -333,6 +334,7 @@ export class NodeRelayClient {
   private readonly onTakeoverViewerRtt?: NodeRelayClientOptions["onTakeoverViewerRtt"];
   private readonly onTakeoverWsInput?: NodeRelayClientOptions["onTakeoverWsInput"];
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
+  private readonly onConnected?: () => void;
   private readonly takeoverStreamUnsubs = new Map<string, () => void>();
   private readonly pingIntervalMs: number;
   private readonly connectTimeoutMs: number;
@@ -391,6 +393,7 @@ export class NodeRelayClient {
     this.onTakeoverViewerRtt = options.onTakeoverViewerRtt;
     this.onTakeoverWsInput = options.onTakeoverWsInput;
     this.onStatusChange = options.onStatusChange;
+    this.onConnected = options.onConnected;
     this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     this.reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
@@ -606,6 +609,13 @@ export class NodeRelayClient {
       this.reconnectAttempt = 0;
       this.lastConnectedAt = new Date().toISOString();
       this.updateStatus("connected", null);
+      if (this.onConnected) {
+        try {
+          this.onConnected();
+        } catch {
+          // Isolate observer callback failures from tunnel lifecycle stability.
+        }
+      }
       this.startPingLoop(ws);
     });
 

@@ -431,7 +431,8 @@ describe("Portal policy notifications", () => {
             status: "online",
             transport: "relay",
             lastSeenAt: new Date(now).toISOString(),
-            serviceUpdate: {installMode:"managed", canRemoteUpdate:true, activeTabs:0, updateState:"current"},
+            serviceUpdate: {installMode:"managed", canRemoteUpdate:true, activeTabs:0, updateState:"current", environment:"beta",
+              channel:"beta", serviceState:"registered", latestVersion:"0.1.0-beta.22"},
             loginService: "installed",
           },
           {

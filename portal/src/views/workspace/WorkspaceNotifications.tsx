@@ -7,6 +7,7 @@ import { LiveChallengeBanner } from "../../components/LiveChallengeBanner";
 import { SessionIcons } from "../../components/LiveSessions";
 import { NotificationAge } from "../../components/NotificationAge";
 import { PolicyRequestActions } from "../../components/PolicyRequestActions";
+import { ReviewUpdates } from "../../components/ReviewUpdates";
 import { ProfilePolicies, type SiteCustomizePayload } from "../../components/ProfilePolicies";
 import { Recovery } from "../../components/Recovery";
 import { SegmentedControl } from "../../components/SegmentedControl";
@@ -22,7 +23,6 @@ import type {
   PortalLiveChallenge,
   PortalMode,
   PortalNode,
-  PortalNodeUpdateResult,
   PortalOriginPolicy,
   PortalOwnedDevicePairing,
   PortalPolicyProposal,
@@ -42,6 +42,8 @@ import {
   type PortalSystemAdvisory,
 } from "../../utils/notifications";
 import { jsonEqual } from "../../utils/snapshot-diff";
+import { LANE_LABEL, LOCAL_UPDATE_LANES, installKey, isSelectable } from "../../utils/update-plan";
+import { useNodeUpdates } from "./useNodeUpdates";
 import {
   formatExpiry,
   formatHost,
@@ -219,8 +221,6 @@ export function WorkspaceNotifications({
   const [localDismissedPairings, setLocalDismissedPairings] = useState<Record<string, true>>({});
   const [denyingPairingId, setDenyingPairingId] = useState<string | null>(null);
   const [updatesExpanded, setUpdatesExpanded] = useState(false);
-  const [updatingNodes, setUpdatingNodes] = useState<Record<string, boolean>>({});
-  const [updateResults, setUpdateResults] = useState<Record<string, PortalNodeUpdateResult>>({});
 
   const [localResolvedChallengeIds, setLocalResolvedChallengeIds] = useState<Record<string, true>>({});
   const resolvedChallengeIds = controlledResolvedChallengeIds ?? localResolvedChallengeIds;
@@ -311,6 +311,7 @@ export function WorkspaceNotifications({
       status,
       referenceVersion: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : status.version,
       env,
+      authorizedLanes: mode === "local" ? LOCAL_UPDATE_LANES : undefined,
       ownedDevicePairings,
       vaultPluginProposals,
       resolvedProposalIds: resolvedProposals,
@@ -347,7 +348,6 @@ export function WorkspaceNotifications({
   const {
     challenges: pendingChallenges,
     outdatedNodes,
-    updateTargetVersion,
     updateGroupId,
     updateReleaseUrl,
     visibleRecoveries,
@@ -550,74 +550,45 @@ export function WorkspaceNotifications({
     );
   });
   type Device = (typeof outdatedNodes)[number];
-  const updateInfo = (item: Device) => nodes.find(n => n.id === item.nodeId)?.serviceUpdate;
-  const canUpdate = (item: Device) => item.status === "online" && !!adapter.triggerNodeUpdate &&
-    updateInfo(item)?.canRemoteUpdate === true;
-  const updateState = (item: Device) => {
-    const info = updateInfo(item);
-    if (updatingNodes[item.nodeId]) return "pending";
-    if (info?.updateVersion === item.targetVersion) return info.updateState;
-    if (!info || item.status !== "online") return;
-    if (info.updateState === "current" && updateResults[item.nodeId]?.status === "pending") return;
-    return updateResults[item.nodeId]?.status;
-  };
-  const labels: Record<string,string> = {pending:"Queued…", downloading:"Downloading…", waiting:"Waiting for idle", restarting:"Restarting…"};
-  const available = outdatedNodes.filter(item => canUpdate(item) && !labels[updateState(item) ?? ""]);
-  const refreshPending = outdatedNodes.some(item => Boolean(labels[updateState(item) ?? ""]));
-  useEffect(() => {
-    if (!refreshPending) return;
-    const timer = window.setInterval(onRefresh, 3000);
-    return () => window.clearInterval(timer);
-  }, [refreshPending, onRefresh]);
-
-  const triggerSingleNodeUpdate = async (item: Device) => {
-    if (!canUpdate(item) || readOnly) return;
-    const {nodeId, targetVersion} = item;
-    setUpdatingNodes(prev => ({...prev, [nodeId]:true}));
-    try {
-      const result = await adapter.triggerNodeUpdate!(nodeId, targetVersion);
-      setUpdateResults(prev => ({...prev, [nodeId]:result}));
-      if (!result.ok || result.status === "managed_externally") onNotify?.(result.message, "danger");
-    } catch {
-      setUpdateResults(prev => ({...prev, [nodeId]:{ok:false,status:"error",message:"Device unreachable."}}));
-      onNotify?.("Device unreachable.", "danger");
-    } finally {
-      setUpdatingNodes(prev => ({...prev,[nodeId]:false}));
-      onRefresh();
-    }
-  };
+  const updates = useNodeUpdates({ adapter, nodes, outdated: outdatedNodes, readOnly, onRefresh, onNotify });
+  const updateRows = updates.rows;
+  const idle = (item: Device) => !updates.stateOf(item) || updates.stateOf(item)!.terminal;
+  const available = updateRows.filter(item => isSelectable(item) && idle(item));
 
   const renderUpdate = (item: Device, primary = false) => {
-    const state = updateState(item) ?? "";
-    const busy = labels[state];
-    if (!busy && !canUpdate(item)) {
-      return <button type="button" className="btn-secondary btn-sm"
-        title={item.status === "online" ? "Manual update" : "Offline"}
-        onClick={() => onCopyCommand("hansonhub update", "update command")}>Copy command</button>;
+    const state = updates.stateOf(item);
+    if (state && !state.terminal) {
+      return <span className="notif-update-state" role="status">{state.label}…</span>;
     }
-    const failed = state === "failed" || state === "managed_externally" || updateResults[item.nodeId]?.ok === false;
-    return <button type="button" className={primary ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
-      disabled={!!busy || readOnly} onClick={() => void triggerSingleNodeUpdate(item)}
-      title={failed ? "Update failed. Retry when ready." : "Restart when idle"}>
-      {busy || (failed ? "Retry" : "Update")}
-    </button>;
+    if (state?.phase === "updated") return <span className="notif-update-state is-done" role="status">Updated</span>;
+    const reviewable = isSelectable(item) && !!adapter.triggerNodeUpdate;
+    if (reviewable) {
+      return <button type="button" className={primary ? "btn-primary btn-sm" : "btn-secondary btn-sm"} disabled={readOnly}
+        title={state?.failed ? "Update failed. Review and retry." : "Restarts when idle"}
+        onClick={() => updates.openReview(updateRows, installKey(item))}>
+        {state?.failed ? "Retry" : "Update"}
+      </button>;
+    }
+    if (item.eligibility === "offline" || item.eligibility === "unauthorized") {
+      return <span className="notif-update-state" title={item.reason}>{item.eligibility === "offline" ? "Offline" : `Sign in to ${LANE_LABEL[item.lane]}`}</span>;
+    }
+    return <button type="button" className="btn-secondary btn-sm" title={item.reason}
+      onClick={() => onCopyCommand(item.command, "update command")}>Copy command</button>;
   };
-
-  const triggerAllNodeUpdates = async () => {
-    if (!available.length || readOnly) return;
-    const tabs = available.reduce((n,item) => n + (updateInfo(item)?.activeTabs ?? 0), 0);
-    const names = available.map(item => item.nodeName).join(", ");
-    if (!window.confirm(`Update ${names}? ${outdatedNodes.length - available.length} skipped. ${tabs} active tabs. Restarts wait for idle.`)) return;
-    setUpdatesExpanded(true);
-    await Promise.all(available.map(triggerSingleNodeUpdate));
+  const renderDetail = (item: Device) => {
+    const state = updates.stateOf(item);
+    const text = state?.reason ?? (state ? undefined : item.reason);
+    return text ? <small className="notif-update-reason">{text}</small> : null;
   };
+  const laneBadge = (item: Device) => <span className="impact-state-pill is-muted notif-lane-badge">{LANE_LABEL[item.lane]}</span>;
+  const updateDevices = new Set(updateRows.map(item => item.deviceKey)).size;
 
   const hasRequestsTier =
     systemRequests.length > 0 ||
     pendingOwnedPairings.length > 0 ||
     actionAdvisories.length > 0 ||
     derivedNotifications.providerIssues.length > 0 ||
-    outdatedNodes.length > 0 ||
+    updateRows.length > 0 ||
     pendingVaultPlugins.length > 0 ||
     hasProfilePendingRequests ||
     ownershipBuckets.otherSettings.length > 0 ||
@@ -901,130 +872,100 @@ export function WorkspaceNotifications({
             );
           })}
           {actionAdvisories.map(renderAdvisoryRow)}
-          {outdatedNodes.length > 0 && updateTargetVersion && updateGroupId && (
-            outdatedNodes.length === 1 ? (() => {
-              const item = outdatedNodes[0]!;
+          {updateRows.length > 0 && (() => {
+            const groupId = updateGroupId ?? "advisory:daemon-update:progress";
+            const canDismiss = Boolean(updateGroupId) && !updates.active;
+            const dismiss = canDismiss ? (
+              <button type="button" className="icon-btn notif-dismiss" aria-label="Dismiss daemon updates" title="Dismiss"
+                onClick={() => updateDismissedAdvisoryIds((prev) => new Set([...prev, updateGroupId!]))}>
+                <PortalIcon name="close" size={13} />
+              </button>
+            ) : null;
+            if (updateRows.length === 1) {
+              const item = updateRows[0]!;
               return (
-                <div className="notif-update-card" data-focus-id={updateGroupId}>
+                <div className="notif-update-card" data-focus-id={groupId}>
                   <div className="line-row notif-provider-row notif-update-row">
                     <div className="notif-provider-identity">
-                      <span className="icon-bay" aria-hidden="true">
-                        <BrandMark size={16} />
-                      </span>
+                      <span className="icon-bay" aria-hidden="true"><BrandMark size={16} /></span>
                       <div className="notif-update-copy">
                         <div className="notif-update-title-inline">
                           <OsIdentityIcon platform={item.platform} size={13} decorative />
                           <strong>{item.nodeName}</strong>
+                          {laneBadge(item)}
                         </div>
-                        <small className="notif-version-delta mono">
-                          {formatVersionDelta(item.currentVersion, item.targetVersion)}
-                        </small>
+                        <small className="notif-version-delta mono">{formatVersionDelta(item.currentVersion, item.targetVersion)}</small>
+                        {renderDetail(item)}
                       </div>
                     </div>
                     <div className="notif-card-actions">
                       {renderUpdate(item, true)}
-                      <button
-                        type="button"
-                        className="icon-btn notif-dismiss"
-                        aria-label={`Dismiss daemon update v${updateTargetVersion}`}
-                        title="Dismiss"
-                        onClick={() =>
-                          updateDismissedAdvisoryIds((prev) => new Set([...prev, updateGroupId]))
-                        }
-                      >
-                        <PortalIcon name="close" size={13} />
-                      </button>
+                      {dismiss}
                     </div>
                   </div>
-
                 </div>
               );
-            })() : (() => {
-              return (
-                <div className="notif-update-card is-multi" data-focus-id={updateGroupId}>
-                  <div className="line-row notif-provider-row notif-update-row">
-                    <button
-                      type="button"
-                      className="notif-update-toggle"
-                      aria-expanded={updatesExpanded}
-                      onClick={() => setUpdatesExpanded((prev) => !prev)}
-                    >
-                      <span className="icon-bay" aria-hidden="true">
-                        <BrandMark size={16} />
-                      </span>
-                      <div className="notif-update-copy">
-                        <div className="notif-update-title-inline">
-                          <strong>{outdatedNodes.length} updates</strong>
-                          <PortalIcon
-                            name="chevronDown"
-                            size={13}
-                            className={updatesExpanded ? "disclosure-caret is-open" : "disclosure-caret"}
-                          />
-                        </div>
-                        <small className="notif-version-delta mono">
-                          → {[...new Set(outdatedNodes.map(item => "v" + item.targetVersion))].join(" / ")}
-                        </small>
+            }
+            return (
+              <div className="notif-update-card is-multi" data-focus-id={groupId}>
+                <div className="line-row notif-provider-row notif-update-row">
+                  <button type="button" className="notif-update-toggle" aria-expanded={updatesExpanded}
+                    onClick={() => setUpdatesExpanded((prev) => !prev)}>
+                    <span className="icon-bay" aria-hidden="true"><BrandMark size={16} /></span>
+                    <div className="notif-update-copy">
+                      <div className="notif-update-title-inline">
+                        <strong>{updateRows.length} updates · {updateDevices} {updateDevices === 1 ? "device" : "devices"}</strong>
+                        <PortalIcon name="chevronDown" size={13} className={updatesExpanded ? "disclosure-caret is-open" : "disclosure-caret"} />
                       </div>
+                      <small className="notif-version-delta mono">
+                        → {[...new Set(updateRows.map(item => "v" + item.targetVersion))].join(" / ")}
+                      </small>
+                    </div>
+                  </button>
+                  <div className="notif-card-actions">
+                    <button type="button" className="btn-primary btn-sm" disabled={!available.length || readOnly || !adapter.triggerNodeUpdate}
+                      onClick={() => updates.openReview(updateRows)}>
+                      {`Update all (${available.length})`}
                     </button>
-                    <div className="notif-card-actions">
-                      <button
-                        type="button"
-                        className="btn-primary btn-sm"
-                        disabled={!available.length || readOnly}
-                        title={available.map(item => item.nodeName).join(", ")}
-                        onClick={() => void triggerAllNodeUpdates()}
-                      >
-                        {`Update Fleet (${available.length})`}
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn notif-dismiss"
-                        aria-label={`Dismiss daemon updates to v${updateTargetVersion}`}
-                        title="Dismiss"
-                        onClick={() =>
-                          updateDismissedAdvisoryIds((prev) => new Set([...prev, updateGroupId]))
-                        }
-                      >
-                        <PortalIcon name="close" size={13} />
-                      </button>
-                    </div>
+                    {dismiss}
                   </div>
-                  {updatesExpanded && (
-                    <div className="notif-update-list" role="list" aria-label="Outdated devices">
-                      {outdatedNodes.map((item) => {
-                        return (
-                          <div key={item.nodeId} className="notif-update-device" role="listitem">
-                            <div className="notif-update-device-row">
-                              <div className="notif-update-device-info">
-                                <span className="policy-profile-device">
-                                  <OsIdentityIcon platform={item.platform} size={12} decorative />
-                                  <span>{item.nodeName}</span>
-                                </span>
-                                <small className="notif-version-delta mono">
-                                  v{item.currentVersion} → v{item.targetVersion}
-                                </small>
-                              </div>
-                              {renderUpdate(item)}
-                            </div>
-
-                          </div>
-                        );
-                      })}
-                      {updateReleaseUrl && (
-                        <a
-                          className="notif-update-release-link"
-                          href={updateReleaseUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          View release notes
-                        </a>
-                      )}
-                    </div>
-                  )}
                 </div>
-              );
-            })()
+                {updates.failedCount > 0 && (
+                  <div className="notif-update-failed" role="status">
+                    <span>{updates.failedCount} failed</span>
+                    <button type="button" className="btn-secondary btn-sm" onClick={updates.retryFailed} disabled={updates.busy || readOnly}>Retry failed only</button>
+                    <button type="button" className="btn-ghost btn-sm" onClick={updates.dismissFailed}>Clear</button>
+                  </div>
+                )}
+                {updatesExpanded && (
+                  <div className="notif-update-list" role="list" aria-label="Outdated installations">
+                    {updateRows.map((item) => (
+                      <div key={installKey(item)} className="notif-update-device" role="listitem">
+                        <div className="notif-update-device-row">
+                          <div className="notif-update-device-info">
+                            <span className="policy-profile-device">
+                              <OsIdentityIcon platform={item.platform} size={12} decorative />
+                              <span>{item.nodeName}</span>
+                              {laneBadge(item)}
+                            </span>
+                            <small className="notif-version-delta mono">v{item.currentVersion} → v{item.targetVersion}</small>
+                            {renderDetail(item)}
+                          </div>
+                          {renderUpdate(item)}
+                        </div>
+                      </div>
+                    ))}
+                    {updateReleaseUrl && (
+                      <a className="notif-update-release-link" href={updateReleaseUrl} target="_blank" rel="noopener noreferrer">View release notes</a>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+          {updates.review && (
+            <ReviewUpdates items={updates.review.items} initial={updates.review.initial} busy={updates.busy} readOnly={readOnly}
+              onConfirm={(selected) => void updates.confirm(selected)} onClose={updates.closeReview} />
           )}
           {derivedNotifications.providerIssues.map((issue) => {
             const issueNode = nodeById.get(issue.nodeId);
@@ -1061,7 +1002,7 @@ export function WorkspaceNotifications({
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
                 <div className="site-origin-line">
-                  <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
+                  <strong>Use local vault adapter {item.adapterId.length > 28 ? `${item.adapterId.slice(0, 27)}…` : item.adapterId}</strong>
                   <NotificationAge timestamp={item.createdAt} nowMs={nowTick} />
                 </div>
                 <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
