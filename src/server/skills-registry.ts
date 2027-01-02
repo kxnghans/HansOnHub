@@ -380,6 +380,24 @@ function loadScopedSkills(scope: SkillCatalogScope): Map<string, LoadedSkillEntr
           if (nested) byName.set(nested.summary.name, nested);
         }
       }
+
+      // 3e. Flat drop-in user-authored playbooks: <HANSONHUB_HOME>/skills/<skillName>/SKILL.md
+      // Skips reserved scope directories and never overwrites a built-in or scoped skill already loaded.
+      const reservedLocalDirs = new Set(["vaults", "device", "profiles", "sites"]);
+      for (const skillName of listSubdirs(userSkillsRootReal)) {
+        if (reservedLocalDirs.has(skillName.toLowerCase())) continue;
+        const loaded = loadSkillDirectory({
+          dirPath: path.join(userSkillsRootReal, skillName),
+          fallbackName: skillName,
+          scope: "device",
+          trustLabel: "[USER-AUTHORED PLAYBOOK]",
+          version: "local",
+          allowedRootReal: userSkillsRootReal,
+        });
+        if (loaded && !byName.has(loaded.summary.name)) {
+          byName.set(loaded.summary.name, loaded);
+        }
+      }
     }
   }
 

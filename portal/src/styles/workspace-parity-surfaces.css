@@ -900,6 +900,10 @@
   padding-right: 40px;
 }
 
+.complete-form-select {
+  padding-right: 36px;
+}
+
 .complete-form-reveal-btn {
   position: absolute;
   right: 4px;
@@ -959,7 +963,7 @@
 
 .complete-form-save-copy {
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .skills-panel-head {

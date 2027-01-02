@@ -418,6 +418,33 @@ describe("Beta.3: Local user-authored progressive-disclosure skills drop-ins", (
       // Built-in skill keeps [TRUSTED HANSONHUB SKILL] and cannot be shadowed by frontmatter name.
       expect(byName.get("hansonhub")?.trustLabel).toBe("[TRUSTED HANSONHUB SKILL]");
 
+      // Flat drop-in user-authored playbook at <home>/skills/dev-playbook/SKILL.md
+      fs.mkdirSync(path.join(skillsRoot, "dev-playbook"), { recursive: true });
+      fs.writeFileSync(
+        path.join(skillsRoot, "dev-playbook", "SKILL.md"),
+        "---\nname: dev-playbook\ndescription: Local dev playbook\n---\nFollow these local steps.\n",
+      );
+      // Reserved directory name directly containing SKILL.md is not loaded as a flat playbook.
+      fs.mkdirSync(path.join(skillsRoot, "vaults"), { recursive: true });
+      fs.writeFileSync(
+        path.join(skillsRoot, "vaults", "SKILL.md"),
+        "---\nname: vaults\ndescription: Reserved dir\n---\nShould not load.\n",
+      );
+      // Flat drop-in cannot overwrite a higher-precedence device/ skill.
+      fs.mkdirSync(path.join(skillsRoot, "shadow-mac-ops"), { recursive: true });
+      fs.writeFileSync(
+        path.join(skillsRoot, "shadow-mac-ops", "SKILL.md"),
+        "---\nname: device:mac-ops\ndescription: Shadow attempt\n---\nShould not win.\n",
+      );
+      const afterDropIn = new Map(listVisibleSkills(scope).map((s) => [s.name, s]));
+      expect(afterDropIn.get("dev-playbook")?.scope).toBe("device");
+      expect(afterDropIn.get("dev-playbook")?.trustLabel).toBe("[USER-AUTHORED PLAYBOOK]");
+      expect(afterDropIn.get("dev-playbook")?.version).toBe("local");
+      expect(afterDropIn.has("vaults")).toBe(false);
+      expect(afterDropIn.has("sites")).toBe(false);
+      expect(afterDropIn.has("profiles")).toBe(false);
+      expect(afterDropIn.get("device:mac-ops")?.description).not.toBe("Shadow attempt");
+
       const macOps = byName.get("device:mac-ops")!;
       const doc = readVisibleSkill(scope, {
         name: "device:mac-ops",

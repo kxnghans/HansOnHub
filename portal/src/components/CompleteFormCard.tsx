@@ -383,7 +383,7 @@ export function CompleteFormCard({
               {field.inputType === "select" ? (
                 <select
                   id={inputId}
-                  className="select-input"
+                  className="select-input complete-form-select"
                   value={value}
                   required={field.required}
                   disabled={busy}
