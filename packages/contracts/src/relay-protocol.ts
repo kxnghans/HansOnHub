@@ -331,6 +331,8 @@ export interface RelayTakeoverSubscribeFrame {
   active: boolean;
   /** Optional measured viewer RTT (ms) used by the node for adaptive quality stepping. */
   rttMs?: number;
+  /** Optional live count of remote viewers currently attached through the Relay DO. */
+  viewerCount?: number;
 }
 
 export interface RelayTakeoverStreamEndedFrame {
@@ -950,11 +952,19 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
       typeof record.rttMs === "number" && Number.isFinite(record.rttMs) && record.rttMs >= 0 && record.rttMs <= 60_000
         ? Math.round(record.rttMs)
         : undefined;
+    const viewerCount =
+      typeof record.viewerCount === "number" &&
+      Number.isInteger(record.viewerCount) &&
+      record.viewerCount >= 0 &&
+      record.viewerCount <= 64
+        ? record.viewerCount
+        : undefined;
     return {
       type: "takeover_subscribe",
       profileId: record.profileId,
       active: record.active,
       ...(rttMs !== undefined ? { rttMs } : {}),
+      ...(viewerCount !== undefined ? { viewerCount } : {}),
     };
   }
 

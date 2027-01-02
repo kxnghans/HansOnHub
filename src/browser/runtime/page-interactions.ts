@@ -39,6 +39,7 @@ export async function runtimeEmitAgentVisualAction(
   telemetry?: AgentVisualActionEvent,
 ): Promise<void> {
   const streamActive = ctx.takeoverSessions.isActive(profileId);
+  const watchActive = streamActive && ctx.takeoverSessions.getMode(profileId) !== "control";
   const event =
     telemetry ??
     createAgentVisualActionEvent({
@@ -55,8 +56,8 @@ export async function runtimeEmitAgentVisualAction(
   }
   const handle = ctx.launcher.getAttachedHandle(profileId);
   const isHeaded = Boolean(handle && !handle.state.headless);
-  if (isHeaded || streamActive) {
-    await showAgentVisualAction(page, overlay).catch(() => {});
+  if (isHeaded || watchActive) {
+    await showAgentVisualAction(page, overlay, { waitForArrival: watchActive || isHeaded }).catch(() => {});
   }
 }
 
@@ -224,6 +225,11 @@ export async function runtimeInteract(
       beforeDispatch: action.type === "wait" || action.type === "dialog" ? undefined : verifyTargetStable,
       onVisualAction: (page, overlay, telemetry) =>
         runtimeEmitAgentVisualAction(ctx, safeId, page, overlay, telemetry),
+      isWatched: () => {
+        if (ctx.takeoverSessions.isActive(safeId)) return true;
+        const attached = ctx.launcher.getAttachedHandle(safeId);
+        return Boolean(attached && !attached.state.headless);
+      },
     }).catch(async (err: unknown) => {
       if (
         err instanceof HansonError &&

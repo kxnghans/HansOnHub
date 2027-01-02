@@ -152,6 +152,11 @@ export interface NodeRelayClientOptions {
     onClose?: () => void,
   ) => () => void;
   onTakeoverViewerRtt?: (profileId: string, rttMs: number) => void;
+  onTakeoverViewerCount?: (
+    profileId: string,
+    count: number,
+    options?: { pushIfUnchanged?: boolean },
+  ) => void;
   onTakeoverWsInput?: (
     profileId: string,
     event: RelayTakeoverMotionEvent,
@@ -331,6 +336,7 @@ export class NodeRelayClient {
   private readonly dispatchTakeover?: RelayTakeoverDispatcher;
   private readonly subscribeTakeoverStream?: NodeRelayClientOptions["subscribeTakeoverStream"];
   private readonly onTakeoverViewerRtt?: NodeRelayClientOptions["onTakeoverViewerRtt"];
+  private readonly onTakeoverViewerCount?: NodeRelayClientOptions["onTakeoverViewerCount"];
   private readonly onTakeoverWsInput?: NodeRelayClientOptions["onTakeoverWsInput"];
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly takeoverStreamUnsubs = new Map<string, () => void>();
@@ -389,6 +395,7 @@ export class NodeRelayClient {
     this.dispatchTakeover = options.dispatchTakeover;
     this.subscribeTakeoverStream = options.subscribeTakeoverStream;
     this.onTakeoverViewerRtt = options.onTakeoverViewerRtt;
+    this.onTakeoverViewerCount = options.onTakeoverViewerCount;
     this.onTakeoverWsInput = options.onTakeoverWsInput;
     this.onStatusChange = options.onStatusChange;
     this.connectTimeoutMs = Math.max(100, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
@@ -821,10 +828,12 @@ export class NodeRelayClient {
           // Isolate adaptive quality errors.
         }
       }
-      // ACK telemetry is not a new viewer. Re-subscribing here replays the
-      // cached JPEG and restarts the quiet watchdog on every RTT report.
-      if (frame.active && frame.rttMs !== undefined) return;
       if (!frame.active) {
+        try {
+          this.onTakeoverViewerCount?.(frame.profileId, 0);
+        } catch {
+          // Isolate viewer count callback errors.
+        }
         const unsub = this.takeoverStreamUnsubs.get(frame.profileId);
         if (unsub) {
           this.takeoverStreamUnsubs.delete(frame.profileId);
@@ -832,14 +841,25 @@ export class NodeRelayClient {
         }
         return;
       }
-      if (!this.subscribeTakeoverStream) {
+      // ACK telemetry or additional viewer join/leave on an already-subscribed stream:
+      // update viewer count in place without tearing down the live subscription (no pause/hiccup)
+      // while letting setRelayViewerCount immediately push the latest frame + count to new joiners.
+      if (frame.active && (frame.rttMs !== undefined || this.takeoverStreamUnsubs.has(frame.profileId))) {
+        const isFreshJoin = frame.rttMs === undefined;
+        const reportedCount = frame.viewerCount ?? (isFreshJoin ? 1 : undefined);
+        if (reportedCount !== undefined) {
+          try {
+            this.onTakeoverViewerCount?.(frame.profileId, reportedCount, {
+              pushIfUnchanged: isFreshJoin,
+            });
+          } catch {
+            // Isolate viewer count callback errors.
+          }
+        }
         return;
       }
-      const existing = this.takeoverStreamUnsubs.get(frame.profileId);
-      if (existing) {
-        // Re-subscribing after session replacement replaces any stale listener handle cleanly.
-        this.takeoverStreamUnsubs.delete(frame.profileId);
-        try { existing(); } catch { /* ignore */ }
+      if (!this.subscribeTakeoverStream) {
+        return;
       }
       // Share the tunnel with control replies without accumulating a FIFO of
       // obsolete screen images. Keep one trailing repaint until TCP drains.
@@ -889,7 +909,15 @@ export class NodeRelayClient {
           },
         );
         // A missing or expired session may close during subscribe itself.
-        if (disposed) detach();
+        if (disposed) {
+          detach();
+        } else if (frame.viewerCount !== undefined) {
+          try {
+            this.onTakeoverViewerCount?.(frame.profileId, frame.viewerCount);
+          } catch {
+            // Isolate viewer count callback errors.
+          }
+        }
       } catch {
         unsub();
       }

@@ -1,0 +1,342 @@
+import { describe, expect, test } from "bun:test";
+import type { Page } from "playwright-core";
+import { createElement } from "../../../portal/node_modules/react";
+import { renderToStaticMarkup } from "../../../portal/node_modules/react-dom/server";
+import {
+  AGENT_OVERLAY_HOST_ID,
+  buildSafeAgentActionLabel,
+  hideAgentVisualOverlay,
+  showAgentVisualAction,
+} from "../../../src/browser/page/agent-visual-overlay";
+import {
+  dispatchWheelWithSmoothing,
+  inferScrollDirection,
+} from "../../../src/browser/page/interaction/visual-scroll";
+import {
+  TakeoverSessionManager,
+  snapshotToStreamPacket,
+  type TakeoverFrameSnapshot,
+} from "../../../src/browser/takeover-session";
+import { decodeTakeoverStreamPacket } from "@hansonhub/contracts/relay-protocol";
+import {
+  extractFrame,
+  extractUnchangedMetadata,
+  mergeUnchangedFrameMetadata,
+  samePreviewMetadata,
+} from "../../../portal/src/components/recovery/protocol";
+import { TakeoverTopHud } from "../../../portal/src/components/recovery/hud/TakeoverTopHud";
+import type { PortalAdapter, TakeoverFrameSnapshot as PortalFrameSnapshot } from "../../../portal/src/types";
+
+function createMockTakeoverPage() {
+  const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const cdpListeners = new Map<string, Array<(payload: unknown) => void>>();
+  let captureCount = 0;
+
+  const cdp = {
+    send: async (method: string, params?: Record<string, unknown>) => {
+      cdpCalls.push({ method, params });
+      if (method === "Page.captureScreenshot") {
+        captureCount += 1;
+        return { data: Buffer.from(`shot-${captureCount}`).toString("base64") };
+      }
+      return {};
+    },
+    on: (event: string, fn: (payload: unknown) => void) => {
+      const list = cdpListeners.get(event) ?? [];
+      list.push(fn);
+      cdpListeners.set(event, list);
+    },
+    detach: async () => {},
+  };
+
+  const page = {
+    url: () => "https://app.example.com/dashboard",
+    title: async () => "Dashboard",
+    isClosed: () => false,
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    evaluate: async () => null,
+    once: () => {},
+    on: () => {},
+    off: () => {},
+    context: () => ({
+      newCDPSession: async () => cdp,
+      pages: () => [page],
+    }),
+  };
+
+  const emitFrame = (label: string, sessionId: number) => {
+    const data = Buffer.from(label).toString("base64");
+    for (const fn of cdpListeners.get("Page.screencastFrame") ?? []) {
+      fn({ data, sessionId, metadata: { deviceWidth: 1280, deviceHeight: 800 } });
+    }
+  };
+
+  return { page, cdpCalls, emitFrame };
+}
+
+describe("Watch 60 FPS streaming, multi-viewer enforcement, and live viewerCount", () => {
+  test("Watch mode streams at full 60 FPS (everyNthFrame=1, no 80ms cap) and immediately pushes agent actions", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    const frames: TakeoverFrameSnapshot[] = [];
+
+    try {
+      await manager.start("work", mock.page as never, { mode: "watch", sessionId: "viewer-a" });
+      const startCall = mock.cdpCalls.find((c) => c.method === "Page.startScreencast");
+      expect(startCall?.params?.everyNthFrame).toBe(1);
+
+      const unsub = manager.subscribe("work", (f) => frames.push(f), { emitLatest: true, source: "local" });
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.viewerCount).toBe(1);
+
+      // Two frames spaced 20ms apart MUST both deliver in Watch mode (old 80ms cap would defer/drop).
+      mock.emitFrame("frame-1", 1);
+      await Bun.sleep(20);
+      mock.emitFrame("frame-2", 2);
+      expect(frames.map((f) => f.base64).slice(-2)).toEqual([
+        Buffer.from("frame-1").toString("base64"),
+        Buffer.from("frame-2").toString("base64"),
+      ]);
+
+      // Recording an agent action pushes updated telemetry to active Watch viewers immediately.
+      const beforeActionCount = frames.length;
+      manager.recordAgentAction("work", {
+        type: "scroll",
+        label: "Scrolling down",
+        ts: Date.now(),
+      });
+      expect(frames.length).toBe(beforeActionCount + 1);
+      expect(frames.at(-1)?.agentAction?.label).toBe("Scrolling down");
+
+      unsub();
+    } finally {
+      await manager.stopAll();
+    }
+  });
+
+  test("tracks live local + relay viewerCount accurately (1 -> 2 -> 3 -> 1) and enforces 60 FPS for multi-viewer sessions", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    const viewer1Frames: TakeoverFrameSnapshot[] = [];
+    const viewer2Frames: TakeoverFrameSnapshot[] = [];
+
+    try {
+      // Even if a session starts throttled (everyNthFrame=3, minFrameIntervalMs=60), joining a 2nd viewer forces 60 FPS.
+      await manager.start("work", mock.page as never, {
+        mode: "watch",
+        sessionId: "viewer-1",
+        everyNthFrame: 3,
+        minFrameIntervalMs: 60,
+      });
+
+      const unsub1 = manager.subscribe("work", (f) => viewer1Frames.push(f), { emitLatest: true, source: "local" });
+      expect(manager.getViewerCount("work")).toBe(1);
+      expect(viewer1Frames.at(-1)?.viewerCount).toBe(1);
+
+      const unsub2 = manager.subscribe("work", (f) => viewer2Frames.push(f), { emitLatest: true, source: "local" });
+      expect(manager.getViewerCount("work")).toBe(2);
+      expect(viewer1Frames.at(-1)?.viewerCount).toBe(2);
+      expect(viewer2Frames.at(-1)?.viewerCount).toBe(2);
+
+      // Multi-viewer join triggers a 60 FPS screencast restart with everyNthFrame=1.
+      await Bun.sleep(10);
+      const latestStart = [...mock.cdpCalls].reverse().find((c) => c.method === "Page.startScreencast");
+      expect(latestStart?.params?.everyNthFrame).toBe(1);
+
+      // Relay viewer joins alongside the 2 local viewers -> total 3!
+      manager.setRelayViewerCount("work", 1, { pushIfUnchanged: true });
+      expect(manager.getViewerCount("work")).toBe(3);
+      expect(viewer1Frames.at(-1)?.viewerCount).toBe(3);
+
+      // Binary stream packet encodes viewerCount cleanly in the header.
+      const packet = snapshotToStreamPacket(viewer1Frames.at(-1)!);
+      const decoded = decodeTakeoverStreamPacket(packet);
+      expect(decoded?.header.viewerCount).toBe(3);
+
+      // Relay viewer leaves and local viewer 2 leaves -> drops back to 1.
+      manager.setRelayViewerCount("work", 0);
+      expect(manager.getViewerCount("work")).toBe(2);
+      unsub2();
+      expect(manager.getViewerCount("work")).toBe(1);
+      expect(viewer1Frames.at(-1)?.viewerCount).toBe(1);
+
+      unsub1();
+    } finally {
+      await manager.stopAll();
+    }
+  });
+});
+
+describe("Agent visual overlay: persistent cursor, tip-pulse without element box, and smooth scrolling", () => {
+  test("removes element bounding border boxes, keeps persistent cursor + tip pulse + scroll chevron, and preserves CSP/security guarantees", async () => {
+    let capturedSource = "";
+    const evalArgs: unknown[] = [];
+    const mockPage = {
+      isClosed: () => false,
+      evaluate: async (fn: unknown, arg: unknown) => {
+        capturedSource = String(fn);
+        evalArgs.push(arg);
+        return { endX: 320, endY: 240, travelMs: 0 };
+      },
+    } as unknown as Page;
+
+    await showAgentVisualAction(mockPage, {
+      type: "click",
+      label: "Clicking element",
+      x: 320,
+      y: 240,
+      box: { x: 280, y: 220, width: 80, height: 40 },
+    });
+
+    // Zero element bounding border box!
+    expect(capturedSource).not.toContain("hh-highlight");
+    // Has tip pulse, scroll directional chevron, persistent cursor (45s horizon instead of 1.9s vanish), closed Shadow DOM, zero globals/style tags.
+    expect(capturedSource).toContain("hh-ripple");
+    expect(capturedSource).toContain("hh-scroll-cue");
+    expect(capturedSource).toMatch(/45000|45_000|45e3/);
+    expect(capturedSource).toContain('attachShadow({ mode: "closed" })');
+    expect(capturedSource).not.toContain("Symbol.for");
+    expect(capturedSource).not.toContain("globalThis");
+    expect(capturedSource).not.toContain('createElement("style")');
+    expect(capturedSource).not.toContain("cssText");
+
+    // Second action with NO coordinates preserves previous cursor memory in Node WeakMap.
+    await showAgentVisualAction(mockPage, {
+      type: "scroll",
+      label: buildSafeAgentActionLabel({ type: "scroll", direction: "down" }),
+      scrollDirection: "down",
+    });
+    const secondPayload = evalArgs[1] as { prevX: number | null; prevY: number | null; scrollDirection: string | null };
+    expect(secondPayload.prevX).toBe(320);
+    expect(secondPayload.prevY).toBe(240);
+    expect(secondPayload.scrollDirection).toBe("down");
+
+    // Labels support read_page and horizontal scroll directions safely.
+    expect(buildSafeAgentActionLabel({ type: "read_page" })).toBe("Reading page");
+    expect(buildSafeAgentActionLabel({ type: "scroll", direction: "left" })).toBe("Scrolling left");
+    expect(buildSafeAgentActionLabel({ type: "wheel", direction: "right" })).toBe("Scrolling right");
+
+    // hideAgentVisualOverlay clears the host cleanly on Control handoff.
+    const removedIds: string[] = [];
+    const cleanupPage = {
+      isClosed: () => false,
+      evaluate: async (_fn: unknown, hostId: string) => {
+        removedIds.push(hostId);
+      },
+    } as unknown as Page;
+    await hideAgentVisualOverlay(cleanupPage);
+    expect(removedIds).toEqual([AGENT_OVERLAY_HOST_ID]);
+  });
+
+  test("inferScrollDirection & dispatchWheelWithSmoothing preserve exact wheel delta sum", async () => {
+    expect(inferScrollDirection({ direction: "up" })).toBe("up");
+    expect(inferScrollDirection({ deltaX: 0, deltaY: 360 })).toBe("down");
+    expect(inferScrollDirection({ deltaX: -240, deltaY: 0 })).toBe("left");
+    expect(inferScrollDirection({ deltaX: 180, deltaY: 20 })).toBe("right");
+
+    const wheelEvents: Array<{ dx: number; dy: number }> = [];
+    const page = {
+      mouse: {
+        wheel: async (dx: number, dy: number) => {
+          wheelEvents.push({ dx, dy });
+        },
+      },
+    } as unknown as Page;
+
+    await dispatchWheelWithSmoothing(page, 60, 420, true);
+    expect(wheelEvents.length).toBe(6);
+    expect(wheelEvents.reduce((s, e) => s + e.dx, 0)).toBe(60);
+    expect(wheelEvents.reduce((s, e) => s + e.dy, 0)).toBe(420);
+
+    // Unwatched background wheel remains single-shot with zero delay.
+    wheelEvents.length = 0;
+    await dispatchWheelWithSmoothing(page, 0, 420, false);
+    expect(wheelEvents).toEqual([{ dx: 0, dy: 420 }]);
+  });
+});
+
+describe("Portal Top HUD round viewer-count badge and metadata protocol", () => {
+  const stubAdapter = {
+    mode: "local",
+    loadSnapshot: async () => {
+      throw new Error("unused");
+    },
+  } as unknown as PortalAdapter;
+
+  const baseFrame: PortalFrameSnapshot = {
+    profileId: "work",
+    mimeType: "image/webp",
+    base64: "eA==",
+    width: 1280,
+    height: 800,
+    url: "https://example.com",
+    origin: "https://example.com",
+    title: "Example",
+    timestamp: "2027-01-01T00:00:00Z",
+    hasVaultEntry: false,
+    mode: "watch",
+    viewerCount: 1,
+  };
+
+  test("protocol helpers detect and merge viewerCount updates", () => {
+    const f2 = { ...baseFrame, viewerCount: 2 };
+    expect(samePreviewMetadata(baseFrame, f2)).toBe(false);
+    expect(extractFrame({ frame: baseFrame, viewerCount: 3 })?.viewerCount).toBe(3);
+    const meta = extractUnchangedMetadata({ unchanged: true, viewerCount: 2 } as never);
+    expect(meta?.viewerCount).toBe(2);
+    expect(mergeUnchangedFrameMetadata(baseFrame, meta!).viewerCount).toBe(2);
+  });
+
+  test("TakeoverTopHud renders round viewer-count badge for 1 device and multi-viewer 60 FPS state", () => {
+    const noopRef = { current: null };
+    const makeProps = (viewerCount: number) => ({
+      closeBtnRef: noopRef,
+      hudHidden: false,
+      takeover: true,
+      isWatchMode: true,
+      touchKeyboardOpen: false,
+      fullscreen: false,
+      busy: false,
+      canTakeover: true,
+      pagesExpanded: false,
+      hasMultiplePages: false,
+      openPages: [],
+      visibleOtherPages: [],
+      overflowPageCount: 0,
+      profileName: "Work",
+      adapter: stubAdapter,
+      frame: { ...baseFrame, viewerCount },
+      origin: "https://example.com",
+      displayHost: "example.com",
+      statusDotClass: "takeover-pill-dot is-live",
+      statusNote: "",
+      currentBwLabel: "Auto",
+      magnified: false,
+      fitViewport: true,
+      onClose: () => {},
+      onShowHud: () => {},
+      onTuckHud: () => {},
+      onTogglePagesExpanded: () => {},
+      onClosePagesExpanded: () => {},
+      onBeginTabChipHold: () => {},
+      onEndTabChipHold: () => {},
+      onTabChipClick: () => {},
+      onSwitchPage: () => {},
+      onCycleBandwidth: () => {},
+      onToggleMagnified: () => {},
+      onToggleFitViewport: () => {},
+      onToggleFullscreen: () => {},
+    });
+
+    const singleHtml = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(1)));
+    expect(singleHtml).toContain("takeover-viewer-badge");
+    expect(singleHtml).not.toContain("is-multi");
+    expect(singleHtml).toContain('aria-label="1 device watching live"');
+    expect(singleHtml).toContain(">1</span>");
+
+    const multiHtml = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(2)));
+    expect(multiHtml).toContain("takeover-viewer-badge is-multi");
+    expect(multiHtml).toContain('aria-label="2 devices watching live · 60 FPS"');
+    expect(multiHtml).toContain(">2</span>");
+  });
+});

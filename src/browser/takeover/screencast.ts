@@ -1,6 +1,7 @@
 import type { CDPSession } from "playwright-core";
 import {
   TAKEOVER_BANDWIDTH_PRESETS,
+  computeViewerCount,
   getFreshAgentAction,
   hashFrameData,
   safeOrigin,
@@ -203,6 +204,9 @@ export function screencastOptions(session: ActiveTakeoverSession) {
   // while swapping long/short edges for portrait phones & tablets so Super Retina OLED
   // screens never get crushed by a landscape maxHeight cap.
   const dprScale = Math.min(3, Math.max(1, session.overrideDpr));
+  // Active watch and multi-viewer streams run at full 60 FPS (everyNthFrame: 1);
+  // static pages emit 0 frames from CDP and hash-dedupe cleanly.
+  const everyNthFrame = computeViewerCount(session) > 1 ? 1 : session.everyNthFrame;
   if (session.overrideWidth !== null && session.overrideHeight !== null) {
     const isPortrait = session.overrideHeight > session.overrideWidth;
     const longEdge = Math.max(session.maxWidth, session.maxHeight);
@@ -214,7 +218,7 @@ export function screencastOptions(session: ActiveTakeoverSession) {
       quality: session.quality,
       maxWidth: Math.min(capW, Math.round(session.overrideWidth * dprScale)),
       maxHeight: Math.min(capH, Math.round(session.overrideHeight * dprScale)),
-      everyNthFrame: session.mode === "watch" ? 3 : session.everyNthFrame,
+      everyNthFrame,
     };
   }
   return {
@@ -222,8 +226,35 @@ export function screencastOptions(session: ActiveTakeoverSession) {
     quality: session.quality,
     maxWidth: session.maxWidth,
     maxHeight: session.maxHeight,
-    everyNthFrame: session.mode === "watch" ? 3 : session.everyNthFrame,
+    everyNthFrame,
   };
+}
+
+/**
+ * When 2+ devices are watching simultaneously, enforce full 60 FPS capture cadence
+ * (everyNthFrame: 1, minFrameIntervalMs <= 16) and ensure CDP screencast is active.
+ */
+export function enforceMultiViewer60Fps(
+  ctx: TakeoverRuntimeContext,
+  session: ActiveTakeoverSession,
+): void {
+  if (computeViewerCount(session) <= 1 || session.page.isClosed()) return;
+  const needsRestart = session.everyNthFrame > 1;
+  if (needsRestart) session.everyNthFrame = 1;
+  if (session.minFrameIntervalMs > 16) session.minFrameIntervalMs = 16;
+  if (needsRestart && !session.screencastPaused) {
+    const cdp = session.cdp;
+    void cdp
+      .send("Page.stopScreencast")
+      .catch(() => {})
+      .then(async () => {
+        if (ctx.sessions.get(session.profileId) !== session || session.cdp !== cdp || session.page.isClosed()) {
+          return;
+        }
+        await startCdpScreencast(cdp, session);
+      })
+      .catch(() => {});
+  }
 }
 
 /**
@@ -358,7 +389,13 @@ export function attachScreencastListener(
     }
     // Keep only the trailing repaint within a preset interval. Dropping
     // it entirely left quiet pages stale until the next watchdog probe.
-    const remaining = (session.mode === "watch" ? 80 : session.minFrameIntervalMs) - (now - session.lastFanoutAt);
+    // Both active Watch and Control pace at full 60 FPS (enforced <=16ms for 2+ viewers);
+    // subtract a 2ms jitter cushion at the 16ms preset so 60Hz VSync ticks never skip alternating frames.
+    const viewerCount = computeViewerCount(session);
+    const effectiveIntervalMs =
+      viewerCount > 1 ? Math.min(session.minFrameIntervalMs, 16) : session.minFrameIntervalMs;
+    const paceMs = effectiveIntervalMs === 16 ? 14 : effectiveIntervalMs;
+    const remaining = paceMs - (now - session.lastFanoutAt);
     if (remaining > 0 && session.latestFrame) {
       if (!session.listeners.size) return;
       session.pendingPaint = payload;
@@ -411,6 +448,7 @@ export function attachScreencastListener(
       prevSnap.bandwidthProfile === session.bandwidthProfile &&
       prevSnap.url === url &&
       prevSnap.agentAction?.ts === freshAgentAction?.ts &&
+      prevSnap.viewerCount === viewerCount &&
       prevSnap.width === width &&
       prevSnap.height === height &&
       prevSnap.barrier?.barrierKind === session.lastBarrier?.barrierKind &&
@@ -433,6 +471,7 @@ export function attachScreencastListener(
       mode: session.mode,
       suspendedAgents: session.mode === "control",
       agentAction: freshAgentAction,
+      viewerCount,
       frameHash: keepSettled ? prevSnap.frameHash : frameHash,
       frameRevision: session.frameRevision,
       publicKeyPem: session.publicKeyPem,

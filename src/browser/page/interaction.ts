@@ -190,6 +190,7 @@ async function executeInteractionOnPage(
       canUseSourceOrigin,
       beforeDispatch,
       emitVisual,
+      isWatched: params.isWatched,
     });
   } finally {
     if (!action.selector.startsWith("@e")) await handle.dispose().catch(() => {});

@@ -32,6 +32,7 @@ import {
   MAX_EVALUATE_TIMEOUT_MS,
   type PageActionContext,
 } from "./types";
+import { revealTargetForViewer } from "./visual-scroll";
 
 /** Atomic multi-field `fill_form` primitive: validates every field & policy BEFORE mutating any field. */
 export async function executeFillFormInteraction(ctx: PageActionContext): Promise<InteractResult> {
@@ -149,10 +150,9 @@ export async function executeFillFormInteraction(ctx: PageActionContext): Promis
       actionCategory: sensitiveCategory,
     });
 
+    const isWatched = params.isWatched?.() === true;
     const firstHandle = resolvedFields[0]!.handle;
-    if (typeof firstHandle.scrollIntoViewIfNeeded === "function") {
-      await firstHandle.scrollIntoViewIfNeeded({ timeout: Math.min(timeoutMs, 2000) }).catch(() => {});
-    }
+    await revealTargetForViewer(firstHandle, timeoutMs, isWatched);
     const firstBox =
       typeof firstHandle.boundingBox === "function"
         ? await firstHandle.boundingBox().catch(() => null)
@@ -182,8 +182,24 @@ export async function executeFillFormInteraction(ctx: PageActionContext): Promis
     };
     let mutatedCount = 0;
     const runBatch = async () => {
-      for (const item of resolvedFields) {
+      for (let i = 0; i < resolvedFields.length; i += 1) {
+        const item = resolvedFields[i]!;
         assertRequestNotAborted("fill_form");
+        if (isWatched && i > 0) {
+          await revealTargetForViewer(item.handle, timeoutMs, true);
+          const itemBox =
+            typeof item.handle.boundingBox === "function"
+              ? await item.handle.boundingBox().catch(() => null)
+              : null;
+          if (itemBox) {
+            await emitVisual({
+              type: item.op,
+              label: buildSafeAgentActionLabel({ type: "fill_form", fieldCount: resolvedFields.length }),
+              x: Math.round(itemBox.x + itemBox.width / 2),
+              y: Math.round(itemBox.y + itemBox.height / 2),
+            });
+          }
+        }
         switch (item.op) {
           case "fill":
             await item.handle.fill(item.value, { timeout: timeoutMs });

@@ -422,7 +422,7 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(replayRes.status).toBe(401);
 
     const subMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
-    expect(subMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true });
+    expect(subMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, viewerCount: 1 });
 
     // A second device joins the same generation. Its credits and disconnect are independent.
     const joined = relayDo.fetch(new Request("https://node-relay.internal/takeover", {
@@ -444,6 +444,8 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     ));
     expect(joinUpgrade.status).toBe(200);
     const secondViewer = pairs[2]!;
+    const subMsg2 = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+    expect(subMsg2).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, viewerCount: 2 });
 
     // 4. Daemon pushes 3 binary frames before viewer ACKs -> frame 1 sent immediately, frame 2 overwritten by frame 3.
     const makeFrame = (seq: number) => {
@@ -463,6 +465,8 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     secondViewer.serverSocket.readyState = 3;
     relayDo.webSocketClose(secondViewer.serverSocket);
     expect(viewerPair.serverSocket.readyState).toBe(1);
+    const subMsgAfterLeave = JSON.parse(String(daemonPair.sentToClient.at(-1)));
+    expect(subMsgAfterLeave).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, viewerCount: 1 });
 
     // Viewer sends ACK after 2100ms -> flushes frame 3 (skipping stale frame 2) AND forwards RTT to daemon!
     nowMs += 2_100;
@@ -471,7 +475,7 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     expect(decodeTakeoverStreamPacket(viewerPair.sentToClient[1] as ArrayBuffer)!.header.seq).toBe(3);
 
     const rttMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
-    expect(rttMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, rttMs: 2100 });
+    expect(rttMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: true, rttMs: 2100, viewerCount: 1 });
 
     // An idle RTT earns a second slot for the next burst. Both slots
     // remain bounded and only the newest unsent frame survives congestion.
@@ -496,7 +500,7 @@ describe("Relay binary + deflate-raw wire protocol (binary_deflate_v1)", () => {
     viewerPair.serverSocket.readyState = 3;
     relayDo.webSocketClose(viewerPair.serverSocket);
     const unsubMsg = JSON.parse(String(daemonPair.sentToClient.at(-1)));
-    expect(unsubMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: false });
+    expect(unsubMsg).toEqual({ type: "takeover_subscribe", profileId: "work", active: false, viewerCount: 0 });
   });
 
   test("a stalled frame window retains the final repaint and resets credits on teardown", () => {

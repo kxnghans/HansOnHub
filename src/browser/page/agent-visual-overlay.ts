@@ -28,6 +28,15 @@ export interface ShowOverlayActionInput {
   toY?: number;
   box?: OverlayBoundingBox | null;
   blind?: boolean;
+  scrollDirection?: "up" | "down" | "left" | "right" | "top" | "bottom";
+}
+
+export interface ShowOverlayOptions {
+  /**
+   * When true (operator actively watching or profile headed), await a short bounded glide pause
+   * so viewers watch the cursor travel smoothly onto the target before the click/fill dispatches.
+   */
+  waitForArrival?: boolean;
 }
 
 export const AGENT_OVERLAY_HOST_ID = "__hh_agent_overlay__";
@@ -35,6 +44,19 @@ export const AGENT_OVERLAY_ATTR = "data-hansonhub-overlay";
 
 const MAX_LABEL_CHARS = 56;
 const MAX_URL_CHARS = 160;
+const POINTER_ARRIVAL_ACTIONS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "hover",
+  "drag",
+  "check",
+  "uncheck",
+  "fill",
+  "fill_form",
+  "select",
+  "submit",
+]);
 
 /**
  * Strip query strings, fragments, and credentials from a page URL so telemetry and HUD
@@ -85,7 +107,7 @@ const ALLOWED_NAVIGATION_KEYS = new Set([
   "F12",
 ]);
 const ALLOWED_MODIFIER_KEYS = new Set(["Alt", "Control", "Meta", "Shift"]);
-const ALLOWED_SCROLL_DIRECTIONS = new Set(["up", "down", "top", "bottom"]);
+const ALLOWED_SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right", "top", "bottom"]);
 
 /** Return `key` ONLY if it is a safe non-character navigation/control key (or modifier combo of one). */
 function sanitizeAllowlistedKeyLabel(rawKey: string | undefined): string {
@@ -168,6 +190,9 @@ export function buildSafeAgentActionLabel(params: {
       raw = dir ? `Scrolling ${dir}` : "Scrolling page";
       break;
     }
+    case "read_page":
+      raw = "Reading page";
+      break;
     case "wait":
       raw = "Waiting for page";
       break;
@@ -230,19 +255,37 @@ export function createAgentVisualActionEvent(params: {
 const lastCursorByPage = new WeakMap<Page, { x: number; y: number }>();
 
 /**
+ * Cleanly remove the live agent overlay (for example when a human takes Control or ends Watch).
+ */
+export async function hideAgentVisualOverlay(page: Page): Promise<void> {
+  if (!page) return;
+  lastCursorByPage.delete(page);
+  if (page.isClosed() || typeof page.evaluate !== "function") return;
+  await page
+    .evaluate((hostId: string) => {
+      const existing = document.getElementById(hostId);
+      if (existing) existing.remove();
+    }, AGENT_OVERLAY_HOST_ID)
+    .catch(() => {});
+}
+
+/**
  * Inject or refresh the sleek, zero-interference closed-Shadow-DOM live agent action overlay
  * when an operator is watching (profile running headed OR has an active Watch/Takeover stream).
  *
- * Guarantees:
+ * Design & Security Guarantees:
  * - Closed Shadow DOM + `data-hansonhub-overlay="1"` + `aria-hidden="true"` + `pointer-events: none`
  * - ZERO references stored on `window`, `globalThis`, or host elements (hostile page JS cannot reach the ShadowRoot)
- * - Zero interference with page clicks, form inputs, `read_page`, `ariaSnapshot`, or `snapshotRefs`
- * - Zero secret or PII leakage (status pill shows only allowlisted verb labels or `"Filling securely (blind)"`)
- * - Automatically fades out and detaches cleanly via pure CSS animation when idle
+ * - Zero `<style>` tags or `cssText` (strict `style-src 'self'` CSP compliance)
+ * - Persistent smoothly gliding cursor (moves organically up/down/left/right and stays parked between actions
+ *   instead of vanishing after clicks; only dims softly after 12s idle and clears after 45s or on human Control)
+ * - Zero element bounding boxes: clean pulse animation right around the mouse tip on clicks/interactions,
+ *   plus directional chevron cue beside the cursor tip on scrolls
  */
 export async function showAgentVisualAction(
   page: Page,
   action: ShowOverlayActionInput,
+  options?: ShowOverlayOptions,
 ): Promise<void> {
   if (!page || page.isClosed() || typeof page.evaluate !== "function") {
     return;
@@ -277,34 +320,80 @@ export async function showAgentVisualAction(
   const toY = typeof action.toY === "number" && Number.isFinite(action.toY) ? Math.round(action.toY) : null;
 
   const prevCursor = lastCursorByPage.get(page) ?? null;
-  if (action.type === "drag" && toX !== null && toY !== null) {
-    lastCursorByPage.set(page, { x: toX, y: toY });
-  } else if (targetX !== null && targetY !== null) {
-    lastCursorByPage.set(page, { x: targetX, y: targetY });
-  }
+  const scrollDirection =
+    action.scrollDirection && ALLOWED_SCROLL_DIRECTIONS.has(action.scrollDirection)
+      ? action.scrollDirection
+      : null;
 
   const safePayload = {
     hostId: AGENT_OVERLAY_HOST_ID,
     attr: AGENT_OVERLAY_ATTR,
     type: action.type,
     label: redactSensitiveValue(action.label).slice(0, MAX_LABEL_CHARS),
-    prevX: prevCursor?.x ?? targetX,
-    prevY: prevCursor?.y ?? targetY,
+    prevX: prevCursor?.x ?? null,
+    prevY: prevCursor?.y ?? null,
     x: targetX,
     y: targetY,
     toX,
     toY,
-    box,
     blind: action.blind === true,
+    scrollDirection,
   };
 
-  await page
+  const result = await page
     .evaluate((p) => {
       const rootTarget = document.documentElement || document.body;
-      if (!rootTarget) return;
+      if (!rootTarget) return null;
 
       const stale = document.getElementById(p.hostId);
       if (stale) stale.remove();
+
+      const vw = Math.max(320, window.innerWidth || 1280);
+      const vh = Math.max(240, window.innerHeight || 800);
+      const clamp = (val: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, val));
+
+      // Resolve cursor coordinates cleanly even on non-coordinate actions (scroll, read_page, press, wait)
+      // so the pointer never disappears between steps.
+      let activeElCenter: { x: number; y: number } | null = null;
+      if (p.x === null && p.y === null && (p.type === "press" || p.type === "fill" || p.type === "fill_form")) {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) {
+          const r = active.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {
+            activeElCenter = {
+              x: clamp(Math.round(r.left + r.width / 2), 16, vw - 16),
+              y: clamp(Math.round(r.top + r.height / 2), 16, vh - 16),
+            };
+          }
+        }
+      }
+
+      const defaultX = Math.round(vw * 0.5);
+      const defaultY = Math.round(vh * 0.46);
+      const startX =
+        p.prevX !== null
+          ? clamp(p.prevX, 12, vw - 12)
+          : p.x !== null
+            ? clamp(p.x, 12, vw - 12)
+            : activeElCenter?.x ?? defaultX;
+      const startY =
+        p.prevY !== null
+          ? clamp(p.prevY, 12, vh - 12)
+          : p.y !== null
+            ? clamp(p.y, 12, vh - 12)
+            : activeElCenter?.y ?? defaultY;
+
+      const isDrag = p.type === "drag" && p.x !== null && p.y !== null && p.toX !== null && p.toY !== null;
+      const actionX =
+        p.x !== null
+          ? clamp(p.x, 12, vw - 12)
+          : activeElCenter?.x ?? startX;
+      const actionY =
+        p.y !== null
+          ? clamp(p.y, 12, vh - 12)
+          : activeElCenter?.y ?? startY;
+      const endX = isDrag ? clamp(p.toX!, 12, vw - 12) : actionX;
+      const endY = isDrag ? clamp(p.toY!, 12, vh - 12) : actionY;
 
       // Use CSSOM properties + Web Animations API (zero <style> tags or cssText)
       // so pages enforcing strict `style-src 'self'` CSP log zero console violations.
@@ -325,52 +414,24 @@ export async function showAgentVisualAction(
       });
 
       const shadow = host.attachShadow({ mode: "closed" });
-      const hasCoords = p.x !== null && p.y !== null;
-      const isDrag = p.type === "drag" && hasCoords && p.toX !== null && p.toY !== null;
-      const startX = p.prevX ?? p.x ?? -40;
-      const startY = p.prevY ?? p.y ?? -40;
-      const endX = isDrag ? p.toX! : (p.x ?? -40);
-      const endY = isDrag ? p.toY! : (p.y ?? -40);
+      const svgNS = "http://www.w3.org/2000/svg";
 
       const animateSafe = (
         el: Element,
         keyframes: Keyframe[],
-        options: KeyframeAnimationOptions,
+        opts: KeyframeAnimationOptions,
       ) => {
         if (typeof el.animate === "function") {
-          el.animate(keyframes, options);
+          el.animate(keyframes, opts);
         }
       };
 
-      const hasTravel = hasCoords && (Math.abs(endX - startX) > 6 || Math.abs(endY - startY) > 6);
-      const arrivalDelayMs = hasTravel ? 140 : 0;
+      const dist = Math.hypot(actionX - startX, actionY - startY);
+      const hasTravel = dist > 6;
+      const travelMs = hasTravel ? Math.min(340, Math.max(150, Math.round(130 + dist * 0.28))) : 0;
+      const dragMs = isDrag ? Math.min(380, Math.max(200, Math.round(180 + Math.hypot(endX - actionX, endY - actionY) * 0.3))) : 0;
+      const arrivalDelayMs = travelMs;
 
-      if (p.box) {
-        const highlight = document.createElement("div");
-        highlight.className = p.blind ? "hh-highlight blind" : "hh-highlight";
-        Object.assign(highlight.style, {
-          boxSizing: "border-box",
-          position: "fixed",
-          pointerEvents: "none",
-          left: `${p.box.x - 3}px`,
-          top: `${p.box.y - 3}px`,
-          width: `${p.box.width + 6}px`,
-          height: `${p.box.height + 6}px`,
-          borderRadius: "7px",
-          border: p.blind ? "1.5px solid rgba(245, 158, 11, 0.88)" : "1.5px solid rgba(16, 185, 129, 0.85)",
-          background: p.blind ? "rgba(245, 158, 11, 0.08)" : "rgba(16, 185, 129, 0.08)",
-          boxShadow: p.blind ? "0 0 0 3px rgba(245, 158, 11, 0.14)" : "0 0 0 3px rgba(16, 185, 129, 0.14)",
-          opacity: "0",
-        });
-        animateSafe(
-          highlight,
-          [{ opacity: 0 }, { opacity: 1, offset: 0.14 }, { opacity: 1, offset: 0.78 }, { opacity: 0 }],
-          { duration: 760, delay: Math.max(0, arrivalDelayMs - 30), easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
-        );
-        shadow.appendChild(highlight);
-      }
-
-      const svgNS = "http://www.w3.org/2000/svg";
       if (isDrag) {
         const beamSvg = document.createElementNS(svgNS, "svg");
         beamSvg.setAttribute("class", "hh-beam");
@@ -383,129 +444,266 @@ export async function showAgentVisualAction(
         });
         const beamLine = document.createElementNS(svgNS, "line");
         beamLine.setAttribute("stroke", "#10b981");
-        beamLine.setAttribute("stroke-width", "2.2");
-        beamLine.setAttribute("stroke-dasharray", "6 4");
+        beamLine.setAttribute("stroke-width", "2");
+        beamLine.setAttribute("stroke-dasharray", "5 4");
         beamLine.setAttribute("stroke-linecap", "round");
-        beamLine.setAttribute("x1", String(p.x));
-        beamLine.setAttribute("y1", String(p.y));
-        beamLine.setAttribute("x2", String(p.toX));
-        beamLine.setAttribute("y2", String(p.toY));
+        beamLine.setAttribute("x1", String(actionX));
+        beamLine.setAttribute("y1", String(actionY));
+        beamLine.setAttribute("x2", String(endX));
+        beamLine.setAttribute("y2", String(endY));
         const beamStart = document.createElementNS(svgNS, "circle");
-        beamStart.setAttribute("r", "4");
+        beamStart.setAttribute("r", "3.5");
         beamStart.setAttribute("fill", "#10b981");
-        beamStart.setAttribute("cx", String(p.x));
-        beamStart.setAttribute("cy", String(p.y));
+        beamStart.setAttribute("cx", String(actionX));
+        beamStart.setAttribute("cy", String(actionY));
         const beamEnd = document.createElementNS(svgNS, "circle");
-        beamEnd.setAttribute("r", "5.5");
+        beamEnd.setAttribute("r", "5");
         beamEnd.setAttribute("fill", "none");
         beamEnd.setAttribute("stroke", "#10b981");
-        beamEnd.setAttribute("stroke-width", "2");
-        beamEnd.setAttribute("cx", String(p.toX));
-        beamEnd.setAttribute("cy", String(p.toY));
+        beamEnd.setAttribute("stroke-width", "1.8");
+        beamEnd.setAttribute("cx", String(endX));
+        beamEnd.setAttribute("cy", String(endY));
         beamSvg.append(beamLine, beamStart, beamEnd);
         animateSafe(
           beamSvg,
-          [{ opacity: 0 }, { opacity: 1, offset: 0.15 }, { opacity: 1, offset: 0.75 }, { opacity: 0 }],
-          { duration: 920, easing: "ease", fill: "forwards" },
+          [{ opacity: 0 }, { opacity: 0.9, offset: 0.14 }, { opacity: 0.9, offset: 0.78 }, { opacity: 0 }],
+          { duration: arrivalDelayMs + dragMs + 480, easing: "ease", fill: "forwards" },
         );
         shadow.appendChild(beamSvg);
       }
 
-      if (
-        hasCoords &&
-        (p.type === "click" ||
-          p.type === "double_click" ||
-          p.type === "right_click" ||
-          p.type === "check" ||
-          p.type === "uncheck")
-      ) {
-        const addRipple = (delayMs = 0, extraClass = "") => {
-          const el = document.createElement("div");
-          const isRight = p.type === "right_click";
-          el.className = `hh-ripple${isRight ? " right" : ""}${extraClass ? ` ${extraClass}` : ""}`;
-          Object.assign(el.style, {
-            boxSizing: "border-box",
-            position: "fixed",
-            pointerEvents: "none",
-            left: `${p.x}px`,
-            top: `${p.y}px`,
-            width: "14px",
-            height: "14px",
-            margin: "-7px 0 0 -7px",
-            borderRadius: "999px",
-            border: isRight ? "2px solid #f59e0b" : "2px solid #10b981",
-            background: isRight ? "rgba(245, 158, 11, 0.16)" : "rgba(16, 185, 129, 0.16)",
-            opacity: "0",
-          });
-          animateSafe(
-            el,
-            [
-              { opacity: 0.92, transform: "scale(0.4)" },
-              { opacity: 0, transform: "scale(3.1)" },
-            ],
-            { duration: 540, delay: delayMs, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
-          );
-          shadow.appendChild(el);
-        };
-        addRipple(arrivalDelayMs);
-        if (p.type === "double_click") {
-          addRipple(arrivalDelayMs + 110, "ring-2");
-        }
-      }
+      // Clean mouse-tip pulse animation (zero bounding boxes around elements).
+      const isClickPulse =
+        p.type === "click" ||
+        p.type === "double_click" ||
+        p.type === "right_click" ||
+        p.type === "check" ||
+        p.type === "uncheck" ||
+        p.type === "submit";
+      const isSoftTouchPulse =
+        p.type === "fill" ||
+        p.type === "fill_form" ||
+        p.type === "select" ||
+        p.type === "blind_fill" ||
+        p.type === "secret_fill" ||
+        p.type === "payment_fill";
+      const isScrollAction = p.type === "scroll" || p.type === "wheel";
+      const isReadAction = p.type === "read_page" || p.type === "evaluate";
 
-      if (hasCoords) {
-        const cursor = document.createElement("div");
-        cursor.className = "hh-cursor";
-        Object.assign(cursor.style, {
+      const isAmber = p.type === "right_click" || p.blind;
+      const accentHex = isAmber ? "#f59e0b" : "#10b981";
+      const accentWash = isAmber ? "rgba(245, 158, 11, 0.22)" : "rgba(16, 185, 129, 0.22)";
+
+      const addTipPulse = (px: number, py: number, delayMs: number, scaleTo: number, durationMs: number, extraClass = "") => {
+        const ring = document.createElement("div");
+        ring.className = `hh-ripple${isAmber ? " right" : ""}${extraClass ? ` ${extraClass}` : ""}`;
+        Object.assign(ring.style, {
           boxSizing: "border-box",
           position: "fixed",
           pointerEvents: "none",
-          top: "0",
-          left: "0",
-          width: "24px",
-          height: "24px",
-          margin: "-3px 0 0 -4px",
-          willChange: "transform, opacity",
-          filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.38))",
+          left: `${px}px`,
+          top: `${py}px`,
+          width: "12px",
+          height: "12px",
+          margin: "-6px 0 0 -6px",
+          borderRadius: "999px",
+          border: `1.8px solid ${accentHex}`,
+          background: accentWash,
+          opacity: "0",
         });
-        const cursorSvg = document.createElementNS(svgNS, "svg");
-        cursorSvg.setAttribute("viewBox", "0 0 24 24");
-        cursorSvg.setAttribute("width", "22");
-        cursorSvg.setAttribute("height", "22");
-        const ptr = document.createElementNS(svgNS, "path");
-        ptr.setAttribute("d", "M4 3L19 11.2L12.1 13.1L9.6 20L4 3Z");
-        ptr.setAttribute("fill", "#111318");
-        ptr.setAttribute("stroke", "#ffffff");
-        ptr.setAttribute("stroke-width", "1.6");
-        ptr.setAttribute("stroke-linejoin", "round");
-        const accentTip = document.createElementNS(svgNS, "circle");
-        accentTip.setAttribute("cx", "4.5");
-        accentTip.setAttribute("cy", "3.5");
-        accentTip.setAttribute("r", "2.2");
-        accentTip.setAttribute("fill", "#10b981");
-        cursorSvg.append(ptr, accentTip);
-        cursor.appendChild(cursorSvg);
-        const cursorFrames: Keyframe[] = isDrag
-          ? [
-              { opacity: 0.95, transform: `translate3d(${startX}px, ${startY}px, 0)` },
-              { opacity: 1, transform: `translate3d(${p.x}px, ${p.y}px, 0)`, offset: 0.08 },
-              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.34 },
-              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.86 },
-              { opacity: 0, transform: `translate3d(${endX}px, ${endY}px, 0)` },
-            ]
-          : [
-              { opacity: 0.95, transform: `translate3d(${startX}px, ${startY}px, 0)` },
-              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.08 },
-              { opacity: 1, transform: `translate3d(${endX}px, ${endY}px, 0)`, offset: 0.86 },
-              { opacity: 0, transform: `translate3d(${endX}px, ${endY}px, 0)` },
-            ];
-        animateSafe(cursor, cursorFrames, {
-          duration: 1900,
-          easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+        animateSafe(
+          ring,
+          [
+            { opacity: 0.92, transform: "scale(0.35)" },
+            { opacity: 0.55, transform: `scale(${(scaleTo * 0.58).toFixed(2)})`, offset: 0.35 },
+            { opacity: 0, transform: `scale(${scaleTo.toFixed(2)})` },
+          ],
+          { duration: durationMs, delay: delayMs, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" },
+        );
+        shadow.appendChild(ring);
+      };
+
+      if (isClickPulse) {
+        addTipPulse(actionX, actionY, arrivalDelayMs, 2.5, 460);
+        if (p.type === "double_click") {
+          addTipPulse(actionX, actionY, arrivalDelayMs + 115, 2.75, 480, "ring-2");
+        }
+      } else if (isSoftTouchPulse) {
+        addTipPulse(actionX, actionY, arrivalDelayMs, 2.0, 400);
+      } else if (isReadAction) {
+        addTipPulse(actionX, actionY, 0, 1.85, 520);
+      }
+
+      // Directional chevron cue right beside the cursor tip when scrolling so viewers
+      // immediately see scroll direction (up/down/left/right) instead of losing track.
+      if (isScrollAction && p.scrollDirection) {
+        const dir = p.scrollDirection === "top" ? "up" : p.scrollDirection === "bottom" ? "down" : p.scrollDirection;
+        const dx = dir === "left" ? -14 : dir === "right" ? 14 : 0;
+        const dy = dir === "up" ? -14 : dir === "down" ? 14 : 0;
+        const cue = document.createElement("div");
+        cue.className = "hh-scroll-cue";
+        Object.assign(cue.style, {
+          position: "fixed",
+          pointerEvents: "none",
+          left: `${actionX + 18}px`,
+          top: `${actionY + 14}px`,
+          width: "22px",
+          height: "22px",
+          borderRadius: "999px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "rgba(14, 16, 20, 0.78)",
+          border: "1px solid rgba(255, 255, 255, 0.18)",
+          boxShadow: "0 4px 12px rgba(0, 0, 0, 0.28)",
+          opacity: "0",
+        });
+        const chevron = document.createElementNS(svgNS, "svg");
+        chevron.setAttribute("viewBox", "0 0 16 16");
+        chevron.setAttribute("width", "12");
+        chevron.setAttribute("height", "12");
+        const path = document.createElementNS(svgNS, "path");
+        const d =
+          dir === "up"
+            ? "M4 10L8 6L12 10"
+            : dir === "down"
+              ? "M4 6L8 10L12 6"
+              : dir === "left"
+                ? "M10 4L6 8L10 12"
+                : "M6 4L10 8L6 12";
+        path.setAttribute("d", d);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", "#10b981");
+        path.setAttribute("stroke-width", "2");
+        path.setAttribute("stroke-linecap", "round");
+        path.setAttribute("stroke-linejoin", "round");
+        chevron.appendChild(path);
+        cue.appendChild(chevron);
+        animateSafe(
+          cue,
+          [
+            { opacity: 0, transform: "translate3d(0, 0, 0) scale(0.85)" },
+            { opacity: 0.95, transform: `translate3d(${Math.round(dx * 0.55)}px, ${Math.round(dy * 0.55)}px, 0) scale(1)`, offset: 0.28 },
+            { opacity: 0.9, transform: `translate3d(${dx}px, ${dy}px, 0) scale(1)`, offset: 0.72 },
+            { opacity: 0, transform: `translate3d(${Math.round(dx * 1.25)}px, ${Math.round(dy * 1.25)}px, 0) scale(0.9)` },
+          ],
+          { duration: 560, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+        );
+        shadow.appendChild(cue);
+      }
+
+      // Persistent, smoothly gliding agent cursor (never vanishes right after a click).
+      const cursor = document.createElement("div");
+      cursor.className = "hh-cursor";
+      Object.assign(cursor.style, {
+        boxSizing: "border-box",
+        position: "fixed",
+        pointerEvents: "none",
+        top: "0",
+        left: "0",
+        width: "24px",
+        height: "24px",
+        margin: "-3px 0 0 -4px",
+        willChange: "transform, opacity",
+        transform: `translate3d(${endX}px, ${endY}px, 0)`,
+        filter: "drop-shadow(0 2px 6px rgba(0, 0, 0, 0.38))",
+      });
+      const cursorSvg = document.createElementNS(svgNS, "svg");
+      cursorSvg.setAttribute("viewBox", "0 0 24 24");
+      cursorSvg.setAttribute("width", "22");
+      cursorSvg.setAttribute("height", "22");
+      const ptr = document.createElementNS(svgNS, "path");
+      ptr.setAttribute("d", "M4 3L19 11.2L12.1 13.1L9.6 20L4 3Z");
+      ptr.setAttribute("fill", "#111318");
+      ptr.setAttribute("stroke", "#ffffff");
+      ptr.setAttribute("stroke-width", "1.6");
+      ptr.setAttribute("stroke-linejoin", "round");
+      const accentTip = document.createElementNS(svgNS, "circle");
+      accentTip.setAttribute("cx", "4.5");
+      accentTip.setAttribute("cy", "3.5");
+      accentTip.setAttribute("r", "2.2");
+      accentTip.setAttribute("fill", accentHex);
+      cursorSvg.append(ptr, accentTip);
+      cursor.appendChild(cursorSvg);
+
+      // Build smooth curved trajectory keyframes across up/down/left/right moves.
+      if (isDrag) {
+        const dragFrames: Keyframe[] = [
+          { transform: `translate3d(${startX}px, ${startY}px, 0) scale(1)` },
+          { transform: `translate3d(${actionX}px, ${actionY}px, 0) scale(0.9)`, offset: Math.max(0.1, travelMs / Math.max(1, travelMs + dragMs)) },
+          { transform: `translate3d(${endX}px, ${endY}px, 0) scale(0.92)`, offset: 0.92 },
+          { transform: `translate3d(${endX}px, ${endY}px, 0) scale(1)` },
+        ];
+        animateSafe(cursor, dragFrames, {
+          duration: Math.max(240, travelMs + dragMs),
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
           fill: "forwards",
         });
-        shadow.appendChild(cursor);
+      } else if (hasTravel) {
+        const moveFrames: Keyframe[] = [];
+        const steps = dist > 90 ? 4 : 2;
+        // Subtle organic curve midpoint for long diagonal moves so motion reads naturally.
+        const midX = (startX + endX) / 2;
+        const midY = (startY + endY) / 2;
+        const perpScale = dist > 90 ? Math.min(18, dist * 0.06) : 0;
+        const normX = -(endY - startY) / Math.max(1, dist);
+        const normY = (endX - startX) / Math.max(1, dist);
+        const ctrlX = clamp(midX + normX * perpScale, 12, vw - 12);
+        const ctrlY = clamp(midY + normY * perpScale, 12, vh - 12);
+        for (let i = 0; i <= steps; i += 1) {
+          const t = i / steps;
+          const inv = 1 - t;
+          const xPos = Math.round(inv * inv * startX + 2 * inv * t * ctrlX + t * t * endX);
+          const yPos = Math.round(inv * inv * startY + 2 * inv * t * ctrlY + t * t * endY);
+          moveFrames.push({ transform: `translate3d(${xPos}px, ${yPos}px, 0) scale(1)` });
+        }
+        animateSafe(cursor, moveFrames, {
+          duration: travelMs,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          fill: "forwards",
+        });
+      } else if (isScrollAction && p.scrollDirection) {
+        const dir = p.scrollDirection === "top" ? "up" : p.scrollDirection === "bottom" ? "down" : p.scrollDirection;
+        const nudgeX = dir === "left" ? -16 : dir === "right" ? 16 : 0;
+        const nudgeY = dir === "up" ? -16 : dir === "down" ? 16 : 0;
+        animateSafe(
+          cursor,
+          [
+            { transform: `translate3d(${endX}px, ${endY}px, 0)` },
+            { transform: `translate3d(${clamp(endX + nudgeX, 12, vw - 12)}px, ${clamp(endY + nudgeY, 12, vh - 12)}px, 0)`, offset: 0.45 },
+            { transform: `translate3d(${endX}px, ${endY}px, 0)` },
+          ],
+          { duration: 360, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+        );
       }
+
+      // Subtle press-dip at the mouse tip when clicking/checking/submitting.
+      if (isClickPulse || isSoftTouchPulse) {
+        animateSafe(
+          cursorSvg,
+          [
+            { transform: "scale(1)" },
+            { transform: "scale(0.84)", offset: 0.45 },
+            { transform: "scale(1)" },
+          ],
+          { duration: 180, delay: arrivalDelayMs, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+      }
+
+      // Persistent visibility: stay crisp at full opacity while active, gently dim only after 12s idle,
+      // and fade cleanly after 45s of total inactivity (replaced immediately by the next action).
+      animateSafe(
+        cursor,
+        [
+          { opacity: 1 },
+          { opacity: 1, offset: 0.27 },
+          { opacity: 0.48, offset: 0.32 },
+          { opacity: 0.48, offset: 0.94 },
+          { opacity: 0 },
+        ],
+        { duration: 45_000, easing: "linear", fill: "forwards" },
+      );
+      shadow.appendChild(cursor);
 
       const pill = document.createElement("div");
       pill.className = "hh-pill";
@@ -542,8 +740,8 @@ export async function showAgentVisualAction(
         height: "7px",
         borderRadius: "999px",
         flex: "0 0 auto",
-        background: p.blind ? "#f59e0b" : "#10b981",
-        boxShadow: p.blind ? "0 0 8px rgba(245, 158, 11, 0.8)" : "0 0 8px rgba(16, 185, 129, 0.8)",
+        background: accentHex,
+        boxShadow: isAmber ? "0 0 8px rgba(245, 158, 11, 0.8)" : "0 0 8px rgba(16, 185, 129, 0.8)",
       });
       const pillText = document.createElement("span");
       pillText.className = "hh-text";
@@ -558,7 +756,7 @@ export async function showAgentVisualAction(
         [
           { opacity: 0, transform: "translate3d(-50%, 8px, 0)" },
           { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.1 },
-          { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.88 },
+          { opacity: 1, transform: "translate3d(-50%, 0, 0)", offset: 0.86 },
           { opacity: 0, transform: "translate3d(-50%, 4px, 0)" },
         ],
         { duration: 2400, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
@@ -568,11 +766,31 @@ export async function showAgentVisualAction(
       rootTarget.appendChild(host);
       window.setTimeout(() => {
         if (host.isConnected) host.remove();
-      }, 2500);
+      }, 45_500);
+
+      return { endX, endY, travelMs };
     }, safePayload)
-    .catch(() => {
-      // Visual overlay is strictly best-effort and must never interfere with browser operations.
-    });
+    .catch(() => null);
+
+  if (result && typeof result.endX === "number" && typeof result.endY === "number") {
+    lastCursorByPage.set(page, { x: result.endX, y: result.endY });
+  } else if (action.type === "drag" && toX !== null && toY !== null) {
+    lastCursorByPage.set(page, { x: toX, y: toY });
+  } else if (targetX !== null && targetY !== null) {
+    lastCursorByPage.set(page, { x: targetX, y: targetY });
+  }
+
+  // When an operator is actively watching, pause briefly so the cursor completes its visible
+  // glide to the target before Playwright clicks or navigates away.
+  if (
+    options?.waitForArrival === true &&
+    POINTER_ARRIVAL_ACTIONS.has(action.type) &&
+    result &&
+    typeof result.travelMs === "number" &&
+    result.travelMs > 0
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(result.travelMs, 240)));
+  }
 }
 
 /**

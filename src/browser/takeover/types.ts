@@ -150,9 +150,9 @@ export interface TakeoverBandwidthPreset {
 }
 
 export const TAKEOVER_BANDWIDTH_PRESETS: Readonly<Record<TakeoverBandwidthProfile, TakeoverBandwidthPreset>> = {
-  // Control targets 60 FPS. A shared passive capture is limited to 12.5 FPS.
-  // under degraded/terrible networks, sacrifice pixels and JPEG quality first (~4.5x smaller frames)
-  // so frame rate stays smooth without increasing bandwidth or Relay cost.
+  // Both Watch and Control target 60 FPS whenever an operator is actively viewing (and
+  // multi-viewer streams always enforce 60 FPS). Static pages emit zero compositor frames
+  // and hash-dedupe cleanly; under slow RTTs, scale resolution and quality first so motion stays smooth.
   high: { quality: 84, maxWidth: 1920, maxHeight: 1200, everyNthFrame: 1, minFrameIntervalMs: 16 },
   balanced: { quality: 74, maxWidth: 1600, maxHeight: 1080, everyNthFrame: 1, minFrameIntervalMs: 16 },
   low: { quality: 54, maxWidth: 1024, maxHeight: 680, everyNthFrame: 1, minFrameIntervalMs: 16 },
@@ -316,6 +316,8 @@ export interface TakeoverFrameSnapshot {
   dialogPrompt?: TakeoverDialogPrompt | null;
   /** Active browser permission prompt surfaced during Take Over. */
   permissionPrompt?: BrowserPermissionPrompt | null;
+  /** Live count of connected devices currently watching or controlling this stream. */
+  viewerCount?: number;
   /** Transient clipboard result returned only on `clipboard_read`; never cached on latestFrame or logged. */
   copiedText?: string;
   /** True when `clipboard_read` refused to read a password or secret-tagged field. */
@@ -346,6 +348,7 @@ export interface TakeoverUnchangedFrame {
   openPages?: TakeoverOpenPageSummary[];
   dialogPrompt?: TakeoverDialogPrompt | null;
   permissionPrompt?: BrowserPermissionPrompt | null;
+  viewerCount?: number;
   /** Transient clipboard result returned only on `clipboard_read`; never cached on latestFrame or logged. */
   copiedText?: string;
   /** True when `clipboard_read` refused to read a password or secret-tagged field. */
@@ -442,6 +445,8 @@ export interface ActiveTakeoverSession {
   viewerRttEwmaMs: number | null;
   lastAdaptiveAdjustAt: number;
   streamSubscribers: number;
+  localStreamSubscribers: number;
+  relayViewerCount: number;
   streamQuietTimer: ReturnType<typeof setInterval> | null;
   retinaSettleTimer: ReturnType<typeof setTimeout> | null;
   lastSettledRevision: number;
@@ -547,6 +552,12 @@ export function getFreshAgentAction(
     return null;
   }
   return session.lastAgentAction;
+}
+
+export function computeViewerCount(session: ActiveTakeoverSession): number {
+  const liveWs = session.localStreamSubscribers + session.relayViewerCount;
+  if (liveWs > 0) return liveWs;
+  return Math.max(1, (session.ownerSessionId ? 1 : 0) + session.watchers.length);
 }
 
 export function listContextPages(page: Page): Page[] {

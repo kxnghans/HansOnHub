@@ -8,6 +8,7 @@ import { clearPendingPaint, clearStreamQuietWatchdog } from "./screencast";
 import {
   MAX_STREAM_IMAGE_BYTES,
   METADATA_PROBE_DEBOUNCE_MS,
+  computeViewerCount,
   getFreshAgentAction,
   hashFrameData,
   listContextPages,
@@ -104,6 +105,7 @@ export function buildDialogBlockedFrame(
     mode: session.mode,
     suspendedAgents: session.mode === "control",
     agentAction: getFreshAgentAction(session),
+    viewerCount: computeViewerCount(session),
     publicKeyPem: session.publicKeyPem,
     frameHash: prev.frameHash ?? hashFrameData(prev.base64),
     frameRevision: session.frameRevision,
@@ -273,6 +275,7 @@ async function captureSnapshotUncached(
     mode: session.mode,
     suspendedAgents: session.mode === "control",
     agentAction: getFreshAgentAction(session),
+    viewerCount: computeViewerCount(session),
     frameHash,
     frameRevision: session.frameRevision,
     publicKeyPem: session.publicKeyPem,
@@ -296,6 +299,7 @@ async function captureSnapshotUncached(
       priorFrame.bandwidthProfile !== snapshot.bandwidthProfile ||
       priorFrame.barrier?.barrierKind !== snapshot.barrier?.barrierKind ||
       priorFrame.agentAction?.ts !== snapshot.agentAction?.ts ||
+      priorFrame.viewerCount !== snapshot.viewerCount ||
       priorFrame.dialogPrompt?.dialogId !== snapshot.dialogPrompt?.dialogId ||
       priorFrame.openPages !== openPages)
   ) {
@@ -340,7 +344,7 @@ export function ensureStreamQuietWatchdog(
       }
       return;
     }
-    if (Date.now() - session.lastFanoutAt < 850 || session.captureInFlight) {
+    if (Date.now() - session.lastFanoutAt < 380 || session.captureInFlight) {
       return;
     }
     const prevHash = session.frameHash;
@@ -365,7 +369,7 @@ export function ensureStreamQuietWatchdog(
         }
       })
       .catch(() => {});
-  }, 900);
+  }, 400);
   session.streamQuietTimer.unref?.();
 }
 
@@ -390,6 +394,7 @@ export function maybeUnchangedFrame(
       mode: session.mode,
       suspendedAgents: session.mode === "control",
       agentAction: getFreshAgentAction(session),
+      viewerCount: computeViewerCount(session),
       publicKeyPem: session.publicKeyPem,
       lockId: snap.lockId,
       lockExpiresAt: snap.lockExpiresAt,
@@ -501,6 +506,7 @@ export function snapshotToStreamPacket(snapshot: TakeoverFrameSnapshot): Uint8Ar
       ...(snapshot.mode ? { mode: snapshot.mode } : {}),
       ...(snapshot.suspendedAgents !== undefined ? { suspendedAgents: snapshot.suspendedAgents } : {}),
       ...(snapshot.agentAction !== undefined ? { agentAction: snapshot.agentAction } : {}),
+      ...(snapshot.viewerCount !== undefined ? { viewerCount: snapshot.viewerCount } : {}),
       ...(snapshot.frameHash ? { frameHash: snapshot.frameHash } : {}),
       ...(snapshot.frameRevision !== undefined ? { frameRevision: snapshot.frameRevision } : {}),
       // The shared stream never carries a controller credential.

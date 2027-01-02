@@ -38,6 +38,8 @@ export interface InteractionParams {
   beforeDispatch?: (targetPage: Page) => Promise<void>;
   /** Optional visual overlay + Watch HUD telemetry hook invoked on agent actions. */
   onVisualAction?: OnVisualActionCallback;
+  /** True when an operator is actively watching (or the profile is headed) so scrolling/cursor motion animates smoothly. */
+  isWatched?: () => boolean;
 }
 
 export type VisualEmitter = (overlay: ShowOverlayActionInput) => Promise<void>;

@@ -2,6 +2,7 @@ import { attachPermissionBridge, clearPermissionsForPage } from "./permission-br
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Page } from "playwright-core";
 import { HansonError } from "../../contracts";
+import { hideAgentVisualOverlay } from "../page/agent-visual-overlay";
 import { captureSnapshot } from "./capture";
 import { detectTakeoverBarrier } from "./dom-probes";
 import { assertSessionOwnership, createSessionRsaKeyPair, findWatcher, rememberWatcher } from "./ownership";
@@ -17,6 +18,7 @@ import {
   DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_OPERATOR_ID,
   TAKEOVER_BANDWIDTH_PRESETS,
+  computeViewerCount,
   listContextPages,
   resolveStreamTuning,
   tokensEqual,
@@ -265,6 +267,9 @@ export function switchSessionMode(
     void releasePressedMouseButton(session);
   }
   if (changed || transfer) clearPermissionsForPage(session.page);
+  if (mode === "control") {
+    void hideAgentVisualOverlay(session.page).catch(() => {});
+  }
   session.mode = mode;
   void attachPermissionBridge(ctx, session);
   if (changed && !restoringViewport) {
@@ -300,6 +305,7 @@ export function switchSessionMode(
       controlGeneration: session.controlGeneration,
       mode,
       suspendedAgents: mode === "control",
+      viewerCount: computeViewerCount(session),
       lockExpiresAt,
     };
   }
@@ -488,6 +494,7 @@ export async function stopSession(
   }
   ctx.sessions.delete(profileId);
   clearPermissionsForPage(session.page);
+  void hideAgentVisualOverlay(session.page).catch(() => {});
   clearScreencastIdleTimer(session);
   clearStreamQuietWatchdog(session);
   clearPendingPaint(session);
@@ -638,6 +645,8 @@ export async function startSession(
     // Allow the first fast-link upgrade (`balanced -> high`) after ~2s while keeping 8s anti-flap hysteresis afterwards.
     lastAdaptiveAdjustAt: now - 6_000,
     streamSubscribers: 0,
+    localStreamSubscribers: 0,
+    relayViewerCount: 0,
     streamQuietTimer: null,
     retinaSettleTimer: null,
     lastSettledRevision: -1,
@@ -659,6 +668,9 @@ export async function startSession(
   attachScreencastListener(ctx, session);
 
   try {
+    if (mode === "control") {
+      void hideAgentVisualOverlay(page).catch(() => {});
+    }
     // Never override viewport device metrics in passive Watch mode (preserves live agent layout).
     if (mode === "control" && options?.viewport) {
       const vw = Math.min(1920, Math.max(320, Math.round(options.viewport.width)));

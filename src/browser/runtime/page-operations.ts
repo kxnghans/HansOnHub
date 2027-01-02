@@ -101,6 +101,11 @@ export async function runtimeNavigate(
         url = recoverDestination(tab, ctx.policy, options.destinationRef);
       }
       let result = await navigatePage({ tab, policy: ctx.policy, url, action: navAction });
+      // Re-plant the persistent agent cursor on the newly loaded document so it never vanishes across navigations.
+      await runtimeEmitAgentVisualAction(ctx, safeId, tab.page, {
+        type: "navigate",
+        label: buildSafeAgentActionLabel({ type: "navigate" }),
+      });
       const allowHeadedFallback = navAction === "goto" && !tabId && ctx.tabs.ownedTabs(safeId, clientId).length <= 1;
       const headedTab = allowHeadedFallback
         ? await ctx.tryAutoHeadedFallback(clientId, safeId, {
@@ -166,6 +171,11 @@ export async function runtimeReadPage(
       const onTargetPage = (page: Page) => {
         targetPage = page;
       };
+      void ctx.takeoverSessions.followActivePage(safeId, tab.page);
+      await runtimeEmitAgentVisualAction(ctx, safeId, tab.page, {
+        type: "read_page",
+        label: buildSafeAgentActionLabel({ type: "read_page" }),
+      });
       markOperationPhase("dom_probe");
       let result = await readPage({ tab, policy: ctx.policy, options, onTargetPage });
       assertRequestNotAborted("read_page");

@@ -42,6 +42,7 @@ import {
 } from "./secret-guards";
 import { preflightTargetInteraction } from "./target-preflight";
 import { combineKeyWithModifiers, type VisualEmitter } from "./types";
+import { revealTargetForViewer } from "./visual-scroll";
 
 export async function authorizeAndDispatch(params: {
   tab: OwnedClientTab;
@@ -58,6 +59,7 @@ export async function authorizeAndDispatch(params: {
   canUseSourceOrigin: (origin: string) => boolean;
   beforeDispatch?: (targetPage: Page) => Promise<void>;
   emitVisual: VisualEmitter;
+  isWatched?: () => boolean;
 }): Promise<InteractResult> {
   const {
     tab,
@@ -74,6 +76,7 @@ export async function authorizeAndDispatch(params: {
     canUseSourceOrigin,
     beforeDispatch,
     emitVisual,
+    isWatched,
   } = params;
   const { interceptor, clientId, profileId } = tab;
 
@@ -275,11 +278,10 @@ export async function authorizeAndDispatch(params: {
     }
   };
 
-  // Scroll the target into view BEFORE measuring boundingBox so the visual highlight box and
-  // cursor land on the exact post-scroll viewport coordinates instead of stale off-screen coordinates.
-  if (typeof handle.scrollIntoViewIfNeeded === "function") {
-    await handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeoutMs, 2000) }).catch(() => {});
-  }
+  // Smoothly scroll off-screen targets into the viewport center BEFORE measuring boundingBox
+  // so viewers follow off-screen agent interactions cleanly and the cursor lands on exact post-scroll coordinates.
+  const watched = isWatched?.() === true;
+  await revealTargetForViewer(handle, timeoutMs, watched);
   const targetBox =
     typeof handle.boundingBox === "function"
       ? await handle.boundingBox().catch(() => null)

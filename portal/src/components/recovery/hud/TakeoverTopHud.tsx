@@ -93,6 +93,7 @@ export function TakeoverTopHud({
   onToggleFitViewport,
   onToggleFullscreen,
 }: TakeoverTopHudProps) {
+  const viewerCount = Math.max(1, frame?.viewerCount ?? 1);
   return (
     <>
       {hudHidden && (
@@ -282,6 +283,32 @@ export function TakeoverTopHud({
         )}
 
         <div className="takeover-top-actions">
+          {takeover && (
+            <span
+              className={
+                viewerCount > 1
+                  ? "takeover-glass-circle takeover-viewer-badge is-multi"
+                  : "takeover-glass-circle takeover-viewer-badge"
+              }
+              role="status"
+              aria-live="polite"
+              aria-label={
+                viewerCount === 1
+                  ? "1 device watching live"
+                  : `${viewerCount} devices watching live · 60 FPS`
+              }
+              title={
+                viewerCount === 1
+                  ? "1 device watching live"
+                  : `${viewerCount} devices watching live · 60 FPS enforced`
+              }
+            >
+              <PortalIcon name={viewerCount > 1 ? "users" : "user"} size={15} />
+              <span className="takeover-viewer-count mono" aria-hidden="true">
+                {viewerCount}
+              </span>
+            </span>
+          )}
           {takeover && !isWatchMode && !touchKeyboardOpen && (
             <button
               type="button"

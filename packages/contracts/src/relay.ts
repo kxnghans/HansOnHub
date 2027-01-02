@@ -211,6 +211,7 @@ export const RelayTakeoverSubscribeFrameSchema = z.object({
   profileId: z.string().min(1).max(128),
   active: z.boolean(),
   rttMs: z.number().finite().min(0).max(60_000).optional(),
+  viewerCount: z.number().int().min(0).max(64).optional(),
 });
 
 export const TakeoverDialogTypeSchema = z.enum(TAKEOVER_DIALOG_TYPES);

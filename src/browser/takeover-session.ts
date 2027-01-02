@@ -28,6 +28,7 @@ import {
   applyBandwidthPreset,
   clearScreencastIdleTimer,
   clearStreamQuietWatchdog,
+  enforceMultiViewer60Fps,
   ensureScreencastActive,
   reportSessionViewerRtt,
   scheduleScreencastIdlePause,
@@ -43,6 +44,7 @@ import {
 import {
   DEFAULT_SCREENCAST_IDLE_PAUSE_MS,
   MAX_FRAME_AGE_MS,
+  computeViewerCount,
   getFreshAgentAction,
   hashFrameData,
   safeOrigin,
@@ -286,12 +288,73 @@ export class TakeoverSessionManager {
     const session = this.sessions.get(profileId);
     if (!session || session.page.isClosed()) return;
     session.lastAgentAction = action;
+    session.lastClientAccessAt = Date.now();
+    void ensureScreencastActive(this.ctx, session).catch(() => {});
     if (session.latestFrame) {
-      session.latestFrame = {
+      const updated: TakeoverFrameSnapshot = {
         ...session.latestFrame,
         agentAction: action,
+        viewerCount: computeViewerCount(session),
+        timestamp: new Date().toISOString(),
       };
+      session.latestFrame = updated;
+      for (const listener of session.listeners) {
+        try {
+          listener(updated);
+        } catch {
+          // Isolate observer callback errors across independent viewers.
+        }
+      }
     }
+  }
+
+  /** Broadcast live viewer-count changes immediately and enforce 60 FPS when 2+ devices watch. */
+  private notifyViewerCountChange(session: ActiveTakeoverSession): void {
+    const viewerCount = computeViewerCount(session);
+    if (viewerCount > 1) {
+      enforceMultiViewer60Fps(this.ctx, session);
+    }
+    if (!session.latestFrame) return;
+    const updated: TakeoverFrameSnapshot = {
+      ...session.latestFrame,
+      viewerCount,
+      timestamp: new Date().toISOString(),
+    };
+    session.latestFrame = updated;
+    for (const listener of session.listeners) {
+      try {
+        listener(updated);
+      } catch {
+        // Isolate observer callback errors across independent viewers.
+      }
+    }
+  }
+
+  /** Update the authoritative count of remote viewers currently connected via the Cloudflare Relay DO. */
+  public setRelayViewerCount(
+    profileId: string,
+    count: number,
+    options?: { pushIfUnchanged?: boolean },
+  ): void {
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) return;
+    const next = Math.max(0, Math.min(64, Math.floor(count)));
+    const changed = session.relayViewerCount !== next;
+    session.relayViewerCount = next;
+    if (next > 0) {
+      session.lastClientAccessAt = Date.now();
+      void ensureScreencastActive(this.ctx, session).catch(() => {});
+    }
+    if (changed || (next > 0 && options?.pushIfUnchanged === true)) {
+      this.notifyViewerCountChange(session);
+    }
+  }
+
+  /** Return the current live connected viewer count for an active stream (0 when inactive). */
+  public getViewerCount(profileId: string): number {
+    if (!this.isActive(profileId)) return 0;
+    const session = this.sessions.get(profileId);
+    return session ? computeViewerCount(session) : 0;
   }
 
   /** In Watch mode, seamlessly follow the agent's active page if it switches tabs. */
@@ -382,7 +445,7 @@ export class TakeoverSessionManager {
   public subscribe(
     profileId: string,
     listener: (frame: TakeoverFrameSnapshot) => void,
-    options?: { emitLatest?: boolean; onClose?: () => void },
+    options?: { emitLatest?: boolean; source?: "local" | "relay"; onClose?: () => void },
   ): () => void {
     const session = this.sessions.get(profileId);
     if (!session) {
@@ -399,17 +462,43 @@ export class TakeoverSessionManager {
       session.closeListeners.add(options.onClose);
     }
     const isStreamSub = options?.emitLatest === true;
+    const isRelaySub = options?.source === "relay";
     if (isStreamSub) {
       session.streamSubscribers += 1;
+      if (isRelaySub) {
+        if (session.relayViewerCount === 0) session.relayViewerCount = 1;
+      } else {
+        session.localStreamSubscribers += 1;
+      }
       session.lastClientAccessAt = Date.now();
       clearScreencastIdleTimer(session);
       void ensureScreencastActive(this.ctx, session).catch(() => {});
       ensureStreamQuietWatchdog(this.ctx, session);
+      const viewerCount = computeViewerCount(session);
+      if (viewerCount > 1) {
+        enforceMultiViewer60Fps(this.ctx, session);
+      }
       if (session.latestFrame) {
-        try {
-          deliver(session.latestFrame);
-        } catch {
-          // Isolate observer callback errors.
+        const updated: TakeoverFrameSnapshot = {
+          ...session.latestFrame,
+          viewerCount,
+        };
+        const countChanged = session.latestFrame.viewerCount !== viewerCount;
+        session.latestFrame = updated;
+        if (countChanged) {
+          for (const existing of session.listeners) {
+            try {
+              existing(updated);
+            } catch {
+              // Isolate observer callback errors.
+            }
+          }
+        } else {
+          try {
+            deliver(updated);
+          } catch {
+            // Isolate observer callback errors.
+          }
         }
       }
     }
@@ -423,10 +512,17 @@ export class TakeoverSessionManager {
       }
       if (isStreamSub) {
         session.streamSubscribers = Math.max(0, session.streamSubscribers - 1);
+        if (isRelaySub) {
+          session.relayViewerCount = 0;
+        } else {
+          session.localStreamSubscribers = Math.max(0, session.localStreamSubscribers - 1);
+        }
         if (session.streamSubscribers === 0) {
           clearStreamQuietWatchdog(session);
           session.lastClientAccessAt = Date.now();
           scheduleScreencastIdlePause(this.ctx, session);
+        } else {
+          this.notifyViewerCountChange(session);
         }
       }
     };
@@ -563,6 +659,7 @@ export class TakeoverSessionManager {
         mode: session.mode,
         suspendedAgents: session.mode === "control",
         agentAction: getFreshAgentAction(session),
+        viewerCount: computeViewerCount(session),
         publicKeyPem: session.publicKeyPem,
         frameHash: session.latestFrame.frameHash ?? hashFrameData(session.latestFrame.base64),
         frameRevision: session.latestFrame.frameRevision ?? session.frameRevision,

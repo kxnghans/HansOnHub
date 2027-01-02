@@ -19,6 +19,12 @@ import {
   resolveInteractionTarget,
 } from "../interaction-helpers";
 import { matchesWaitUrlPattern, type PageActionContext } from "./types";
+import {
+  dispatchWheelWithSmoothing,
+  inferScrollDirection,
+  revealTargetForViewer,
+  scrollWindowOrContainer,
+} from "./visual-scroll";
 
 function readScrollMetrics(target: Element | null, nearestAncestor = false): ScrollReceipt | null {
   if (target && !target.isConnected) return null;
@@ -246,18 +252,46 @@ export async function executeScrollInteraction(ctx: PageActionContext): Promise<
       action,
       dashboardBaseUrl,
     });
-    if (!wheel) {
-      await emitVisual({
-        type: "scroll",
-        label: buildSafeAgentActionLabel({ type: "scroll", direction: action.direction }),
-      });
-    }
+    const isWatched = params.isWatched?.() === true;
+    const visualDirection = inferScrollDirection({
+      direction: action.direction,
+      deltaX: action.deltaX,
+      deltaY: action.deltaY,
+    });
+    const scrollBox =
+      handle && typeof handle.boundingBox === "function"
+        ? await handle.boundingBox().catch(() => null)
+        : null;
+    const visualX =
+      wheel && hasCoords
+        ? action.x
+        : scrollBox
+          ? Math.round(scrollBox.x + scrollBox.width / 2)
+          : undefined;
+    const visualY =
+      wheel && hasCoords
+        ? action.y
+        : scrollBox
+          ? Math.round(scrollBox.y + scrollBox.height / 2)
+          : undefined;
+    await emitVisual({
+      type: wheel ? "wheel" : "scroll",
+      label: buildSafeAgentActionLabel({
+        type: wheel ? "wheel" : "scroll",
+        direction: visualDirection,
+      }),
+      ...(visualX !== undefined && visualY !== undefined ? { x: visualX, y: visualY } : {}),
+      ...(visualDirection ? { scrollDirection: visualDirection } : {}),
+    });
 
     const run = async () => {
       assertRequestNotAborted(action.type);
       if (wheel) {
         if (handle) {
           // Playwright checks the hit target and scrolls it into view before moving the pointer.
+          if (isWatched) {
+            await revealTargetForViewer(handle, timeoutMs, true);
+          }
           await handle.hover({ timeout: timeoutMs });
           await beforeDispatch?.(page);
           if (!(await handle.evaluate((el) => el.isConnected).catch(() => false))) {
@@ -268,38 +302,16 @@ export async function executeScrollInteraction(ctx: PageActionContext): Promise<
         } else if (hasCoords) {
           await page.mouse.move(action.x!, action.y!);
         }
-        await page.mouse.wheel(action.deltaX ?? 0, action.deltaY ?? 0);
+        await dispatchWheelWithSmoothing(page, action.deltaX ?? 0, action.deltaY ?? 0, isWatched);
       } else if (reveal) {
-        await handle!.scrollIntoViewIfNeeded({ timeout: timeoutMs });
+        await revealTargetForViewer(handle!, timeoutMs, isWatched);
       } else {
-        const input = { direction: action.direction, deltaX: action.deltaX ?? 0, deltaY: action.deltaY };
-        if (handle) {
-          await handle.evaluate((el, { direction, deltaX, deltaY }) => {
-            if (!el.isConnected) throw new Error("Scroll target detached");
-            if (direction === "top" || direction === "bottom") {
-              el.scrollTo({ top: direction === "top" ? 0 : el.scrollHeight, behavior: "instant" });
-            } else {
-              const step = Math.max(1, Math.round(el.clientHeight * 0.75));
-              el.scrollBy({ top: deltaY ?? (direction === "up" ? -step : step), left: deltaX, behavior: "instant" });
-            }
-          }, input);
-        } else {
-          await page.evaluate(({ direction, deltaX, deltaY }) => {
-            if (direction === "top" || direction === "bottom") {
-              window.scrollTo({
-                top: direction === "top" ? 0 : document.documentElement.scrollHeight,
-                behavior: "instant",
-              });
-            } else {
-              const step = Math.max(240, Math.round(window.innerHeight * 0.75));
-              window.scrollBy({
-                top: deltaY ?? (direction === "up" ? -step : step),
-                left: deltaX,
-                behavior: "instant",
-              });
-            }
-          }, input);
-        }
+        await scrollWindowOrContainer(
+          page,
+          handle,
+          { direction: action.direction, deltaX: action.deltaX ?? 0, deltaY: action.deltaY },
+          isWatched,
+        );
       }
       await new Promise((resolve) => setTimeout(resolve, 60));
     };

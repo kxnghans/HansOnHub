@@ -381,8 +381,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public getTakeoverStreamMode(id: string): TakeoverMode | null { return this.takeoverSessions.getMode(id); }
   public getTakeoverSessionGeneration(id: string): number | null { return this.takeoverSessions.getSessionGeneration(assertSafeProfileId(id)); }
   public revokeDisallowedTakeoverSessions(): Promise<void> { return runtimeRevokeDisallowedTakeoverSessions(this.ctx); }
-  public subscribeTakeoverFrames(id: string, listener: (frame: TakeoverFrameSnapshot) => void, options?: { onClose?: () => void }): () => void {
+  public subscribeTakeoverFrames(
+    id: string,
+    listener: (frame: TakeoverFrameSnapshot) => void,
+    options?: { source?: "local" | "relay"; onClose?: () => void },
+  ): () => void {
     return runtimeSubscribeTakeoverFrames(this.ctx, id, listener, options);
+  }
+  public setRelayTakeoverViewerCount(
+    id: string,
+    count: number,
+    options?: { pushIfUnchanged?: boolean },
+  ): void {
+    this.takeoverSessions.setRelayViewerCount(assertSafeProfileId(id), count, options);
   }
   public touchTakeoverViewer(id: string): boolean {
     const safeId = assertSafeProfileId(id);

@@ -25,10 +25,15 @@ type BrowserWithTakeoverStream = IBrowserRuntime & {
   subscribeTakeoverFrames?: (
     id: string,
     listener: (frame: TakeoverFrameSnapshot) => void,
-    options?: { onClose?: () => void },
+    options?: { source?: "local" | "relay"; onClose?: () => void },
   ) => () => void;
   touchTakeoverViewer?: (id: string) => boolean;
   reportTakeoverViewerRtt?: (id: string, rttMs: number) => void;
+  setRelayTakeoverViewerCount?: (
+    id: string,
+    count: number,
+    options?: { pushIfUnchanged?: boolean },
+  ) => void;
 };
 
 /**
@@ -126,6 +131,7 @@ export function createLocalTakeoverWebSocketHandlers(browser: IBrowserRuntime) {
             );
           },
           {
+            source: "local",
             onClose: () => {
               stopVideo(ws);
               ws.data.frames.clear();
@@ -233,7 +239,7 @@ export function createRelayTakeoverStreamBridge(store: IStateStore, browser: IBr
           (snap) => {
             onPacket(snapshotToStreamPacket(snap));
           },
-          { onClose },
+          { source: "relay", onClose },
         );
       } catch {
         onClose?.();
@@ -243,6 +249,13 @@ export function createRelayTakeoverStreamBridge(store: IStateStore, browser: IBr
     onTakeoverViewerRtt: (profileId: string, rttMs: number) => {
       browserExt.touchTakeoverViewer?.(profileId);
       browserExt.reportTakeoverViewerRtt?.(profileId, rttMs);
+    },
+    onTakeoverViewerCount: (
+      profileId: string,
+      count: number,
+      options?: { pushIfUnchanged?: boolean },
+    ) => {
+      browserExt.setRelayTakeoverViewerCount?.(profileId, count, options);
     },
     onTakeoverWsInput: (
       profileId: string,

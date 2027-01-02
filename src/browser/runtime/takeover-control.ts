@@ -318,7 +318,7 @@ export function runtimeSubscribeTakeoverFrames(
   ctx: RuntimeContext,
   id: string,
   listener: (frame: TakeoverFrameSnapshot) => void,
-  options?: { onClose?: () => void },
+  options?: { source?: "local" | "relay"; onClose?: () => void },
 ): () => void {
   const safeId = assertSafeProfileId(id);
   runtimeAssertTakeoverAllowed(ctx, safeId);
@@ -350,7 +350,7 @@ export function runtimeSubscribeTakeoverFrames(
       }
       listener(frame);
     },
-    { emitLatest: true, onClose: closeOnce },
+    { emitLatest: true, source: options?.source, onClose: closeOnce },
   );
   return () => {
     unsub();

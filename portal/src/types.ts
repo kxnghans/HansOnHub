@@ -615,6 +615,7 @@ export interface TakeoverFrameSnapshot {
   openPages?: TakeoverOpenPageSummary[];
   dialogPrompt?: TakeoverDialogPrompt | null;
   permissionPrompt?: BrowserPermissionPrompt | null;
+  viewerCount?: number;
   copiedText?: string;
   redacted?: boolean;
 }
@@ -686,6 +687,7 @@ export type TakeoverCallResult =
       lockExpiresAt?: string;
       sessionId?: string;
       agentAction?: TakeoverAgentAction | null;
+      viewerCount?: number;
       openPages?: TakeoverOpenPageSummary[];
       frame?: TakeoverFrameSnapshot | null;
       data?:

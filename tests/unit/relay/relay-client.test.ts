@@ -198,6 +198,47 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(stops).toBe(1);
   });
 
+  test("multi-viewer takeover_subscribe updates viewerCount in place without tearing down the stream", async () => {
+    const relaySecret = "relay_secret_multi_viewer_123456";
+    const harness = startMockRelayServer(relaySecret);
+    activeServers.push(harness.server);
+    let subscriptions = 0;
+    let stops = 0;
+    const viewerUpdates: Array<{ count: number; pushIfUnchanged?: boolean }> = [];
+    const client = new NodeRelayClient({
+      config: { relayUrl: harness.origin, nodeId: "work", relaySecret },
+      dispatchLocalMcp: async () => new Response(),
+      subscribeTakeoverStream: () => {
+        subscriptions += 1;
+        return () => {
+          stops += 1;
+        };
+      },
+      onTakeoverViewerCount: (_id, count, opts) => {
+        viewerUpdates.push({ count, ...(opts?.pushIfUnchanged !== undefined ? { pushIfUnchanged: opts.pushIfUnchanged } : {}) });
+      },
+    });
+    activeClients.push(client);
+    client.start();
+    await harness.waitForConnections(1);
+    const ws = harness.getActiveSocket()!;
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: true, viewerCount: 1 }));
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: true, viewerCount: 2 }));
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: true, rttMs: 42, viewerCount: 2 }));
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: true, viewerCount: 1 }));
+    ws.send(JSON.stringify({ type: "takeover_subscribe", profileId: "work", active: false, viewerCount: 0 }));
+    await waitUntil(() => stops > 0);
+    expect(subscriptions).toBe(1);
+    expect(stops).toBe(1);
+    expect(viewerUpdates).toEqual([
+      { count: 1 },
+      { count: 2, pushIfUnchanged: true },
+      { count: 2, pushIfUnchanged: false },
+      { count: 1, pushIfUnchanged: true },
+      { count: 0 },
+    ]);
+  });
+
   test("congested daemon uplink sends only the latest waiting repaint and cancels drains", async () => {
     const relaySecret = "relay_secret_uplink_feedback_123";
     const seen: number[] = [];

@@ -124,7 +124,12 @@ export class ViewerStreamHub {
     return { profileId: entry.profileId, streamGen: entry.streamGen };
   }
 
-  public notifyNodeSubscribe(profileId: string, active: boolean, rttMs?: number): void {
+  public notifyNodeSubscribe(
+    profileId: string,
+    active: boolean,
+    rttMs?: number,
+    viewerCount?: number,
+  ): void {
     const daemonSocket = this.deps.getActiveDaemonSocket();
     if (!daemonSocket || !this.deps.supportsTakeoverWs(daemonSocket)) return;
     try {
@@ -134,6 +139,7 @@ export class ViewerStreamHub {
           profileId,
           active,
           ...(rttMs !== undefined ? { rttMs } : {}),
+          ...(viewerCount !== undefined ? { viewerCount } : {}),
         }),
       );
     } catch {
@@ -193,7 +199,8 @@ export class ViewerStreamHub {
       frames: new TakeoverFrameWindow(),
       lastRttSentAt: 0,
     });
-    this.notifyNodeSubscribe(verified.profileId, true);
+    const liveCount = Math.max(1, this.getLiveViewerSockets(verified.profileId).length);
+    this.notifyNodeSubscribe(verified.profileId, true, undefined, liveCount);
     return this.deps.createUpgradeResponse(client);
   }
 
@@ -256,14 +263,15 @@ export class ViewerStreamHub {
     const rttMs = state.frames.ack(now, (packet) => ws.send(packet));
     if (rttMs !== undefined && now - state.lastRttSentAt >= 2_000) {
       state.lastRttSentAt = now;
-      this.notifyNodeSubscribe(state.profileId, true, Math.min(60_000, rttMs));
+      const liveCount = this.getLiveViewerSockets(state.profileId).length;
+      this.notifyNodeSubscribe(state.profileId, true, Math.min(60_000, rttMs), liveCount);
     }
   }
 
   public fanOutFramePush(profileId: string, packet: ArrayBuffer): void {
     const viewers = this.getLiveViewerSockets(profileId);
     if (viewers.length === 0) {
-      this.notifyNodeSubscribe(profileId, false);
+      this.notifyNodeSubscribe(profileId, false, undefined, 0);
       return;
     }
     const now = this.deps.now();
@@ -276,9 +284,8 @@ export class ViewerStreamHub {
     const state = this.getViewerState(ws);
     if (state) {
       state.frames.clear();
-      if (this.getLiveViewerSockets(state.profileId).length === 0) {
-        this.notifyNodeSubscribe(state.profileId, false);
-      }
+      const remaining = this.getLiveViewerSockets(state.profileId).length;
+      this.notifyNodeSubscribe(state.profileId, remaining > 0, undefined, remaining);
     }
   }
 }

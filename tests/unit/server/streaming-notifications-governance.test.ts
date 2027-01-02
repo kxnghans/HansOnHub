@@ -76,7 +76,8 @@ describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
       const c = await manager.start("work", page, { mode: "watch", sessionId: "c" });
       expect(new Set([a.lockId, b.lockId, c.lockId]).size).toBe(3);
       expect(starts()).toHaveLength(1);
-      expect(starts()[0]?.params).toMatchObject({ everyNthFrame: 3 });
+      expect(starts()[0]?.params).toMatchObject({ everyNthFrame: 1 });
+      expect(manager.getViewerCount("work")).toBe(3);
       const control = manager.setMode("work", "control", { sessionId: "a", lockId: a.lockId });
       expect(control.lockId).not.toBe(a.lockId);
       const old = { sessionId: "a", lockId: control.lockId };
@@ -97,7 +98,7 @@ describe("Streaming Watch/Control Overhaul (TakeoverSessionManager)", () => {
       await manager.stop("work", { sessionId: "b", lockId: next.lockId });
       await Bun.sleep(0);
       expect(manager.getMode("work")).toBe("watch");
-      expect(starts().at(-1)?.params).toMatchObject({ everyNthFrame: 3 });
+      expect(starts().at(-1)?.params).toMatchObject({ everyNthFrame: 1 });
       expect(manager.getSessionGeneration("work")).toBe(generation);
       await manager.stop("work", { sessionId: "c", lockId: c.lockId });
       expect(manager.getMode("work")).toBeNull();

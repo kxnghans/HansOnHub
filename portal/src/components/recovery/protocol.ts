@@ -194,6 +194,7 @@ export function samePreviewMetadata(a: TakeoverFrameSnapshot | null, b: Takeover
   return !!a && a.width === b.width && a.height === b.height && a.url === b.url &&
     a.origin === b.origin && a.hasVaultEntry === b.hasVaultEntry && a.mode === b.mode &&
     a.bandwidthProfile === b.bandwidthProfile && agentActionsEqual(a.agentAction, b.agentAction) &&
+    a.viewerCount === b.viewerCount &&
     openPagesEqual(a.openPages, b.openPages) && a.barrier?.barrierKind === b.barrier?.barrierKind &&
     a.barrier?.message === b.barrier?.message && a.lockId === b.lockId && sameActiveInput(a.activeInput, b.activeInput) &&
     dialogPromptsEqual(a.dialogPrompt, b.dialogPrompt) &&
@@ -221,6 +222,10 @@ export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | n
   const topSuspended = typeof top.suspendedAgents === "boolean" ? top.suspendedAgents : rawFrame.suspendedAgents;
   const topBw = isBandwidthProfile(top.bandwidthProfile) ? top.bandwidthProfile : rawFrame.bandwidthProfile;
   const topAction = parseAgentAction(top.agentAction);
+  const topViewerCount =
+    typeof top.viewerCount === "number" && Number.isInteger(top.viewerCount) && top.viewerCount >= 0
+      ? top.viewerCount
+      : rawFrame.viewerCount;
   const topPages = parseOpenPages(top.openPages);
   const topDialog = parseDialogPrompt(top.dialogPrompt);
   const topPermission = parsePermissionPrompt(top.permissionPrompt);
@@ -229,6 +234,7 @@ export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | n
     topSuspended === rawFrame.suspendedAgents &&
     topBw === rawFrame.bandwidthProfile &&
     topAction === undefined &&
+    topViewerCount === rawFrame.viewerCount &&
     topPages === undefined &&
     topDialog === undefined &&
     topPermission === undefined
@@ -241,6 +247,7 @@ export function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | n
     ...(typeof topSuspended === "boolean" ? { suspendedAgents: topSuspended } : {}),
     ...(topBw ? { bandwidthProfile: topBw } : {}),
     ...(topAction !== undefined ? { agentAction: topAction } : {}),
+    ...(topViewerCount !== undefined ? { viewerCount: topViewerCount } : {}),
     ...(topPages !== undefined ? { openPages: topPages } : {}),
     ...(topDialog !== undefined ? { dialogPrompt: topDialog } : {}),
     ...(topPermission !== undefined ? { permissionPrompt: topPermission } : {}),
@@ -329,6 +336,7 @@ export interface UnchangedFrameMetadata {
   suspendedAgents?: boolean;
   bandwidthProfile?: TakeoverBandwidthProfile;
   agentAction?: TakeoverAgentAction | null;
+  viewerCount?: number;
   openPages?: TakeoverOpenPageSummary[];
   barrier?: TakeoverBarrierClassification | null;
   dialogPrompt?: TakeoverDialogPrompt | null;
@@ -402,6 +410,13 @@ export function extractUnchangedMetadata(res: TakeoverCallResult): UnchangedFram
   if (isBandwidthProfile(candidate.bandwidthProfile)) meta.bandwidthProfile = candidate.bandwidthProfile;
   const parsedAction = parseAgentAction(candidate.agentAction);
   if (parsedAction !== undefined) meta.agentAction = parsedAction;
+  if (
+    typeof candidate.viewerCount === "number" &&
+    Number.isInteger(candidate.viewerCount) &&
+    candidate.viewerCount >= 0
+  ) {
+    meta.viewerCount = candidate.viewerCount;
+  }
   const parsedPages = parseOpenPages(candidate.openPages);
   if (parsedPages !== undefined) meta.openPages = parsedPages;
   if ("barrier" in candidate) {
@@ -438,6 +453,7 @@ export function mergeUnchangedFrameMetadata(
   const nextBandwidth =
     meta.bandwidthProfile !== undefined ? meta.bandwidthProfile : prev.bandwidthProfile;
   const nextAgentAction = meta.agentAction !== undefined ? meta.agentAction : prev.agentAction;
+  const nextViewerCount = meta.viewerCount !== undefined ? meta.viewerCount : prev.viewerCount;
   const nextOpenPages = meta.openPages !== undefined ? meta.openPages : prev.openPages;
   const nextBarrier = meta.barrier !== undefined ? meta.barrier : prev.barrier;
   const nextDialog = meta.dialogPrompt !== undefined ? meta.dialogPrompt : prev.dialogPrompt;
@@ -457,6 +473,7 @@ export function mergeUnchangedFrameMetadata(
     nextSuspended === prev.suspendedAgents &&
     nextBandwidth === prev.bandwidthProfile &&
     agentActionsEqual(nextAgentAction, prev.agentAction) &&
+    nextViewerCount === prev.viewerCount &&
     openPagesEqual(nextOpenPages, prev.openPages) &&
     nextBarrier === prev.barrier &&
     dialogPromptsEqual(nextDialog, prev.dialogPrompt) &&
@@ -478,6 +495,7 @@ export function mergeUnchangedFrameMetadata(
     suspendedAgents: nextSuspended,
     bandwidthProfile: nextBandwidth,
     agentAction: nextAgentAction,
+    ...(nextViewerCount !== undefined ? { viewerCount: nextViewerCount } : {}),
     openPages: nextOpenPages,
     barrier: nextBarrier,
     dialogPrompt: nextDialog,
