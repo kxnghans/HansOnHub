@@ -202,6 +202,8 @@ export class SignInChallengeRegistry {
     const rec = this.challenges.get(challengeId);
     if (!rec) {
       const prior = this.resolvedMeta.get(challengeId);
+      if (prior?.state === "expired") return { ok: false, alreadyResolved: false, status: "expired" };
+      if (prior?.state === "revoked") return { ok: false, alreadyResolved: false, status: "not_found" };
       if (prior && prior.deliverySurface === "dual") {
         return {
           ok: true,
@@ -210,7 +212,6 @@ export class SignInChallengeRegistry {
           ...(prior.resolvedBySurface ? { resolvedBySurface: prior.resolvedBySurface } : {}),
         };
       }
-      if (prior && prior.state === "expired") return { ok: false, alreadyResolved: false, status: "expired" };
       return { ok: false, alreadyResolved: false, status: "not_found" };
     }
     if (Date.now() >= rec.expiresAt) {

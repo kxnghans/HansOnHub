@@ -69,8 +69,11 @@ describe("same-site remembered account shortcut (Allow)", () => {
     flow: "heuristic", profile: "mac", origin: sourceOrigin, provider: "bitwarden",
     username: `${name}@example.test`, passwordKey: `key-${name}`,
   }));
-  const policy = (sourceMode: "allow" | "ask" | "block" = "allow") => ({
-    evaluateNavigation: () => ({ allowed: true, requiresApproval: false, policyId: null, origin: appOrigin, reasonCode: "OK" }),
+  const policy = (sourceMode: "allow" | "ask" | "block" = "allow", allowSourceNav = true) => ({
+    evaluateNavigation: (_c: string, _p: string, origin: string) => ({
+      allowed: origin === sourceOrigin ? allowSourceNav : true,
+      requiresApproval: false, policyId: null, origin, reasonCode: origin === sourceOrigin && !allowSourceNav ? "NAV_DENIED" : "OK",
+    }),
     evaluateAgentSecretsSignIn: (_c: string, _p: string, origin: string) => {
       const mode = origin === sourceOrigin ? sourceMode : "allow";
       return { mode, allowed: mode !== "block", requiresApproval: mode === "ask", reasonCode: "OK", origin };
@@ -78,7 +81,7 @@ describe("same-site remembered account shortcut (Allow)", () => {
     normalizeOrigin: (url: string) => new URL(url).origin,
   }) as unknown as IPolicyEvaluator;
 
-  async function run(sourceMode: "allow" | "ask" | "block", remember: boolean) {
+  async function run(sourceMode: "allow" | "ask" | "block", remember: boolean, allowSourceNav = true) {
     const home = mkdtempSync(join(tmpdir(), "hh-remembered-same-site-"));
     try {
       const bw = join(home, "bw");
@@ -97,7 +100,7 @@ describe("same-site remembered account shortcut (Allow)", () => {
       }
       const reachedTab = new Error("reached tab acquisition");
       const host = {
-        homeDir: home, policy: policy(sourceMode), authChallenges: new SignInChallengeRegistry(),
+        homeDir: home, policy: policy(sourceMode, allowSourceNav), authChallenges: new SignInChallengeRegistry(),
         signInBreaker: new SignInCircuitBreaker(), keepAlive: { markSignedIn() {} },
         tabs: { getExistingTab: () => null, ownedTabs: () => [] },
         buildTakeoverUrl: () => "https://hansonhub.dev/portal", clearPassiveAndResetBreakers: () => {},
@@ -123,5 +126,6 @@ describe("same-site remembered account shortcut (Allow)", () => {
     expect((await run("allow", false)).status).toBe("multi_account");
     expect((await run("ask", true)).status).not.toBe("auto_selected");
     expect((await run("block", true)).status).not.toBe("auto_selected");
+    expect((await run("allow", true, false)).status).not.toBe("auto_selected");
   });
 });

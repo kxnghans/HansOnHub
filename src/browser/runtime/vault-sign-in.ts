@@ -489,16 +489,24 @@ export async function runtimeSignInWithVault(
           !store || store.getClient(clientId)?.revokedAt !== null ||
           store.getPaused() === true ||
           store.controls?.read().controls.clients?.[clientId]?.disabled === true ||
-          !host.policy.evaluateNavigation(clientId, safeId, origin).allowed ||
-          host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin)?.mode === "block"
+          !host.policy.evaluateNavigation(clientId, safeId, origin).allowed
         ) return;
+        const liveTargetDecision = host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin);
+        if (liveTargetDecision?.mode === "block") return;
         const liveControls = store.controls?.read().controls.vaults;
         const liveBinding = resolveVaultBindingByHandle(host.homeDir, safeId, origin,
           matchedBinding.descriptor.account_handle, "login", liveControls, handleLookupOptions);
         if (
           !liveBinding || liveBinding.fingerprint !== fingerprint || liveBinding.origin !== origin ||
-          liveBinding.sourceOrigin !== matchedBinding.sourceOrigin || !sourceIsAllowed(liveBinding.sourceOrigin)
+          liveBinding.sourceOrigin !== matchedBinding.sourceOrigin
         ) return;
+        if (liveBinding.sourceOrigin && liveBinding.sourceOrigin !== origin) {
+          if (!liveTargetDecision) return;
+          const liveCheck = evaluateSignInDestinationPolicy(
+            host, clientId, safeId, origin, liveTargetDecision, liveBinding.sourceOrigin,
+          );
+          if (!liveCheck.allowed || liveCheck.mode !== "allow") return;
+        }
         rememberVaultAccount(host.homeDir, {
           ...bindingScope, handle: matchedBinding.descriptor.account_handle, fingerprint,
         });

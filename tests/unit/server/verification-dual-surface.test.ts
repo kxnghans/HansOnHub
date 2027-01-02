@@ -93,4 +93,30 @@ describe("request_verification dual surface: first answer wins", () => {
       action: "approve", resolvedBySurface: "chat", expectedClientId: scope.clientId,
     })).toMatchObject({ ok: false, status: "portal_only_required" });
   });
+
+  it("rejects answers to expired or revoked dual-surface challenges instead of reporting already_resolved", async () => {
+    const registry = new SignInChallengeRegistry();
+    const expired = registry.create({
+      ...scope, kind: "phone_push", portalKind: "phone_push", deliverySurface: "dual", ttlMs: 15,
+    });
+    await Bun.sleep(25);
+    const host = { authChallenges: registry } as never;
+    expect(registry.resolveDualSurface(expired.challengeId, "chat", "approve")).toEqual({
+      ok: false, alreadyResolved: false, status: "expired",
+    });
+    expect(await runtimeRespondAuthChallenge(host, expired.challengeId, {
+      action: "approve", resolvedBySurface: "portal", expectedClientId: scope.clientId,
+    })).toMatchObject({ ok: false, status: "expired" });
+
+    const revoked = registry.create({
+      ...scope, kind: "phone_push", portalKind: "phone_push", deliverySurface: "dual",
+    });
+    registry.revokeByClient(scope.clientId);
+    expect(registry.resolveDualSurface(revoked.challengeId, "portal", "approve")).toEqual({
+      ok: false, alreadyResolved: false, status: "not_found",
+    });
+    expect(await runtimeRespondAuthChallenge(host, revoked.challengeId, {
+      action: "approve", resolvedBySurface: "chat", expectedClientId: scope.clientId,
+    })).toMatchObject({ ok: false, status: "not_found" });
+  });
 });
