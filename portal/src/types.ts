@@ -829,7 +829,7 @@ export interface PortalAdapter {
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   loadAuditPage?(options?: PortalAuditPageOptions): Promise<PortalAuditPageResult>;
   countAuditFilter?(filter: PortalAuditFilter): Promise<number | null>;
-  triggerNodeUpdate?(nodeId?: string, targetVersion?: string): Promise<PortalNodeUpdateResult>;
+  triggerNodeUpdate?(nodeId?: string, targetVersion?: string, dispatch?: PortalUpdateDispatch): Promise<PortalNodeUpdateResult>;
   listPresets(): Promise<readonly CompanionPreset[]>;
   applyPreset(input: PresetSelection): Promise<void>;
   setPaused(paused: boolean): Promise<void>;
@@ -908,6 +908,16 @@ export interface PortalAdapter {
     reason?: string;
     pauseDays?: number;
   }): Promise<PortalSubscriptionInfo>;
+}
+
+/** Exact, owner-reviewed identity of one installation update; the node revalidates every field. */
+export interface PortalUpdateDispatch {
+  updateId: string;
+  installationId?: string;
+  environment?: import("@hansonhub/contracts/relay-protocol").UpdateEnvironment;
+  channel?: import("@hansonhub/contracts/relay-protocol").UpdateChannel;
+  expectedVersion?: string;
+  enableManaged?: boolean;
 }
 
 export interface PortalNodeUpdateResult {

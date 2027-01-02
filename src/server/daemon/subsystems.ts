@@ -296,7 +296,7 @@ export interface DaemonAdminDeps {
   refreshVaultHealth: () => Promise<void>;
   connectBitwarden: (input: { email?: string; password: string }, current: () => boolean) => Promise<void>;
   getServiceUpdate?: () => ServiceUpdateSnapshot | undefined;
-  triggerDaemonUpdate: (target?: string) => Promise<{
+  triggerDaemonUpdate: (target?: string, request?: DaemonUpdateRequest) => Promise<{
     ok: boolean;
     status: string;
     currentVersion: string;

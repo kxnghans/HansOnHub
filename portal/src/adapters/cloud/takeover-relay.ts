@@ -3,6 +3,7 @@ import type {
   ApprovalReviewScreenshot,
   ChallengeResponsePayload,
   PortalNodeUpdateResult,
+  PortalUpdateDispatch,
   PortalSkillItem,
   TakeoverAction,
   TakeoverCallInput,
@@ -43,7 +44,7 @@ export function resolveTakeoverStreamUrl(
 
 export async function postNodeUpdate(
   ctx: TakeoverRelayContext,
-  nodeId?: string, targetVersion?: string
+  nodeId?: string, targetVersion?: string, dispatch?: PortalUpdateDispatch
 ): Promise<PortalNodeUpdateResult> {
   const token = ctx.getAccessToken();
   if (!token) throw new Error("Sign in before updating a device.");
@@ -52,7 +53,7 @@ export async function postNodeUpdate(
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     cache: "no-store",
-    body: JSON.stringify({ profileId: "daemon-update", action: "daemon_update", payload:{targetVersion} }),
+    body: JSON.stringify({ profileId: "daemon-update", action: "daemon_update", payload:{targetVersion, ...dispatch} }),
   });
   const parsed = (await res.json().catch(() => null)) as
     | (Partial<PortalNodeUpdateResult> & { data?: PortalNodeUpdateResult; error?: { message?: string } })

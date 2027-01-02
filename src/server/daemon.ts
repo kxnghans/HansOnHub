@@ -414,7 +414,7 @@ export class DaemonServer implements IDaemonServer {
       getServiceUpdate,
       refreshVaultHealth: () => this.refreshVaultHealth(),
       connectBitwarden: (input, current) => this.connectBitwarden(input, current),
-      triggerDaemonUpdate: target => this.triggerDaemonUpdate("local",target),
+      triggerDaemonUpdate: (target, request) => this.triggerDaemonUpdate("local", target, undefined, request),
       issueTakeoverStreamTicket: (profileId) => this.streamTickets.issue(profileId),
       nudgeCloudSync: () => this.cloudSyncCoordinator?.nudgeSync(),
       syncKeepAwake: () => this.syncKeepAwake(),

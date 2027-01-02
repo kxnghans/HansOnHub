@@ -308,10 +308,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
-  public async triggerNodeUpdate(_nodeId?: string, targetVersion?: string) {
+  public async triggerNodeUpdate(_nodeId?: string, targetVersion?: string, dispatch?: import("../types").PortalUpdateDispatch) {
     return localFetch<import("../types").PortalNodeUpdateResult>("/api/daemon/update", {
       method: "POST",
-      body: JSON.stringify({targetVersion}),
+      body: JSON.stringify({targetVersion, ...dispatch}),
     });
   }
 

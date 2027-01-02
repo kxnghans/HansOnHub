@@ -15,6 +15,7 @@ import type {
   PortalAuditPageResult,
   PortalHubControls,
   PortalNodeUpdateResult,
+  PortalUpdateDispatch,
   PortalSkillItem,
   PortalSnapshot,
   PortalSubscriptionInfo,
@@ -263,8 +264,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   async listSkills(nodeId?: string): Promise<PortalSkillItem[]> { return fetchNodeSkills(this.relayContext(), nodeId); }
-  async triggerNodeUpdate(nodeId?: string, targetVersion?: string): Promise<PortalNodeUpdateResult> {
-    return postNodeUpdate(this.relayContext(), nodeId, targetVersion);
+  async triggerNodeUpdate(nodeId?: string, targetVersion?: string, dispatch?: PortalUpdateDispatch): Promise<PortalNodeUpdateResult> {
+    return postNodeUpdate(this.relayContext(), nodeId, targetVersion, dispatch);
   }
 
   async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {

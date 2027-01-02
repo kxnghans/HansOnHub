@@ -3,6 +3,7 @@ import { z } from "zod";
 import { providerIssues } from "@hansonhub/contracts/provider-issues";
 import { inspectPaymentHealth, inspectVaultHealth } from "../../browser/credential-provider";
 import { allowedVaultPluginScope, listVaultPluginProposals } from "../../browser/vault-plugin-proposals";
+import { parseUpdateRequest } from "../service-update";
 import { controlsSchema } from "../../contracts/controls";
 import {
   HansonError,
@@ -495,8 +496,9 @@ export async function handleStatusAndPeersRoutes(
         restarting: false,
       });
     }
-    const body = await readJsonBody(request, {allowEmpty:true}) as {targetVersion?:unknown} | null;
-    const result = await triggerDaemonUpdate(typeof body?.targetVersion === "string" ? body.targetVersion : undefined);
+    const body = await readJsonBody(request, {allowEmpty:true}) as Record<string, unknown> | null;
+    const update = parseUpdateRequest(body ?? undefined);
+    const result = await triggerDaemonUpdate(update.targetVersion, update);
     return jsonResponse(result);
   }
 

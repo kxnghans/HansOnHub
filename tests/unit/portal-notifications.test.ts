@@ -431,76 +431,31 @@ describe("unified system advisories and owned device re-pair notifications", () 
     });
   });
 
-  test("groups outdated nodes with current->target version deltas, deduplicates generic update advisory, and honors dismissal", () => {
+  test("groups outdated nodes with explicit lane, current->target version deltas and honors dismissal", () => {
+    const managed = { installMode: "managed", canRemoteUpdate: true, activeTabs: 0, updateState: "current", environment: "beta",
+      channel: "beta", serviceState: "registered", latestVersion: "0.1.0-beta.22" } as const;
+    const nodes = [
+      { id: "mac-studio", name: "Mac Studio", platform: "darwin", status: "online", daemonVersion: "0.1.0-beta.21", serviceUpdate: managed },
+      { id: "kobby-pc", name: "kxbs-asus-zen", platform: "win32", status: "offline", daemonVersion: "0.1.0-beta.20" },
+      { id: "fresh-node", name: "Linux VPS", platform: "linux", status: "online", daemonVersion: "0.1.0-beta.22", serviceUpdate: managed },
+    ];
     const derived = derivePortalNotifications({
-      approvals: [],
-      proposals: [],
-      settingProposals: [],
-      profiles: [],
-      nowMs: NOW_MS,
-      referenceVersion: "0.1.0-beta.22",
-      nodes: [
-        {
-          id: "mac-studio",
-          name: "Mac Studio",
-          platform: "darwin",
-          status: "online",
-          daemonVersion: "0.1.0-beta.21",
-        },
-        {
-          id: "kobby-pc",
-          name: "kxbs-asus-zen",
-          platform: "win32",
-          status: "offline",
-          daemonVersion: "0.1.0-beta.20",
-        },
-        {
-          id: "fresh-node",
-          name: "Linux VPS",
-          platform: "linux",
-          status: "online",
-          daemonVersion: "0.1.0-beta.22",
-        },
-      ],
-      status: {
-        update: { latestVersion: "0.1.0-beta.22", updateAvailable: true, releaseUrl: "https://github.com/kxnghans/HansOnHub/releases" },
-      },
+      approvals: [], proposals: [], settingProposals: [], profiles: [], nowMs: NOW_MS, env: "qa", nodes,
+      status: { update: { latestVersion: "0.1.0-beta.22", updateAvailable: true, releaseUrl: "https://github.com/kxnghans/HansOnHub/releases" } },
     });
 
     expect(derived.updateTargetVersion).toBe("0.1.0-beta.22");
     expect(derived.updateGroupId).toBe("advisory:daemon-update:0.1.0-beta.22");
-    expect(derived.outdatedNodes).toEqual([
-      {
-        nodeId: "mac-studio",
-        nodeName: "Mac Studio",
-        platform: "darwin",
-        status: "online",
-        currentVersion: "0.1.0-beta.21",
-        targetVersion: "0.1.0-beta.22",
-      },
-      {
-        nodeId: "kobby-pc",
-        nodeName: "kxbs-asus-zen",
-        platform: "win32",
-        status: "offline",
-        currentVersion: "0.1.0-beta.20",
-        targetVersion: "0.1.0-beta.22",
-      },
+    expect(derived.outdatedNodes.map((n) => [n.nodeId, n.lane, n.currentVersion, n.targetVersion, n.eligibility])).toEqual([
+      ["mac-studio", "beta", "0.1.0-beta.21", "0.1.0-beta.22", "ready"],
+      ["kobby-pc", "beta", "0.1.0-beta.20", "0.1.0-beta.22", "offline"],
     ]);
     // Generic fallback update advisory is suppressed when rich per-node update card is shown.
     expect(derived.infoAdvisories.some((a) => a.kind === "update_available")).toBe(false);
     expect(derived.counts.total).toBe(1);
 
     const dismissed = derivePortalNotifications({
-      approvals: [],
-      proposals: [],
-      settingProposals: [],
-      profiles: [],
-      nowMs: NOW_MS,
-      referenceVersion: "0.1.0-beta.22",
-      nodes: [
-        { id: "mac-studio", name: "Mac Studio", platform: "darwin", status: "online", daemonVersion: "0.1.0-beta.21" },
-      ],
+      approvals: [], proposals: [], settingProposals: [], profiles: [], nowMs: NOW_MS, env: "qa", nodes: nodes.slice(0, 1),
       dismissedAdvisoryIds: new Set(["advisory:daemon-update:0.1.0-beta.22"]),
     });
     expect(dismissed.outdatedNodes).toEqual([]);
@@ -508,12 +463,32 @@ describe("unified system advisories and owned device re-pair notifications", () 
   });
 });
 
-test("fleet previews keep stable and beta updates on their installed release track", () => {
+test("lane and target come from explicit facts, never from semver shape, peers or another Portal build", () => {
+  const su = (over: Record<string, unknown>) => ({ installMode: "managed", canRemoteUpdate: true, activeTabs: 0, updateState: "current",
+    serviceState: "registered", ...over }) as never;
   const { outdatedNodes } = deriveOutdatedNodes([
-    { id: "mac", status: "online", daemonVersion: "0.1.2-beta.3" },
-    { id: "pc", status: "online", daemonVersion: "0.1.1" },
-  ], { latestVersion: "0.1.2", updateAvailable: true, releaseUrl: null }, "0.1.2-beta.4");
-  expect(outdatedNodes.map(n => [n.nodeId, n.targetVersion])).toEqual([
-    ["mac", "0.1.2-beta.4"], ["pc", "0.1.2"],
+    { id: "mac-beta", status: "online", daemonVersion: "0.1.2-beta.3", serviceUpdate: su({ environment: "beta", channel: "beta", latestVersion: "0.1.2-beta.4" }) },
+    { id: "mac-stable", status: "online", daemonVersion: "0.1.1", serviceUpdate: su({ environment: "stable", channel: "stable", latestVersion: "0.1.1" }) },
+    { id: "prod-on-beta", status: "online", daemonVersion: "0.1.2-beta.2", serviceUpdate: su({ environment: "stable", channel: "beta", latestVersion: "0.1.2-beta.4" }) },
+  ], { authorizedLanes: ["beta", "stable"], referenceVersion: "9.9.9" });
+  // A newer Portal build or a newer peer never turns Stable 0.1.1 into an update.
+  expect(outdatedNodes.map((n) => [n.nodeId, n.lane, n.targetVersion, n.eligibility])).toEqual([
+    ["mac-beta", "beta", "0.1.2-beta.4", "ready"],
+    ["prod-on-beta", "stable", "0.1.2-beta.4", "mismatch"],
+  ]);
+});
+
+test("other lanes stay unavailable without separate authorization and legacy nodes keep their own channel unverified", () => {
+  const beta = { installMode: "managed", canRemoteUpdate: true, activeTabs: 0, updateState: "current", environment: "beta", channel: "beta", latestVersion: "0.1.2-beta.4" } as never;
+  const { outdatedNodes } = deriveOutdatedNodes([
+    { id: "a", status: "online", daemonVersion: "0.1.2-beta.3", serviceUpdate: beta },
+    { id: "legacy", status: "online", daemonVersion: "0.1.2-beta.2", serviceUpdate: { installMode: "managed", canRemoteUpdate: true, activeTabs: 0, updateState: "current" } as never },
+    { id: "old", status: "online", daemonVersion: "0.1.2-beta.1" },
+  ], { env: "prod", referenceVersion: "0.1.2" });
+  // Production session: the beta install is not ours to update; legacy/old nodes have the stable pin only.
+  expect(outdatedNodes.map((n) => [n.nodeId, n.lane, n.eligibility])).toEqual([
+    ["a", "beta", "unauthorized"],
+    ["legacy", "stable", "ready"],
+    ["old", "stable", "unknown"],
   ]);
 });
