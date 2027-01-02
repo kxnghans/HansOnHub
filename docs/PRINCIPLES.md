@@ -66,3 +66,15 @@ Build integrations on documented, sanctioned APIs, CLIs, protocols, and user-aut
 - **Sanctioned integrations first:** When connecting to password managers, identity providers, cloud services, or third-party tools, use official CLIs, public SDKs, standard protocols (OAuth 2.1, PKCE, RFC 8628, CDP/Playwright), or explicit partner-approved integration paths.
 - **Respect site and service boundaries:** Never circumvent CAPTCHAs, anti-bot challenges, device attestation, or platform access controls. When a site requires human verification or an official API/partner path, escalate cleanly to the operator or use the official API instead of attempting to bypass it.
 - **Partner-ready architecture:** Design integrations so they can mature into official partner relationships without rewrites, keeping user consent, attribution, auditability, and least-privilege access clear at every boundary.
+
+## 11. Catch up every release surface in lockstep
+A release is not complete when one repository merges or one package publishes—every surface in the target channel (prerelease/beta or production) must catch up together and verify cleanly against the same contract before sign-off.
+
+- **Canonical release surfaces (beta and production):**
+  1. **Control Portal:** Hosted static bundle, runtime configuration, and verified channel artifact pin.
+  2. **Marketing, docs, and releases site:** Public routes, release links, install commands, and channel metadata.
+  3. **Relay and edge APIs:** Deployed worker bundles, wire-protocol negotiation, and channel-isolated billing/auth configuration.
+  4. **CLI and native platform packages:** Published channel dist-tag, cross-OS standalone binaries, and signed release checksums/channel metadata.
+  5. **Connected managed device daemons:** Eligible managed installations on that channel updated cleanly via signed, idle-safe updates with rollback verification.
+  6. **Control-plane database and migrations:** Schema migrations applied, verified against role/RLS policy checks, and triaged against security advisors.
+- **Strict lane isolation:** Development, prerelease/beta, and production lanes remain strictly isolated—never cross-deploy artifacts, billing modes, credentials, or migrations across lanes, and never assume local developer tooling or single-host state represents fleet-wide release completion.
