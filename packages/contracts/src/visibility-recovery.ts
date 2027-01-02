@@ -66,3 +66,41 @@ export interface VisibilityRecovery {
   /** `restart_from_entry`: the expiring IdP/OAuth URL was NOT replayed; reopen the site's own sign-in entry. */
   resume?: "same_url" | "restart_from_entry";
 }
+
+export type VisibilityNoticeStage = "opening" | "ready" | "human_check";
+
+/** Bounded, non-secret notice emitted to the Portal when Auto visibility promotes a profile. */
+export interface VisibilityNotice {
+  id: string;
+  profileId: string;
+  profileLabel: string;
+  stage: VisibilityNoticeStage;
+  message: string;
+  createdAt: string;
+}
+
+const VISIBILITY_NOTICE_STAGE_TEXT: Record<VisibilityNoticeStage, string> = {
+  opening: "Opening visible browser",
+  ready: "Visible browser ready",
+  human_check: "Passkey or human check needed",
+};
+
+export function sanitizeVisibilityProfileLabel(raw: string): string {
+  const withoutControls = Array.from(raw, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 32 || code === 127 ? " " : ch;
+  }).join("");
+  const cleaned = withoutControls
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "Profile";
+  return cleaned.length > 48 ? `${cleaned.slice(0, 47).trimEnd()}…` : cleaned;
+}
+
+export function formatVisibilityNoticeMessage(
+  profileLabel: string,
+  stage: VisibilityNoticeStage,
+): string {
+  return `${sanitizeVisibilityProfileLabel(profileLabel)}: ${VISIBILITY_NOTICE_STAGE_TEXT[stage]}`;
+}

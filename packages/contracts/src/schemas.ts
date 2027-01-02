@@ -593,6 +593,7 @@ export const SessionStatusInputSchema = z.object({
   origin: OriginInputSchema.optional(),
   tabId: SafeIdentifierSchema.optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  expectedAccount: z.string().trim().min(1).max(160).optional(),
 });
 
 export const NavigateInputSchema = z.object({
@@ -601,6 +602,7 @@ export const NavigateInputSchema = z.object({
   action: NavigateActionSchema.optional(),
   destinationRef: z.string().uuid().optional(),
   tabId: SafeIdentifierSchema.optional(),
+  expectedAccount: z.string().trim().min(1).max(160).optional(),
 });
 
 export const ManageTabsInputSchema = z.object({
@@ -641,6 +643,7 @@ export const ReadPageInputSchema = z.object({
   popupIndex: z.number().int().min(0).max(16).optional(),
   query: z.string().trim().min(1).max(200).optional(),
   selector: z.string().trim().min(1).max(512).optional(),
+  expectedAccount: z.string().trim().min(1).max(160).optional(),
 });
 
 export const InspectPageInputSchema = z.object({

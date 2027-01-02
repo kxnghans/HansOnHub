@@ -60,6 +60,7 @@ export function createVaultSignInHost(
     yieldForHumanActivity: (tab, targetPage) =>
       runtimeYieldForHumanActivity(ctx, tab, targetPage ? { targetPage } : undefined),
     onPendingRequestCreated: () => ctx.onPendingRequestCreated(),
+    emitVisibilityNotice: (profileId, stage) => ctx.emitVisibilityNotice?.(profileId, stage),
   };
 }
 
@@ -145,5 +146,6 @@ export function createHeadlessFallbackHost(
     clearAutoEscalated: (profileId) => {
       ctx.autoEscalatedProfiles.delete(profileId);
     },
+    emitVisibilityNotice: (profileId, stage) => ctx.emitVisibilityNotice?.(profileId, stage),
   };
 }

@@ -77,8 +77,13 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
           clientId,
           args.profileId,
           rawUrl,
-          args.tabId || navAction !== "goto"
-            ? { ...(args.destinationRef ? { destinationRef: args.destinationRef } : {}), ...(args.tabId ? { tabId: args.tabId } : {}), ...(navAction !== "goto" ? { action: navAction } : {}) }
+          args.tabId || navAction !== "goto" || args.expectedAccount
+            ? {
+                ...(args.destinationRef ? { destinationRef: args.destinationRef } : {}),
+                ...(args.tabId ? { tabId: args.tabId } : {}),
+                ...(navAction !== "goto" ? { action: navAction } : {}),
+                ...(args.expectedAccount ? { expectedAccount: args.expectedAccount } : {}),
+              }
             : undefined,
         );
 
@@ -150,6 +155,7 @@ export function registerPageTools(ctx: McpToolRegistrationContext): void {
           popupIndex: args.popupIndex,
           ...(args.query ? { query: args.query } : {}),
           ...(args.selector ? { selector: args.selector } : {}),
+          ...(args.expectedAccount ? { expectedAccount: args.expectedAccount } : {}),
         });
 
         const decision = policy.evaluateNavigation(clientId, args.profileId, result.url);

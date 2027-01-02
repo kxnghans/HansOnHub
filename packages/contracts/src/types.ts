@@ -267,6 +267,7 @@ export interface NavigateOptions {
   destinationRef?: string;
   tabId?: string;
   action?: NavigateAction;
+  expectedAccount?: string;
 }
 
 export interface OpenTabOptions {
@@ -344,6 +345,7 @@ export interface ReadPageOptions {
   popupIndex?: number;
   query?: string;
   selector?: string;
+  expectedAccount?: string;
 }
 
 export interface ReadPageQueryMatch {

@@ -53,6 +53,9 @@ export async function finalizeSignInOutcome(
     };
   }
   if (!category) category = "browser_rejected";
+  if (input.promotion?.tab && (category === "passkey_required" || category === "human_verification")) {
+    host.emitVisibilityNotice?.(profileId, "human_check");
+  }
   const visibilityRecovery = await host.visibilityRecovery(clientId, profileId, {
     category,
     origin: result.origin,

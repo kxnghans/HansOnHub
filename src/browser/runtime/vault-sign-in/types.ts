@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import type { IPolicyEvaluator, IStateStore, VisibilityEvidenceCategory, VisibilityRecovery } from "../../../contracts";
+import type { IPolicyEvaluator, IStateStore, VisibilityEvidenceCategory, VisibilityNoticeStage, VisibilityRecovery } from "../../../contracts";
 import type { PromotionOutcome } from "../headless-fallback/recovery";
 import type { SignInChallengeRegistry, SignInCircuitBreaker } from "../../local-login";
 import type { SessionKeepAlive } from "../../session-keepalive";
@@ -59,4 +59,5 @@ export interface RuntimeVaultSignInHost {
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
   onPendingRequestCreated?(): void;
+  emitVisibilityNotice?(profileId: string, stage: VisibilityNoticeStage): void;
 }

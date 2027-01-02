@@ -512,28 +512,17 @@ export async function runtimeAutoPromoteVisible(
     const pending = assessAutoHeadedPromotion(host, clientId, profileId, context);
     const assessment = pending instanceof Promise ? await pending : pending;
     if (!assessment.ok) {
-      if (assessment.blocker === "approval_required") {
-        // Surface one Portal approval card; a repeat call reuses it.
-        const hasCard = host.authChallenges.listPending().some((c) =>
-          c.clientId === clientId && c.profileId === profileId && c.kind === "auto_launch" && c.accountHandle === "system:headed");
-        try {
-          if (!hasCard) prepareSystemManagementApproval(host, profileId, clientId, "headed");
-        } catch {
-          /* APPROVAL_REQUIRED carries the created card; not an error for the caller. */
-        }
-      }
       return { tab: null, blocker: assessment.blocker, ...(assessment.approvalNeeded ? { approvalNeeded: true } : {}) };
     }
     const oldTabId = host.tabs.getExistingTab(profileId, clientId)?.tabId;
-    const consumeApproval = prepareSystemManagementApproval(host, profileId, clientId, "headed");
     let releaseRestart!: () => void;
     const restartBarrier = new Promise<void>((resolve) => {
       releaseRestart = resolve;
     });
     host.profileRestarts.set(profileId, restartBarrier);
     recordPromotion(host, profileId, context.origin);
+    host.emitVisibilityNotice?.(profileId, "opening");
     try {
-      consumeApproval();
       host.store?.appendAudit({
         clientId,
         profileId,
@@ -551,6 +540,7 @@ export async function runtimeAutoPromoteVisible(
       }
       host.markAutoEscalated?.(profileId, clientId, context.origin);
       const tab = await host.requireClientTab(clientId, profileId, { allowAutoLaunch: false });
+      host.emitVisibilityNotice?.(profileId, "ready");
       return {
         tab,
         ...(oldTabId && tab.tabId && oldTabId !== tab.tabId ? { tabIdMap: { [oldTabId]: tab.tabId } } : {}),

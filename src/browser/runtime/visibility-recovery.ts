@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import type { ActiveChallengeHint, VisibilityEvidenceCategory, VisibilityRecovery } from "../../contracts";
+import { observeAccountIdentity } from "../page/auth-observation";
 import type { PromotionOutcome } from "./headless-fallback/recovery";
 import type { RuntimeContext } from "./types";
 
@@ -21,11 +22,21 @@ export async function attachVisibilityRecovery<T extends { activeChallenge?: Act
     priorCategory?: VisibilityEvidenceCategory | null;
     promotion?: PromotionOutcome;
     resume?: "same_url" | "restart_from_entry";
+    expectedAccount?: string;
   },
 ): Promise<T> {
-  const observed = result.activeChallenge ? "otp_required" as const : await ctx.classifyVisibility(input.page, input.hints);
+  let observed: VisibilityEvidenceCategory | null = result.activeChallenge
+    ? "otp_required"
+    : await ctx.classifyVisibility(input.page, input.hints);
+  if (!observed && input.expectedAccount && input.origin) {
+    const identity = await observeAccountIdentity(input.page, input.origin, input.expectedAccount);
+    if (identity === "mismatch") observed = "account_mismatch";
+  }
   const category = observed ?? (input.promotion?.tab ? input.priorCategory ?? null : null);
   if (!category) return result;
+  if (input.promotion?.tab && (category === "passkey_required" || category === "human_verification")) {
+    ctx.emitVisibilityNotice?.(profileId, "human_check");
+  }
   const visibilityRecovery = await ctx.visibilityRecovery(clientId, profileId, {
     category,
     origin: input.origin,

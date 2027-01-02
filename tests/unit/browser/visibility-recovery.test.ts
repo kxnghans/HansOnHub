@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { VisibilityRecovery } from "../../../src/contracts";
+import type { VisibilityNoticeStage, VisibilityRecovery } from "../../../src/contracts";
+import { formatVisibilityNoticeMessage } from "../../../src/contracts";
 import {
   runtimeIsHeadlessNavBlock,
   classifyVisibilityEvidence,
@@ -10,9 +11,11 @@ import {
   buildVisibilityRecovery,
 } from "../../../src/browser/runtime/headless-fallback/recovery";
 import { isEphemeralAuthUrl } from "../../../src/browser/runtime/headless-fallback/tab-url-guards";
+import { attachVisibilityRecovery } from "../../../src/browser/runtime/visibility-recovery";
 import { retrySignInInHeadedMode } from "../../../src/browser/runtime/vault-sign-in/headed-retry";
 import { finalizeSignInOutcome } from "../../../src/browser/runtime/vault-sign-in/outcome";
 import { leadWithVisibilityRecovery, visibilityRecoverySteps } from "../../../src/server/mcp-recovery-guidance";
+import { pickLatestVisibilityNotice } from "../../../portal/src/utils/notifications";
 
 type Mode = "allow" | "ask" | "block";
 function makeHost(overrides: Record<string, unknown> = {}, opts: { system?: Mode; bg?: "auto" | "on" | "off" } = {}) {
@@ -116,14 +119,15 @@ describe("safe Auto promotion matrix", () => {
       return assessAutoHeadedPromotion(h.host, "c1", "main", { origin: ctx.origin });
     });
 
-  it("allows a sole-owner managed Auto profile", async () => {
+  it("allows a sole-owner managed Auto profile under default Ask and Allow presets", async () => {
     expect(await blocked({})).toEqual({ ok: true });
+    expect(await blocked({}, { system: "ask" })).toEqual({ ok: true });
+    expect(await blocked({}, { system: "allow" })).toEqual({ ok: true });
   });
   it("refuses each unsafe state with an exact blocker", async () => {
     expect(await blocked({}, { bg: "on" })).toEqual({ ok: false, blocker: "run_in_background_on" });
     expect(await blocked({}, { bg: "off" })).toEqual({ ok: false, blocker: "run_in_background_off" });
     expect(await blocked({}, { system: "block" })).toEqual({ ok: false, blocker: "system_management_blocked" });
-    expect(await blocked({}, { system: "ask" })).toEqual({ ok: false, blocker: "approval_required", approvalNeeded: true });
     expect(await blocked({ store: { getPaused: () => false, getProfile: () => ({ isProtected: true }) } })).toEqual({ ok: false, blocker: "protected_profile" });
     expect(await blocked({ takeoverSessions: { isActive: () => true } })).toEqual({ ok: false, blocker: "human_control" });
     expect(await blocked({ tabs: { hasOtherActiveClients: () => true, getExistingTab: () => ({ tabId: "t", page: {} }), getPageOwner: () => null } })).toEqual({ ok: false, blocker: "other_clients" });
@@ -139,15 +143,13 @@ describe("safe Auto promotion matrix", () => {
     expect(await assessAutoHeadedPromotion(makeHost().host, "c1", "main", { origin: ctx.origin })).toEqual({ ok: false, blocker: "no_display" });
     if (prev === undefined) delete process.env.HANSONHUB_HEADLESS; else process.env.HANSONHUB_HEADLESS = prev;
   });
-  it("Ask is satisfied by an approved system approval", async () => {
-    expect(await blocked({ authChallenges: { findApproved: () => ({ challengeId: "a" }), listPending: () => [], create: () => ({ challengeId: "x" }), consume: () => ({ ok: true }) } }, { system: "ask" })).toEqual({ ok: true });
-  });
 });
 
 describe("one bounded promotion with continuity", () => {
-  it("promotes once, coalesces concurrent callers, maps old->new tab, and blocks a loop", async () => {
+  it("promotes once under default Ask preset, coalesces concurrent callers, emits visibility notices, maps old->new tab, and blocks a loop", async () => {
     await withDisplay(async () => {
-      const h = makeHost();
+      const stages: VisibilityNoticeStage[] = [];
+      const h = makeHost({ emitVisibilityNotice: (_profileId: string, stage: VisibilityNoticeStage) => stages.push(stage) }, { system: "ask" });
       const [a, b] = await Promise.all([
         runtimeAutoPromoteVisible(h.host, "c1", "main", ctx),
         runtimeAutoPromoteVisible(h.host, "c1", "main", ctx),
@@ -156,10 +158,21 @@ describe("one bounded promotion with continuity", () => {
       expect(a.tabIdMap).toEqual({ tab_old: "tab_new" });
       expect(h.calls.stop).toBe(1);
       expect(h.calls.launch).toEqual([{ headless: false }]);
+      expect(stages).toEqual(["opening", "ready"]);
       h.setHeadless(true); // simulate idle step-down back to background
       const again = await runtimeAutoPromoteVisible(h.host, "c1", "main", ctx);
       expect(again).toMatchObject({ tab: null, blocker: "cooldown" });
       expect(h.calls.stop).toBe(1);
+    });
+  });
+  it("refuses promotion and emits no notice when systemManagement is block", async () => {
+    await withDisplay(async () => {
+      const stages: VisibilityNoticeStage[] = [];
+      const h = makeHost({ emitVisibilityNotice: (_profileId: string, stage: VisibilityNoticeStage) => stages.push(stage) }, { system: "block" });
+      const out = await runtimeAutoPromoteVisible(h.host, "c1", "main", ctx);
+      expect(out).toEqual({ tab: null, blocker: "system_management_blocked" });
+      expect(h.calls.stop).toBe(0);
+      expect(stages).toEqual([]);
     });
   });
   it("restores background mode with an explicit reason when the visible launch fails, without retry loops", async () => {
@@ -192,7 +205,9 @@ describe("visibilityRecovery contract", () => {
       const on = await buildVisibilityRecovery(makeHost({}, { bg: "on" }).host, "c1", "main", { category: "browser_rejected", origin: ctx.origin });
       expect(on).toMatchObject({ eligible: false, nextAction: "operator_handoff", blocker: "run_in_background_on" });
       const ask = await buildVisibilityRecovery(makeHost({}, { system: "ask" }).host, "c1", "main", { category: "human_verification", origin: ctx.origin });
-      expect(ask).toMatchObject({ approvalNeeded: true, blocker: "approval_required" });
+      expect(ask).toMatchObject({ eligible: true, approvalNeeded: false, nextAction: "restart_headed" });
+      const blocked = await buildVisibilityRecovery(makeHost({}, { system: "block" }).host, "c1", "main", { category: "human_verification", origin: ctx.origin });
+      expect(blocked).toMatchObject({ eligible: false, approvalNeeded: false, blocker: "system_management_blocked" });
     });
   });
   it("never offers a mode change for 429, OTP, passkey or account mismatch", async () => {
@@ -273,5 +288,74 @@ describe("truthful sign-in outcome", () => {
     expect(otp).toMatchObject({ status: "otp_required", visibilityRecovery: { category: "otp_required" } });
     const captcha = await finalizeSignInOutcome(host(null) as never, "c1", "main", { ...signedIn, status: "captcha_required" }, { page, tab });
     expect(captcha).toMatchObject({ status: "captcha_required", visibilityRecovery: { category: "human_verification" } });
+  });
+});
+
+describe("non-sign_in account mismatch observation and Portal visibility notices", () => {
+  it("attaches non-blocking account_mismatch when expectedAccount differs and stays clean when it matches", async () => {
+    const stages: VisibilityNoticeStage[] = [];
+    const runtimeCtx = {
+      classifyVisibility: async () => null,
+      emitVisibilityNotice: (_profileId: string, stage: VisibilityNoticeStage) => stages.push(stage),
+      visibilityRecovery: async (_c: string, _p: string, input: { category: string }) => ({
+        category: input.category,
+        mode: "headless",
+        runInBackground: "auto",
+        eligible: false,
+        approvalNeeded: false,
+        transition: "none",
+        nextAction: "operator_complete",
+      }),
+    };
+    const makePage = (observed: "match" | "mismatch" | "unknown") => ({
+      isClosed: () => false,
+      evaluate: async () => observed,
+    });
+    const base: { authStatus: string; text: string; visibilityRecovery?: VisibilityRecovery } = { authStatus: "authenticated", text: "dashboard" };
+    const mismatched = await attachVisibilityRecovery(runtimeCtx as never, "c1", "main", { ...base }, {
+      page: makePage("mismatch") as never,
+      origin: "https://app.example.com",
+      tab: { tabId: "tab_1" },
+      expectedAccount: "alice@example.com",
+    });
+    expect(mismatched.text).toBe("dashboard");
+    expect(mismatched.visibilityRecovery).toMatchObject({ category: "account_mismatch", nextAction: "operator_complete" });
+    expect(JSON.stringify(mismatched.visibilityRecovery)).not.toContain("alice@example.com");
+
+    const matched = await attachVisibilityRecovery(runtimeCtx as never, "c1", "main", { ...base }, {
+      page: makePage("match") as never,
+      origin: "https://app.example.com",
+      tab: { tabId: "tab_1" },
+      expectedAccount: "alice@example.com",
+    });
+    expect(matched.visibilityRecovery).toBeUndefined();
+
+    const holdCtx = { ...runtimeCtx, classifyVisibility: async () => "passkey_required" as const };
+    await attachVisibilityRecovery(holdCtx as never, "c1", "main", { ...base }, {
+      page: makePage("unknown") as never,
+      origin: "https://app.example.com",
+      tab: { tabId: "tab_2" },
+      promotion: { tab: { tabId: "tab_2" } as never },
+    });
+    expect(stages).toEqual(["human_check"]);
+  });
+
+  it("formats bounded non-secret visibility toast notices and selects only unseen newest entries", () => {
+    const opening = formatVisibilityNoticeMessage("Work https://secret.example.com/tok?x=1", "opening");
+    expect(opening).toBe("Work: Opening visible browser");
+    expect(opening).not.toMatch(/https?:|secret|tok/);
+    expect(formatVisibilityNoticeMessage("Work", "ready")).toBe("Work: Visible browser ready");
+    expect(formatVisibilityNoticeMessage("Work", "human_check")).toBe("Work: Passkey or human check needed");
+
+    const notices = [
+      { id: "n1", profileId: "work", profileLabel: "Work", stage: "opening" as const, message: opening, createdAt: "2027-01-01T00:00:01.000Z" },
+      { id: "n2", profileId: "work", profileLabel: "Work", stage: "human_check" as const, message: "Work: Passkey or human check needed https://hidden.test/a", createdAt: "2027-01-01T00:00:03.000Z" },
+    ];
+    expect(pickLatestVisibilityNotice(notices, new Set(["n1"]))).toEqual({
+      id: "n2",
+      message: "Work: Passkey or human check needed",
+      stage: "human_check",
+    });
+    expect(pickLatestVisibilityNotice(notices, new Set(["n1", "n2"]))).toBeNull();
   });
 });

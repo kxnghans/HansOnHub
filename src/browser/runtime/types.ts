@@ -7,6 +7,7 @@ import type {
   NavigateResult,
   ReadPageResult,
   VisibilityEvidenceCategory,
+  VisibilityNoticeStage,
   VisibilityRecovery,
 } from "../../contracts";
 import type { ChallengeE2eeBox } from "../../crypto/challenge-e2ee";
@@ -105,6 +106,7 @@ export interface RuntimeContext {
   readonly pageAuthFacts: WeakMap<Page, ObservedPageAuthFacts>;
   readonly sessionPageIds: WeakMap<Page, string>;
   onPendingRequestCreated(): void;
+  emitVisibilityNotice?(profileId: string, stage: VisibilityNoticeStage): void;
   canonicalTabProfileId(profileId: string): string;
   getDedicatedTakeoverPage(id: string): Page | undefined;
   isProfileIdle(profileId: string): boolean;

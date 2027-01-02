@@ -94,20 +94,11 @@ export function assessAutoHeadedPromotion(
         return { ok: false, blocker: "queued_operations" };
       }
     }
-    if (systemManagement === "ask" && !hasSystemApproval(host, clientId, profileId)) {
-      return { ok: false, blocker: "approval_required", approvalNeeded: true };
-    }
     return { ok: true };
   };
   if (host.isContextReconciled(handle.context)) return finish();
   return host.ensureContextReconciled(profileId, handle).then((ok) =>
     ok ? finish() : ({ ok: false, blocker: "reconcile_incomplete" } as const));
-}
-
-const SYSTEM_ORIGIN = "https://localhost";
-function hasSystemApproval(host: RuntimeHeadlessFallbackHost, clientId: string, profileId: string): boolean {
-  return ["system:headed", "system:restart"].some((expectedHandle) =>
-    Boolean(host.authChallenges.findApproved({ clientId, profileId, kind: "auto_launch", origin: SYSTEM_ORIGIN, expectedHandle })));
 }
 
 /** Record a completed promotion so the same origin cannot loop headless<->headed. */

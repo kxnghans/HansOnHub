@@ -250,8 +250,12 @@ export function registerSessionTools(ctx: McpToolRegistrationContext): void {
               : frictionSteps("PROFILE_PAUSED", "PENDING_RECOVERY_REQUIRES_CONFIRM"),
           } : {}),
         });
-        const status = args.tabId !== undefined || args.popupIndex !== undefined
-          ? await browser.sessionStatus(clientId, args.profileId, args.origin, { tabId: args.tabId, popupIndex: args.popupIndex })
+        const status = args.tabId !== undefined || args.popupIndex !== undefined || args.expectedAccount !== undefined
+          ? await browser.sessionStatus(clientId, args.profileId, args.origin, {
+              ...(args.tabId !== undefined ? { tabId: args.tabId } : {}),
+              ...(args.popupIndex !== undefined ? { popupIndex: args.popupIndex } : {}),
+              ...(args.expectedAccount !== undefined ? { expectedAccount: args.expectedAccount } : {}),
+            })
           : await browser.sessionStatus(clientId, args.profileId, args.origin);
         const blockingTabs = await browser.listBlockingTabs?.(clientId, args.profileId).catch(() => []) ?? [];
         const auditedOrigin = status.activeOrigin ?? originHint;

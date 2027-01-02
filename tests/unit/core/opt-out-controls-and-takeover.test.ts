@@ -682,10 +682,10 @@ describe("Run in background = Auto headless-to-visible fallback", () => {
       ).toBeNull();
       expect(stopCalls).toBe(0);
 
-      // 2. Run in background = "auto" with another active client -> never disrupts the other tab.
+      // 2. Run in background = "auto" with default Ask preset (no systemManagement override) + another active client -> never disrupts the other tab.
       store.controls.save(store.controls.read().revision, {
         ...store.controls.read().controls,
-        hub: { ...store.controls.read().controls.hub, runInBackground: "auto", systemManagement: "allow" },
+        hub: { ...store.controls.read().controls.hub, runInBackground: "auto" },
       } as Controls);
       otherClientActive = true;
       expect(
@@ -696,6 +696,25 @@ describe("Run in background = Auto headless-to-visible fallback", () => {
       ).toBeNull();
       expect(stopCalls).toBe(0);
       otherClientActive = false;
+
+      // 2b. systemManagement = "block" strictly refuses automatic visible fallback even under Auto.
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, runInBackground: "auto", systemManagement: "block" },
+      } as Controls);
+      expect(
+        await internal.tryAutoHeadedFallback(client.id, "work", {
+          origin: "https://blocked.example",
+          blocked: true,
+        })
+      ).toBeNull();
+      expect(stopCalls).toBe(0);
+
+      // Restore default Ask preset (systemManagement omitted) for Auto fallback check below.
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, runInBackground: "auto", systemManagement: "ask" },
+      } as Controls);
 
       // 3. Explicit HANSONHUB_HEADLESS=1 env override keeps headless.
       process.env.HANSONHUB_HEADLESS = "1";
@@ -743,6 +762,22 @@ describe("Run in background = Auto headless-to-visible fallback", () => {
         })
       ).toBeNull();
       expect(stopCalls).toBe(1);
+
+      // 6. systemManagement = "allow" also promotes automatically with zero friction on a fresh profile.
+      store.createProfile({ id: "allow-prof", name: "Allow Profile", userDataDir: "/tmp/allow-bg" });
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, runInBackground: "auto", systemManagement: "allow" },
+      } as Controls);
+      isHeadless = true;
+      expect(
+        await internal.tryAutoHeadedFallback(client.id, "allow-prof", {
+          origin: "https://blocked-allow.example",
+          blocked: true,
+        })
+      ).toEqual({ id: "headed-tab" });
+      expect(stopCalls).toBe(2);
+      expect(launchArgs).toEqual([{ headless: false }, { headless: false }]);
     } finally {
       if (prevDisplay === undefined) delete process.env.DISPLAY;
       else process.env.DISPLAY = prevDisplay;

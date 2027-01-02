@@ -130,6 +130,7 @@ export async function runtimeNavigate(
           hints: { httpStatus: res.httpStatus, title: res.title, url: res.url },
           priorCategory: navCategory,
           ...(promotion ? { promotion, resume: "same_url" as const } : {}),
+          ...(options?.expectedAccount ? { expectedAccount: options.expectedAccount } : {}),
         });
       if (result.authStatus === "authenticated") {
         ctx.keepAlive.markSignedIn(safeId, result.origin);
@@ -222,6 +223,7 @@ export async function runtimeReadPage(
           priorCategory: readCategory,
           ...(promotion ? { promotion } : {}),
           ...(resume ? { resume } : {}),
+          ...(options?.expectedAccount ? { expectedAccount: options.expectedAccount } : {}),
         });
       if (result.authStatus === "authenticated") {
         ctx.keepAlive.markSignedIn(safeId, result.origin);
@@ -382,7 +384,7 @@ async function probeSession(
   safeId: string,
   refreshed: { running: boolean; attached: boolean },
   targetOrigin?: string,
-  target?: Pick<ReadPageOptions, "tabId" | "popupIndex">,
+  target?: Pick<ReadPageOptions, "tabId" | "popupIndex" | "expectedAccount">,
 ): Promise<SessionStatusResult> {
   markOperationPhase("dom_probe");
   const storedProfile = ctx.store?.getProfile(safeId);
@@ -414,13 +416,14 @@ async function probeSession(
   if (!existingTab || !page) return statusResult;
   // Passive health stays read-only; evidence is classified on the page already probed.
   const withRecovery = (res: SessionStatusResult): Promise<SessionStatusResult> =>
-    res.status === "authenticated" || !res.activeOrigin || page.isClosed()
+    (res.status === "authenticated" && !target?.expectedAccount) || !res.activeOrigin || page.isClosed()
       ? Promise.resolve(res)
       : attachVisibilityRecovery(ctx, clientId, safeId, res, {
           page,
           origin: res.activeOrigin,
           tab: { tabId: existingTab.tabId, ...(target?.popupIndex !== undefined ? { popupIndex: target.popupIndex } : {}) },
           ...(res.activeUrl ? { hints: { url: res.activeUrl } } : {}),
+          ...(target?.expectedAccount ? { expectedAccount: target.expectedAccount } : {}),
         });
   if (statusResult.activeUrl && statusResult.activeOrigin) {
     if (statusResult.status === "authenticated" && !page.isClosed() && page.url() === statusResult.activeUrl) {
@@ -457,7 +460,7 @@ export async function runtimeSessionStatus(
   clientId: string,
   profileId: string,
   targetOrigin?: string,
-  target?: Pick<ReadPageOptions, "tabId" | "popupIndex">,
+  target?: Pick<ReadPageOptions, "tabId" | "popupIndex" | "expectedAccount">,
 ): Promise<SessionStatusResult> {
   const safeId = assertSafeProfileId(profileId);
   // Passive health never opens a CDP connection or reconciles a whole context.

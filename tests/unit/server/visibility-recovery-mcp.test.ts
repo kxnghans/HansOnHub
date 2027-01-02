@@ -99,4 +99,79 @@ describe("visibilityRecovery MCP contract", () => {
     const out = await callTool("interact", { type: "click", ref: "@e1", returnSnapshot: true }, undefined as never);
     expect(out.visibilityRecovery).toBeUndefined();
   });
+  it("forwards expectedAccount on navigate, read_page, and session_status and surfaces non-blocking account_mismatch", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-vr-acct-"));
+    dirs.push(homeDir);
+    const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+    try {
+      const profile = store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "p") });
+      const { token } = store.createClient("executor-test");
+      const seen: Array<{ tool: string; expectedAccount?: string }> = [];
+      const mismatch: VisibilityRecovery = {
+        category: "account_mismatch",
+        mode: "headless",
+        runInBackground: "auto",
+        eligible: false,
+        approvalNeeded: false,
+        transition: "none",
+        nextAction: "operator_complete",
+      };
+      const pick = (tool: string, expectedAccount?: string) => {
+        seen.push({ tool, expectedAccount });
+        return expectedAccount === "expected@example.com" ? mismatch : undefined;
+      };
+      const browser = {
+        listActiveProfileIds: async () => [profile.id],
+        getProfileRuntimeStatus: async () => ({ running: true, attached: true, runtime: { headless: true } }),
+        navigate: async (_c: string, _p: string, url: string, opts?: { expectedAccount?: string }) => ({
+          url, origin: "https://app.example.com", title: "Home", httpStatus: 200, authStatus: "authenticated" as const,
+          visibilityRecovery: pick("navigate", opts?.expectedAccount),
+        }),
+        readPage: async (_c: string, _p: string, opts?: { expectedAccount?: string }) => ({
+          url: "https://app.example.com/", origin: "https://app.example.com", title: "Home", authStatus: "authenticated" as const,
+          text: "Dashboard", accessibilitySnapshot: null, truncated: false, untrustedContentNotice: "untrusted",
+          visibilityRecovery: pick("read_page", opts?.expectedAccount),
+        }),
+        sessionStatus: async (_c: string, _p: string, _o?: string, target?: { expectedAccount?: string }) => ({
+          profileId: profile.id, browserRunning: true, attached: true, activeUrl: "https://app.example.com/", activeOrigin: "https://app.example.com",
+          status: "authenticated" as const, operatorMessage: "",
+          visibilityRecovery: pick("session_status", target?.expectedAccount),
+        }),
+      };
+      const handler = createMcpHttpHandler({ store, policy: new PolicyEvaluator(store), browser: browser as never, homeDir });
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+      const init = await handler.handleRequest(new Request("http://127.0.0.1/mcp", {
+        method: "POST", headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "executor-test", version: "1.0.0" } } }),
+      }));
+      const sessionId = init.headers.get("mcp-session-id") ?? "";
+      const invoke = async (id: number, name: string, args: Record<string, unknown>) => {
+        const res = await handler.handleRequest(new Request("http://127.0.0.1/mcp", {
+          method: "POST", headers: { ...headers, "mcp-session-id": sessionId },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: { profileId: profile.id, ...args } } }),
+        }));
+        const env = (await res.json()) as { result?: { content?: Array<{ text?: string }> } };
+        return JSON.parse(env.result?.content?.[0]?.text ?? "{}") as { text?: string; authStatus?: string; status?: string; visibilityRecovery?: VisibilityRecovery };
+      };
+      const nav = await invoke(2, "navigate", { url: "https://app.example.com/", expectedAccount: "expected@example.com" });
+      expect(nav.authStatus).toBe("authenticated");
+      expect(nav.visibilityRecovery).toEqual(mismatch);
+      const read = await invoke(3, "read_page", { expectedAccount: "expected@example.com" });
+      expect(read.text).toBe("Dashboard");
+      expect(read.visibilityRecovery).toEqual(mismatch);
+      const status = await invoke(4, "session_status", { expectedAccount: "expected@example.com" });
+      expect(status.status).toBe("authenticated");
+      expect(status.visibilityRecovery).toEqual(mismatch);
+      const clean = await invoke(5, "read_page", { expectedAccount: "actual@example.com" });
+      expect(clean.visibilityRecovery).toBeUndefined();
+      expect(seen).toEqual([
+        { tool: "navigate", expectedAccount: "expected@example.com" },
+        { tool: "read_page", expectedAccount: "expected@example.com" },
+        { tool: "session_status", expectedAccount: "expected@example.com" },
+        { tool: "read_page", expectedAccount: "actual@example.com" },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
 });

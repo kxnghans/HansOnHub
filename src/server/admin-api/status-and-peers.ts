@@ -253,6 +253,7 @@ export async function handleStatusAndPeersRoutes(
       policies: store.listPolicies({ activeOnly: false }),
       approvals: store.listApprovals({}),
       challenges: browser.listAuthChallenges?.() ?? [],
+      visibilityNotices: browser.getVisibilityNotices?.() ?? [],
       proposals: store.listPolicyChangeRequests?.() ?? [],
       settingProposals: store.listSettingChangeRequests?.() ?? [],
       blockedOrigins: browser.listBlockedOrigins?.({ includeTrackers: true }) ?? [],

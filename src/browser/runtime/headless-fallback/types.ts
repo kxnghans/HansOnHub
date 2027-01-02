@@ -5,6 +5,7 @@ import type {
   LaunchProfileOptions,
   ProfileRecord,
   RunInBackgroundMode,
+  VisibilityNoticeStage,
 } from "../../../contracts";
 import type { AttachedBrowserHandle, ProfileBrowserLauncher } from "../../launcher";
 import type { SignInChallengeRegistry } from "../../local-login";
@@ -65,4 +66,5 @@ export interface RuntimeHeadlessFallbackHost {
   ): Promise<ModeSwitchRestoreSummary>;
   markAutoEscalated?(profileId: string, clientId: string, origin?: string): void;
   clearAutoEscalated?(profileId: string): void;
+  emitVisibilityNotice?(profileId: string, stage: VisibilityNoticeStage): void;
 }

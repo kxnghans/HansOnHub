@@ -12,6 +12,9 @@ import type { VaultSetupPurpose } from "../../src/contracts/vault-setup";
 import type { Controls, TriStateControlMode } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
 import type { PermissionTier as SharedPermissionTier, VaultHealthState } from "../../src/contracts/types";
+import type { VisibilityNotice as SharedVisibilityNotice } from "../../packages/contracts/src/visibility-recovery";
+
+export type PortalVisibilityNotice = SharedVisibilityNotice;
 
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
@@ -506,6 +509,7 @@ export interface PortalSnapshot {
   policies: PortalOriginPolicy[];
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
+  visibilityNotices?: PortalVisibilityNotice[];
   vaultPluginProposals?: PortalVaultPluginProposal[];
   ownedDevicePairings?: PortalOwnedDevicePairing[];
   proposals: PortalPolicyProposal[];
