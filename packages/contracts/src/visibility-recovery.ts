@@ -34,6 +34,7 @@ export const VISIBILITY_BLOCKERS = [
   "transition_used",
   "already_visible",
   "restart_failed",
+  "ephemeral_auth_flow",
 ] as const;
 export type VisibilityBlocker = (typeof VISIBILITY_BLOCKERS)[number];
 
@@ -62,4 +63,6 @@ export interface VisibilityRecovery {
   /** Old -> new owned tab ids after an automatic promotion; stale element refs are invalid. */
   tabIdMap?: Record<string, string>;
   refsInvalidated?: true;
+  /** `restart_from_entry`: the expiring IdP/OAuth URL was NOT replayed; reopen the site's own sign-in entry. */
+  resume?: "same_url" | "restart_from_entry";
 }

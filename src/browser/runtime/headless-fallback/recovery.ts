@@ -145,6 +145,7 @@ export async function buildVisibilityRecovery(
     tab?: { tabId?: string; popupIndex?: number };
     /** Outcome of an automatic promotion already attempted for this very observation. */
     promotion?: PromotionOutcome;
+    resume?: "same_url" | "restart_from_entry";
   },
 ): Promise<VisibilityRecovery> {
   const handle = host.launcher.getAttachedHandle(profileId);
@@ -153,7 +154,7 @@ export async function buildVisibilityRecovery(
   const runInBackground = host.resolveRunInBackgroundMode(profileId, storedProfile ?? null, { clientId, origin: input.origin });
   const base = { category: input.category, mode, runInBackground, ...(input.tab ? { tab: input.tab } : {}) } as const;
   const promoted = input.promotion?.tab && mode === "headed";
-  const refsNote = promoted ? { refsInvalidated: true as const, ...(input.promotion?.tabIdMap ? { tabIdMap: input.promotion.tabIdMap } : {}) } : {};
+  const refsNote = promoted ? { refsInvalidated: true as const, ...(input.resume ? { resume: input.resume } : {}), ...(input.promotion?.tabIdMap ? { tabIdMap: input.promotion.tabIdMap } : {}) } : {};
   const wantsVisible = VISIBLE_SESSION_CATEGORIES.has(input.category);
 
   if (input.category === "rate_limited") {

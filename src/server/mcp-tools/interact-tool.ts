@@ -18,7 +18,7 @@ interface FormInputCapableRuntime {
   ): Promise<CompleteFormCreateResult>;
 }
 import { logDaemonEvent } from "../daemon-log";
-import { fileTransferSteps, frictionSteps } from "../mcp-recovery-guidance";
+import { fileTransferSteps, frictionSteps, leadWithVisibilityRecovery } from "../mcp-recovery-guidance";
 import {
   HansonError,
   InteractToolInputShape,
@@ -362,6 +362,7 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
                   ...(snap.activeDialog ? { activeDialog: snap.activeDialog } : {}),
                   ...(snap.recentConsoleErrors ? { recentConsoleErrors: snap.recentConsoleErrors } : {}),
                   ...(snap.challengeDetected ? { challengeDetected: true } : {}),
+                  ...(snap.visibilityRecovery ? { visibilityRecovery: snap.visibilityRecovery } : {}),
                   ...(snap.untrustedContentNotice
                     ? { untrustedContentNotice: snap.untrustedContentNotice }
                     : {}),
@@ -387,12 +388,13 @@ export function registerInteractTool(ctx: McpToolRegistrationContext): void {
             });
           }
 
-          const finalPayload: CompactFileInteractPayload = {
+          const finalPayload: CompactFileInteractPayload = leadWithVisibilityRecovery({
             ...result,
             ...challengeGuidance,
             ...fileInteractGuidance,
             ...(postActionSnapshot ? { snapshot: postActionSnapshot } : {}),
-          };
+            ...(postActionSnapshot?.visibilityRecovery ? { visibilityRecovery: postActionSnapshot.visibilityRecovery } : {}),
+          });
           if (action.type === "capture_download" || action.type === "upload_file") {
             // Guarantee the FULL serialized MCP CallToolResult envelope (including JSON-escaped inner text
             // and heavily escaped fields like dialogReceipt/approvalId/filename) ALWAYS stays <= 4096 bytes.

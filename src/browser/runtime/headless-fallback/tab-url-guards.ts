@@ -41,6 +41,26 @@ export function isSafeRestorableTabUrl(rawUrl: string | null | undefined): boole
   return true;
 }
 
+const EPHEMERAL_AUTH_PATH_RE =
+  /\/signin\/rejected\b|\/v\d+\/signin\b|\/signin\/(?:v2|oauth)\b|\/o\/oauth2\b|\/oauth2?\/(?:authorize|auth)\b|\/authorize\b|\/login\/oauth\b|\/challenge\/|\/consent\b/i;
+const EPHEMERAL_AUTH_PARAMS = new Set([
+  "state", "dsh", "rart", "client_id", "redirect_uri", "response_type", "nonce", "code_challenge", "flowname", "flowentry",
+]);
+
+/**
+ * True for single-use / interrupted IdP and OAuth flow URLs that must never be replayed after a
+ * mode change. Restart from the approved stable relying-party entry instead.
+ */
+export function isEphemeralAuthUrl(rawUrl: string | null | undefined): boolean {
+  if (!isSafeRestorableTabUrl(rawUrl)) return true;
+  const parsed = new URL(rawUrl as string);
+  if (EPHEMERAL_AUTH_PATH_RE.test(parsed.pathname)) return true;
+  for (const key of parsed.searchParams.keys()) {
+    if (EPHEMERAL_AUTH_PARAMS.has(key.toLowerCase())) return true;
+  }
+  return false;
+}
+
 const TASK_PREFIX_RE = /^(t[0-9a-f]{24}_)/;
 
 export function extractTaskPrefix(tabId: string): string | undefined {

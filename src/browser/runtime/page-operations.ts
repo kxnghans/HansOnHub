@@ -41,7 +41,11 @@ import {
 import { markOperationPhase, withOperationDeadline } from "./operation-queue";
 import { runtimeEmitAgentVisualAction } from "./page-interactions";
 import { isExternalAttachOnlyProfile } from "./profile-lifecycle";
+import { VISIBLE_SESSION_CATEGORIES } from "./headless-fallback/detection";
+import type { PromotionOutcome } from "./headless-fallback/recovery";
+import { isEphemeralAuthUrl } from "./headless-fallback/tab-url-guards";
 import { runtimeYieldForHumanActivity } from "./tab-operations";
+import { attachVisibilityRecovery } from "./visibility-recovery";
 import type { RuntimeContext } from "./types";
 
 export async function runtimeNavigate(
@@ -101,18 +105,32 @@ export async function runtimeNavigate(
         url = recoverDestination(tab, ctx.policy, options.destinationRef);
       }
       let result = await navigatePage({ tab, policy: ctx.policy, url, action: navAction });
-      const allowHeadedFallback = navAction === "goto" && !tabId && ctx.tabs.ownedTabs(safeId, clientId).length <= 1;
-      const headedTab = allowHeadedFallback
-        ? await ctx.tryAutoHeadedFallback(clientId, safeId, {
-            origin: result.origin,
-            blocked: await ctx.isHeadlessBlock(tab, ctx.isHeadlessNavBlock(result)),
-          })
-        : null;
-      if (headedTab) {
-        tab = headedTab;
-        assertRequestNotAborted("navigate");
-        result = await navigatePage({ tab, policy: ctx.policy, url, action: navAction });
+      const hints = () => ({ httpStatus: result.httpStatus, title: result.title, url: result.url });
+      const navCategory = await ctx.classifyVisibility(tab.page, hints());
+      let promotion: PromotionOutcome | undefined;
+      // An expiring IdP/OAuth URL is never replayed after a restart; the agent restarts from the site's own entry.
+      if (
+        navAction === "goto" &&
+        ctx.tabs.ownedTabs(safeId, clientId).length <= 1 &&
+        !isEphemeralAuthUrl(url) &&
+        (navCategory ? VISIBLE_SESSION_CATEGORIES.has(navCategory) : false)
+      ) {
+        promotion = await ctx.autoPromoteVisible(clientId, safeId, { origin: result.origin, blocked: true, tabId });
+        if (promotion.tab) {
+          tab = promotion.tab;
+          assertRequestNotAborted("navigate");
+          result = await navigatePage({ tab, policy: ctx.policy, url, action: navAction });
+        }
       }
+      const withRecovery = (res: NavigateResult, forTab: OwnedClientTab) =>
+        attachVisibilityRecovery(ctx, clientId, safeId, res, {
+          page: forTab.page,
+          origin: res.origin,
+          tab: { tabId: forTab.tabId },
+          hints: { httpStatus: res.httpStatus, title: res.title, url: res.url },
+          priorCategory: navCategory,
+          ...(promotion ? { promotion, resume: "same_url" as const } : {}),
+        });
       if (result.authStatus === "authenticated") {
         ctx.keepAlive.markSignedIn(safeId, result.origin);
         clearPassiveAndResetBreakers(ctx, safeId, result.origin, tab.page);
@@ -125,7 +143,7 @@ export async function runtimeNavigate(
             clearPassiveAndResetBreakers(ctx, safeId, retried.origin, tab.page);
           }
           ctx.recordPageAuth(tab.page, retried, true);
-          return { ...attachTakeoverTarget(ctx, retried, tab), tabId: tab.tabId };
+          return withRecovery({ ...attachTakeoverTarget(ctx, retried, tab), tabId: tab.tabId }, tab);
         }
       }
       if (
@@ -139,7 +157,7 @@ export async function runtimeNavigate(
         }
       }
       ctx.recordPageAuth(tab.page, result);
-      return { ...attachTakeoverTarget(ctx, result, tab), tabId: tab.tabId };
+      return withRecovery({ ...attachTakeoverTarget(ctx, result, tab), tabId: tab.tabId }, tab);
     },
     { tabId },
   );
@@ -169,20 +187,42 @@ export async function runtimeReadPage(
       markOperationPhase("dom_probe");
       let result = await readPage({ tab, policy: ctx.policy, options, onTargetPage });
       assertRequestNotAborted("read_page");
-      // Skip headless-to-visible fallback on popup reads, targeted parallel tabs, or OTP login inputs so we never destroy active popups/tabs/logins.
-      if (options?.popupIndex === undefined && !options?.tabId && ctx.tabs.ownedTabs(safeId, clientId).length <= 1) {
-        const isBotChallenge = await ctx.isHeadlessBlock(tab, result.classification === "empty_dom");
-        const headedTab = await ctx.tryAutoHeadedFallback(clientId, safeId, {
-          origin: result.origin,
-          blocked: isBotChallenge,
-        });
-        if (headedTab) {
-          tab = headedTab;
+      const readHints = () => ({ title: result.title, url: result.url });
+      const readCategory = await ctx.classifyVisibility(targetPage, readHints());
+      let promotion: PromotionOutcome | undefined;
+      let resume: "same_url" | "restart_from_entry" | undefined;
+      // Popup reads and multi-tab profiles never restart: a live popup/tab owns state we must not destroy.
+      if (
+        options?.popupIndex === undefined &&
+        ctx.tabs.ownedTabs(safeId, clientId).length <= 1 &&
+        (readCategory ? VISIBLE_SESSION_CATEGORIES.has(readCategory) : result.classification === "empty_dom")
+      ) {
+        promotion = await ctx.autoPromoteVisible(clientId, safeId, { origin: result.origin, blocked: true, tabId: tab.tabId });
+        if (promotion.tab) {
+          const staleUrl = result.url;
+          tab = promotion.tab;
+          targetPage = tab.page;
           assertRequestNotAborted("read_page");
-          await navigatePage({ tab, policy: ctx.policy, url: result.url });
-          result = await readPage({ tab, policy: ctx.policy, options, onTargetPage });
+          // Never replay an expiring IdP/OAuth URL; the fresh visible tab waits for the site's own sign-in entry.
+          if (isEphemeralAuthUrl(staleUrl)) {
+            resume = "restart_from_entry";
+          } else {
+            await navigatePage({ tab, policy: ctx.policy, url: staleUrl });
+            resume = "same_url";
+          }
+          result = await readPage({ tab, policy: ctx.policy, options: { ...options, tabId: tab.tabId }, onTargetPage });
         }
       }
+      const withRecovery = (res: ReadPageResult) =>
+        attachVisibilityRecovery(ctx, clientId, safeId, res, {
+          page: targetPage,
+          origin: res.origin,
+          tab: { tabId: tab.tabId, ...(options?.popupIndex !== undefined ? { popupIndex: options.popupIndex } : {}) },
+          hints: { title: res.title, url: res.url },
+          priorCategory: readCategory,
+          ...(promotion ? { promotion } : {}),
+          ...(resume ? { resume } : {}),
+        });
       if (result.authStatus === "authenticated") {
         ctx.keepAlive.markSignedIn(safeId, result.origin);
         clearPassiveAndResetBreakers(ctx, safeId, result.origin, targetPage);
@@ -200,7 +240,7 @@ export async function runtimeReadPage(
             clearPassiveAndResetBreakers(ctx, safeId, refreshed.origin, targetPage);
           }
           ctx.recordPageAuth(targetPage, refreshed, true);
-          return { ...attachTakeoverTarget(ctx, refreshed, tab, targetPage), tabId: tab.tabId };
+          return withRecovery({ ...attachTakeoverTarget(ctx, refreshed, tab, targetPage), tabId: tab.tabId });
         }
       }
       if (
@@ -218,7 +258,7 @@ export async function runtimeReadPage(
       if (humanState?.humanActive) {
         result = { ...result, humanActive: true, humanIdleInMs: humanState.idleInMs };
       }
-      return { ...attachTakeoverTarget(ctx, result, tab, targetPage), tabId: tab.tabId };
+      return withRecovery({ ...attachTakeoverTarget(ctx, result, tab, targetPage), tabId: tab.tabId });
     },
     { tabId },
   );
@@ -372,6 +412,16 @@ async function probeSession(
   });
   assertRequestNotAborted("session_status");
   if (!existingTab || !page) return statusResult;
+  // Passive health stays read-only; evidence is classified on the page already probed.
+  const withRecovery = (res: SessionStatusResult): Promise<SessionStatusResult> =>
+    res.status === "authenticated" || !res.activeOrigin || page.isClosed()
+      ? Promise.resolve(res)
+      : attachVisibilityRecovery(ctx, clientId, safeId, res, {
+          page,
+          origin: res.activeOrigin,
+          tab: { tabId: existingTab.tabId, ...(target?.popupIndex !== undefined ? { popupIndex: target.popupIndex } : {}) },
+          ...(res.activeUrl ? { hints: { url: res.activeUrl } } : {}),
+        });
   if (statusResult.activeUrl && statusResult.activeOrigin) {
     if (statusResult.status === "authenticated" && !page.isClosed() && page.url() === statusResult.activeUrl) {
       clearPassiveAndResetBreakers(ctx, safeId, statusResult.activeOrigin, page);
@@ -385,21 +435,21 @@ async function probeSession(
         !hint.takeoverHandoffId && statusResult.signal_reason !== "auth_method_selector"
           ? rememberAuthPopupHandoff(ctx, existingTab)
           : null;
-      return {
+      return withRecovery({
         ...statusResult,
         ...hint,
         ...(!hint.takeoverHandoffId && fallbackPopup ? { takeoverHandoffId: fallbackPopup.takeoverHandoffId } : {}),
         ...(activeChallenge ? { activeChallenge, operatorMessage: "Verification is pending in the Control Portal." } : {}),
-      };
+      });
     }
   }
   if (target?.popupIndex === undefined) {
     const popupHandoff = rememberAuthPopupHandoff(ctx, existingTab);
     if (popupHandoff) {
-      return { ...statusResult, takeoverHandoffId: popupHandoff.takeoverHandoffId };
+      return withRecovery({ ...statusResult, takeoverHandoffId: popupHandoff.takeoverHandoffId });
     }
   }
-  return statusResult;
+  return withRecovery(statusResult);
 }
 
 export async function runtimeSessionStatus(

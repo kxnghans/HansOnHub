@@ -65,11 +65,12 @@ import {
 } from "./runtime/host-adapters";
 import {
   prepareSystemManagementApproval,
-  runtimeIsHeadlessBlock,
-  runtimeIsHeadlessNavBlock,
+  runtimeAutoPromoteVisible,
   runtimeRestartProfileForClient,
   runtimeTryAutoHeadedFallback,
 } from "./runtime/headless-fallback";
+import { classifyVisibilityEvidence } from "./runtime/headless-fallback/detection";
+import { buildVisibilityRecovery } from "./runtime/headless-fallback/recovery";
 import {
   runtimeAcknowledgeInterruption,
   runtimeRecoverProfileForClient,
@@ -336,8 +337,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       requireExistingClientTab: (clientId, profileId, tabId) => this.requireExistingClientTab(clientId, profileId, tabId),
       clearTakeoverHandoff: (id, scope) => this.clearTakeoverHandoff(id, scope),
       tryZeroTapLocalLogin: (clientId, safeId, tab, origin, url) => this.tryZeroTapLocalLogin(clientId, safeId, tab, origin, url),
-      isHeadlessBlock: (tab, blocked) => runtimeIsHeadlessBlock(this.headlessFallbackHost(), tab, blocked),
-      isHeadlessNavBlock: (res) => runtimeIsHeadlessNavBlock(res),
+      classifyVisibility: (page, hints) => classifyVisibilityEvidence(page, hints),
+      autoPromoteVisible: (clientId, profileId, c) => runtimeAutoPromoteVisible(this.headlessFallbackHost(), clientId, profileId, c),
+      visibilityRecovery: (clientId, profileId, input) => buildVisibilityRecovery(this.headlessFallbackHost(), clientId, profileId, input),
       tryAutoHeadedFallback: (clientId, profileId, c) => this.tryAutoHeadedFallback(clientId, profileId, c),
       assertTakeoverAllowed: (id) => runtimeAssertTakeoverAllowed(this.ctx, id),
       recordPageAuth: (page, res, matched) => runtimeRecordPageAuth(this.ctx, page, res, matched),

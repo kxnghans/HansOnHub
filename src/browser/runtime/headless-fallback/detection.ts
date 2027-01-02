@@ -22,16 +22,20 @@ export async function classifyVisibilityEvidence(
   try {
     const observed = await page.evaluate(() => {
       if (document.querySelector('input[autocomplete~="one-time-code" i]')) return "otp_required" as const;
-      const bodyText = (document.body?.innerText ?? "").slice(0, 2000);
+      const fullText = document.body?.innerText ?? "";
+      const bodyText = fullText.slice(0, 2000);
+      // Block/interstitial pages are short; generic wording on long pages is ordinary content.
+      const short = fullText.length < 1500;
       const path = document.location.pathname;
       if (
         /\/challenge\/pk\b|\/webauthn\b/i.test(path) ||
-        /complete sign-in using your passkey|use your passkey|insert your security key|touch your security key/i.test(bodyText)
+        /complete sign-in using your passkey/i.test(bodyText) ||
+        (short && /use your passkey|insert your security key|touch your security key/i.test(bodyText))
       ) return "passkey_required" as const;
       if (
         /\/signin\/rejected\b/i.test(path) ||
         /this browser or app may not be secure|your browser does not support the security verification/i.test(bodyText) ||
-        /(?:unsupported|outdated) browser|browser (?:is not|isn['’]t) supported|update your browser|browser requirements/i.test(bodyText)
+        (short && /(?:unsupported|outdated) browser|browser (?:is not|isn['’]t) supported|update your browser|browser requirements/i.test(bodyText))
       ) return "browser_rejected" as const;
       const rendered = (el: Element): boolean => {
         const htmlEl = el as HTMLElement;
@@ -50,8 +54,8 @@ export async function classifyVisibilityEvidence(
         const cls = typeof (el as HTMLElement).className === "string" ? (el as HTMLElement).className : "";
         return !/\bgrecaptcha-badge\b/i.test(cls) && rendered(el);
       });
-      if (captcha || /performing security verification|verify you are human/i.test(bodyText)) return "human_verification" as const;
-      if (/\b(?:too many requests|rate limit(?:ed)?|error 429)\b/i.test(`${document.title} ${bodyText.slice(0, 600)}`)) {
+      if (captcha || (short && /performing security verification|verify you are human/i.test(bodyText))) return "human_verification" as const;
+      if (short && /\b(?:too many requests|rate limit(?:ed)?|error 429)\b/i.test(`${document.title} ${bodyText}`)) {
         return "rate_limited" as const;
       }
       return null;

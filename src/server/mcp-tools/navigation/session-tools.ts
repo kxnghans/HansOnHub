@@ -1,7 +1,7 @@
 import { getActiveRequestSignal } from "../../../core/recovery";
 import { resolveControls } from "../../../contracts/controls";
 import { summarizeNodeHealth } from "../../node-health";
-import { frictionSteps } from "../../mcp-recovery-guidance";
+import { frictionSteps, leadWithVisibilityRecovery } from "../../mcp-recovery-guidance";
 import { z } from "zod";
 import {
   HansonError,
@@ -266,7 +266,7 @@ export function registerSessionTools(ctx: McpToolRegistrationContext): void {
           reasonCode: status.status.toUpperCase(),
         });
 
-        return jsonTextResult({
+        return jsonTextResult(leadWithVisibilityRecovery({
           ...status,
           connection: connection(),
           ...scopedVaultRecovery(args.profileId, originHint ?? auditedOrigin),
@@ -284,7 +284,7 @@ export function registerSessionTools(ctx: McpToolRegistrationContext): void {
           ...(lastInterruptedAction?.clientId === clientId ? { lastInterruptedAction } : {}),
           ...(fencedOps?.length ? { fencedOps, resumeUrl: portalUrl("takeover", args.profileId) } : {}),
           ...(blockingTabs.length > 0 ? { blockingTabs } : {}),
-        });
+        }));
       } catch (err) {
         return handleToolError({
           err,

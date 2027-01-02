@@ -673,6 +673,8 @@ export interface InteractResult {
   navigationReceipt?: ActionNavigationReceipt;
   /** Compact post-action page snapshot when `returnSnapshot: true` was requested. */
   snapshot?: InteractSnapshotSummary;
+  /** Mirrors `snapshot.visibilityRecovery`; dispatch `executed` never implies the destination accepted the browser. */
+  visibilityRecovery?: VisibilityRecovery;
 }
 
 export interface ProfileVisibilitySummary {
