@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
-import type { IPolicyEvaluator, IStateStore } from "../../../contracts";
+import type { IPolicyEvaluator, IStateStore, VisibilityEvidenceCategory, VisibilityRecovery } from "../../../contracts";
+import type { PromotionOutcome } from "../headless-fallback/recovery";
 import type { SignInChallengeRegistry, SignInCircuitBreaker } from "../../local-login";
 import type { SessionKeepAlive } from "../../session-keepalive";
 import type { ClientTabManager, OwnedClientTab } from "../../tab-manager";
@@ -38,6 +39,23 @@ export interface RuntimeVaultSignInHost {
     profileId: string,
     context: { origin: string; blocked: boolean; tabId?: string },
   ): Promise<OwnedClientTab | null>;
+  /** Richer promotion result (blocker, tab mapping); falls back to `tryAutoHeadedFallback` when absent. */
+  autoPromoteVisible?(
+    clientId: string,
+    profileId: string,
+    context: { origin: string; blocked: boolean; tabId?: string },
+  ): Promise<PromotionOutcome>;
+  classifyVisibility?(page: Page): Promise<VisibilityEvidenceCategory | null>;
+  visibilityRecovery?(
+    clientId: string,
+    profileId: string,
+    input: {
+      category: VisibilityEvidenceCategory;
+      origin: string;
+      tab?: { tabId?: string };
+      promotion?: PromotionOutcome;
+    },
+  ): Promise<VisibilityRecovery>;
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
   onPendingRequestCreated?(): void;

@@ -1995,6 +1995,7 @@ export async function executeHeuristicSignIn(params: {
         next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
         headless_rejected: true,
+        credentials_submitted: true,
       };
     }
     if (combined && await combined.verificationStillVisible()) return fieldFailure(true);

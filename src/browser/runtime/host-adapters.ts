@@ -8,9 +8,12 @@ import {
   watchPageChallenges,
 } from "./auth-challenges";
 import {
+  runtimeAutoPromoteVisible,
   runtimeTryAutoHeadedFallback,
   type RuntimeHeadlessFallbackHost,
 } from "./headless-fallback";
+import { classifyVisibilityEvidence } from "./headless-fallback/detection";
+import { buildVisibilityRecovery } from "./headless-fallback/recovery";
 import {
   runtimeAssertProfileIdleForManagement,
   runtimeRestoreOwnedTabsAfterModeSwitch,
@@ -48,6 +51,11 @@ export function createVaultSignInHost(
       runtimeSurfacePageAuthChallenge(ctx, clientId, id, page, origin),
     tryAutoHeadedFallback: (clientId, id, c) =>
       runtimeTryAutoHeadedFallback(getHeadlessFallbackHost(), clientId, id, c),
+    autoPromoteVisible: (clientId, id, c) =>
+      runtimeAutoPromoteVisible(getHeadlessFallbackHost(), clientId, id, c),
+    classifyVisibility: (page) => classifyVisibilityEvidence(page),
+    visibilityRecovery: (clientId, id, input) =>
+      buildVisibilityRecovery(getHeadlessFallbackHost(), clientId, id, input),
     watchPageChallenges: (page) => watchPageChallenges(ctx, page),
     yieldForHumanActivity: (tab, targetPage) =>
       runtimeYieldForHumanActivity(ctx, tab, targetPage ? { targetPage } : undefined),
