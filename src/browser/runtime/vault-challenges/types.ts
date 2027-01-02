@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import type { ChallengeResolvedSurface } from "@hansonhub/contracts/agent-secrets";
+import type { ChallengeResolvedSurface, SaveToVaultStatus } from "@hansonhub/contracts/agent-secrets";
 import type { IPolicyEvaluator, IStateStore } from "../../../contracts";
 import type { ChallengeE2eeBox } from "../../../crypto/challenge-e2ee";
 import type { SignInChallengeRegistry, SignInCircuitBreaker } from "../../local-login";
@@ -63,6 +63,9 @@ export interface ExtendedChallengeResponseResult {
   filledFieldIds?: string[];
   saveToVaultAvailable?: boolean;
   saved?: boolean;
+  saveStatus?: SaveToVaultStatus;
+  saveReceipt?: string;
+  saveErrorCode?: string;
   errorCode?: string;
   fallbackTier?: 3;
 }

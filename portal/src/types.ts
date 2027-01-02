@@ -787,7 +787,7 @@ export interface PortalAdapter {
     challengeId: string,
     payload: ChallengeResponsePayload,
     nodeId?: string,
-  ): Promise<void | "stale" | "saved" | "unsaved">;
+  ): Promise<void | "stale" | "saved" | "unsaved" | "unknown">;
   verifyVaultHealth?(): Promise<void>;
   connectBitwarden?(input: { prepare: true } | { email?: string; password: string }): Promise<void>;
   createVaultSetupTicket?(purpose: VaultSetupPurpose): Promise<unknown>;

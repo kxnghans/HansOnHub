@@ -189,6 +189,11 @@ export async function runtimeRequestFormInput(
       throw new HansonError("FORBIDDEN", "Form input is blocked by current controls.", { origin });
     }
     const portalUrl = host.buildTakeoverUrl(safeId, input.dashboardBaseUrl);
+    const saveWriter = input.saveToVaultEligible
+      ? loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults, {
+          scope: { clientId, profileId: safeId, origin },
+        })
+      : undefined;
     const created = await host.formHandoffs!.createChallenge({
       authChallenges: host.authChallenges,
       clientId,
@@ -200,9 +205,10 @@ export async function runtimeRequestFormInput(
       title: input.title,
       description: input.description,
       saveToVaultEligible: input.saveToVaultEligible,
-      saveProvider: input.saveToVaultEligible
-        ? loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults, { scope: { clientId, profileId: safeId, origin } })?.provider
-        : undefined,
+      saveProvider: saveWriter?.provider,
+      saveTargetId: saveWriter?.targetId,
+      saveDestinationLabel: saveWriter?.destinationLabel,
+      saveConfigDigest: saveWriter?.configDigest,
       portalUrl,
     });
     host.watchPageChallenges(tab.page);
@@ -276,7 +282,12 @@ export async function runtimeRespondAuthChallenge(
         authChallenges: host.authChallenges,
         challengeId,
         sealedFormValues: payload.sealedFormValues,
-        writer: scope => loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults, { scope }),
+        writer: ({ clientId, profileId, origin, targetId, configDigest }) =>
+          loginWriter(host.homeDir, host.store?.controls?.read().controls.vaults, {
+            scope: { clientId, profileId, origin },
+            targetId,
+            configDigest,
+          }),
         resolvedBySurface: surface,
         expectedClientId: payload.expectedClientId,
         authorize: bound => tab.page === bound.page && !bound.page.isClosed() &&
@@ -286,7 +297,10 @@ export async function runtimeRespondAuthChallenge(
     }, { tabId: record.tabId });
     return {
       ok: formRes.ok,
-      saved: formRes.saved,
+      ...(formRes.saved !== undefined ? { saved: formRes.saved } : {}),
+      ...(formRes.saveStatus ? { saveStatus: formRes.saveStatus } : {}),
+      ...(formRes.saveReceipt ? { saveReceipt: formRes.saveReceipt } : {}),
+      ...(formRes.saveErrorCode ? { saveErrorCode: formRes.saveErrorCode } : {}),
       status: formRes.status,
       challengeId,
       ...(formRes.filledFieldIds ? { filledFieldIds: formRes.filledFieldIds } : {}),

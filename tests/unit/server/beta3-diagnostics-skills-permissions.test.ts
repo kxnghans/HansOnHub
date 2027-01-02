@@ -744,6 +744,7 @@ describe("Beta.3: Pop-ups, browser permissions, active takeover dialogs, and Sav
     });
     expect(res).toEqual({
       saved: true,
+      status: "saved",
       provider: "bitwarden",
       origin: "https://app.example.com",
       accountLabel: "app.example.com (alice@example.com)",

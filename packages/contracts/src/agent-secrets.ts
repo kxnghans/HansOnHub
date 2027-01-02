@@ -386,6 +386,16 @@ export const ChallengePublicJwkSchema = z
 export const SAVE_TO_VAULT_PROVIDERS = ["bitwarden", "1password", "infisical", "keepassxc", "cli", "mcp"] as const;
 export type SaveToVaultProviderId = (typeof SAVE_TO_VAULT_PROVIDERS)[number];
 
+export type SaveToVaultStatus = "saved" | "failed" | "unknown";
+
+/** Non-secret descriptor binding a save action to an exact configured vault destination. */
+export interface SaveTargetDescriptor {
+  provider: SaveToVaultProviderId;
+  targetId: string;
+  destinationLabel: string;
+  configDigest: string;
+}
+
 export const CompleteFormPayloadSchema = z
   .object({
     title: z.string().trim().min(1).max(120).optional(),
@@ -393,6 +403,9 @@ export const CompleteFormPayloadSchema = z
     fields: z.array(CompleteFormFieldSpecSchema).min(1).max(20),
     saveToVaultEligible: z.boolean().optional(),
     saveProvider: z.enum(SAVE_TO_VAULT_PROVIDERS).optional(),
+    saveTargetId: z.string().min(1).max(256).optional(),
+    saveDestinationLabel: z.string().min(1).max(160).optional(),
+    saveConfigDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     e2eePublicKey: ChallengePublicJwkSchema.optional(),
     nonce: z.string().min(16).max(256).optional(),
     expiresAt: z.string().datetime({ offset: true }).optional(),
@@ -405,6 +418,9 @@ export interface CompleteFormPayload {
   fields: CompleteFormFieldSpec[];
   saveToVaultEligible?: boolean;
   saveProvider?: SaveToVaultProviderId;
+  saveTargetId?: string;
+  saveDestinationLabel?: string;
+  saveConfigDigest?: string;
   e2eePublicKey?: JsonWebKey;
   nonce?: string;
   expiresAt?: string;

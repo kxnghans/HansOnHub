@@ -239,17 +239,20 @@ export class LocalDaemonAdapter implements PortalAdapter {
   public async respondChallenge(
     challengeId: string,
     payload: ChallengeResponsePayload,
-  ): Promise<void | "stale" | "saved" | "unsaved"> {
+  ): Promise<void | "stale" | "saved" | "unsaved" | "unknown"> {
     const endpoint =
       payload.decision === "cancel" || payload.decision === "deny"
         ? `/api/challenges/${encodeURIComponent(challengeId)}/cancel`
         : `/api/challenges/${encodeURIComponent(challengeId)}/respond`;
     try {
-      const result = await localFetch<{ canceled?: boolean; saved?: boolean }>(endpoint, {
+      const result = await localFetch<{ canceled?: boolean; saved?: boolean; saveStatus?: "saved" | "failed" | "unknown" }>(endpoint, {
         method: "POST",
         body: JSON.stringify(payload),
       });
       if (result.canceled === false) return "stale";
+      if (result.saveStatus === "unknown") return "unknown";
+      if (result.saveStatus === "saved") return "saved";
+      if (result.saveStatus === "failed") return "unsaved";
       if (typeof result.saved === "boolean") return result.saved ? "saved" : "unsaved";
     } catch (error) {
       if (error instanceof LocalFetchError && error.status === 404) return "stale";

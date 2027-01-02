@@ -375,7 +375,7 @@ export async function postChallengeResponse(
   challengeId: string,
   payload: ChallengeResponsePayload,
   nodeId?: string
-): Promise<void | "stale" | "saved" | "unsaved"> {
+): Promise<void | "stale" | "saved" | "unsaved" | "unknown"> {
   const token = ctx.getAccessToken();
   if (!token || !nodeId) {
     throw new Error("Select a paired device to respond to this challenge.");
@@ -398,5 +398,8 @@ export async function postChallengeResponse(
   }
   const result = await res.json().catch(() => null);
   if (action === "cancel" && result?.canceled === false) return "stale";
+  if (result?.saveStatus === "unknown") return "unknown";
+  if (result?.saveStatus === "saved") return "saved";
+  if (result?.saveStatus === "failed") return "unsaved";
   if (typeof result?.saved === "boolean") return result.saved ? "saved" : "unsaved";
 }

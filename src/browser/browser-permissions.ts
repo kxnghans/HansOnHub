@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { PopupDecision } from "@hansonhub/contracts/controls";
-import { SAVE_TO_VAULT_PROVIDERS, type SaveToVaultProviderId } from "@hansonhub/contracts/agent-secrets";
+import {
+  SAVE_TO_VAULT_PROVIDERS,
+  type SaveToVaultProviderId,
+  type SaveToVaultStatus,
+} from "@hansonhub/contracts/agent-secrets";
 import {
   TAKEOVER_DIALOG_TYPES,
   type BrowserPermissionPrompt,
@@ -372,6 +376,10 @@ export function routeTakeoverDialogPrompt(params: {
   };
 }
 
+export type { SaveToVaultStatus };
+
+export const OPAQUE_SAVE_RECEIPT_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
 export interface SaveToVaultEntry {
   origin: string;
   username: string;
@@ -379,16 +387,30 @@ export interface SaveToVaultEntry {
   accountLabel?: string;
 }
 
+export interface SaveToVaultWriteResult {
+  saved: boolean;
+  status?: SaveToVaultStatus;
+  receipt?: string;
+  errorCode?: string;
+  itemRef?: string;
+}
+
 export interface SaveToVaultAdapter {
   readonly provider: SaveToVaultProvider;
-  writeEntry(entry: SaveToVaultEntry): Promise<{ saved: boolean; itemRef?: string }>;
+  readonly targetId?: string;
+  readonly destinationLabel?: string;
+  readonly configDigest?: string;
+  writeEntry(entry: SaveToVaultEntry): Promise<SaveToVaultWriteResult>;
 }
 
 export interface SaveToVaultHandoffResult {
   saved: boolean;
+  status: SaveToVaultStatus;
   provider: SaveToVaultProvider;
   origin: string;
   accountLabel: string;
+  receipt?: string;
+  errorCode?: string;
   itemRef?: string;
 }
 
@@ -448,11 +470,28 @@ export async function executeSaveToVaultHandoff(params: {
 
   try {
     const result = await params.adapter.writeEntry(entry);
+    const status: SaveToVaultStatus =
+      result.status === "saved" || result.status === "failed" || result.status === "unknown"
+        ? result.status
+        : result.saved === true
+          ? "saved"
+          : "failed";
+    const receipt =
+      typeof result.receipt === "string" && OPAQUE_SAVE_RECEIPT_PATTERN.test(result.receipt)
+        ? result.receipt
+        : undefined;
+    const errorCode =
+      typeof result.errorCode === "string" && OPAQUE_SAVE_RECEIPT_PATTERN.test(result.errorCode)
+        ? result.errorCode
+        : undefined;
     return {
-      saved: result.saved === true,
+      saved: status === "saved",
+      status,
       provider: params.adapter.provider,
       origin: canonicalOrigin,
       accountLabel,
+      ...(receipt ? { receipt } : {}),
+      ...(errorCode ? { errorCode } : {}),
       ...(result.itemRef ? { itemRef: result.itemRef } : {}),
     };
   } finally {

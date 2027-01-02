@@ -1,9 +1,8 @@
 import { ReviewedHttpProvider, readReviewedHttp } from "./vault/reviewed-http";
 import type { HeuristicVaultReader } from "./login/heuristic-sign-in";
 import { createHash, randomUUID } from "node:crypto";
-import { basename } from "node:path";
-import { lstatSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { chmodSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { HansonError, parseCanonicalOrigin, SafeIdentifierSchema, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import { LocalCredentialProviderSchema, type ResolvedVaultBinding } from "./credential-provider";
@@ -30,10 +29,34 @@ type Scope = Pick<Plugin, "clientId" | "profileId" | "origin">;
 export type VaultPluginScope = Scope;
 type Proposal = Scope & { id: string; adapterId: string; expiresAt: string; save?: string };
 type SavedProposal = Proposal & { home: string; fingerprint: string; write?: VaultPluginWrite };
+
+const approvedRecordSchema = z.object({
+  id: VaultPluginIdSchema,
+  clientId: SafeIdentifierSchema,
+  profileId: SafeIdentifierSchema,
+  origin: z.string().max(320).refine((v) => {
+    try { return v.startsWith("https://") && parseCanonicalOrigin(v) === v; } catch { return false; }
+  }),
+  adapterId: VaultPluginIdSchema,
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  approvedAt: z.string().datetime({ offset: true }),
+  save: z.string().max(200).optional(),
+  write: VaultPluginWriteSchema.optional(),
+}).strict();
+type ApprovedRecord = z.infer<typeof approvedRecordSchema>;
+
+export interface ApprovedVaultPluginWriteTarget {
+  adapterId: string;
+  fingerprint: string;
+  provider: CredentialProvider;
+}
+
 const pending: SavedProposal[] = [];
-const active: SavedProposal[] = [];
 const MAX_LIFETIME = 10 * 60_000;
 const CATALOG_FILE = "reviewed-vault-adapters.json";
+const APPROVED_FILE = "approved-vault-adapters.json";
+const MAX_APPROVED_RECORDS = 64;
+const MAX_APPROVED_FILE_BYTES = 256 * 1024;
 
 function sameScope(a: Scope, b: Scope): boolean {
   return a.clientId === b.clientId && a.profileId === b.profileId && a.origin === b.origin;
@@ -66,6 +89,35 @@ function loadCatalog(home: string): Plugin[] {
   }
 }
 
+function loadApproved(home: string): ApprovedRecord[] {
+  try {
+    const file = join(home, APPROVED_FILE);
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > MAX_APPROVED_FILE_BYTES) return [];
+    const parsed = z.array(approvedRecordSchema).max(MAX_APPROVED_RECORDS).safeParse(JSON.parse(readFileSync(file, "utf8")));
+    return parsed.success ? parsed.data : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveApproved(home: string, records: readonly ApprovedRecord[]): void {
+  const file = join(home, APPROVED_FILE);
+  if (records.length === 0) {
+    try { rmSync(file, { force: true }); } catch { /* ignore */ }
+    return;
+  }
+  const tmp = join(home, `.${APPROVED_FILE}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmp, JSON.stringify(records, null, 2), { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, file);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
 /** Overlay an agent-proposed write contract on the reviewed entry; it then counts in the digest and the review. */
 function withWrite(entry: Plugin, write?: VaultPluginWrite): Plugin | null {
   if (!write) return entry;
@@ -81,7 +133,7 @@ function saveSummary({ provider }: Plugin): string | undefined {
   return undefined;
 }
 
-function resolvedEntry(home: string, item: SavedProposal): Plugin | undefined {
+function resolvedEntry(home: string, item: { adapterId: string; clientId: string; profileId: string; origin: string; fingerprint: string; write?: VaultPluginWrite }): Plugin | undefined {
   const entry = loadCatalog(home).find((candidate) => candidate.id === item.adapterId && sameScope(candidate, item));
   const merged = entry && withWrite(entry, item.write);
   return merged && fingerprint(merged) === item.fingerprint ? merged : undefined;
@@ -117,7 +169,6 @@ export function listReviewedVaultAdapters(home: string, scope: Scope): { adapter
 
 export function proposeVaultPlugin(home: string, scope: Scope, adapterId: string, write?: VaultPluginWrite): Proposal {
   prune(pending);
-  prune(active);
   const reviewed = loadCatalog(home).find((item) => item.id === adapterId && sameScope(item, scope));
   const entry = reviewed && withWrite(reviewed, write);
   const digest = entry ? fingerprint(entry) : null;
@@ -130,7 +181,10 @@ export function proposeVaultPlugin(home: string, scope: Scope, adapterId: string
   if (pending.length >= 64 || pending.filter((item) => item.home === home && item.clientId === scope.clientId).length >= 4) {
     throw new HansonError("FORBIDDEN", "Too many pending local adapter requests.");
   }
-  if (active.some((item) => item.home === home && sameScope(item, scope) && item.adapterId === adapterId)) {
+  const existingApproved = loadApproved(home);
+  if (existingApproved.some((item) =>
+    sameScope(item, scope) && item.adapterId === adapterId && Boolean(resolvedEntry(home, item))
+  )) {
     throw new HansonError("FORBIDDEN", "This local adapter already has a live approval.");
   }
   const saved = {
@@ -149,23 +203,60 @@ export function listVaultPluginProposals(home: string, allowed: (scope: Scope) =
 
 export function decideVaultPluginProposal(home: string, id: string, approve: boolean, allowed: (scope: Scope) => boolean): Proposal {
   prune(pending);
-  prune(active);
   const index = pending.findIndex((item) => item.home === home && item.id === id);
   if (index < 0) throw new HansonError("FORBIDDEN", "This adapter request expired or was already handled.");
   const [item] = pending.splice(index, 1);
   if (!item) throw new HansonError("FORBIDDEN", "Adapter request is no longer pending.");
   if (approve) {
-    if (!allowed(item) || !resolvedEntry(home, item) || active.length >= 64) {
+    if (!allowed(item) || !resolvedEntry(home, item)) {
       throw new HansonError("FORBIDDEN", "Adapter or permission changed; request fresh review.");
     }
-    active.push(item);
+    const existing = loadApproved(home).filter(
+      (record) => !(sameScope(record, item) && record.adapterId === item.adapterId),
+    );
+    if (existing.length >= MAX_APPROVED_RECORDS) {
+      throw new HansonError("FORBIDDEN", "Too many approved local adapters.");
+    }
+    const approved: ApprovedRecord = {
+      id: item.id,
+      clientId: item.clientId,
+      profileId: item.profileId,
+      origin: item.origin,
+      adapterId: item.adapterId,
+      fingerprint: item.fingerprint,
+      approvedAt: new Date().toISOString(),
+      ...(item.save ? { save: item.save } : {}),
+      ...(item.write ? { write: item.write } : {}),
+    };
+    saveApproved(home, [...existing, approved]);
   }
   return publicProposal(item);
 }
 
-export function listVaultPluginBindings(home: string, scope: Scope, handle?: string): (ResolvedVaultBinding & { vaultReader?: HeuristicVaultReader })[] {
-  prune(active);
-  const rows = active.filter((item) => item.home === home && sameScope(item, scope) &&
+/** Explicitly revoke a durable custom-vault approval by approval ID or `(adapterId, optional scope)`. */
+export function revokeVaultPluginApproval(
+  home: string,
+  target: string | { adapterId: string; scope?: Scope },
+): boolean {
+  const records = loadApproved(home);
+  const next = records.filter((item) => {
+    if (typeof target === "string") return item.id !== target;
+    if (item.adapterId !== target.adapterId) return true;
+    return target.scope ? !sameScope(item, target.scope) : false;
+  });
+  if (next.length === records.length) return false;
+  saveApproved(home, next);
+  return true;
+}
+
+export function listVaultPluginBindings(
+  home: string,
+  scope: Scope,
+  handle?: string,
+  allowed?: (scope: Scope) => boolean,
+): (ResolvedVaultBinding & { vaultReader?: HeuristicVaultReader })[] {
+  if (allowed && !allowed(scope)) return [];
+  const rows = loadApproved(home).filter((item) => sameScope(item, scope) &&
     (!handle || handle === "plugin:" + item.id));
   if (rows.length === 0) return [];
   return rows.flatMap((item) => {
@@ -196,22 +287,37 @@ export function listVaultPluginBindings(home: string, scope: Scope, handle?: str
   });
 }
 
-/** The live approved adapter for this exact scope that declares a save contract, re-verified against its digest. */
-export function approvedVaultPluginWriteSource(home: string, scope: Scope): CredentialProvider | undefined {
-  prune(active);
-  for (const item of active) {
-    if (item.home !== home || !sameScope(item, scope)) continue;
+/** The durable approved adapter target for this exact scope that declares a save contract, re-verified against live catalog + digest. */
+export function approvedVaultPluginWriteTarget(
+  home: string,
+  scope: Scope,
+  allowed?: (scope: Scope) => boolean,
+): ApprovedVaultPluginWriteTarget | undefined {
+  if (allowed && !allowed(scope)) return undefined;
+  for (const item of loadApproved(home)) {
+    if (!sameScope(item, scope)) continue;
     const provider = resolvedEntry(home, item)?.provider;
-    if (provider?.kind === "cli" && provider.writeArgs) return provider;
-    if (provider?.kind === "mcp" && provider.writeTool && provider.writeInput) return provider;
+    if (!provider) continue;
+    if ((provider.kind === "cli" && provider.writeArgs) ||
+        (provider.kind === "mcp" && provider.writeTool && provider.writeInput)) {
+      return { adapterId: item.adapterId, fingerprint: item.fingerprint, provider };
+    }
   }
   return undefined;
 }
 
+/** The durable approved adapter for this exact scope that declares a save contract, re-verified against its digest. */
+export function approvedVaultPluginWriteSource(
+  home: string,
+  scope: Scope,
+  allowed?: (scope: Scope) => boolean,
+): CredentialProvider | undefined {
+  return approvedVaultPluginWriteTarget(home, scope, allowed)?.provider;
+}
+
 export function clearVaultPluginRequests(home: string): void {
-  for (const records of [pending, active]) {
-    for (let index = records.length - 1; index >= 0; index--) {
-      if (records[index]?.home === home) records.splice(index, 1);
-    }
+  for (let index = pending.length - 1; index >= 0; index--) {
+    if (pending[index]?.home === home) pending.splice(index, 1);
   }
+  try { rmSync(join(home, APPROVED_FILE), { force: true }); } catch { /* ignore */ }
 }
