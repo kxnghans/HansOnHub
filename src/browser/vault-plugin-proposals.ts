@@ -2,7 +2,7 @@ import { ReviewedHttpProvider, readReviewedHttp } from "./vault/reviewed-http";
 import type { HeuristicVaultReader } from "./login/heuristic-sign-in";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
-import { chmodSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { HansonError, parseCanonicalOrigin, SafeIdentifierSchema, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import { LocalCredentialProviderSchema, type ResolvedVaultBinding } from "./credential-provider";
@@ -55,8 +55,45 @@ const pending: SavedProposal[] = [];
 const MAX_LIFETIME = 10 * 60_000;
 const CATALOG_FILE = "reviewed-vault-adapters.json";
 const APPROVED_FILE = "approved-vault-adapters.json";
+const APPROVED_LOCK_FILE = "approved-vault-adapters.lock";
+const STALE_LOCK_MS = 10_000;
+const LOCK_WAIT_TIMEOUT_MS = 2_000;
 const MAX_APPROVED_RECORDS = 64;
 const MAX_APPROVED_FILE_BYTES = 256 * 1024;
+const LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function withApprovedLock<T>(home: string, fn: () => T): T {
+  const lockPath = join(home, APPROVED_LOCK_FILE);
+  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+  let fd: number | undefined;
+  while (fd === undefined) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code !== "EEXIST") throw err;
+      try {
+        const stat = lstatSync(lockPath);
+        if (Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new HansonError("INTERNAL_ERROR", "Concurrent vault approval update in progress; retry.");
+      }
+      Atomics.wait(LOCK_SLEEP_BUF, 0, 0, 10);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+  }
+}
 
 function sameScope(a: Scope, b: Scope): boolean {
   return a.clientId === b.clientId && a.profileId === b.profileId && a.origin === b.origin;
@@ -208,27 +245,29 @@ export function decideVaultPluginProposal(home: string, id: string, approve: boo
   const [item] = pending.splice(index, 1);
   if (!item) throw new HansonError("FORBIDDEN", "Adapter request is no longer pending.");
   if (approve) {
-    if (!allowed(item) || !resolvedEntry(home, item)) {
-      throw new HansonError("FORBIDDEN", "Adapter or permission changed; request fresh review.");
-    }
-    const existing = loadApproved(home).filter(
-      (record) => !(sameScope(record, item) && record.adapterId === item.adapterId),
-    );
-    if (existing.length >= MAX_APPROVED_RECORDS) {
-      throw new HansonError("FORBIDDEN", "Too many approved local adapters.");
-    }
-    const approved: ApprovedRecord = {
-      id: item.id,
-      clientId: item.clientId,
-      profileId: item.profileId,
-      origin: item.origin,
-      adapterId: item.adapterId,
-      fingerprint: item.fingerprint,
-      approvedAt: new Date().toISOString(),
-      ...(item.save ? { save: item.save } : {}),
-      ...(item.write ? { write: item.write } : {}),
-    };
-    saveApproved(home, [...existing, approved]);
+    withApprovedLock(home, () => {
+      if (!allowed(item) || !resolvedEntry(home, item)) {
+        throw new HansonError("FORBIDDEN", "Adapter or permission changed; request fresh review.");
+      }
+      const existing = loadApproved(home).filter(
+        (record) => !(sameScope(record, item) && record.adapterId === item.adapterId),
+      );
+      if (existing.length >= MAX_APPROVED_RECORDS) {
+        throw new HansonError("FORBIDDEN", "Too many approved local adapters.");
+      }
+      const approved: ApprovedRecord = {
+        id: item.id,
+        clientId: item.clientId,
+        profileId: item.profileId,
+        origin: item.origin,
+        adapterId: item.adapterId,
+        fingerprint: item.fingerprint,
+        approvedAt: new Date().toISOString(),
+        ...(item.save ? { save: item.save } : {}),
+        ...(item.write ? { write: item.write } : {}),
+      };
+      saveApproved(home, [...existing, approved]);
+    });
   }
   return publicProposal(item);
 }
@@ -238,15 +277,17 @@ export function revokeVaultPluginApproval(
   home: string,
   target: string | { adapterId: string; scope?: Scope },
 ): boolean {
-  const records = loadApproved(home);
-  const next = records.filter((item) => {
-    if (typeof target === "string") return item.id !== target;
-    if (item.adapterId !== target.adapterId) return true;
-    return target.scope ? !sameScope(item, target.scope) : false;
+  return withApprovedLock(home, () => {
+    const records = loadApproved(home);
+    const next = records.filter((item) => {
+      if (typeof target === "string") return item.id !== target;
+      if (item.adapterId !== target.adapterId) return true;
+      return target.scope ? !sameScope(item, target.scope) : false;
+    });
+    if (next.length === records.length) return false;
+    saveApproved(home, next);
+    return true;
   });
-  if (next.length === records.length) return false;
-  saveApproved(home, next);
-  return true;
 }
 
 export function listVaultPluginBindings(
@@ -320,4 +361,5 @@ export function clearVaultPluginRequests(home: string): void {
     if (pending[index]?.home === home) pending.splice(index, 1);
   }
   try { rmSync(join(home, APPROVED_FILE), { force: true }); } catch { /* ignore */ }
+  try { rmSync(join(home, APPROVED_LOCK_FILE), { force: true }); } catch { /* ignore */ }
 }

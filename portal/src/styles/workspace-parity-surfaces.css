@@ -926,8 +926,40 @@
 }
 
 .complete-form-save-row {
-  font-size: 13px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
   color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.complete-form-save-row:focus-within {
+  border-color: var(--accent);
+}
+
+.complete-form-save-checkbox {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.complete-form-save-checkbox:disabled {
+  cursor: not-allowed;
+}
+
+.complete-form-save-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .skills-panel-head {

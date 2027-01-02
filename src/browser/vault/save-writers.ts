@@ -120,10 +120,12 @@ function runWriteCli(
 
   return new Promise<SaveToVaultWriteResult>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (result: SaveToVaultWriteResult) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
       resolve(result);
     };
 
@@ -139,6 +141,12 @@ function runWriteCli(
       timer = setTimeout(() => {
         timedOut = true;
         try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        // Even if a grandchild inherits stdout and keeps it open past SIGKILL, settle cleanly.
+        forceTimer = setTimeout(() => {
+          try { child.stdout?.destroy(); } catch { /* ignore */ }
+          finish({ saved: false, status: "unknown", errorCode: "SAVE_TIMEOUT_UNKNOWN" });
+        }, 250);
+        forceTimer.unref?.();
       }, timeoutMs);
 
       if (captureReceipt && child.stdout) {
@@ -309,13 +317,14 @@ function infisicalCliWriter(src: Cli, timeoutMs: number, o: WriterOptions): Save
   const projectId = flagValue(src.args, "--projectId");
   const environment = flagValue(src.args, "--env");
   const folder = flagValue(src.args, "--path");
-  const scope = (["--projectId", "--env", "--path"] as const).flatMap((flag) => {
+  const domain = flagValue(src.args, "--domain");
+  const scope = (["--projectId", "--env", "--path", "--domain"] as const).flatMap((flag) => {
     const value = flagValue(src.args, flag);
     return value ? [flag, value] : [];
   });
   const target = buildSaveTarget(
     "infisical",
-    `${o.providerName ?? "infisical"}|${src.executable}|${projectId ?? ""}|${environment ?? ""}|${folder ?? ""}`,
+    `${o.providerName ?? "infisical"}|${src.executable}|${projectId ?? ""}|${environment ?? ""}|${folder ?? ""}|${domain ?? ""}`,
     formatInfisicalScopeLabel(projectId, environment, folder),
     {
       kind: src.kind,
@@ -323,6 +332,7 @@ function infisicalCliWriter(src: Cli, timeoutMs: number, o: WriterOptions): Save
       projectId: projectId ?? null,
       environment: environment ?? null,
       folder: folder ?? null,
+      domain: domain ?? null,
       envAllowlist: src.envAllowlist ?? [],
       providerName: o.providerName ?? null,
     },

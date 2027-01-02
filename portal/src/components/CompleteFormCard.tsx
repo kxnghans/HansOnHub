@@ -447,8 +447,18 @@ export function CompleteFormCard({
 
 
         {completeForm.saveProvider && (
-          <label><input type="checkbox" checked={save} disabled={busy}
-            onChange={e => setSaveFor(e.target.checked ? challenge.id : "")} /> Save login for {challenge.origin} to {saveDestinationLabel}</label>
+          <label className="complete-form-save-row">
+            <input
+              type="checkbox"
+              className="complete-form-save-checkbox"
+              checked={save}
+              disabled={busy}
+              onChange={(e) => setSaveFor(e.target.checked ? challenge.id : "")}
+            />
+            <span className="complete-form-save-copy">
+              Save login for <span className="mono">{challenge.origin}</span> to {saveDestinationLabel}
+            </span>
+          </label>
         )}
         {!hasPublicKey && (
           <p className="needs-you-error" role="alert">

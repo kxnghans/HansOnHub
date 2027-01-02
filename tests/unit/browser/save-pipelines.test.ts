@@ -95,6 +95,27 @@ describe.skipIf(process.platform === "win32")("Save to vault pipelines (disposab
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
+  test("times out cleanly even when a grandchild keeps captured stdout open", async () => {
+    const pidFile = join(home, "grandchild.pid");
+    // Spawn a short-lived grandchild that inherits stdout and outlives the timeout window.
+    const op = script("op", `sleep 2 &\necho $! > ${JSON.stringify(pidFile)}\nexec sleep 30`);
+    configure({ op: { kind: "cli", executable: op, valuePath: [], args: ["read", "$key", "--no-newline"] } });
+    const started = Date.now();
+    try {
+      expect(await loginWriter(home, undefined, { timeoutMs: 150 })!.writeEntry(entry)).toEqual({
+        saved: false,
+        status: "unknown",
+        errorCode: "SAVE_TIMEOUT_UNKNOWN",
+      });
+      expect(Date.now() - started).toBeLessThan(1500);
+    } finally {
+      try {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      } catch { /* already exited */ }
+    }
+  });
+
   test("1Password honors configured --vault and --account and extracts only a scrubbed opaque receipt ID", async () => {
     const op = script("op", 'printf "%s\\n" "$@" > "$0.args"\ncat > "$0.stdin"\nprintf \'{"id":"op_item-1234","password":"%s"}\\n\' "fixture-secret-value"');
     const opWork = script("op-work-dir/op", 'printf "%s\\n" "$@" > "$0.args"\ncat > "$0.stdin"\nprintf \'{"id":"not valid id with spaces","password":"%s"}\\n\' "fixture-secret-value"');
@@ -190,17 +211,23 @@ describe.skipIf(process.platform === "win32")("Save to vault pipelines (disposab
     expect(read(exe + ".stdin")).toBe(SECRET + "\n");
   });
 
-  test("Infisical CLI sets into the configured scope and never puts the value in argv", async () => {
+  test("Infisical CLI sets into the configured scope, forwards --domain, and never puts the value in argv", async () => {
     const exe = recorder("infisical");
-    configure({ inf: { kind: "cli", executable: exe, valuePath: [], args: ["secrets", "get", "$key", "--plain", "--projectId", PROJECT, "--env", "prod", "--path", "/browser"] } });
+    configure({ inf: { kind: "cli", executable: exe, valuePath: [], args: ["secrets", "get", "$key", "--plain", "--projectId", PROJECT, "--env", "prod", "--path", "/browser", "--domain", "https://infisical.internal.example/api"] } });
     const writer = loginWriter(home)!;
     expect(writer.provider).toBe("infisical");
     expect(writer.destinationLabel).toBe(`Infisical (${PROJECT}/prod/browser)`);
     expect(await writer.writeEntry(entry)).toEqual({ saved: true, status: "saved" });
     const argv = read(exe + ".args");
-    expect(argv).toContain("secrets\nset\nHH_LOGIN_EXAMPLE_ORG_SAMPLE_USER=@/dev/stdin\n--projectId\n" + PROJECT + "\n--env\nprod\n--path\n/browser\n");
+    expect(argv).toContain("secrets\nset\nHH_LOGIN_EXAMPLE_ORG_SAMPLE_USER=@/dev/stdin\n--projectId\n" + PROJECT + "\n--env\nprod\n--path\n/browser\n--domain\nhttps://infisical.internal.example/api\n");
     expect(argv).not.toContain(SECRET);
     expect(read(exe + ".stdin")).toBe(SECRET);
+
+    // Changing --domain must change targetId and configDigest so self-hosted targets never cross-write.
+    configure({ inf: { kind: "cli", executable: exe, valuePath: [], args: ["secrets", "get", "$key", "--plain", "--projectId", PROJECT, "--env", "prod", "--path", "/browser", "--domain", "https://other.internal.example/api"] } });
+    const otherWriter = loginWriter(home)!;
+    expect(otherWriter.targetId).not.toBe(writer.targetId);
+    expect(otherWriter.configDigest).not.toBe(writer.configDigest);
   });
 
   test("infisical-api creates safely, fails closed on 400 and 409 without PATCH overwrite, and extracts opaque receipt", async () => {

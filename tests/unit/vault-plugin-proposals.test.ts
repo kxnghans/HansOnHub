@@ -4,7 +4,7 @@ import { SqliteStateStore } from "../../src/core/store";
 import { DaemonServer } from "../../src/server";
 import { FakeBrowserRuntime } from "./server/fakes";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PolicyEvaluator } from "../../src/core/policy";
@@ -127,6 +127,21 @@ describe("device-local reviewed vault adapter proposals", () => {
     expect(revokeVaultPluginApproval(home, fresh.id)).toBe(true);
     expect(revokeVaultPluginApproval(home, fresh.id)).toBe(false);
     expect(listVaultPluginBindings(home, scope)).toEqual([]);
+  });
+
+  test("stale lockfile (>10s) is cleared automatically and active lockfile is removed after write", () => {
+    const lockPath = join(home, "approved-vault-adapters.lock");
+    writeFileSync(lockPath, "", { mode: 0o600 });
+    const past = new Date(Date.now() - 15_000);
+    utimesSync(lockPath, past, past);
+
+    const proposal = proposeVaultPlugin(home, scope, adapterId, { writeArgs: ["--save"] });
+    decideVaultPluginProposal(home, proposal.id, true, () => true);
+    expect(listVaultPluginBindings(home, scope)).toHaveLength(1);
+    expect(() => statSync(lockPath)).toThrow();
+
+    expect(revokeVaultPluginApproval(home, proposal.id)).toBe(true);
+    expect(() => statSync(lockPath)).toThrow();
   });
 
   test("native policy gates also require enrolled Advanced client, active profile and HTTPS origin", () => {
