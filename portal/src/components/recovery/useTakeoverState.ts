@@ -93,6 +93,7 @@ export function useTakeoverState(
   const [dismissedBarrierKey, setDismissedBarrierKey] = useState<string | null>(null);
   const [trackpadMode, setTrackpadMode] = useState(false);
   const [pagesExpanded, setPagesExpanded] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [cursorDragging, setCursorDragging] = useState(false);
   const [tapRipple, setTapRipple] = useState<{ id: number; left: number; top: number } | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
@@ -186,6 +187,7 @@ export function useTakeoverState(
     dismissedBarrierKey, setDismissedBarrierKey,
     trackpadMode, setTrackpadMode,
     pagesExpanded, setPagesExpanded,
+    moreMenuOpen, setMoreMenuOpen,
     cursorDragging, setCursorDragging,
     tapRipple, setTapRipple,
     stageSize, setStageSize,

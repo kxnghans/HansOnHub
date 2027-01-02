@@ -445,6 +445,7 @@ export function closeTakeoverOverlay({
   s.setCursorDragging(false);
   s.setTrackpadMode(false);
   s.setPagesExpanded(false);
+  s.setMoreMenuOpen(false);
   s.cursorPosRef.current = null;
   if (hadActiveDrag && dragPos && s.profileRef.current && adapter.takeover) {
     const target = s.profileRef.current;

@@ -53,6 +53,7 @@ export interface TakeoverOverlayHudProps {
   pasteFallbackOpen: boolean;
   pasteFallbackText: string;
   pagesExpanded: boolean;
+  moreMenuOpen?: boolean;
   hasMultiplePages: boolean;
   openPages: TakeoverOpenPageSummary[];
   visibleOtherPages: TakeoverOpenPageSummary[];
@@ -107,6 +108,8 @@ export interface TakeoverOverlayHudProps {
   }) => void;
   onTogglePagesExpanded: () => void;
   onClosePagesExpanded: () => void;
+  onToggleMoreMenu?: () => void;
+  onCloseMoreMenu?: () => void;
   onBeginTabChipHold: () => void;
   onEndTabChipHold: () => void;
   onTabChipClick: (pg: TakeoverOpenPageSummary) => void;
@@ -174,6 +177,7 @@ export function TakeoverOverlayHud({
   pasteFallbackOpen,
   pasteFallbackText,
   pagesExpanded,
+  moreMenuOpen,
   hasMultiplePages,
   openPages,
   visibleOtherPages,
@@ -225,6 +229,8 @@ export function TakeoverOverlayHud({
   onRespondPermission,
   onTogglePagesExpanded,
   onClosePagesExpanded,
+  onToggleMoreMenu,
+  onCloseMoreMenu,
   onBeginTabChipHold,
   onEndTabChipHold,
   onTabChipClick,
@@ -291,6 +297,7 @@ export function TakeoverOverlayHud({
           busy={busy}
           canTakeover={canTakeover}
           pagesExpanded={pagesExpanded}
+          moreMenuOpen={moreMenuOpen}
           hasMultiplePages={hasMultiplePages}
           openPages={openPages}
           visibleOtherPages={visibleOtherPages}
@@ -314,6 +321,8 @@ export function TakeoverOverlayHud({
           onReloadPage={onReloadPage}
           onTogglePagesExpanded={onTogglePagesExpanded}
           onClosePagesExpanded={onClosePagesExpanded}
+          onToggleMoreMenu={onToggleMoreMenu}
+          onCloseMoreMenu={onCloseMoreMenu}
           onBeginTabChipHold={onBeginTabChipHold}
           onEndTabChipHold={onEndTabChipHold}
           onTabChipClick={onTabChipClick}

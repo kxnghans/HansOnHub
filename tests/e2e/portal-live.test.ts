@@ -86,15 +86,17 @@ test("Portal watches a repaint without input and refreshes without shifting the 
       }, first);
       const remoteWidth = await target.evaluate(() => window.innerWidth);
       await evidence("watch-mobile-dark");
-      const zoom = viewer.getByRole("button", { name: "Magnify live preview" });
-      await zoom.tap();
+      const moreBtn = viewer.getByRole("button", { name: /^More options/ });
+      await moreBtn.tap();
+      await viewer.getByRole("menuitem", { name: "Original size" }).tap();
       const watchStage = viewer.locator(".takeover-canvas-stage.is-magnified");
       expect(await watchStage.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
       await watchStage.evaluate(el => el.scrollLeft = 100);
       expect(await watchStage.evaluate(el => el.scrollLeft)).toBe(100);
       expect(await target.evaluate(() => [window.innerWidth, window.scrollX])).toEqual([remoteWidth, 0]);
       await evidence("watch-detail-mobile-dark");
-      await zoom.tap();
+      await moreBtn.tap();
+      await viewer.getByRole("menuitem", { name: "Fit to screen" }).tap();
       expect(await image.evaluate(el => el.clientWidth)).toBe(390);
       for (const [width, height] of [[844, 390], [820, 1180], [1180, 820], [390, 844]] as const) {
         await viewer.setViewportSize({ width, height });

@@ -336,18 +336,19 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
     expect(mergeUnchangedFrameMetadata(baseFrame, meta!).viewerCount).toBe(2);
   });
 
-  test("TakeoverTopHud renders round viewer-count badge for 1 device and multi-viewer 60 FPS state", () => {
+  test("TakeoverTopHud renders clean Eye + More menu with watchers, size toggle, and quality inside dropdown", () => {
     const noopRef = { current: null };
-    const makeProps = (viewerCount: number) => ({
+    const makeProps = (viewerCount: number, moreMenuOpen = false) => ({
       closeBtnRef: noopRef,
       hudHidden: false,
       takeover: true,
       isWatchMode: true,
       touchKeyboardOpen: false,
-      fullscreen: false,
+      fullscreen: true,
       busy: false,
       canTakeover: true,
       pagesExpanded: false,
+      moreMenuOpen,
       hasMultiplePages: false,
       openPages: [],
       visibleOtherPages: [],
@@ -367,6 +368,8 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
       onTuckHud: () => {},
       onTogglePagesExpanded: () => {},
       onClosePagesExpanded: () => {},
+      onToggleMoreMenu: () => {},
+      onCloseMoreMenu: () => {},
       onBeginTabChipHold: () => {},
       onEndTabChipHold: () => {},
       onTabChipClick: () => {},
@@ -377,19 +380,33 @@ describe("Portal Top HUD round viewer-count badge and metadata protocol", () => 
       onToggleFullscreen: () => {},
     });
 
-    const singleHtml = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(1)));
-    expect(singleHtml).toContain("takeover-viewer-badge");
-    expect(singleHtml).not.toContain("is-multi");
-    expect(singleHtml).not.toContain("Stream quality:");
-    expect(singleHtml).not.toContain(">Watching</span>");
-    expect(singleHtml).not.toContain(">In control</span>");
-    expect(singleHtml).toContain('aria-label="1 device watching live"');
-    expect(singleHtml).toContain(">1</span>");
+    // Closed state with 1 watcher: clean Eye + More burger circle, zero count badge pip or quality clutter on top bar.
+    const singleClosed = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(1, false)));
+    expect(singleClosed).toContain('aria-label="Hide browser controls"');
+    expect(singleClosed).toContain('aria-label="More options"');
+    expect(singleClosed).not.toContain("takeover-viewer-count");
+    expect(singleClosed).not.toContain("takeover-more-popover");
+    expect(singleClosed).not.toContain(">Watching</span>");
+    expect(singleClosed).not.toContain(">In control</span>");
 
-    const multiHtml = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(2)));
-    expect(multiHtml).toContain("takeover-viewer-badge is-multi");
-    expect(multiHtml).toContain('aria-label="2 devices watching live · 60 FPS"');
-    expect(multiHtml).toContain(">2</span>");
+    // Closed state with 2 watchers: subtle mint 2 pip appears on the More circle.
+    const multiClosed = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(2, false)));
+    expect(multiClosed).toContain("takeover-more-btn is-multi");
+    expect(multiClosed).toContain('aria-label="More options (2 watchers)"');
+    expect(multiClosed).toContain(">2</span>");
+
+    // Open More dropdown shows watchers count, Original size toggle, Quality Auto, and Windowed view.
+    const singleOpen = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(1, true)));
+    expect(singleOpen).toContain("takeover-more-popover");
+    expect(singleOpen).toContain("1 watcher");
+    expect(singleOpen).toContain("Original size");
+    expect(singleOpen).toContain("Quality");
+    expect(singleOpen).toContain(">Auto</span>");
+    expect(singleOpen).toContain("Windowed view");
+
+    const multiOpen = renderToStaticMarkup(createElement(TakeoverTopHud, makeProps(2, true)));
+    expect(multiOpen).toContain("2 watchers");
+    expect(multiOpen).toContain("60 FPS");
 
     // TakeoverBottomDock omits routine click/scroll/read text tickers (cursor shows actions visually),
     // shows only blind secret fill indicator, and uses Hand back as primary Control CTA even when paused.

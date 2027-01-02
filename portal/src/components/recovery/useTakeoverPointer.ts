@@ -16,6 +16,7 @@ export interface CreateTakeoverPointerOptions {
   isWatchMode: boolean;
   trackpadMode: boolean;
   pagesExpanded: boolean;
+  moreMenuOpen?: boolean;
   hudHidden: boolean;
   frame: TakeoverFrameSnapshot | null;
   deviceName: string | undefined;
@@ -37,6 +38,7 @@ export interface CreateTakeoverPointerOptions {
   showHud: () => void;
   tuckHud: () => void;
   setPagesExpanded: Dispatch<SetStateAction<boolean>>;
+  setMoreMenuOpen?: Dispatch<SetStateAction<boolean>>;
   setCursorDragging: Dispatch<SetStateAction<boolean>>;
   setTrackpadMode: Dispatch<SetStateAction<boolean>>;
   setStageSize: Dispatch<SetStateAction<{ width: number; height: number } | null>>;
@@ -53,6 +55,7 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
     isWatchMode,
     trackpadMode,
     pagesExpanded,
+    moreMenuOpen,
     hudHidden,
     frame,
     deviceName,
@@ -74,6 +77,7 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
     showHud,
     tuckHud,
     setPagesExpanded,
+    setMoreMenuOpen,
     setCursorDragging,
     setTrackpadMode,
     setStageSize,
@@ -167,8 +171,9 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
 
   const handleViewportClick = (e: MouseEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
-    if (pagesExpanded) {
+    if (pagesExpanded || moreMenuOpen) {
       setPagesExpanded(false);
+      setMoreMenuOpen?.(false);
       e.preventDefault();
       return;
     }
@@ -196,8 +201,9 @@ export function createTakeoverPointerHandlers(opts: CreateTakeoverPointerOptions
 
   const handleViewportTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget && !(e.target instanceof HTMLCanvasElement)) return;
-    if (pagesExpanded) {
+    if (pagesExpanded || moreMenuOpen) {
       setPagesExpanded(false);
+      setMoreMenuOpen?.(false);
       e.preventDefault();
       return;
     }

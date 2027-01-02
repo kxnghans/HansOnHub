@@ -342,6 +342,7 @@ export function Recovery({
     s.busy ||
     s.switchingMode ||
     s.pagesExpanded ||
+    s.moreMenuOpen ||
     s.pasteFallbackOpen ||
     !!s.error ||
     !!visibleBarrier;
@@ -428,6 +429,7 @@ export function Recovery({
     isWatchMode,
     trackpadMode: s.trackpadMode,
     pagesExpanded: s.pagesExpanded,
+    moreMenuOpen: s.moreMenuOpen,
     hudHidden,
     frame: s.frame,
     deviceName: device?.name,
@@ -449,6 +451,7 @@ export function Recovery({
     showHud,
     tuckHud,
     setPagesExpanded: s.setPagesExpanded,
+    setMoreMenuOpen: s.setMoreMenuOpen,
     setCursorDragging: s.setCursorDragging,
     setTrackpadMode: s.setTrackpadMode,
     setStageSize: s.setStageSize,
@@ -542,6 +545,7 @@ export function Recovery({
       pasteFallbackOpen={s.pasteFallbackOpen}
       pasteFallbackText={s.pasteFallbackText}
       pagesExpanded={s.pagesExpanded}
+      moreMenuOpen={s.moreMenuOpen}
       hasMultiplePages={s.takeover && vm.openPages.length > 1}
       openPages={vm.openPages}
       visibleOtherPages={vm.visibleOtherPages}
@@ -598,8 +602,16 @@ export function Recovery({
         }
         s.setStatusNote(decision === "deny" ? "Denied" : decision === "remember_site" ? "Saved for site" : "Allowed once");
       }}
-      onTogglePagesExpanded={() => s.setPagesExpanded((prev) => !prev)}
+      onTogglePagesExpanded={() => {
+        s.setMoreMenuOpen(false);
+        s.setPagesExpanded((prev) => !prev);
+      }}
       onClosePagesExpanded={() => s.setPagesExpanded(false)}
+      onToggleMoreMenu={() => {
+        s.setPagesExpanded(false);
+        s.setMoreMenuOpen((prev) => !prev);
+      }}
+      onCloseMoreMenu={() => s.setMoreMenuOpen(false)}
       onBeginTabChipHold={beginTabChipHold}
       onEndTabChipHold={clearChipHoldTimer}
       onTabChipClick={handleTabChipClick}
@@ -647,6 +659,7 @@ export function Recovery({
       onShowVault={() => {
         if (!vaultKey) return;
         s.setPagesExpanded(false);
+        s.setMoreMenuOpen(false);
         s.setVaultScope(vaultKey);
         s.kbdProxyRef.current?.blur();
       }}

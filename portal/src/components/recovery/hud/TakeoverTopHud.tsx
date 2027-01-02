@@ -18,6 +18,7 @@ export interface TakeoverTopHudProps {
   busy: boolean;
   canTakeover: boolean;
   pagesExpanded: boolean;
+  moreMenuOpen?: boolean;
   hasMultiplePages: boolean;
   openPages: TakeoverOpenPageSummary[];
   visibleOtherPages: TakeoverOpenPageSummary[];
@@ -41,6 +42,8 @@ export interface TakeoverTopHudProps {
   onReloadPage?: () => void;
   onTogglePagesExpanded: () => void;
   onClosePagesExpanded: () => void;
+  onToggleMoreMenu?: () => void;
+  onCloseMoreMenu?: () => void;
   onBeginTabChipHold: () => void;
   onEndTabChipHold: () => void;
   onTabChipClick: (pg: TakeoverOpenPageSummary) => void;
@@ -61,6 +64,7 @@ export function TakeoverTopHud({
   busy,
   canTakeover,
   pagesExpanded,
+  moreMenuOpen = false,
   hasMultiplePages,
   openPages,
   visibleOtherPages,
@@ -73,6 +77,7 @@ export function TakeoverTopHud({
   displayHost,
   statusDotClass,
   statusNote,
+  currentBwLabel = "Auto",
   magnified,
   fitViewport,
   onClose,
@@ -83,10 +88,13 @@ export function TakeoverTopHud({
   onReloadPage,
   onTogglePagesExpanded,
   onClosePagesExpanded,
+  onToggleMoreMenu,
+  onCloseMoreMenu,
   onBeginTabChipHold,
   onEndTabChipHold,
   onTabChipClick,
   onSwitchPage,
+  onCycleBandwidth,
   onToggleMagnified,
   onToggleFitViewport,
   onToggleFullscreen,
@@ -105,7 +113,19 @@ export function TakeoverTopHud({
           <PortalIcon name="eye" size={16} />
         </button>
       )}
-      <div className="takeover-floating-top" onFocusCapture={onShowHud} onPointerDownCapture={onShowHud}>
+      <div
+        className="takeover-floating-top"
+        onFocusCapture={onShowHud}
+        onPointerDownCapture={onShowHud}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && (moreMenuOpen || pagesExpanded)) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (moreMenuOpen) onCloseMoreMenu?.();
+            if (pagesExpanded) onClosePagesExpanded();
+          }
+        }}
+      >
         <button
           ref={closeBtnRef}
           type="button"
@@ -279,87 +299,122 @@ export function TakeoverTopHud({
         )}
 
         <div className="takeover-top-actions">
-          {takeover && (
-            <span
-              className={
-                viewerCount > 1
-                  ? "takeover-glass-circle takeover-viewer-badge is-multi"
-                  : "takeover-glass-circle takeover-viewer-badge"
-              }
-              role="status"
-              aria-live="polite"
-              aria-label={
-                viewerCount === 1
-                  ? "1 device watching live"
-                  : `${viewerCount} devices watching live · 60 FPS`
-              }
-              title={
-                viewerCount === 1
-                  ? "1 device watching live"
-                  : `${viewerCount} devices watching live · 60 FPS enforced`
-              }
-            >
-              <PortalIcon name={viewerCount > 1 ? "users" : "user"} size={15} />
-              <span className="takeover-viewer-count mono" aria-hidden="true">
-                {viewerCount}
-              </span>
-              <span className="takeover-sr-only">
-                {viewerCount === 1
-                  ? "1 device watching live"
-                  : `${viewerCount} devices watching live`}
-              </span>
-            </span>
-          )}
-          {takeover && !isWatchMode && !touchKeyboardOpen && (
+          {takeover && !touchKeyboardOpen && (
             <button
               type="button"
               className="takeover-glass-circle"
               aria-label={hudHidden ? "Show browser controls" : "Hide browser controls"}
               title={hudHidden ? "Show controls" : "Hide controls"}
-              onClick={() => (onToggleHud ? onToggleHud() : onTuckHud())}
+              onClick={() => {
+                onCloseMoreMenu?.();
+                onClosePagesExpanded();
+                if (onToggleHud) onToggleHud();
+                else onTuckHud();
+              }}
             >
               <PortalIcon name={hudHidden ? "eye" : "eyeOff"} size={16} />
             </button>
           )}
           {takeover && (
-            <>
-              {isWatchMode ? (
-                <button
-                  type="button"
-                  className={magnified ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                  aria-label="Magnify live preview"
-                  title={magnified ? "Fit preview to screen" : "Magnify preview and pan locally"}
-                  aria-pressed={magnified}
-                  disabled={!frame}
-                  onClick={onToggleMagnified}
-                >
-                  <PortalIcon name="search" size={16} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className={!fitViewport ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
-                  aria-label={fitViewport ? "Restore original browser size" : "Fit browser to this screen"}
-                  aria-pressed={!fitViewport}
-                  title={fitViewport ? "Original desktop size" : "Fit to screen"}
-                  onClick={onToggleFitViewport}
-                >
-                  <PortalIcon name={fitViewport ? "monitor" : "smartphone"} size={15} />
-                </button>
+            <button
+              type="button"
+              className={
+                moreMenuOpen
+                  ? "takeover-glass-circle takeover-more-btn is-active"
+                  : viewerCount > 1
+                    ? "takeover-glass-circle takeover-more-btn is-multi"
+                    : "takeover-glass-circle takeover-more-btn"
+              }
+              aria-label={
+                viewerCount > 1
+                  ? `More options (${viewerCount} watchers)`
+                  : "More options"
+              }
+              title="More options"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={() => onToggleMoreMenu?.()}
+            >
+              <PortalIcon name="menu" size={16} />
+              {viewerCount > 1 && (
+                <span className="takeover-viewer-count mono" aria-hidden="true">
+                  {viewerCount}
+                </span>
               )}
-            </>
+            </button>
           )}
-          <button
-            type="button"
-            className={fullscreen ? "takeover-glass-circle takeover-expand-btn is-active" : "takeover-glass-circle takeover-expand-btn"}
-            aria-label={fullscreen ? "Exit full screen" : "Full screen"}
-            aria-pressed={fullscreen}
-            title={fullscreen ? "Exit full screen" : "Full screen"}
-            onClick={onToggleFullscreen}
-          >
-            <PortalIcon name={fullscreen ? "minimize" : "expand"} size={15} />
-          </button>
         </div>
+
+        {takeover && moreMenuOpen && (
+          <div className="takeover-more-popover" role="menu" aria-label="Stream options">
+            <div className="takeover-more-status" role="status" aria-live="polite">
+              <PortalIcon name={viewerCount > 1 ? "users" : "user"} size={15} />
+              <span className="takeover-more-label">
+                {viewerCount === 1 ? "1 watcher" : `${viewerCount} watchers`}
+              </span>
+              {viewerCount > 1 && <span className="takeover-more-pill mono">60 FPS</span>}
+            </div>
+            <div className="takeover-more-divider" role="separator" />
+            {isWatchMode ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="takeover-more-row"
+                disabled={!frame}
+                onClick={() => {
+                  onCloseMoreMenu?.();
+                  onToggleMagnified();
+                }}
+              >
+                <PortalIcon name={magnified ? "smartphone" : "monitor"} size={15} />
+                <span className="takeover-more-label">
+                  {magnified ? "Fit to screen" : "Original size"}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                className="takeover-more-row"
+                onClick={() => {
+                  onCloseMoreMenu?.();
+                  onToggleFitViewport();
+                }}
+              >
+                <PortalIcon name={fitViewport ? "monitor" : "smartphone"} size={15} />
+                <span className="takeover-more-label">
+                  {fitViewport ? "Original size" : "Fit to screen"}
+                </span>
+              </button>
+            )}
+            {onCycleBandwidth && (
+              <button
+                type="button"
+                role="menuitem"
+                className="takeover-more-row"
+                onClick={onCycleBandwidth}
+              >
+                <PortalIcon name="signal" size={15} />
+                <span className="takeover-more-label">Quality</span>
+                <span className="takeover-more-value mono">{currentBwLabel}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="takeover-more-row takeover-desktop-only"
+              onClick={() => {
+                onCloseMoreMenu?.();
+                onToggleFullscreen();
+              }}
+            >
+              <PortalIcon name={fullscreen ? "minimize" : "expand"} size={15} />
+              <span className="takeover-more-label">
+                {fullscreen ? "Windowed view" : "Full screen"}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     </>
   );

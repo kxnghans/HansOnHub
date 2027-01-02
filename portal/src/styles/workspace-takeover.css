@@ -165,21 +165,7 @@
   transform: scale(0.94);
 }
 
-.takeover-viewer-badge {
-  cursor: default;
-  pointer-events: auto;
-}
-
-.takeover-viewer-badge:hover {
-  color: var(--ink);
-  background: color-mix(in srgb, var(--surface-elevated) 38%, transparent);
-}
-
-.takeover-viewer-badge:active {
-  transform: none;
-}
-
-.takeover-viewer-badge.is-multi {
+.takeover-more-btn.is-multi {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 18%, color-mix(in srgb, var(--surface-elevated) 42%, transparent));
 }
@@ -198,29 +184,99 @@
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
-  background: color-mix(in srgb, var(--surface-elevated) 94%, transparent);
-  color: var(--ink);
-  border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
-  box-shadow: var(--shadow-sm);
-}
-
-.takeover-viewer-badge.is-multi .takeover-viewer-count {
   background: var(--accent);
   color: var(--accent-ink);
-  border-color: transparent;
+  box-shadow: var(--shadow-sm);
   animation: takeoverViewerPop 260ms var(--ease-spring) both;
 }
 
-.takeover-sr-only {
+.takeover-more-popover {
   position: absolute;
-  width: 1px;
+  top: calc(100% - 2px);
+  right: 12px;
+  width: min(232px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 78%, transparent);
+  -webkit-backdrop-filter: blur(22px) saturate(1.55);
+  backdrop-filter: blur(22px) saturate(1.55);
+  box-shadow: var(--shadow-md), inset 0 1px 0 color-mix(in srgb, var(--ink) 18%, transparent);
+  animation: portalFadeSlide var(--dur-fast) var(--ease-silk) both;
+}
+
+.takeover-more-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 6px 10px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.takeover-more-divider {
   height: 1px;
-  padding: 0;
-  margin: -1px;
+  margin: 2px 6px;
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+}
+
+.takeover-more-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-silk),
+    color var(--dur-fast) var(--ease-silk);
+}
+
+.takeover-more-row:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+
+.takeover-more-row:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.takeover-more-label {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  text-overflow: ellipsis;
   white-space: nowrap;
-  border: 0;
+}
+
+.takeover-more-value {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.takeover-more-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  flex-shrink: 0;
 }
 
 @keyframes takeoverViewerPop {
@@ -233,7 +289,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .takeover-viewer-badge.is-multi .takeover-viewer-count {
+  .takeover-viewer-count,
+  .takeover-more-popover {
     animation: none;
   }
 }
@@ -883,10 +940,11 @@
 
 @media (prefers-reduced-transparency: reduce) {
   .takeover-glass-circle,
-  .takeover-glass-circle.takeover-viewer-badge.is-multi,
+  .takeover-glass-circle.takeover-more-btn.is-multi,
   .takeover-glass-pill,
   .takeover-glass-badge,
   .takeover-pages-popover,
+  .takeover-more-popover,
   .takeover-toast,
   .takeover-dock-pill {
     border: 1px solid var(--line-strong);
@@ -895,11 +953,7 @@
     backdrop-filter: none;
   }
 
-  .takeover-viewer-count {
-    background: var(--surface-elevated);
-  }
-
-  .takeover-glass-circle.takeover-viewer-badge.is-multi {
+  .takeover-glass-circle.takeover-more-btn.is-multi {
     border-color: var(--accent);
   }
 
