@@ -638,8 +638,10 @@ export interface IBrowserRuntime {
   listAuthChallenges?(): ReadonlyArray<Record<string, unknown>>;
   respondAuthChallenge?(
     challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
-  ): Promise<{ ok: boolean; status: string; challengeId: string }>;
+    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean; resolvedBySurface?: "chat" | "portal" }
+  ): Promise<{ ok: boolean; status: string; challengeId: string; alreadyResolved?: boolean; resolvedBySurface?: "chat" | "portal" }>;
+  /** Terminal or approved outcome of a dual-surface challenge (`null` while still pending). */
+  getAuthChallengeResolution?(challengeId: string): { state: string; resolvedBySurface?: "chat" | "portal" } | null;
   cancelAuthChallenge?(challengeId: string): boolean;
   clearTakeoverHandoff?(handoffId: string, scope: { clientId: string; profileId: string }): boolean;
   /** Hard-terminate all active auth challenges for a revoked or disabled client. */

@@ -542,6 +542,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public requestVerification(clientId: string, profileId: string, input: Omit<RequestVerificationInput, "profileId">, options?: { dashboardBaseUrl?: string }) { return runtimeRequestVerification(this.vaultChallengesHost(), clientId, profileId, input, options); }
   public requestFormInput(clientId: string, profileId: string, input: { tabId?: string; fields: ReadonlyArray<RequestFormInputField>; title?: string; description?: string; saveToVaultEligible?: boolean; dashboardBaseUrl?: string }) { return runtimeRequestFormInput(this.vaultChallengesHost(), clientId, profileId, input); }
   public respondAuthChallenge(challengeId: string, payload: ExtendedChallengeResponsePayload) { return runtimeRespondAuthChallenge(this.vaultChallengesHost(), challengeId, payload); }
+  public getAuthChallengeResolution(challengeId: string) { return this.authChallenges.getResolution(challengeId); }
   public cancelAuthChallenge(challengeId: string): boolean { this.formHandoffs.cleanup(challengeId); return this.authChallenges.cancel(challengeId) || this.clearTakeoverHandoff(challengeId); }
   public clearTakeoverHandoff(handoffId: string, scope?: { clientId: string; profileId: string }): boolean {
     return runtimeClearTakeoverHandoff(this.ctx, handoffId, scope);

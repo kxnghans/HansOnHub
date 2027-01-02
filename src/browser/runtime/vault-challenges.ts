@@ -140,6 +140,7 @@ export async function runtimeRequestVerification(
   return {
     challengeId: record.challengeId,
     kind: input.kind,
+    origin,
     status,
     deliverySurface: record.deliverySurface,
     portalUrl: host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl),
@@ -222,6 +223,19 @@ export async function runtimeRespondAuthChallenge(
   const existing = host.authChallenges.get(challengeId);
   if (!existing || existing.status !== "pending") {
     const prior = host.authChallenges.getResolution(challengeId);
+    const ownerClientId = existing?.clientId ?? prior?.clientId;
+    if (payload.expectedClientId && ownerClientId !== payload.expectedClientId) {
+      return { ok: false, status: "not_found", challengeId };
+    }
+    if (prior?.state === "expired") {
+      return { ok: false, status: "expired", challengeId };
+    }
+    if (prior?.state === "revoked") {
+      return { ok: false, status: "not_found", challengeId };
+    }
+    if (surface === "chat" && (existing?.deliverySurface === "portal_only" || prior?.deliverySurface === "portal_only")) {
+      return { ok: false, status: "portal_only_required", challengeId };
+    }
     if (prior && prior.deliverySurface === "dual") {
       return {
         ok: true,
