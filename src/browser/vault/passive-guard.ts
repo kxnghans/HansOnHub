@@ -39,11 +39,13 @@ const LOGIN_PROMPT = /session (?:has )?expired|re-?log ?in|please log ?in|login 
 let now: () => number = Date.now;
 const healthCache = new Map<string, { status: VaultProbeResult; at: number }>();
 const inFlight = new Map<string, Promise<VaultProbeResult>>();
+const cliCooldown = new Map<string, number>();
 
 /** Test seam: reset state and optionally inject the clock. */
 export function resetPassiveVaultGuard(clock: () => number = Date.now): void {
   healthCache.clear();
   inFlight.clear();
+  cliCooldown.clear();
   now = clock;
 }
 
@@ -146,6 +148,49 @@ export function noteInfisicalCliHealth(source: CliSource, status: VaultProbeResu
 export function invalidateInfisicalCliHealth(executable?: string): void {
   if (executable) healthCache.delete(path.resolve(executable));
   else healthCache.clear();
+}
+
+function rememberCliCooldown(key: string): void {
+  if (!cliCooldown.has(key) && cliCooldown.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cliCooldown.keys().next().value;
+    if (oldest !== undefined) cliCooldown.delete(oldest);
+  }
+  cliCooldown.set(key, now());
+}
+
+/** Update the passive discovery cooldown for non-Infisical CLI providers (e.g. Bitwarden, 1Password). */
+export function notePassiveCliHealth(source: CliSource, status: VaultProbeResult): void {
+  const key = healthKey(source);
+  if (status === "verified") cliCooldown.delete(key);
+  else if (status === "locked" || status === "disconnected") rememberCliCooldown(key);
+}
+
+/**
+ * Run a non-interactive passive CLI discovery command with bounded negative-cache cooldown.
+ * Prevents locked/signed-out CLIs (Bitwarden, 1Password, custom listArgs) from being respawned
+ * on every origin lookup during `list_vault_accounts`.
+ */
+export async function runPassiveCliWithCooldown(
+  source: CliSource,
+  args: readonly string[],
+  limits: PassiveCliLimits,
+): Promise<string> {
+  const key = healthKey(source);
+  const failedAt = cliCooldown.get(key);
+  if (failedAt !== undefined) {
+    if (now() - failedAt < PASSIVE_COOLDOWN_MS) {
+      throw new PassiveVaultUnavailableError("locked");
+    }
+    cliCooldown.delete(key);
+  }
+  try {
+    const stdout = await runNoninteractiveCli(source, args, limits, false);
+    cliCooldown.delete(key);
+    return stdout;
+  } catch (error) {
+    rememberCliCooldown(key);
+    throw error;
+  }
 }
 
 export type InfisicalSessionProbe = (source: CliSource) => Promise<string>;

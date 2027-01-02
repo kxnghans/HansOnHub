@@ -21,7 +21,7 @@ import {
   type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
 import { listScopedInfisicalApiKeys } from "./readers";
-import { runInfisicalCliPassive } from "./passive-guard";
+import { runInfisicalCliPassive, runPassiveCliWithCooldown } from "./passive-guard";
 import {
   computeBindingFingerprint,
   computeStableHandle,
@@ -216,12 +216,9 @@ async function listCustomCliDescriptors(
     if (src.kind !== "cli" || !src.listArgs || src.listArgs.length === 0) continue;
     try {
       const args = src.listArgs.map((arg) => (arg === "$origin" ? canonicalOrigin : arg));
-      const { stdout } = await promisify(execFile)(src.executable, args, {
-        env: buildVaultSubprocessEnv(src),
+      const stdout = await runPassiveCliWithCooldown(src, args, {
         timeout: 4_000,
-        windowsHide: true,
         maxBuffer: 131_072,
-        shell: false,
       });
       const raw = JSON.parse(stdout) as unknown;
       if (!Array.isArray(raw)) continue;
@@ -322,14 +319,10 @@ export type BitwardenListRunner = (
 ) => Promise<string>;
 
 const defaultBitwardenListRunner: BitwardenListRunner = async (source, args) => {
-  const { stdout } = await promisify(execFile)(source.executable, [...args], {
-    env: buildVaultSubprocessEnv(source),
+  return runPassiveCliWithCooldown(source, args, {
     timeout: 6_000,
-    windowsHide: true,
     maxBuffer: 1_048_576,
-    shell: false,
   });
-  return stdout;
 };
 
 /**

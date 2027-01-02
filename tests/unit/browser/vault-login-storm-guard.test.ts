@@ -10,10 +10,12 @@ import {
 import {
   PASSIVE_COOLDOWN_MS,
   infisicalCliSessionState,
+  notePassiveCliHealth,
   parseInfisicalProfileListStatus,
   processTreeKillCommand,
   resetPassiveVaultGuard,
   runInfisicalCliPassive,
+  runPassiveCliWithCooldown,
 } from "../../../src/browser/vault/passive-guard";
 import type { DetectedVaultSummary } from "../../../src/contracts";
 
@@ -172,5 +174,53 @@ describe("passive vault lookups never start an Infisical login", () => {
     };
     await verifyVaultHealth(home, [summary], async () => "* default active https://app.infisical.com");
     expect(await infisicalCliSessionState(source, async () => { throw new Error("cached"); })).toBe("verified");
+  });
+
+  test.skipIf(!posix)("locked non-Infisical CLI (1Password) is negative-cached across origins and recovers after cooldown or health check", async () => {
+    const opBin = path.join(home, "op");
+    const opLog = path.join(home, "op-calls.log");
+    const opState = path.join(home, "op-state.txt");
+    writeFileSync(opState, "locked", "utf8");
+    writeFileSync(
+      opBin,
+      `#!/bin/sh
+echo "$*" >> "${opLog}"
+if [ "$(cat "${opState}")" = "locked" ]; then
+  echo "not currently signed in" >&2
+  exit 1
+fi
+printf '[]'
+`,
+      { mode: 0o755 },
+    );
+    const opCalls = () => (existsSync(opLog) ? readFileSync(opLog, "utf8").split("\n").filter(Boolean) : []);
+    writeFileSync(
+      path.join(home, "credential-providers.json"),
+      JSON.stringify({
+        providers: {
+          "1password": { kind: "cli", executable: opBin, args: ["item", "get", "$key", "--format=json"], checks: [], valuePath: [] },
+        },
+        providerOrder: ["1password"],
+        logins: [],
+      }),
+      { mode: 0o600 },
+    );
+
+    await listVaultAccountsAsync(home, "p", "https://alpha.test");
+    await listVaultAccountsAsync(home, "p", "https://beta.test");
+    await listVaultAccountsAsync(home, "p", "https://gamma.test");
+    expect(opCalls()).toHaveLength(1);
+
+    // After cooldown expires, one more attempt runs.
+    now += PASSIVE_COOLDOWN_MS + 1;
+    await listVaultAccountsAsync(home, "p", "https://delta.test");
+    expect(opCalls()).toHaveLength(2);
+
+    // Recovery via notePassiveCliHealth / verifyVaultHealth clears cooldown immediately without waiting out 60s.
+    writeFileSync(opState, "unlocked", "utf8");
+    const opSource = { kind: "cli" as const, executable: opBin, args: ["item", "get", "$key", "--format=json"], checks: [], valuePath: [] };
+    notePassiveCliHealth(opSource, "verified");
+    await expect(runPassiveCliWithCooldown(opSource, ["item", "list", "--format=json"], { timeout: 2_000, maxBuffer: 1_024 })).resolves.toBe("[]");
+    expect(opCalls()).toHaveLength(3);
   });
 });

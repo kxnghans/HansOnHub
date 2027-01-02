@@ -19,7 +19,7 @@ import {
   type infisicalScopeSchema,
   type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
-import { isInfisicalCliSource, PassiveVaultUnavailableError, runInfisicalCliPassive } from "./passive-guard";
+import { isInfisicalCliSource, PASSIVE_COOLDOWN_MS, PassiveVaultUnavailableError, runInfisicalCliPassive } from "./passive-guard";
 
 async function callProviderWithStatus(
   source: Extract<CredentialProvider, { kind: "mcp" }>,
@@ -75,7 +75,7 @@ async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>
   return outcome.value;
 }
 
-const universalAuthTokenCache = new Map<string, { token: string; expiresAt: number }>();
+const universalAuthTokenCache = new Map<string, { token?: string; locked?: true; expiresAt: number }>();
 
 function universalAuthCacheKey(homeDir: string, apiUrl: string, clientId: string): string {
   return createHash("sha256").update(`${homeDir}\0${apiUrl}\0${clientId}`).digest("hex").slice(0, 24);
@@ -107,7 +107,8 @@ export async function resolveInfisicalApiToken(
   if (!options?.forceRefresh && fetchImpl === globalThis.fetch) {
     const cached = universalAuthTokenCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
-      return { token: cached.token, locked: false };
+      if (cached.token) return { token: cached.token, locked: false };
+      if (cached.locked) return { locked: true };
     }
   } else {
     universalAuthTokenCache.delete(cacheKey);
@@ -122,7 +123,15 @@ export async function resolveInfisicalApiToken(
       signal: AbortSignal.timeout(8_000),
     });
     if (res.status === 401 || res.status === 403) {
-      universalAuthTokenCache.delete(cacheKey);
+      if (fetchImpl === globalThis.fetch) {
+        if (!universalAuthTokenCache.has(cacheKey) && universalAuthTokenCache.size >= 32) {
+          const oldest = universalAuthTokenCache.keys().next().value;
+          if (oldest) universalAuthTokenCache.delete(oldest);
+        }
+        universalAuthTokenCache.set(cacheKey, { locked: true, expiresAt: now + PASSIVE_COOLDOWN_MS });
+      } else {
+        universalAuthTokenCache.delete(cacheKey);
+      }
       return { locked: true };
     }
     if (!res.ok) return { locked: false };

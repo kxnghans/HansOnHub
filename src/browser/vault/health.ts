@@ -19,7 +19,7 @@ import {
   type VaultPresetId,
 } from "./schemas-and-presets";
 import { resolveInfisicalApiToken } from "./readers";
-import { noteInfisicalCliHealth, parseInfisicalProfileListStatus } from "./passive-guard";
+import { noteInfisicalCliHealth, notePassiveCliHealth, parseInfisicalProfileListStatus } from "./passive-guard";
 
 /**
  * Inspect honest local readiness of built-in and custom vaults without blocking on network calls.
@@ -347,9 +347,11 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
+      if (isBitwarden || isOnePassword) notePassiveCliHealth(source, verification);
     } catch (error) {
       if (isCliRuntimeFailure(error)) diagnostic = "runtime_error";
       verification = isOnePassword && !diagnostic ? "locked" : "disconnected";
+      if (isBitwarden || isOnePassword) notePassiveCliHealth(source, verification);
     }
     if ((isBitwarden || isOnePassword) && verification === "verified") {
       const { setupHint: _ignoredHint, ...rest } = summary;
