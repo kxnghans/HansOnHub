@@ -78,3 +78,10 @@ A release is not complete when one repository merges or one package publishes—
   5. **Connected managed device daemons:** Eligible managed installations on that channel updated cleanly via signed, idle-safe updates with rollback verification.
   6. **Control-plane database and migrations:** Schema migrations applied, verified against role/RLS policy checks, and triaged against security advisors.
 - **Strict lane isolation:** Development, prerelease/beta, and production lanes remain strictly isolated—never cross-deploy artifacts, billing modes, credentials, or migrations across lanes, and never assume local developer tooling or single-host state represents fleet-wide release completion.
+
+## 12. Verify through real user and agent behavior
+Green mocked unit tests are not proof that an interactive product works. Verify changes the way operators and agents actually experience them.
+
+- **Right test at the right layer:** Use fast unit and contract tests for pure logic, schemas, cryptography, and permission invariants; use real-browser, real-input, real-protocol E2E tests for every interactive workflow (Watch/Control streaming, pointer/drag/scroll/keyboard ergonomics, local & custom vaults, blind payment fills, CLI commands, and Portal notifications).
+- **Inspect real visual and motion evidence:** Review rendered screenshots across viewports and states—and measure actual FPS, latency, bandwidth, and host resource footprint on streaming paths—before calling UX or performance ready.
+- **Turn live findings into permanent regression suites:** Every bug caught through real-behavior testing must graduate into an automated E2E regression test rather than staying a one-off manual check.
